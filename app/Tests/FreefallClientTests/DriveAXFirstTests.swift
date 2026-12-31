@@ -989,5 +989,134 @@ struct DriveAXFirstTests {
             fallbackCG: { 300 }
         )
         #expect(pid3 == 300)
+
+        // 4. Transient closed window (windowInfo == nil) steps onward instead of returning nil early
+        let pid4 = Apps.resolveClickReceivingPID(
+            excluding: [100],
+            maxLayer: 101,
+            windowAt: { $0 == 0 ? 50 : ($0 == 50 ? 60 : 0) },
+            windowInfo: { wn in wn == 60 ? Apps.WindowHitInfo(pid: 400, layer: 0, alpha: 1.0, bounds: rect) : nil },
+            fallbackCG: { 777 }
+        )
+        #expect(pid4 == 400)
+
+        // 5. Exhausting all 16 skipped windows falls back to CGWindowList
+        let pid5 = Apps.resolveClickReceivingPID(
+            excluding: [100],
+            maxLayer: 101,
+            windowAt: { $0 + 1 },
+            windowInfo: { _ in Apps.WindowHitInfo(pid: 100, layer: 25, alpha: 1.0, bounds: rect) },
+            fallbackCG: { 555 }
+        )
+        #expect(pid5 == 555)
+    }
+
+    @Test("Apps.resolveTopWindowBounds steps past foreign foreground windows, returns nil on layer<0, and falls back only when headless/exhausted")
+    func resolveTopWindowBoundsHandlesBackgroundAndDesktop() {
+        let pt = CGPoint(x: 100, y: 100)
+        let ownRect = CGRect(x: 0, y: 0, width: 300, height: 300)
+        let targetRect = CGRect(x: 50, y: 50, width: 200, height: 200)
+        let cgFallbackRect = CGRect(x: 10, y: 10, width: 400, height: 400)
+
+        // 1. Background target covered by StarDive island (100) and foreground app (200) -> advances and finds target (300)
+        let b1 = Apps.resolveTopWindowBounds(
+            for: 300,
+            at: pt,
+            maxLayer: 101,
+            windowAt: { $0 == 0 ? 1 : ($0 == 1 ? 2 : ($0 == 2 ? 3 : 0)) },
+            windowInfo: { wn in
+                switch wn {
+                case 1: return Apps.WindowHitInfo(pid: 100, layer: 25, alpha: 1.0, bounds: ownRect)
+                case 2: return Apps.WindowHitInfo(pid: 200, layer: 0, alpha: 1.0, bounds: ownRect)
+                case 3: return Apps.WindowHitInfo(pid: 300, layer: 0, alpha: 1.0, bounds: targetRect)
+                default: return nil
+                }
+            },
+            fallbackCG: { cgFallbackRect }
+        )
+        #expect(b1 == targetRect)
+
+        // 2. Reaching layer < 0 (Desktop/Wallpaper) returns nil without falling through to CGWindowList
+        let b2 = Apps.resolveTopWindowBounds(
+            for: 300,
+            at: pt,
+            maxLayer: 101,
+            windowAt: { $0 == 0 ? 1 : ($0 == 1 ? 2 : 0) },
+            windowInfo: { wn in
+                wn == 1
+                    ? Apps.WindowHitInfo(pid: 200, layer: 0, alpha: 1.0, bounds: ownRect)
+                    : Apps.WindowHitInfo(pid: 644, layer: -2147483624, alpha: 1.0, bounds: ownRect)
+            },
+            fallbackCG: { cgFallbackRect }
+        )
+        #expect(b2 == nil)
+
+        // 3. Headless windowAt(0) == 0 falls back cleanly to CGWindowList
+        let b3 = Apps.resolveTopWindowBounds(
+            for: 300,
+            at: pt,
+            maxLayer: 101,
+            windowAt: { _ in 0 },
+            windowInfo: { _ in nil },
+            fallbackCG: { cgFallbackRect }
+        )
+        #expect(b3 == cgFallbackRect)
+    }
+
+    @Test("SystemWide hit classification ignores StarDive own overlay and fails closed on foreign PID")
+    func systemWideHitClassificationHandlesOwnAndForeignPIDs() {
+        #expect(Executor.classifySystemWideHit(sysPID: 200, targetPID: 200, ownPID: 100) == .useNode)
+        #expect(Executor.classifySystemWideHit(sysPID: 100, targetPID: 200, ownPID: 100) == .ignoreOwnOverlay)
+        #expect(Executor.classifySystemWideHit(sysPID: 300, targetPID: 200, ownPID: 100) == .failClosedOtherPID(300))
+        #expect(Executor.classifySystemWideHit(sysPID: 0, targetPID: 200, ownPID: 100) == .ignoreUnknown)
+    }
+
+    @Test("LocalAXGuard climbs passive SwiftUI wrappers to enclosing destructive AXButton and skips bare window fallback")
+    func localAXGuardClimbsPassiveWrappersForGate4Parity() {
+        let pt = CGPoint(x: 120, y: 120)
+        let btnRect = CGRect(x: 100, y: 100, width: 80, height: 40)
+        // Tree: 0 (AXImage leaf) -> 1 (passive AXGroup) -> 2 (AXButton with AXPress)
+        let climbed = LocalAXGuard.resolvePressableAncestor(
+            from: 0,
+            at: pt,
+            pid: 42,
+            inspect: { id in
+                switch id {
+                case 0: return LocalAXGuard.PassiveAncestorInspect(pid: 42, role: "AXImage", isSecure: false, isWebDOM: false, frame: btnRect, canPress: false)
+                case 1: return LocalAXGuard.PassiveAncestorInspect(pid: 42, role: "AXGroup", isSecure: false, isWebDOM: false, frame: btnRect, canPress: false)
+                case 2: return LocalAXGuard.PassiveAncestorInspect(pid: 42, role: "AXButton", isSecure: false, isWebDOM: false, frame: btnRect, canPress: true)
+                default: return nil
+                }
+            },
+            parent: { id in id < 2 ? id + 1 : nil }
+        )
+        #expect(climbed == 2)
+
+        // Web DOM AXGroup stops climbing (parity with Executor.isPassivePressWrapper)
+        let webBlocked = LocalAXGuard.resolvePressableAncestor(
+            from: 0,
+            at: pt,
+            pid: 42,
+            inspect: { id in
+                switch id {
+                case 0: return LocalAXGuard.PassiveAncestorInspect(pid: 42, role: "AXGroup", isSecure: false, isWebDOM: true, frame: btnRect, canPress: false)
+                case 1: return LocalAXGuard.PassiveAncestorInspect(pid: 42, role: "AXButton", isSecure: false, isWebDOM: false, frame: btnRect, canPress: true)
+                default: return nil
+                }
+            },
+            parent: { id in id == 0 ? 1 : nil }
+        )
+        #expect(webBlocked == nil)
+
+        // Leaf text merges into untitled AXButton snapshot so nested AXStaticText("Delete") still triggers Gate 4
+        let untitledBtn = AXReadOutcome.resolved(AXTargetSnapshot(role: "AXButton"))
+        let merged = LocalAXGuard.mergeLeafText(into: untitledBtn, leafText: "Delete")
+        #expect(merged.snapshot?.label == "Delete")
+        #expect(LocalAXGuard.matchRiskKeyword(in: merged.snapshot!, forReturnSubmit: false) == "delete")
+
+        // Bare window/app roles are recognized so background/canvas fallback never false-triggers on window titles
+        #expect(LocalAXGuard.isBareWindowOrAppRole("AXWindow"))
+        #expect(LocalAXGuard.isBareWindowOrAppRole("AXApplication"))
+        #expect(!LocalAXGuard.isBareWindowOrAppRole("AXButton"))
     }
 }

@@ -1660,6 +1660,20 @@ public final class Executor {
         }
     }
 
+    enum SystemWideHitDisposition: Equatable {
+        case useNode
+        case ignoreOwnOverlay
+        case failClosedOtherPID(pid_t)
+        case ignoreUnknown
+    }
+
+    static func classifySystemWideHit(sysPID: pid_t, targetPID: pid_t, ownPID: pid_t) -> SystemWideHitDisposition {
+        if sysPID == targetPID { return .useNode }
+        if sysPID == ownPID { return .ignoreOwnOverlay }
+        if sysPID > 0 { return .failClosedOtherPID(sysPID) }
+        return .ignoreUnknown
+    }
+
     private static let systemWideHitProbe = BoundedSystemWideHit()
 
     private static func livePixelHit(
@@ -1684,16 +1698,25 @@ public final class Executor {
             let sys = systemWideHitProbe.probe(at: point)
             if let sysNode = sys.node {
                 let sysPID = sysNode.pid
-                if sysPID == pid {
+                switch classifySystemWideHit(
+                    sysPID: sysPID,
+                    targetPID: pid,
+                    ownPID: ProcessInfo.processInfo.processIdentifier
+                ) {
+                case .useNode:
                     AXUIElementSetMessagingTimeout(sysNode.element, 0.1)
                     initial = sysNode
                     sysDiag = " sys=hit"
-                } else if sysPID > 0 {
+                case .ignoreOwnOverlay:
+                    // Ignore StarDive's own floating UI (e.g. Agent Island in .background mode)
+                    // so app-scoped refinement or pid-event fallback can proceed cleanly.
+                    sysDiag = " sys=own"
+                case .failClosedOtherPID(let otherPID):
                     // Fail closed: another process owns the topmost AX element at `point`;
                     // never walk `pid`'s windows behind it.
                     onDiagnostic?("init_err=\(initErr.rawValue) sys=pid_diff")
-                    return PixelHit(pid: sysPID, frame: nil, enabled: false, press: nil, diagnostic: "sys_pid_diff")
-                } else {
+                    return PixelHit(pid: otherPID, frame: nil, enabled: false, press: nil, diagnostic: "sys_pid_diff")
+                case .ignoreUnknown:
                     sysDiag = " sys=pid_zero"
                 }
             } else {

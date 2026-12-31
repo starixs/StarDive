@@ -296,7 +296,7 @@ public struct AXNode: CustomStringConvertible {
         topWindowBounds: (pid_t, CGPoint) -> CGRect? = Apps.topWindowBounds(for:at:),
         onDiagnostic: ((String) -> Void)? = nil
     ) -> AXNode? {
-        let budgetNanos = UInt64(max(0.005, budgetSeconds) * 1_000_000_000)
+        let budgetNanos = UInt64(max(0.001, budgetSeconds) * 1_000_000_000)
         let deadline = DispatchTime.now().uptimeNanoseconds &+ budgetNanos
         let ownerPID = self.pid
         var visited = 0
@@ -590,10 +590,17 @@ public enum Apps {
     ) -> pid_t? {
         var below = 0
         var seen: Set<Int> = []
-        for _ in 0..<8 {
+        var exhausted = true
+        for _ in 0..<16 {
             let wn = windowAt(below)
-            guard wn > 0, seen.insert(wn).inserted else { break }
-            guard let info = windowInfo(wn) else { break }
+            guard wn > 0, seen.insert(wn).inserted else {
+                exhausted = false
+                break
+            }
+            guard let info = windowInfo(wn) else {
+                below = wn
+                continue
+            }
             if info.layer < 0 {
                 return nil
             }
@@ -603,7 +610,43 @@ public enum Apps {
             }
             return info.pid
         }
-        return seen.isEmpty ? fallbackCG() : nil
+        return (seen.isEmpty || exhausted) ? fallbackCG() : nil
+    }
+
+    static func resolveTopWindowBounds(
+        for targetPID: pid_t,
+        at p: CGPoint,
+        maxLayer: Int = Int(CGWindowLevelForKey(.popUpMenuWindow)),
+        windowAt: (Int) -> Int,
+        windowInfo: (Int) -> WindowHitInfo?,
+        fallbackCG: () -> CGRect?
+    ) -> CGRect? {
+        var below = 0
+        var seen: Set<Int> = []
+        var exhausted = true
+        for _ in 0..<16 {
+            let wn = windowAt(below)
+            guard wn > 0, seen.insert(wn).inserted else {
+                exhausted = false
+                break
+            }
+            guard let info = windowInfo(wn) else {
+                below = wn
+                continue
+            }
+            if info.layer < 0 {
+                return nil
+            }
+            if info.layer > maxLayer || info.alpha <= 0 || info.pid != targetPID {
+                below = wn
+                continue
+            }
+            if info.bounds.width >= 1, info.bounds.height >= 1, info.bounds.contains(p) {
+                return info.bounds
+            }
+            below = wn
+        }
+        return (seen.isEmpty || exhausted) ? fallbackCG() : nil
     }
 
     private static func liveWindowHitInfo(_ number: Int) -> WindowHitInfo? {
@@ -656,33 +699,27 @@ public enum Apps {
     public static func topWindowBounds(for targetPID: pid_t, at p: CGPoint) -> CGRect? {
         let appKitPoint = Displays.toAppKit(p)
         let maxLayer = Int(CGWindowLevelForKey(.popUpMenuWindow))
-        var below = 0
-        var seen: Set<Int> = []
-        for _ in 0..<8 {
-            let wn = NSWindow.windowNumber(at: appKitPoint, belowWindowWithWindowNumber: below)
-            guard wn > 0, seen.insert(wn).inserted, let info = liveWindowHitInfo(wn) else { break }
-            if info.layer < 0 { break }
-            if info.layer > maxLayer || info.alpha <= 0 {
-                below = wn
-                continue
+        return resolveTopWindowBounds(
+            for: targetPID,
+            at: p,
+            maxLayer: maxLayer,
+            windowAt: { below in NSWindow.windowNumber(at: appKitPoint, belowWindowWithWindowNumber: below) },
+            windowInfo: liveWindowHitInfo,
+            fallbackCG: {
+                guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+                    return nil
+                }
+                for w in info {
+                    guard let layer = w[kCGWindowLayer as String] as? Int, layer >= 0, layer <= maxLayer,
+                        ((w[kCGWindowAlpha as String] as? Double) ?? 1.0) > 0,
+                        let pid = w[kCGWindowOwnerPID as String] as? pid_t, pid == targetPID,
+                        let b = w[kCGWindowBounds as String] as? [String: CGFloat]
+                    else { continue }
+                    let r = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
+                    if r.width >= 1, r.height >= 1, r.contains(p) { return r }
+                }
+                return nil
             }
-            if info.pid == targetPID, info.bounds.width >= 1, info.bounds.height >= 1, info.bounds.contains(p) {
-                return info.bounds
-            }
-            break
-        }
-        guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
-            return nil
-        }
-        for w in info {
-            guard let layer = w[kCGWindowLayer as String] as? Int, layer >= 0, layer <= maxLayer,
-                ((w[kCGWindowAlpha as String] as? Double) ?? 1.0) > 0,
-                let pid = w[kCGWindowOwnerPID as String] as? pid_t, pid == targetPID,
-                let b = w[kCGWindowBounds as String] as? [String: CGFloat]
-            else { continue }
-            let r = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
-            if r.width >= 1, r.height >= 1, r.contains(p) { return r }
-        }
-        return nil
+        )
     }
 }

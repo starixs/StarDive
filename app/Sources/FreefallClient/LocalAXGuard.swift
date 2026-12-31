@@ -669,33 +669,41 @@ public final class LocalAXGuard {
         private let lock = NSLock()
         private var busy = false
 
-        func run(deadlineNanos: UInt64, work: @escaping () -> AXReadOutcome) -> AXReadOutcome {
-            guard DispatchTime.now().uptimeNanoseconds < deadlineNanos else { return .timedOut }
+        private final class Box<Value>: @unchecked Sendable {
+            var value: Value
+            init(_ value: Value) { self.value = value }
+        }
+
+        func run<T>(deadlineNanos: UInt64, onTimeout: @autoclosure () -> T, work: @escaping () -> T) -> T {
+            guard DispatchTime.now().uptimeNanoseconds < deadlineNanos else { return onTimeout() }
             lock.lock()
             if busy {
                 lock.unlock()
-                return .timedOut
+                return onTimeout()
             }
             busy = true
             lock.unlock()
 
-            final class Box: @unchecked Sendable { var outcome: AXReadOutcome = .timedOut }
-            let box = Box()
+            let box = Box(onTimeout())
             let done = DispatchSemaphore(value: 0)
             queue.async { [self] in
                 let result = work()
                 lock.lock()
-                box.outcome = result
+                box.value = result
                 busy = false
                 lock.unlock()
                 done.signal()
             }
             guard done.wait(timeout: DispatchTime(uptimeNanoseconds: deadlineNanos)) == .success else {
-                return .timedOut
+                return onTimeout()
             }
             lock.lock()
             defer { lock.unlock() }
-            return box.outcome
+            return box.value
+        }
+
+        func run(deadlineNanos: UInt64, work: @escaping () -> AXReadOutcome) -> AXReadOutcome {
+            run(deadlineNanos: deadlineNanos, onTimeout: .timedOut, work: work)
         }
     }
 
@@ -791,6 +799,81 @@ public final class LocalAXGuard {
         }
     }
 
+    static func isBareWindowOrAppRole(_ role: String) -> Bool {
+        role == "AXWindow" || role == "AXApplication"
+    }
+
+    struct PassiveAncestorInspect {
+        let pid: pid_t
+        let role: String
+        let isSecure: Bool
+        let isWebDOM: Bool
+        let frame: CGRect?
+        let canPress: Bool
+    }
+
+    /// Climbs up to 3 hops from a passive wrapper (`AXStaticText`/`AXImage`/non-pressable
+    /// non-Web-DOM `AXGroup`) to its enclosing pressable control, keeping Gate 4 high-risk
+    /// inspection 1:1 with `Executor.livePixelHit` so destructive buttons wrapped in SwiftUI
+    /// layout containers never bypass `matchRiskKeyword`.
+    static func resolvePressableAncestor<Node>(
+        from leaf: Node,
+        at point: CGPoint,
+        pid: pid_t,
+        inspect: (Node) -> PassiveAncestorInspect?,
+        parent: (Node) -> Node?
+    ) -> Node? {
+        guard let leafInfo = inspect(leaf),
+              leafInfo.pid == pid,
+              Executor.isPassivePressWrapper(
+                  role: leafInfo.role,
+                  isSecure: leafInfo.isSecure,
+                  canPress: leafInfo.canPress,
+                  isWebDOM: leafInfo.isWebDOM
+              ) else {
+            return nil
+        }
+        var cursor = parent(leaf)
+        for _ in 0..<3 {
+            guard let node = cursor, let info = inspect(node), info.pid == pid, !info.isSecure else { break }
+            if AXNode.pressRoles.contains(info.role) && info.canPress {
+                guard info.frame?.contains(point) != false else { return nil }
+                return node
+            }
+            if info.role == "AXGroup" && info.frame?.contains(point) == false { break }
+            guard Executor.isPassivePressWrapper(
+                role: info.role,
+                isSecure: info.isSecure,
+                canPress: info.canPress,
+                isWebDOM: info.isWebDOM
+            ) else {
+                break
+            }
+            cursor = parent(node)
+        }
+        return nil
+    }
+
+    static func mergeLeafText(into outcome: AXReadOutcome, leafText: String) -> AXReadOutcome {
+        let trimmed = leafText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, case .resolved(let snap) = outcome else { return outcome }
+        let existing = snap.combinedText
+        guard !existing.localizedCaseInsensitiveContains(trimmed) else { return outcome }
+        let mergedLabel = snap.label.isEmpty ? String(trimmed.prefix(80)) : String("\(snap.label) \(trimmed)".prefix(120))
+        var updated = AXTargetSnapshot(
+            role: snap.role,
+            title: snap.title,
+            label: mergedLabel,
+            value: snap.value,
+            help: snap.help,
+            identifier: snap.identifier,
+            dialog: snap.dialog,
+            defaultButton: snap.defaultButton
+        )
+        updated.identity = snap.identity
+        return .resolved(updated)
+    }
+
     static func appAXRead(pid: pid_t, at point: CGPoint) -> AXTargetSnapshot? {
         appAXReadOutcome(pid: pid, at: point).snapshot
     }
@@ -803,27 +886,112 @@ public final class LocalAXGuard {
         var raw: AXUIElement?
         let err = AXUIElementCopyElementAtPosition(app.element, Float(point.x), Float(point.y), &raw)
         let elapsed = DispatchTime.now().uptimeNanoseconds &- started
-        if err == .success, let el = raw {
-            let node = refineHit(AXNode(el), at: point, timeLeft: { remainingTimeout(until: deadline) != nil },
-                inspect: { node in
-                    guard node.pid == pid else { return nil }
-                    let attrs = node.attributes([kAXRoleAttribute, kAXPositionAttribute, kAXSizeAttribute],
-                                                beforeRead: { prepare(node, until: deadline) })
-                    return (attrs.string(kAXRoleAttribute) ?? "", attrs.frame)
-                }, children: { node, role, count in
-                    guard prepare(node, until: deadline) else { return [] }
-                    var children: CFArray?
-                    let key = role == "AXApplication" ? kAXWindowsAttribute : kAXChildrenAttribute
-                    guard AXUIElementCopyAttributeValues(node.element, key as CFString, 0, count, &children) == .success,
-                          let elements = children as? [AXUIElement] else { return [] }
-                    return elements.map(AXNode.init)
-                })
-            guard let node else {
-                return remainingTimeout(until: deadline) == nil ? .timedOut : .unavailable(AXError.noValue.rawValue)
-            }
-            return snapshotOutcome(node, includeDefaultButton: false, deadline: deadline)
+        if err == .apiDisabled {
+            return .unavailable(err.rawValue)
         }
-        return classifyAXError(err, elapsedNanos: elapsed)
+        if err != .success, elapsed >= timeoutThresholdNanos || remainingTimeout(until: deadline) == nil {
+            return classifyAXError(err, elapsedNanos: elapsed)
+        }
+        var initial: AXNode? = (err == .success && raw != nil) ? AXNode(raw!) : nil
+        if initial == nil {
+            let sys: (node: AXNode?, timedOut: Bool) = systemWideProbe.run(
+                deadlineNanos: deadline,
+                onTimeout: (nil, true)
+            ) {
+                var sysRaw: AXUIElement?
+                let sysErr = AXUIElementCopyElementAtPosition(
+                    AXNode.systemWide.element,
+                    Float(point.x),
+                    Float(point.y),
+                    &sysRaw
+                )
+                return (sysErr == .success ? sysRaw.map(AXNode.init) : nil, false)
+            }
+            if sys.timedOut {
+                return .timedOut
+            }
+            if let sysNode = sys.node {
+                switch Executor.classifySystemWideHit(
+                    sysPID: sysNode.pid,
+                    targetPID: pid,
+                    ownPID: ProcessInfo.processInfo.processIdentifier
+                ) {
+                case .useNode:
+                    initial = sysNode
+                case .failClosedOtherPID:
+                    // Another process owns the topmost AX element at `point`;
+                    // never read or match controls behind it.
+                    return .empty
+                case .ignoreOwnOverlay, .ignoreUnknown:
+                    break
+                }
+            }
+        }
+        guard let rem = remainingTimeout(until: deadline) else { return .timedOut }
+        guard let refined = app.refinedHit(at: point, initial: initial, budgetSeconds: Double(rem)) else {
+            if remainingTimeout(until: deadline) == nil { return .timedOut }
+            return err == .success ? .unavailable(AXError.noValue.rawValue) : classifyAXError(err, elapsedNanos: elapsed)
+        }
+        guard prepare(refined, until: deadline) else { return .timedOut }
+        let refinedAttrs = refined.attributes(
+            [kAXRoleAttribute, kAXSubroleAttribute, kAXPositionAttribute, kAXSizeAttribute],
+            beforeRead: { prepare(refined, until: deadline) }
+        )
+        let refinedRole = refinedAttrs.string(kAXRoleAttribute) ?? ""
+        if initial == nil, isBareWindowOrAppRole(refinedRole) {
+            return .empty
+        }
+        let refinedSubrole = refinedAttrs.string(kAXSubroleAttribute) ?? ""
+        let refinedSecure = AXSearch.isSecure(role: refinedRole, subrole: refinedSubrole)
+        var leafText = ""
+        if refinedRole == kAXStaticTextRole, !refinedSecure, prepare(refined, until: deadline) {
+            let textAttrs = refined.attributes(
+                [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute],
+                beforeRead: { prepare(refined, until: deadline) }
+            )
+            leafText = [
+                textAttrs.string(kAXTitleAttribute),
+                textAttrs.string(kAXDescriptionAttribute),
+                textAttrs.string(kAXValueAttribute),
+            ].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first { !$0.isEmpty } ?? ""
+        }
+        let targetNode: AXNode
+        if !refinedSecure, Executor.passiveLeafRoles.contains(refinedRole) || refinedRole == "AXGroup" {
+            targetNode = resolvePressableAncestor(
+                from: refined,
+                at: point,
+                pid: pid,
+                inspect: { node in
+                    guard prepare(node, until: deadline) else { return nil }
+                    let attrs = node.attributes(
+                        [kAXRoleAttribute, kAXSubroleAttribute, kAXPositionAttribute, kAXSizeAttribute],
+                        beforeRead: { prepare(node, until: deadline) }
+                    )
+                    guard let role = attrs.string(kAXRoleAttribute), !role.isEmpty else { return nil }
+                    let subrole = attrs.string(kAXSubroleAttribute) ?? ""
+                    let secure = AXSearch.isSecure(role: role, subrole: subrole)
+                    let canPress = (AXNode.pressRoles.contains(role) || role == "AXGroup")
+                        && prepare(node, until: deadline) && node.actions.contains(kAXPressAction)
+                    let isWebDOM = role == "AXGroup" && prepare(node, until: deadline) && node.attr("AXDOMClassList") != nil
+                    return PassiveAncestorInspect(
+                        pid: node.pid,
+                        role: role,
+                        isSecure: secure,
+                        isWebDOM: isWebDOM,
+                        frame: attrs.frame,
+                        canPress: canPress
+                    )
+                },
+                parent: { node in
+                    prepare(node, until: deadline) ? node.parent : nil
+                }
+            ) ?? refined
+        } else {
+            targetNode = refined
+        }
+        let outcome = snapshotOutcome(targetNode, includeDefaultButton: false, deadline: deadline)
+        return mergeLeafText(into: outcome, leafText: leafText)
     }
 
     /// Read the currently focused system-wide AX element with a 50 ms total budget.
