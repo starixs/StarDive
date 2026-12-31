@@ -570,6 +570,7 @@ class Brain:
         self._last_posted_client_t: float | None = None  # same, for _last_mutating_cmd only
         self._last_mutating_cmd: Command | None = None
         self._last_mutation_was_link = False
+        self._last_mutation_was_type = False
         self._copied_this_turn = False
         self._changes_at_mutation: int | None = None  # the ring's change count before that command
         self._seq_at_mutation: int | None = None  # the ring's newest frame seq before that command
@@ -602,6 +603,7 @@ class Brain:
         # Frames kept during this turn, from the newest when it began, for the
         # repeat check; the last one looked at, and whether any were missed.
         self._turn_frames: list[Frame] = []
+        self._typed_on_timed_stream = False
         self._turn_anchor: Frame | None = None
         self._turn_gap = False
         self._turn_acted = 0  # index in _turn_frames of the first frame after the turn's first action
@@ -1692,6 +1694,7 @@ class Brain:
                 self._last_mutating_cmd, self._changes_at_mutation = cmd, changes0
                 self._seq_at_mutation = seq0
                 self._last_posted_client_t = res.posted_client_t
+                self._last_mutation_was_type = cmd.verb == "type"
                 self._last_mutation_was_link = (
                     cmd.verb == "open"
                     and res.opened_kind == "url"
@@ -2010,6 +2013,10 @@ class Brain:
                 if not self._stopping():
                     self.killswitch.trigger(f"the app stopped sending the screen: {why}")
                 return 0, True
+        # The planner may have acquired a different frame after a hold or takeover.
+        if self._unseen_typing(frame):
+            self._typing_blocked = True
+            return 0, True
         if ready := self.frame_ready:
             # Apply the same boundary to screenshots, zooms and the element
             # store's fallback to an older table of the same dimensions.
@@ -2586,6 +2593,10 @@ class Brain:
         if not kept:
             self._turn_gap = True
             return
+        # Reuse the snapshot already taken before input. A long turn can
+        # evict all timestamped frames before the acknowledgement arrives.
+        if self.cfg.verify_done and "type" in self._turn_verbs and not self._typed_on_timed_stream:
+            self._typed_on_timed_stream = any(self._has_capture_time(f) for f in reversed(kept))
         first = self._turn_anchor is None
         if first:
             new = kept[-1:]
@@ -3156,6 +3167,38 @@ class Brain:
             self._last_mutating_cmd = None
         return no_change
 
+    @staticmethod
+    def _has_capture_time(frame: Frame) -> bool:
+        stamp = frame.meta.get("captured")
+        if stamp is None:
+            return False
+        return type(stamp) in (int, float) and -sys.float_info.max <= stamp <= sys.float_info.max
+
+    def _unseen_typing(self, frame: Frame | None) -> bool:
+        """Each planner and verifier must check its own image, even after settling.
+
+        Adapted from Freefall #3608, original post-input frame case by MJ94 (#2840, MIT).
+        """
+        if not self._last_mutation_was_type or not self.cfg.verify_done:
+            return False
+        posted, seq, acked = self._last_posted_client_t, self._seq_at_mutation, self._last_dispatch_t
+        if posted is None or seq is None or acked is None:
+            return False
+        if frame is not None and self._has_capture_time(frame):
+            self._typed_on_timed_stream = True
+            return frame.seq <= seq or not shows_after(frame, acked, posted)
+        # A missing timestamp cannot turn a timed stream into a legacy client.
+        return self._typed_on_timed_stream or any(self._has_capture_time(f) for f in self._turn_frames)
+
+    def _typing_unverified(self, result: RunResult) -> bool:
+        if not self._last_mutation_was_type or not self.cfg.verify_done or self._stopping():
+            return False
+        if not self._typing_blocked and (self._frames_held_now() or not self._unseen_typing(self.ring.newest())):
+            return False
+        result.status = "unverified"
+        result.error = "No screen captured after the text input. Check the field before typing again."
+        return True
+
     async def screen_moved(self) -> bool | None:
         """After the last action line that ran: True when a changed frame
         shows it (or one was counted since), False when newer frames came and
@@ -3403,7 +3446,7 @@ class Brain:
         if self._frames_held_now():
             return None  # the newest frame may be stale; the turn waits for a fresh one
         frame = self.ring.newest()
-        if frame is None or (accept_frame is not None and not accept_frame(frame)):
+        if frame is None or self._unseen_typing(frame) or (accept_frame is not None and not accept_frame(frame)):
             return None
         if self._app_check():
             return 0.0
@@ -3437,6 +3480,7 @@ class Brain:
                 latest is not None
                 and latest.seq > frame.seq
                 and latest.jpeg != frame.jpeg
+                and not self._unseen_typing(latest)
                 and (accept_frame is None or accept_frame(latest))
             ):
                 if self._observing:
@@ -3465,6 +3509,8 @@ class Brain:
             return None
 
         async def _judge(target_frame: Frame) -> float | None:
+            if self._unseen_typing(target_frame):
+                return None
             app_state = await self._app_state(target_frame)
             if self._stopping() or self._frames_held_now():
                 return None
@@ -3593,6 +3639,7 @@ class Brain:
 
     async def _run(self, task: str, result: RunResult) -> RunResult:
         self.task = task
+        self._last_mutation_was_type = self._typed_on_timed_stream = False
         self._planned_folder = None
         self._verify_only = False
         self._folder_response_until = None
@@ -3715,6 +3762,7 @@ class Brain:
             actions_before = self._actions_run
             task_done_before = self._task_done_count
             self._turn_frames, self._turn_anchor, self._turn_gap = [first] if first else [], None, False
+            self._typing_blocked = False
             self._turn_acted = 0
             self._turn_arrows = []
             changes0 = getattr(self.ring, "changes", None)
@@ -3822,6 +3870,8 @@ class Brain:
             if self.killswitch.stopped:  # also when a line stopped it after the stream ended
                 result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
                 break
+            if self._typing_blocked and self._typing_unverified(result):
+                break
             if self._folder_issue:
                 result.status = "unverified"
                 result.error = (
@@ -3886,7 +3936,7 @@ class Brain:
                 if self._turn_mutated:
                     early_verified_p = None
                 unchanged = early_verified_p is None and (self.cfg.verify_done or acted) and await self._settle()
-                if await self._folder_result(result):
+                if await self._folder_result(result) or self._typing_unverified(result):
                     break
                 if unchanged:
                     # The done turn's own action changed nothing on screen
@@ -3956,7 +4006,7 @@ class Brain:
                 break
             # Let the screen react before the next observation.
             await self._settle()
-            if await self._folder_result(result):
+            if await self._folder_result(result) or self._typing_unverified(result):
                 break
             if self._observing and self._turn_verbs == {"wait"} and not self._stopping():
                 # Recheck a delayed transition even when this turn had no
