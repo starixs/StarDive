@@ -1030,4 +1030,71 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     assert.equal(enabled.tasks[0].externalControl,true);
   }
   console.log("PASS external MCP control preference normalization");
+
+  // Silent self-quit (app_quit: true) skips markDone, completed, state(false), raixisBalanceRefresh, and error/reply UI.
+  {
+    const events={}, ids={}, tasks=[], activities=[], storageWrites=[], markDones=[], completes=[], renders=[];
+    const getElementById=id=>id==="settings"?null:(ids[id]??={
+      value:"",firstElementChild:{},lastElementChild:{},focus(){},closest(){return {dataset:{}};},
+      dataset:{},setAttribute(){},classList:{add(){},remove(){}}
+    });
+    let resolveTask;
+    const tauri={
+      core:{invoke(name,payload){
+        if(name==="official_build")return {then(fn){fn(true);}};
+        if(name==="journal_ui")return Promise.resolve(true);
+        if(name==="island_focus")return Promise.resolve();
+        if(name==="island_activity"){activities.push(payload.active);return Promise.resolve();}
+        if(name==="panel")return Promise.resolve();
+        if(name==="request"){
+          tasks.push(payload.req);
+          return new Promise(r=>{resolveTask=r;});
+        }
+      }},
+      event:{listen(name,fn){events[name]=fn;}}
+    };
+    const ctx={
+      crypto:require("node:crypto"),requestAnimationFrame(){},setTimeout(){},clearTimeout(){},
+      window:{__TAURI__:tauri},document:{getElementById},addEventListener(name,fn){events[name]=fn;},
+      localStorage:{
+        getItem:key=>key==="prefs"?JSON.stringify(p):null,
+        setItem(key,val){storageWrites.push([key,val]);}
+      },
+      islandView(){
+        return {
+          render(){renders.push("render");},
+          status(){},
+          volume(){},
+          wake(){},
+          markDone(){markDones.push(true);},
+          completed(){completes.push(true);}
+        };
+      }
+    };
+    ctx.window.islandView=ctx.islandView;
+    vm.runInNewContext(src,ctx);
+    ids.keyboard.onclick();
+    ids.prompt.value="确定";
+    ids.prompt.onkeydown(enter);
+    assert.equal(tasks.length,1);
+    const writesBefore=storageWrites.length;
+    const activitiesBefore=activities.length;
+    const rendersBefore=renders.length;
+    resolveTask({text:"",needs_input:false,completed:false,app_quit:true});
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(markDones.length,0,"app_quit must not trigger Done checkmark");
+    assert.equal(completes.length,0,"app_quit must not increment starter completed count");
+    assert.equal(
+      storageWrites.slice(writesBefore).some(([k])=>k==="raixisBalanceRefresh"),
+      false,
+      "app_quit must not trigger raixisBalanceRefresh"
+    );
+    assert.equal(
+      activities.slice(activitiesBefore).some(a=>a===false),
+      false,
+      "app_quit must not reset island_activity to idle"
+    );
+    assert.equal(renders.length,rendersBefore,"app_quit must not re-render island");
+  }
+  console.log("PASS silent app_quit suppresses markDone, completed, state(false), and raixisBalanceRefresh");
 })().catch(error=>{console.error(error);process.exitCode=1});

@@ -2113,3 +2113,324 @@ fn cap_vision_01_aligned_cruise_size_matches_shared_tile_grid_parity_fixture() {
     assert_eq!(cap["macos"]["status"], "implemented");
     assert_eq!(cap["windows"]["status"], "implemented");
 }
+
+#[test]
+fn cap_quit_01_rust_client_matches_self_quit_cases() {
+    use freefall_client_core::owner;
+    use freefall_client_core::protocol::BrainEvent;
+    use freefall_client_core::session::VoiceOutput;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Deserialize)]
+    struct SelfQuitWireCase {
+        id: String,
+        rule: String,
+        data: Value,
+        expect_valid: bool,
+    }
+    #[derive(Deserialize)]
+    struct SelfQuitCapCase {
+        id: String,
+        rule: String,
+        allows_app_quit: bool,
+        has_owner_token: bool,
+        #[serde(default)]
+        blank_owner_token: bool,
+        expect_advertised: bool,
+    }
+    #[derive(Deserialize)]
+    struct SelfQuitGateCase {
+        id: String,
+        rule: String,
+        allows_app_quit: bool,
+        #[serde(default)]
+        has_owner_token: Option<bool>,
+        owner_verified: bool,
+        stopped: bool,
+        screens_asleep: bool,
+        takeover_active: bool,
+        data: Value,
+        expect_accept: bool,
+        expect_voice_flushed: bool,
+        expect_input_released: bool,
+        expect_nack_sent: bool,
+    }
+    #[derive(Deserialize)]
+    struct SelfQuitFile {
+        schema: u32,
+        wire_cases: Vec<SelfQuitWireCase>,
+        capability_cases: Vec<SelfQuitCapCase>,
+        client_gate_cases: Vec<SelfQuitGateCase>,
+    }
+
+    struct FlushCounter {
+        pushed: Arc<AtomicUsize>,
+        flushed: Arc<AtomicUsize>,
+    }
+    impl VoiceOutput for FlushCounter {
+        fn push_pcm16(&mut self, _ts: f64, _seq: u32, _pcm: &[u8]) {
+            self.pushed.fetch_add(1, Ordering::Relaxed);
+        }
+        fn flush(&mut self) {
+            self.flushed.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let fixture: SelfQuitFile =
+        serde_json::from_value(load_contract_json("self_quit_cases.json")).expect("valid self_quit_cases.json");
+    assert_eq!(fixture.schema, 1);
+
+    // 1. Wire cases
+    for c in &fixture.wire_cases {
+        assert_eq!(c.rule, "R-QUIT-01", "{}", c.id);
+        let raw = json!({
+            "type": ev::APP_QUIT,
+            "id": "evt_quit",
+            "session": "s_quit",
+            "ts": 1.0,
+            "data": c.data,
+        })
+        .to_string();
+        let parsed = BrainEvent::parse(&raw);
+        assert_eq!(
+            matches!(parsed, Ok(BrainEvent::AppQuit(_))),
+            c.expect_valid,
+            "{}: parsed={parsed:?}",
+            c.id
+        );
+    }
+
+    // Helper: perform real start() handshake (with optional HMAC owner proof).
+    fn start_client(
+        allows_app_quit: bool,
+        owner_token: Option<&str>,
+        answer_owner_proof: bool,
+    ) -> (
+        Client<MemTransport>,
+        MemTransport,
+        fakes::FakeHandles,
+        Vec<String>,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+    ) {
+        let (client_end, peer) = mem_pair();
+        let (backends, handles) = fakes::backends();
+        let mut cfg = ClientConfig::new("stardive-windows/0.1");
+        cfg.mode = Mode::Drive;
+        cfg.allows_app_quit = allows_app_quit;
+        cfg.takeover_cooldown_secs = 0.05;
+        cfg.owner_token = owner_token.map(str::to_string);
+        let mut client = Client::new(cfg, client_end, backends);
+        let push_count = Arc::new(AtomicUsize::new(0));
+        let flush_count = Arc::new(AtomicUsize::new(0));
+        client.set_voice_output(Box::new(FlushCounter {
+            pushed: Arc::clone(&push_count),
+            flushed: Arc::clone(&flush_count),
+        }));
+
+        let token_owned = owner_token.map(str::to_string);
+        let mut peer_bg = peer;
+        let handle = std::thread::spawn(move || {
+            let Some(Incoming::Text(raw)) = peer_bg.recv(Duration::from_secs(2)).unwrap() else {
+                panic!("missing session.create");
+            };
+            let env: Envelope = serde_json::from_str(&raw).unwrap();
+            assert_eq!(env.kind, ev::SESSION_CREATE);
+            let caps: Vec<String> = env.data["capabilities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect();
+            let mut created = json!({ "session": "s_quit", "brain": "freefall/0.2" });
+            if answer_owner_proof
+                && let (Some(tok), Some(nonce)) = (token_owned.as_deref(), env.data["owner_nonce"].as_str())
+            {
+                created["owner_proof"] = json!(owner::proof(tok, owner::Role::Brain, nonce));
+            }
+            send_brain_event(&mut peer_bg, ev::SESSION_CREATED, created);
+            (peer_bg, caps)
+        });
+        let start_res = client.start(Duration::from_secs(2));
+        if owner_token.is_some() && !answer_owner_proof {
+            assert!(start_res.is_err(), "unverified owner handshake must fail start()");
+        } else {
+            start_res.unwrap();
+        }
+        let (peer_back, caps) = handle.join().unwrap();
+        (client, peer_back, handles, caps, push_count, flush_count)
+    }
+
+    // 2. Capability cases
+    for c in &fixture.capability_cases {
+        assert_eq!(c.rule, "R-QUIT-01", "{}", c.id);
+        let tok = if !c.has_owner_token {
+            None
+        } else if c.blank_owner_token {
+            Some("   ")
+        } else {
+            Some("owner-contract-token")
+        };
+        let (_client, _peer, _handles, caps, _pushes, _flushes) = start_client(c.allows_app_quit, tok, tok.is_some());
+        assert_eq!(
+            caps.iter().any(|cap| cap == ev::APP_QUIT),
+            c.expect_advertised,
+            "{}: caps={caps:?}",
+            c.id
+        );
+    }
+
+    // 3. Fail-closed client gate cases
+    for c in &fixture.client_gate_cases {
+        assert_eq!(c.rule, "R-QUIT-01", "{}", c.id);
+        let has_token = c.has_owner_token.unwrap_or(c.owner_verified);
+        let tok = if has_token { Some("owner-contract-token") } else { None };
+        let (mut client, mut peer, handles, _caps, _push_count, flush_count) =
+            start_client(c.allows_app_quit, tok, c.owner_verified);
+        let _ = drain_text_envelopes(&mut peer);
+
+        // Pre-hold a key so we verify silent release only on accepted app.quit.
+        let hold_shift = PlannedEvent::KeyDown { key: "shift".into() };
+        handles.held.borrow_mut().apply(&hold_shift);
+        if c.stopped {
+            client.send_user_stop().unwrap();
+            let _ = drain_text_envelopes(&mut peer);
+            flush_count.store(0, Ordering::Relaxed);
+            handles.held.borrow_mut().apply(&hold_shift);
+        }
+        if c.screens_asleep {
+            client.set_display_asleep(true);
+            let _ = drain_text_envelopes(&mut peer);
+            flush_count.store(0, Ordering::Relaxed);
+            handles.held.borrow_mut().apply(&hold_shift);
+        }
+        if c.takeover_active {
+            client
+                .final_gate()
+                .record_interrupt_with_takeover(client.now(), false, true);
+        }
+
+        send_brain_event(&mut peer, ev::APP_QUIT, c.data.clone());
+        let ev = client.pump(Duration::from_millis(200)).unwrap();
+        let accepted = matches!(ev, Some(BrainEvent::AppQuit(_)));
+        assert_eq!(accepted, c.expect_accept, "{}: got {ev:?}", c.id);
+
+        let flushed = flush_count.load(Ordering::Relaxed) > 0;
+        assert_eq!(flushed, c.expect_voice_flushed, "{}: flush mismatch", c.id);
+
+        let released = handles.held.borrow().is_empty();
+        // When `screens_asleep` is true, `R-LIFE-01` (`on_screen_unavailable_transition`)
+        // independently releases held keys during `pump()` even though `app.quit` is rejected.
+        if !c.screens_asleep {
+            assert_eq!(released, c.expect_input_released, "{}: held release mismatch", c.id);
+        }
+
+        let (_receipts, nacks) = drain_receipts_and_nacks(&mut peer);
+        assert_eq!(!nacks.is_empty(), c.expect_nack_sent, "{}: nacks={nacks:?}", c.id);
+
+        // Duplicate back-to-back app.quit frame on an already-accepted session must coalesce (dropped).
+        if c.expect_accept {
+            send_brain_event(&mut peer, ev::APP_QUIT, c.data.clone());
+            let dup = client.pump(Duration::from_millis(100)).unwrap();
+            assert!(dup.is_none(), "{}: duplicate app.quit must be coalesced", c.id);
+        }
+    }
+
+    // 4. Takeover recovery & post-app.quit audio/command fencing & start() state reset.
+    {
+        let (mut client, mut peer, _handles, _caps, push_count, _flush_count) =
+            start_client(true, Some("owner-contract-token"), true);
+        let _ = drain_text_envelopes(&mut peer);
+
+        // stop_live_task() sets both sticky `interrupted` (for runner.rs) and transient `takeover_pending`.
+        client.stop_live_task().unwrap();
+        let _ = drain_text_envelopes(&mut peer);
+        assert!(client.interrupted());
+
+        // Even after cooldown expires, `takeover_pending` still blocks app.quit until a new turn/Listening boundary.
+        std::thread::sleep(Duration::from_millis(80));
+        send_brain_event(&mut peer, ev::APP_QUIT, json!({ "reason": "user_request" }));
+        assert!(
+            client.pump(Duration::from_millis(100)).unwrap().is_none(),
+            "app.quit must fail closed while takeover_pending is still set"
+        );
+
+        // Brain returns to Listening -> clears takeover_pending while preserving sticky `interrupted`.
+        send_brain_event(&mut peer, ev::LABEL_UPDATED, json!({ "label": "Listening" }));
+        assert!(matches!(
+            client.pump(Duration::from_millis(100)).unwrap(),
+            Some(BrainEvent::Label(_))
+        ));
+        assert!(client.interrupted(), "sticky interrupted must stay true for runner.rs");
+
+        // Now app.quit succeeds cleanly on the same Live session!
+        send_brain_event(&mut peer, ev::APP_QUIT, json!({ "reason": "user_request" }));
+        assert!(matches!(
+            client.pump(Duration::from_millis(100)).unwrap(),
+            Some(BrainEvent::AppQuit(_))
+        ));
+
+        // After app.quit is accepted, trailing VoiceOut frames and Commands must be ignored silently.
+        let voice_frame = freefall_client_core::media::encode(
+            freefall_client_core::media::MediaKind::VoiceOut,
+            1.0,
+            1,
+            &[1, 2, 3, 4],
+        );
+        peer.send_binary(voice_frame).unwrap();
+        assert!(client.pump(Duration::from_millis(50)).unwrap().is_none());
+        assert_eq!(push_count.load(Ordering::Relaxed), 0);
+        assert_eq!(client.voice_frames_received(), 0);
+
+        send_brain_event(
+            &mut peer,
+            ev::COMMANDS,
+            json!({ "cmds": [{ "cmd_id": "c_post_quit", "line": "wait 10" }] }),
+        );
+        let _ = client.pump(Duration::from_millis(50)).unwrap();
+        let (receipts, nacks) = drain_receipts_and_nacks(&mut peer);
+        assert!(
+            receipts.is_empty() && nacks.is_empty(),
+            "post-quit commands must not run"
+        );
+
+        // A fresh start() resets brain_verified, app_quit_dispatched, and takeover_pending cleanly.
+        let mut peer_bg = peer;
+        let handle = std::thread::spawn(move || {
+            let Some(Incoming::Text(raw)) = peer_bg.recv(Duration::from_secs(2)).unwrap() else {
+                panic!("missing second session.create");
+            };
+            let env: Envelope = serde_json::from_str(&raw).unwrap();
+            let nonce = env.data["owner_nonce"].as_str().unwrap();
+            let proof = owner::proof("owner-contract-token", owner::Role::Brain, nonce);
+            send_brain_event(
+                &mut peer_bg,
+                ev::SESSION_CREATED,
+                json!({ "session": "s_quit_2", "brain": "freefall/0.2", "owner_proof": proof }),
+            );
+            peer_bg
+        });
+        client.start(Duration::from_secs(2)).unwrap();
+        let mut peer = handle.join().unwrap();
+        send_brain_event(&mut peer, ev::APP_QUIT, json!({ "reason": "user_request" }));
+        assert!(
+            matches!(
+                client.pump(Duration::from_millis(100)).unwrap(),
+                Some(BrainEvent::AppQuit(_))
+            ),
+            "fresh start() must reset app_quit_dispatched"
+        );
+    }
+
+    // 5. parity_matrix.json must register CAP-QUIT-01 as implemented on both macOS and Windows.
+    let matrix: Value = load_contract_json("parity_matrix.json");
+    let cap = matrix["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "CAP-QUIT-01")
+        .expect("parity_matrix.json missing CAP-QUIT-01");
+    assert_eq!(cap["rule"], "R-QUIT-01");
+    assert_eq!(cap["macos"]["status"], "implemented");
+    assert_eq!(cap["windows"]["status"], "implemented");
+}
