@@ -53,7 +53,11 @@ let package = Package(
         // and preserving exact ObjC block identity for CoreAudio HAL listeners.
         .target(
             name: "FreefallObjCBridge",
-            linkerSettings: [.linkedFramework("CoreAudio")]
+            linkerSettings: [
+                .linkedFramework("CoreAudio"),
+                .linkedFramework("LocalAuthentication"),
+                .linkedFramework("Security"),
+            ]
         ),
         // macOS frameworks: capture, audio, executor, input tap, overlay, session.
         .target(
