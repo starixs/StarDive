@@ -85,6 +85,25 @@ import Testing
         #expect(throws: DecodingError.self) { try decoder.decode(FrameRequest.self, from: Data(full.utf8)) }
     }
 
+    @Test func appQuitEventRejectsUnknownKeysNullAndNonUserRequestReason() throws {
+        let decoder = JSONDecoder()
+        let empty = try decoder.decode(AppQuitEvent.self, from: Data("{}".utf8))
+        #expect(empty.reason == nil)
+        let valid = try decoder.decode(AppQuitEvent.self, from: Data(#"{"reason":"user_request"}"#.utf8))
+        #expect(valid.reason == "user_request")
+        for invalid in [
+            #"{"reason":"auto_idle"}"#,
+            #"{"reason":123}"#,
+            #"{"reason":null}"#,
+            #"{"reason":"user_request","extra":1}"#,
+            #"{"extra":true}"#,
+        ] {
+            #expect(throws: DecodingError.self, "expected reject for \(invalid)") {
+                try decoder.decode(AppQuitEvent.self, from: Data(invalid.utf8))
+            }
+        }
+    }
+
     @Test func clientPayloadsEncodeOnlySpecKeys() throws {
         let defs = try Self.defs()
         func keys(_ value: some Encodable) throws -> Set<String> {
