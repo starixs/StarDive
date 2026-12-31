@@ -78,7 +78,7 @@ fn sample_visible_table(token: &str) -> VisibleControlsTable {
             AxElement {
                 local_row: None,
                 n: Some(2),
-                role: "edit".into(),
+                role: "field".into(),
                 title: Some("搜索".into()),
                 label: None,
                 placeholder: Some("搜索内容".into()),
@@ -396,10 +396,34 @@ fn visible_control_element_commands_enforce_single_use_safety_gates_and_fallback
     );
     assert_eq!(r7[0]["error"], json!("stale_target"));
 
-    // 6. `type #2 "hello\n"` on an outbound composer ("发送消息") triggers Gate 4 return-submit veto
-    //    even if `review_point` at the geometric center returns Empty.
+    // 6. Wire-lowercase `role: "field"` maps to `Edit` for Gate 4:
+    //    (a) non-Enter draft typing on "发送消息" succeeds without false-positive button veto;
+    //    (b) `type #2 "hello\n"` on an outbound composer ("发送消息") triggers Gate 4 return-submit veto;
+    //    (c) `type #2 "hello\n"` on a placeholder chat composer (help="发给 林清河", no "发送" title)
+    //        also triggers Gate 4 return-submit veto even if `review_point` returns Empty.
     let mut composer_tbl = sample_visible_table(token);
     composer_tbl.elements[1].title = Some("发送消息".into());
+    *h.visible_table.borrow_mut() = Some(composer_tbl.clone());
+    *h.act_visible.borrow_mut() = Some(Ok(Some("ax-value")));
+    brain.say("ax.query", json!({"query_id": "q_6a", "controls_frame": seq1}));
+    c.pump(T).unwrap();
+    assert_eq!(brain.expect("ax.result")["controls_table"], json!(token));
+    let r8a = run_cmds(
+        &mut brain,
+        &mut c,
+        json!([{
+            "cmd_id": "c_000000000008a",
+            "line": "type #2 \"hello\"",
+            "mode": "drive",
+            "frame_seq": seq1,
+            "epoch": 3,
+            "ax_only": false,
+            "element": {"table": token, "n": 2}
+        }]),
+    );
+    assert_eq!(r8a[0]["ok"], json!(true));
+    assert_eq!(r8a[0]["observed"]["via"], json!("ax-value"));
+
     *h.visible_table.borrow_mut() = Some(composer_tbl);
     brain.say("ax.query", json!({"query_id": "q_6", "controls_frame": seq1}));
     c.pump(T).unwrap();
@@ -420,6 +444,68 @@ fn visible_control_element_commands_enforce_single_use_safety_gates_and_fallback
     assert_eq!(r8[0]["ok"], json!(false));
     assert_eq!(r8[0]["error"], json!("local_ax_guard_cancelled"));
     assert_eq!(r8[0]["observed"], json!({"via": "none", "posted": "0"}));
+
+    let mut placeholder_tbl = sample_visible_table(token);
+    placeholder_tbl.elements[1].title = None;
+    placeholder_tbl.elements[1].help = Some("发给 林清河".into());
+    *h.visible_table.borrow_mut() = Some(placeholder_tbl);
+    brain.say("ax.query", json!({"query_id": "q_6b", "controls_frame": seq1}));
+    c.pump(T).unwrap();
+    assert_eq!(brain.expect("ax.result")["controls_table"], json!(token));
+    let r8b = run_cmds(
+        &mut brain,
+        &mut c,
+        json!([{
+            "cmd_id": "c_000000000008b",
+            "line": "type #2 \"你好\\n\"",
+            "mode": "drive",
+            "frame_seq": seq1,
+            "epoch": 3,
+            "ax_only": false,
+            "element": {"table": token, "n": 2}
+        }]),
+    );
+    assert_eq!(r8b[0]["ok"], json!(false));
+    assert_eq!(r8b[0]["error"], json!("local_ax_guard_cancelled"));
+    assert_eq!(r8b[0]["observed"], json!({"via": "none", "posted": "0"}));
+
+    // 7. `stop_capture()` clears any armed `visible_controls_token` so stale tokens fail closed.
+    *h.visible_table.borrow_mut() = Some(sample_visible_table(token));
+    brain.say("ax.query", json!({"query_id": "q_7", "controls_frame": seq1}));
+    c.pump(T).unwrap();
+    assert_eq!(brain.expect("ax.result")["controls_table"], json!(token));
+    c.stop_capture();
+    let r9 = run_cmds(
+        &mut brain,
+        &mut c,
+        json!([{
+            "cmd_id": "c_000000000009",
+            "line": "press #1",
+            "mode": "drive",
+            "frame_seq": seq1,
+            "epoch": 3,
+            "element": {"table": token, "n": 1}
+        }]),
+    );
+    assert_eq!(r9[0]["ok"], json!(false));
+    assert_eq!(r9[0]["error"], json!("stale_target"));
+
+    // 8. `reset_stopped_for_new_run()` / `sync_active_task(None)` clears stale non-user `active_user_task`
+    //    so subsequent owner `seed_live` pre-task visible-control queries are not poisoned.
+    brain.say(
+        "task.updated",
+        json!({"task_id": "mcp_task_1", "state": "running", "origin": "mcp"}),
+    );
+    c.pump(T).unwrap();
+    brain.say("ax.query", json!({"query_id": "q_8_blocked", "controls_frame": seq1}));
+    c.pump(T).unwrap();
+    assert!(brain.expect("ax.result")["controls_table"].is_null());
+    c.reset_stopped_for_new_run();
+    let seq2 = grab_frame(&mut c, &mut brain);
+    *h.visible_table.borrow_mut() = Some(sample_visible_table(token));
+    brain.say("ax.query", json!({"query_id": "q_8_restored", "controls_frame": seq2}));
+    c.pump(T).unwrap();
+    assert_eq!(brain.expect("ax.result")["controls_table"], json!(token));
 }
 
 #[test]

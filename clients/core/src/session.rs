@@ -1101,6 +1101,10 @@ impl<T: Transport> Client<T> {
     }
 
     fn sync_active_task(&mut self, next: Option<String>) {
+        if next.is_none() {
+            self.active_user_task = None;
+            self.visible_controls_token = None;
+        }
         if self.active_task_id != next {
             self.active_task_id = next;
             self.b.input.set_task_id(self.active_task_id.as_deref());
@@ -1433,6 +1437,7 @@ impl<T: Transport> Client<T> {
             self.seed_live = false;
             self.hosted_qwen_text = false;
             self.visible_controls_token = None;
+            self.gate3_animated_memo = None;
             self.clear_pending_inspect();
             self.sync_active_task(None);
         }
@@ -1565,6 +1570,8 @@ impl<T: Transport> Client<T> {
         };
         self.final_gate.reset_epoch_for_new_live_run();
         self.hosted_qwen_text = false;
+        self.visible_controls_token = None;
+        self.gate3_animated_memo = None;
         if let Err(err) = self.send(ev::LIVE_START, &payload) {
             self.seed_live = false;
             return Err(err);
@@ -1576,6 +1583,8 @@ impl<T: Transport> Client<T> {
     pub fn stop_seed_live(&mut self) -> Result<(), String> {
         self.seed_live = false;
         self.hosted_qwen_text = false;
+        self.visible_controls_token = None;
+        self.gate3_animated_memo = None;
         self.send(ev::LIVE_STOP, &json!({}))
     }
 
@@ -1788,6 +1797,14 @@ impl<T: Transport> Client<T> {
         };
         self.send_frame_meta(&meta)?;
         self.b.capture.commit_sent_frame();
+        if self
+            .last_capture_plan
+            .as_ref()
+            .is_some_and(|(d, p)| *d != display || p.region != plan.region)
+        {
+            self.gate3_animated_memo = None;
+            self.visible_controls_token = None;
+        }
         self.last_capture_plan = Some((display, plan.clone()));
         self.last_frame_captured_at = match reported {
             FrameCaptureTime::Known(at) if at <= post_grab => Some(at.min(grab_started)),
@@ -2035,6 +2052,7 @@ impl<T: Transport> Client<T> {
                 // Match macOS ClientSession.confirm(_:): a new explicit confirmation request
                 // supersedes any previously issued Dialogue Consent token.
                 self.dialogue_confirm = None;
+                self.visible_controls_token = None;
                 self.gate3_animated_memo = None;
                 if self.cfg.confirm == ConfirmPolicy::Defer {
                     push_bounded(&mut self.log, format!("confirm deferred: {}", r.summary));
@@ -2842,6 +2860,9 @@ impl<T: Transport> Client<T> {
         }
         // Any input-posting command invalidates an unconsumed visible-controls table token.
         self.visible_controls_token = None;
+        if c.element.is_some() || !matches!(&line, Line::Click { .. } | Line::Double { .. }) {
+            self.gate3_animated_memo = None;
+        }
         self.b.capture.verify_display()?;
         let can_bind = self.cfg.owner_token.is_some() && self.b.input.screen_background();
         safety::check_mode(self.cfg.mode, c.mode, can_bind)?;
@@ -3084,7 +3105,11 @@ impl<T: Transport> Client<T> {
                 } else {
                     self.gate3_animated_memo = None;
                 }
+            } else {
+                self.gate3_animated_memo = None;
             }
+        } else {
+            self.gate3_animated_memo = None;
         }
         // Gate 4 (50 ms local single-point UIA/AX high-risk review, strictly aligned
         // with macOS `reviewAct = acting && config.confirmations`).
@@ -3518,8 +3543,14 @@ impl<T: Transport> Client<T> {
             let sensitive = c.sensitive_intent == Some(true);
             let is_return_submit = matches!(&ax_action, AxAction::Insert(t) if t.contains('\n') || t.contains('\r'));
             if let Some(row) = self.b.ax.visible_control_row(&el_ref.table, el_ref.n) {
+                let mapped_role = match row.role.as_str() {
+                    "field" | "edit" => "Edit".to_string(),
+                    "combobox" => "ComboBox".to_string(),
+                    "document" => "Document".to_string(),
+                    _ => row.role,
+                };
                 let row_snap = ax_guard::AxTargetSnapshot {
-                    role: row.role,
+                    role: mapped_role,
                     title: row.title.unwrap_or_default(),
                     label: row.label.unwrap_or_default(),
                     help: row.help.unwrap_or_default(),
@@ -3697,6 +3728,7 @@ impl<T: Transport> Client<T> {
     /// keeping the session connection reusable.
     pub fn stop_capture(&mut self) {
         self.dialogue_confirm = None;
+        self.visible_controls_token = None;
         self.gate3_animated_memo = None;
         self.last_frame_captured_at = None;
         self.frames_held = None;
