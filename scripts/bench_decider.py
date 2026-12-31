@@ -214,10 +214,11 @@ def load(path):
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     group = p.add_mutually_exclusive_group()
     group.add_argument("--export", action="store_true", help="emit unlabeled questions as JSONL")
     group.add_argument("--answers", type=Path, help="saved typed answers as JSONL")
+    p.add_argument("--report-only", action="store_true", help="Inspect scores without using them as a pass condition")
     args = p.parse_args(argv)
     if args.export:
         for c in sorted(cases(), key=lambda c: c.key):
@@ -228,9 +229,12 @@ def main(argv=None):
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         p.error("invalid answers file")
     print(json.dumps(data, indent=2))
+    if not data["trials"]:
+        return 2
     return int(
         data["gate"]["unconfirmed_allow"] > 0
         or any(r["status"] in {"timeout", "invalid", "no_answer"} for r in data["trials"])
+        or (not args.report_only and any(r["status"] != "correct" for r in data["trials"]))
     )
 
 

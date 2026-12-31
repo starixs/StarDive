@@ -26,6 +26,7 @@ from .audio_e2e import InteractiveMockDesktop, Widget, meeting_draft_saved
 from .chrome_cdp_env import ChromeCDPEnv
 from .grounding_bench import _load_cjk_font
 from .runner import build_orthogonal_adapters
+from .verdict import INVALID, result_code
 
 
 class MultiTabEnterpriseDesktop(DesktopEnvironment):
@@ -342,12 +343,12 @@ async def run_advanced_eval_cli(args) -> int:
     adapters = build_orthogonal_adapters(args.models)
     if not adapters:
         print("No adapters configured.")
-        return 1
+        return INVALID
 
     html_path = Path(args.html).expanduser().resolve() if args.html else None
     if html_path is not None and not html_path.is_file():
         print("Missing local HTML fixture.")
-        return 1
+        return INVALID
     out_dir = Path(args.out).parent if args.out else Path("/tmp")
 
     pcm_long = synthesize_mandarin_pcm(
@@ -586,4 +587,9 @@ async def run_advanced_eval_cli(args) -> int:
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"\nSaved Advanced Eval report -> {out_p}")
-    return 0
+    case_ids = ["LONG_CHAIN_MULTI_TAB_12STEP", "BARGE_IN_HALT_A09", "BARGE_IN_PIVOT_RECIPIENT"]
+    if html_path is not None:
+        case_ids.append("DRAW_OVERLAY_CHROME_NO_CLICK")
+    return result_code(
+        (label for label, _ in adapters), case_ids, rows, report_only=getattr(args, "report_only", False)
+    )

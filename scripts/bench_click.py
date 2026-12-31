@@ -397,6 +397,18 @@ def main(argv=None):
             indent=2,
         )
     )
+    planned = {
+        (provider, case["id"], repeat)
+        for provider in args.provider
+        for case in cases
+        for repeat in range(1, args.runs + 1)
+    }
+    if (
+        not planned
+        or len(rows) != len(planned)
+        or {(r["provider"], r["case_id"], r["repeat"]) for r in rows} != planned
+    ):
+        return 2
     return 0 if all(r["status"] == "passed" for r in rows) else 1
 
 

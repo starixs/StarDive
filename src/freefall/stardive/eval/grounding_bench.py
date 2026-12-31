@@ -33,6 +33,7 @@ from ..adapters import (
 from ..context import ContextManager
 from ..dsl import parse_dsl_text
 from ..vision import CRUISE_TOKEN_BUDGET, INSPECT_TOKEN_BUDGET, scale_frame
+from .verdict import INVALID, result_code, select_adapters
 
 
 GROUNDING_PROMPT = (
@@ -223,7 +224,6 @@ def make_adapters(selection: str = "all") -> list[ModelSessionAdapter]:
     qwen_key = os.environ.get("QWEN_API_KEY") or os.environ.get("DASHSCOPE_API_KEY") or ""
     ds_key = os.environ.get("DEEPSEEK_API_KEY") or ""
 
-    wanted = {x.strip() for x in selection.split(",") if x.strip()} if selection != "all" else None
     all_specs: list[tuple[str, ModelSessionAdapter]] = []
     if qwen_key:
         all_specs.append(("qwen_realtime", QwenRealtimeAdapter(qwen_key, model="qwen3.8-omni-flash-realtime")))
@@ -272,9 +272,7 @@ def make_adapters(selection: str = "all") -> list[ModelSessionAdapter]:
     if ds_key:
         all_specs.append(("deepseek_flash", DeepSeekVLMAdapter(ds_key, model="deepseek-flash")))
 
-    if wanted is None:
-        return [a for _, a in all_specs]
-    return [a for alias, a in all_specs if alias in wanted or a.model in wanted or a.name in wanted]
+    return [adapter for _, adapter in select_adapters(all_specs, selection)]
 
 
 @dataclass
@@ -407,7 +405,7 @@ async def run_grounding_cli(args) -> int:
     adapters = make_adapters(args.models)
     if not adapters:
         print("No adapters configured. Check --env-file.")
-        return 1
+        return INVALID
 
     print(f"Running grounding & bias calibration across {len(adapters)} adapters x {len(targets)} targets...")
     report: list[dict[str, Any]] = []
@@ -434,4 +432,11 @@ async def run_grounding_cli(args) -> int:
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"\nSaved grounding report -> {out_p}")
-    return 0
+    # A post-hoc calibration fitted on these very answers cannot turn a miss into a pass.
+    return result_code(
+        (ad.name for ad in adapters),
+        (t.case_id for t in targets),
+        (dict(sample, adapter=res["adapter"]) for res in report for sample in res["samples"]),
+        pass_key="hit",
+        report_only=getattr(args, "report_only", False),
+    )
