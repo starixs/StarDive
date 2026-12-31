@@ -11,7 +11,7 @@ SetCompressor /SOLID zlib
 !define APP "StarDive"
 !define APP_DIR "StarDiveDesktop"
 !ifndef CAPTION_VERSION
- !define CAPTION_VERSION "0.0.29.0"
+ !define CAPTION_VERSION "0.0.33.0"
 !endif
 !define APP_VERSION "${CAPTION_VERSION}"
 !define APP_STAGE "${CAPTION_STAGE}"
