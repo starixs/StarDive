@@ -2274,7 +2274,7 @@ class QwenDirectLiveAgent:
             if cmd_line:
                 prompt = prompt.replace("- done REASON", f"{cmd_line}\n- done REASON")
             if rule_tpl:
-                prompt += rule_tpl.format(next_rule=next_rule + 3)
+                prompt += rule_tpl.format(next_rule=next_rule)
         return prompt
 
     def _can_quit_self(self) -> bool:
@@ -8896,6 +8896,7 @@ class QwenDirectLiveAgent:
                 self.adapter.retire_active_goal()
             dialogue_authorized = (
                 not self._closed
+                and not self_quit_emitted
                 and not revoked_mid_turn
                 and not self._memory_revoked
                 and getattr(self.s, "_client_memory_enabled", None) is not False

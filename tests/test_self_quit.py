@@ -847,4 +847,25 @@ def test_round2_review_regressions_p0_p1_p2(monkeypatch):
         finally:
             await ag_h.close()
 
+        # Rebase guard (#1013/#1017): confirmed self-quit must NOT write dialogue/LTM records or launch distillation.
+        s_mem = _FakeSession(frame=good_frame)
+        s_mem._client_memory_enabled = True
+        ag_mem, _ = _make_agent(s_mem, responses=["confirm_allow"])
+        dialogue_calls: list[tuple] = []
+        ltm_local_calls: list[tuple] = []
+        ltm_distill_calls: list[tuple] = []
+        ag_mem.context.queue_dialogue_turn = lambda *a, **k: dialogue_calls.append((a, k))
+        ag_mem.context.queue_ltm_local_update = lambda *a, **k: ltm_local_calls.append((a, k))
+        ag_mem._schedule_ltm_distillation = lambda *a, **k: ltm_distill_calls.append((a, k))
+        try:
+            await ag_mem._request_self_quit_confirmation(text_input=True)
+            s_mem.events.clear()
+            await ag_mem._run_utterance(None, "确定", text_input=True)
+            assert [d for t, d in s_mem.events if t == "app.quit"] == [{"reason": APP_QUIT_REASON_USER}]
+            assert dialogue_calls == []
+            assert ltm_local_calls == []
+            assert ltm_distill_calls == []
+        finally:
+            await ag_mem.close()
+
     asyncio.run(run())
