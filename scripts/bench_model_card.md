@@ -77,7 +77,9 @@ two complete reports with the same clock and planned count. It is not a
 paired estimate. The card never transfers a prior verdict. Click conditions
 are recorded as data for reproducing the run, never as a command to execute.
 
-An exit of 0 means a card was generated, even if it flags problems. All
-cards require manual review. Exit 2 indicates malformed or inconsistent
-evidence. File digests detect accidental mismatches and cannot authenticate
-the source of a report.
+The CLI prints the card before returning. Exit 1 means it raised a review
+flag, including recorded failures. Exit 2 indicates incomplete, malformed
+or inconsistent evidence. Use `--report-only` to examine a complete card
+without enforcing the review flags. All cards require manual review. File
+digests detect accidental mismatches and cannot authenticate the source
+of a report.

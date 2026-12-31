@@ -320,7 +320,7 @@ def markdown(data):
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     p.add_argument("a", type=Path)
     p.add_argument("b", type=Path)
     p.add_argument("--left", help="provider, scenario or mode/client in the left file")
@@ -328,6 +328,7 @@ def main(argv=None):
     p.add_argument("--metric", help="latency field in both reports")
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--json", action="store_true")
+    p.add_argument("--report-only", action="store_true", help="Measure without enforcing the score (not for CI)")
     args = p.parse_args(argv)
     try:
         a = normalize(read_report(args.a), args.left, args.metric)
@@ -336,7 +337,9 @@ def main(argv=None):
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError) as exc:
         p.error(str(exc) if type(exc) is ValueError else "invalid report or selector")
     print(json.dumps(data, indent=2) if args.json else markdown(data))
-    return int("delta_pp" not in data)
+    if "delta_pp" not in data:
+        return 1
+    return int(not args.report_only and data["right"]["passed"] != data["right"]["n"])
 
 
 if __name__ == "__main__":
