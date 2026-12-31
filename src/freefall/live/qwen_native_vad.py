@@ -41,7 +41,15 @@ from freefall.stardive.adapters.qwen_realtime import (
 )
 from freefall.stardive.audio import CHUNK_BYTES
 from freefall.stardive.audio_gate import DEFAULT_PRODUCTION_MAX_UTTERANCE_MS, AudioGate
-from freefall.stardive.vision import REALTIME_MAX_IMAGE_BYTES, ScaledFrame, passthrough_jpeg, scale_frame
+from freefall.stardive.progress import _screen_changed
+from freefall.stardive.vision import (
+    REALTIME_MAX_IMAGE_BYTES,
+    ScaledFrame,
+    frame_tile_grid_luma,
+    frame_tile_grid_rgb,
+    passthrough_jpeg,
+    scale_frame,
+)
 from freefall.types import Frame
 
 if TYPE_CHECKING:
@@ -61,6 +69,14 @@ NATIVE_VAD_STARTED_SILENCE_MS = 6_000
 AUDIO_BATCH_BYTES = CHUNK_BYTES * 5
 # DashScope recommends <= 1 fps image updates while speaking.
 FRAME_SYNC_MIN_INTERVAL_S = 1.0
+# Cap total `input_image_buffer.append` frames per single utterance (initial + up to 2 meaningful updates)
+# so ambient video/animation during a long spoken prompt cannot flood server image tokens.
+MAX_SPEECH_SYNC_FRAMES = 3
+# Require sustained speech beyond the 100 ms local onset before interrupting an active task,
+# blocking brief clicks/coughs while preserving crisp single-syllable stops like "停!".
+BARGE_IN_MIN_VOICED_MS = 160
+# Discard sub-threshold busy noise bursts once continuous local silence exceeds this window.
+BARGE_IN_NOISE_CANCEL_SILENCE_MS = 240
 # Short trailing silence padded only on explicit flush/short-speaker-lock completion so
 # server VAD can finalize cleanly when mic input ends abruptly.
 FLUSH_TRAILING_SILENCE_BYTES = CHUNK_BYTES * 45  # 900 ms @ 16 kHz PCM16
@@ -103,6 +119,32 @@ def _is_retryable_warm_drop(exc: BaseException) -> bool:
     return isinstance(exc, (ConnectionClosed, ConnectionError, TimeoutError, OSError))
 
 
+def _frame_visually_unchanged_for_speech_sync(prev: Frame, cand: Frame) -> bool:
+    """True when `cand` carries no meaningful screen change over last-uploaded `prev` during speech."""
+    if cand.jpeg == prev.jpeg:
+        return True
+    if (cand.width, cand.height) != (prev.width, prev.height):
+        return False
+    prev_luma = frame_tile_grid_luma(prev)
+    cand_luma = frame_tile_grid_luma(cand)
+    prev_rgb = frame_tile_grid_rgb(prev)
+    cand_rgb = frame_tile_grid_rgb(cand)
+    if (prev_luma is not None and cand_luma is not None) or (prev_rgb is not None and cand_rgb is not None):
+        return not _screen_changed(
+            None,
+            None,
+            before_luma=prev_luma,
+            after_luma=cand_luma,
+            before_rgb=prev_rgb,
+            after_rgb=cand_rgb,
+        )
+    # `cand.changed` is computed against the adjacent ring frame, not `prev`; only trust it
+    # when no intervening frames were dropped between `prev` and `cand`.
+    if cand.seq == prev.seq + 1 and cand.meta.get("meta_received") and cand.changed is False:
+        return True
+    return False
+
+
 @dataclass
 class NativeVoiceTurn:
     """Single live native-VAD utterance bridged directly into QwenDirectLiveAgent step 0."""
@@ -132,6 +174,7 @@ class NativeVoiceTurn:
     pending_frame: Frame | None = None
     last_frame_seq: int = -1
     last_frame_sent_at: float = 0.0
+    frames_sent: int = 0
     sent_cursor: tuple[Any, Any, tuple[int, int]] | None = None
     transcript: str = ""
     transcript_partial: str = ""
@@ -240,6 +283,9 @@ class QwenNativeVadDuplex:
         unstarted_silence_ms: int = NATIVE_VAD_UNSTARTED_SILENCE_MS,
         started_silence_ms: int = NATIVE_VAD_STARTED_SILENCE_MS,
         frame_sync_interval_s: float = FRAME_SYNC_MIN_INTERVAL_S,
+        max_speech_sync_frames: int = MAX_SPEECH_SYNC_FRAMES,
+        barge_in_min_voiced_ms: int = BARGE_IN_MIN_VOICED_MS,
+        barge_in_noise_cancel_silence_ms: int = BARGE_IN_NOISE_CANCEL_SILENCE_MS,
         hot_tail_s: float | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -252,6 +298,9 @@ class QwenNativeVadDuplex:
         self.unstarted_silence_ms = max(600, int(unstarted_silence_ms))
         self.started_silence_ms = max(self.unstarted_silence_ms, int(started_silence_ms))
         self.frame_sync_interval_s = max(0.0, float(frame_sync_interval_s))
+        self.max_speech_sync_frames = max(1, int(max_speech_sync_frames))
+        self.barge_in_min_voiced_ms = max(0, int(barge_in_min_voiced_ms))
+        self.barge_in_noise_cancel_silence_ms = max(60, int(barge_in_noise_cancel_silence_ms))
         self.clock = clock
         tail = agent.idle_disconnect_s if hot_tail_s is None else hot_tail_s
         self.hot_tail_s = float(min(30.0, max(5.0, tail if tail else 30.0)))
@@ -453,7 +502,7 @@ class QwenNativeVadDuplex:
                 self.reset_candidate(event.kind)
                 continue
             if event.kind == "open":
-                busy = a._busy or not a._queue.empty() or self.active is not None
+                busy = self._is_agent_busy()
                 turn = NativeVoiceTurn(
                     authority=a._capture_authority(),
                     key=(self.epoch, str(event.utterance_id)),
@@ -557,11 +606,13 @@ class QwenNativeVadDuplex:
         c = self.current
         if c is None or not c.first_audio_sent:
             return
+        if c.frames_sent >= self.max_speech_sync_frames:
+            return
         if not self._can_upload_turn(c, frame=frame):
             return
         if frame.seq <= c.last_frame_seq:
             return
-        if c.raw_frame is not None and frame.jpeg == c.raw_frame.jpeg:
+        if c.raw_frame is not None and _frame_visually_unchanged_for_speech_sync(c.raw_frame, frame):
             return
         had_pending = c.pending_frame is not None
         c.pending_frame = frame
@@ -910,17 +961,16 @@ class QwenNativeVadDuplex:
         voiced = not event.silent_ms
         chunk = event.pcm16
         c.pcm_buf.extend(chunk)
+        # Feed speaker lock (prefix pre-roll as unvoiced, confirmed onset/speech as voiced).
+        prefix = chunk[:-3200] if event.kind == "open" and len(chunk) > 3200 else b""
+        tail = chunk[-3200:] if prefix else chunk
         if voiced:
-            c.voiced_ms += len(chunk) // 32
+            c.voiced_ms += len(tail) // 32
             c.local_silent_ms = 0
         else:
             c.local_silent_ms = int(event.silent_ms)
-
-        # Feed speaker lock (prefix pre-roll as unvoiced, confirmed onset/speech as voiced).
-        prefix = chunk[:-3200] if event.kind == "open" and len(chunk) > 3200 else b""
         if prefix:
             await self.speaker.feed_16k(*c.key, prefix, voiced=False)
-        tail = chunk[-3200:] if prefix else chunk
         result = await self.speaker.feed_16k(*c.key, tail, voiced=voiced, background=True)
         if result == "cancel_to_closed":
             await self._discard(c, "speaker_rejected")
@@ -961,6 +1011,14 @@ class QwenNativeVadDuplex:
                 self._flush_audio_batch(c)
         else:
             await self._maybe_start_upload(c)
+            if (
+                not c.upload_started
+                and self._is_agent_busy()
+                and c.voiced_ms < self.barge_in_min_voiced_ms
+                and c.local_silent_ms >= self.barge_in_noise_cancel_silence_ms
+            ):
+                await self._discard(c, "barge_in_too_short")
+                return None
             # Short utterance while speaker lock is still collecting: run final verdict on pause.
             if (
                 not c.upload_started
@@ -1004,7 +1062,10 @@ class QwenNativeVadDuplex:
                     return
             # Local gate is already closed; no further mic packets will arrive for this utterance,
             # so always pad trailing silence and send EOF to let server VAD finalize cleanly.
-            await self._maybe_start_upload(c, pad_trailing_silence=True)
+            if not is_flush and self._is_agent_busy() and c.voiced_ms < self.barge_in_min_voiced_ms:
+                await self._discard(c, "barge_in_too_short")
+                return
+            await self._maybe_start_upload(c, pad_trailing_silence=True, allow_short_barge_in=is_flush)
             if not c.upload_started:
                 await self._discard(c, reason or "not_authorized")
             return
@@ -1045,7 +1106,23 @@ class QwenNativeVadDuplex:
         with suppress(asyncio.QueueFull):
             c.tx_queue.put_nowait(("audio", data))
 
-    async def _maybe_start_upload(self, c: NativeVoiceTurn, *, pad_trailing_silence: bool = False) -> None:
+    def _is_agent_busy(self) -> bool:
+        a = self.agent
+        has_queued_task = a._has_queued_task() if hasattr(a, "_has_queued_task") else not a._queue.empty()
+        return bool(
+            a._busy
+            or has_queued_task
+            or self.active is not None
+            or (a._active_turn is not None and not a._active_turn.done())
+        )
+
+    async def _maybe_start_upload(
+        self,
+        c: NativeVoiceTurn,
+        *,
+        pad_trailing_silence: bool = False,
+        allow_short_barge_in: bool = False,
+    ) -> None:
         if c.upload_started or c.cancel_event.is_set():
             return
         a = self.agent
@@ -1059,6 +1136,16 @@ class QwenNativeVadDuplex:
             return
         if not c.audio_only_confirm and a.s.frame_hold() is not None:
             return
+        if (
+            a._pending_confirm is not None
+            and not c.audio_only_confirm
+            and c.created_mono < a._pending_confirm.created_at
+        ):
+            await self._discard(c, "stale_confirm")
+            return
+        actually_busy = self._is_agent_busy()
+        if actually_busy and not allow_short_barge_in and c.voiced_ms < self.barge_in_min_voiced_ms:
+            return
         if not self.speaker.can_upload(*c.key):
             return
         c.permit = copy(self.speaker)
@@ -1069,13 +1156,17 @@ class QwenNativeVadDuplex:
         self._cancel_idle()
         self._ws_serial += 1
 
-        # If interrupting an in-flight task, stop it immediately once owner authority is confirmed.
+        # Re-evaluate busy state at actual upload time: a stale onset `barge_in` from
+        # a turn that already finished must NOT force `steering=True` / `continuing=True`.
         prev_turn_task: asyncio.Task[Any] | None = None
-        if c.barge_in or a._busy or (a._active_turn is not None and not a._active_turn.done()):
+        if actually_busy:
             c.barge_in = True
             c.steering = True
             prev_turn_task = a._active_turn
             a._interrupt_for_voice()
+        else:
+            c.barge_in = False
+            c.steering = False
 
         # Enqueue all audio buffered since onset (pre-roll + onset + speaker-lock wait).
         buffered = bytes(c.pcm_buf)
@@ -1149,10 +1240,36 @@ class QwenNativeVadDuplex:
 
             if c.cancel_event.is_set() or self._closed:
                 return
+            if (
+                a._pending_confirm is not None
+                and not c.audio_only_confirm
+                and c.created_mono < a._pending_confirm.created_at
+            ):
+                self._evaluate(c, "discarded", "stale_confirm")
+                c.cancel_event.set()
+                c.stop_tx()
+                self._close_local_gate_for(c)
+                if self.current is c:
+                    self.current = None
+                return
 
             base_prompt = a._effective_base_prompt()
             if base_prompt != a.context.system_prompt:
                 a.context.system_prompt = base_prompt
+
+            paused_goal = bool((a._takeover_paused or a._checkpoint_paused) and a._has_resumable_goal())
+            preserve_goal = bool(paused_goal or (a._pending_ask_options and a._has_resumable_goal()))
+            continuing = bool(
+                c.steering
+                or preserve_goal
+                or a._pending_ask_options
+                or c.audio_only_confirm
+                or a._pending_confirm is not None
+            )
+            if not continuing and adapter.needs_clean_reset_for_independent_turn():
+                await adapter.retire_socket(abort=False, preserve_goal=False)
+                if c.cancel_event.is_set() or self._closed:
+                    return
 
             prev_ws = getattr(adapter, "_ws", None)
             await adapter.open_native_vad(
@@ -1176,7 +1293,6 @@ class QwenNativeVadDuplex:
             if c.cancel_event.is_set():
                 return
 
-            paused_goal = bool((a._takeover_paused or a._checkpoint_paused) and a._has_resumable_goal())
             extra_parts: list[str] = []
             if c.audio_only_confirm and c.pending_confirm_summary:
                 extra_parts.append(
@@ -1203,9 +1319,7 @@ class QwenNativeVadDuplex:
 
             if a._voice_question and not (c.steering or c.audio_only_confirm):
                 extra_parts.append(a._voice_question)
-            a.context.begin_voice(
-                continuing=bool(c.steering or paused_goal or a._pending_ask_options or c.audio_only_confirm)
-            )
+            a.context.begin_voice(continuing=continuing)
             state_dict = getattr(a.s, "state", None)
             fg_app = str(state_dict.get("frontmost_app") or "") if isinstance(state_dict, dict) else ""
             if hasattr(a.context, "set_recall_hint"):
@@ -1215,7 +1329,7 @@ class QwenNativeVadDuplex:
                 prep = await adapter.prepare_native_vad_turn(
                     a.context,
                     steering=c.steering,
-                    preserve_paused_goal=paused_goal,
+                    preserve_paused_goal=preserve_goal,
                     extra_text=extra_text,
                 )
             except Exception as exc:
@@ -1265,9 +1379,11 @@ class QwenNativeVadDuplex:
                 prep = await adapter.prepare_native_vad_turn(
                     a.context,
                     steering=c.steering,
-                    preserve_paused_goal=paused_goal,
+                    preserve_paused_goal=preserve_goal,
                     extra_text=extra_text,
                 )
+            if prep.get("ws") is not None:
+                c.session_ws = prep["ws"]
 
             async def _arm_eof_watchdog() -> None:
                 nonlocal eof_watchdog
@@ -1351,6 +1467,7 @@ class QwenNativeVadDuplex:
                                     c.scaled_frame = initial_scaled
                                     c.last_frame_seq = initial.seq
                                     c.last_frame_sent_at = self.clock()
+                                    c.frames_sent += 1
                         else:
                             if not self._can_upload_turn(c):
                                 c.cancel_event.set()
@@ -1362,11 +1479,11 @@ class QwenNativeVadDuplex:
                     elif item_kind == "frame" and sent_first_audio:
                         cand = c.pending_frame
                         c.pending_frame = None
-                        if cand is None or not self._can_upload_turn(c, frame=cand):
+                        if cand is None or c.frames_sent >= self.max_speech_sync_frames:
+                            continue
+                        if not self._can_upload_turn(c, frame=cand):
                             continue
                         if cand.seq <= c.last_frame_seq:
-                            continue
-                        if c.raw_frame is not None and cand.jpeg == c.raw_frame.jpeg:
                             continue
                         if (
                             c.last_frame_sent_at > 0
@@ -1382,7 +1499,13 @@ class QwenNativeVadDuplex:
                             and hasattr(a.s, "wait_for_frame_meta")
                         ):
                             await a.s.wait_for_frame_meta(cand)
-                        if not self._can_upload_turn(c, frame=cand) or cand.seq <= c.last_frame_seq:
+                        if (
+                            not self._can_upload_turn(c, frame=cand)
+                            or cand.seq <= c.last_frame_seq
+                            or c.frames_sent >= self.max_speech_sync_frames
+                        ):
+                            continue
+                        if c.raw_frame is not None and _frame_visually_unchanged_for_speech_sync(c.raw_frame, cand):
                             continue
                         scaled = await self._encode_frame_for_wire(cand)
                         if scaled is not None and self._can_upload_turn(c, frame=cand) and cand.seq > c.last_frame_seq:
@@ -1403,6 +1526,7 @@ class QwenNativeVadDuplex:
                                 c.scaled_frame = scaled
                                 c.last_frame_seq = cand.seq
                                 c.last_frame_sent_at = self.clock()
+                                c.frames_sent += 1
 
             tx_task = asyncio.create_task(_tx_pump(), name=f"qwen-native-vad-tx-{c.key[1]}")
             c.tx_task = tx_task
