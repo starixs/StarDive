@@ -102,6 +102,7 @@ Shared test cases live in [`keys_cases.json`](../../protocol/client-contract/key
    - `forwarddelete` and `del` normalize to `"forwarddelete"` (Forward Delete: macOS `117`, Windows `VK_DELETE 0x2E`).
 2. **Canonical Modifiers & Aliases (`R-CMD-08..11`)**: `command`/`meta`/`super`/`win`/`⌘` → `"cmd"` (clients never swap `cmd` ↔ `control`); `ctrl`/`ctl`/`⌃` → `"control"`; `alt`/`opt`/`⌥` → `"option"`; `⇧` → `"shift"`; `enter`/`ret`/`↩` → `"return"`; `esc` → `"escape"`; `plus` → `"+"`. Unknown keys (including platform-unsupported keys like `fn` on Windows) must fail with canonical `bad_command`, never raw unprefixed prose.
 3. **Close & Session Chords (`R-CMD-16..18`)**: Splitting a close chord across `hold` + `press` is rejected (`bad_command: use a single close chord`); OS-critical session chords are unconditionally refused; typing while holding `cmd`/`control` (and `option`/`Alt` on Windows) is refused.
+4. **Page turns and waits**. A single unmodified `PageDown` or `PageUp` with a successful dispatch and substantial new content can be followed by one stable `wait` on that same view. The shared planner counts the page key against its existing repeat limit. The wait earns no progress. Preserve wait limits, loop detection on unchanged or revisited views, and all stop and confirmation rules.
 
 ### 3.3 Event Planning, Adaptive/Polyline Drag & `platform_params.json` (`R-PLAN-01..11`)
 

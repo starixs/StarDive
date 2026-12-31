@@ -438,3 +438,180 @@ def test_period_3_and_click_wait_alternating_cycles_halt():
             halted_pw = (i + 1, v.halt_reason)
             break
     assert halted_pw == (10, "action_cycle_loop")
+
+
+@pytest.mark.parametrize("signature", ["key:pagedown", "key:pageup"])
+@pytest.mark.parametrize("contrast", [9, 73])
+def test_settled_page_turn_keeps_the_same_key_limit(signature, contrast):
+    progress = TaskProgress(stall_limit=5.0)
+    frames = [_jpeg(320, 200, ((i * contrast) % 250,) * 3) for i in range(25)]
+    progress.seed_initial_state(frames[0])
+    for i in range(1, 25):
+        turn = progress.evaluate_step(
+            verbs=["key"],
+            action_signatures=[signature],
+            receipts=["key->dispatched_check_new_frame"],
+            before_jpeg=frames[i - 1],
+            after_jpeg=frames[i],
+        )
+        if i == 24:
+            assert turn.should_halt and turn.halt_reason == "repeat_action_loop"
+            return
+        assert not turn.should_halt
+        pause = progress.evaluate_step(
+            verbs=["wait"], receipts=["wait->waited(300ms)"], before_jpeg=frames[i], after_jpeg=frames[i]
+        )
+        assert not pause.should_halt
+        assert not pause.progressed
+
+
+@pytest.mark.parametrize(
+    ("verb", "signature"),
+    [("click", "click@51,31"), ("key", "key:enter"), ("key", "key:ctrl+pagedown"), ("key", "key:tab")],
+)
+def test_non_page_action_then_wait_still_counts_as_a_cycle(verb, signature):
+    progress = TaskProgress(stall_limit=5.0)
+    frames = [_jpeg(320, 200, (i * 70,) * 3) for i in range(4)]
+    progress.seed_initial_state(frames[0])
+    for i in range(1, 4):
+        action = progress.evaluate_step(
+            verbs=[verb],
+            action_signatures=[signature],
+            receipts=[f"{verb}->dispatched_check_new_frame"],
+            before_jpeg=frames[i - 1],
+            after_jpeg=frames[i],
+        )
+        assert not action.should_halt
+        pause = progress.evaluate_step(
+            verbs=["wait"], receipts=["wait->waited(300ms)"], before_jpeg=frames[i], after_jpeg=frames[i]
+        )
+        assert pause.should_halt == (i == 3)
+    assert pause.halt_reason == "action_cycle_loop"
+
+
+@pytest.mark.parametrize("oscillating", [False, True])
+def test_quiet_wait_does_not_hide_a_stuck_or_revisited_page(oscillating):
+    progress = TaskProgress(stall_limit=5.0)
+    first = _jpeg(320, 200, (30, 30, 30))
+    second = _jpeg(320, 200, (190, 190, 190))
+    progress.seed_initial_state(first)
+    page = first
+    for i in range(6):
+        waiting = i % 2
+        previous = page
+        if oscillating and not waiting:
+            page = second if page == first else first
+        receipt = "dispatched_check_new_frame" if oscillating else "dispatched_no_visual_change"
+        verdict = progress.evaluate_step(
+            verbs=["wait" if waiting else "key"],
+            action_signatures=[] if waiting else ["key:pagedown"],
+            receipts=["wait->waited(300ms)" if waiting else f"key->{receipt}"],
+            before_jpeg=previous,
+            after_jpeg=page,
+        )
+        if verdict.should_halt:
+            break
+    assert verdict.should_halt and i == 4
+    assert verdict.halt_reason == ("oscillation" if oscillating else "no_progress")
+
+
+def test_a_quiet_wait_needs_both_a_source_and_a_matching_page():
+    progress = TaskProgress(stall_limit=5.0)
+    before, after = [_jpeg(320, 200, (i,) * 3) for i in (30, 180)]
+    progress.seed_initial_state(before)
+    progress.evaluate_step(
+        verbs=["key"],
+        action_signatures=["key:pagedown"],
+        receipts=["key->dispatched_check_new_frame"],
+        before_jpeg=before,
+        after_jpeg=after,
+    )
+    progress.evaluate_step(verbs=["wait"], receipts=["wait->waited(0ms)"], after_jpeg=after)
+    assert progress.consecutive_same_action == 0
+
+
+def test_stalled_page_after_a_run_of_real_page_turns_retains_the_wait_trail():
+    progress = TaskProgress(stall_limit=5.0)
+    frames = [_jpeg(320, 200, (i * 70,) * 3) for i in (0, 1, 2, 3, 3)]
+    progress.seed_initial_state(frames[0])
+    for i in range(1, 5):
+        status = "dispatched_check_new_frame" if i < 4 else "dispatched_no_visual_change"
+        key = progress.evaluate_step(
+            verbs=["key"],
+            action_signatures=["key:pagedown"],
+            receipts=[f"key->{status}"],
+            before_jpeg=frames[i - 1],
+            after_jpeg=frames[i],
+        )
+        assert not key.should_halt
+        wait = progress.evaluate_step(
+            verbs=["wait"], receipts=["wait->waited(300ms)"], before_jpeg=frames[i], after_jpeg=frames[i]
+        )
+        assert wait.should_halt == (i == 4)
+    assert wait.halt_reason == "action_cycle_loop"
+
+
+def test_a_held_modifier_keeps_paging_under_the_original_cycle_limit():
+    progress = TaskProgress(stall_limit=5.0)
+    frames = [_jpeg(320, 200, (i * 70,) * 3) for i in range(4)]
+    progress.seed_initial_state(frames[0])
+    for i in range(1, 4):
+        progress.evaluate_step(
+            verbs=["key"],
+            action_signatures=["key:pagedown"],
+            keys_held=True,
+            receipts=["key->dispatched_check_new_frame"],
+            before_jpeg=frames[i - 1],
+            after_jpeg=frames[i],
+        )
+        pause = progress.evaluate_step(
+            verbs=["wait"], receipts=["wait->waited(0ms)"], before_jpeg=frames[i], after_jpeg=frames[i]
+        )
+        assert pause.should_halt == (i == 3)
+    assert pause.halt_reason == "action_cycle_loop"
+
+
+@pytest.mark.parametrize("source", ["none", "session", "client", "both", "at_dispatch"])
+def test_new_turn_pages_respect_existing_shift(source):
+    from freefall.server.session import HEADER
+    from test_qwen_direct_session import _StubAdapter
+
+    class Pages(Client):
+        def frame(self, seq):
+            self.session.media(HEADER.pack(1, float(seq), seq) + _jpeg(320, 200, (seq * 10,) * 3))
+
+        async def send(self, raw):
+            if source == "at_dispatch" and json.loads(raw)["type"] == "computer.commands":
+                assert self.session.state["held"] == ["shift"]
+                await self.session.receive(json.dumps({"type": "client.state", "data": {"held": []}}))
+            await super().send(raw)
+
+    async def run():
+        peer = Pages("success")
+        s = peer.session
+        adapter = _StubAdapter(["key pagedown\n", "wait 0\n"] * 20 + ["done finished\n"])
+        s._qwen_text_agent = QwenDirectLiveAgent(s, adapter=adapter, db_path=":memory:", max_steps=48, heartbeat_s=0.1)
+        s._qwen_text_scope = ("fixture", s.mode, s.voice_session_id, s.memory)
+        try:
+            peer.frame(1)
+            held = ["shift"] if source in ("client", "both") else []
+            await s.receive(json.dumps({"type": "client.state", "data": {"held": held}}))
+            if source in ("session", "both"):
+                s.held.add("shift")
+            if source == "at_dispatch":
+                fresh = s.fresh
+
+                async def report_shift():
+                    await fresh()
+                    await s.receive(json.dumps({"type": "client.state", "data": {"held": ["shift"]}}))
+
+                s.fresh = report_shift
+            job = await s.start_qwen_text("Review the next twenty pages", "fixture")
+            await job
+            assert peer.commands == ["press pagedown"] * (20 if source == "none" else 3)
+            assert len(adapter.turn_texts) == (41 if source == "none" else 6)
+            assert s._qwen_text_agent.stats["stall_halts"] == (0 if source == "none" else 1)
+        finally:
+            await s.close()
+
+    asyncio.run(run())

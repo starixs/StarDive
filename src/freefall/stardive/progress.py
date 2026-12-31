@@ -134,6 +134,7 @@ class StateFingerprint:
     artifact_rev: int
     rgb: bytes | None = None
     fine_hash: str = ""
+    advanced_page: bool = False
 
 
 @dataclass(frozen=True)
@@ -644,6 +645,7 @@ class TaskProgress:
         verbs: Sequence[str],
         receipts: Sequence[str] = (),
         action_signatures: Sequence[str] = (),
+        keys_held: bool = False,
         before_jpeg: bytes | None = None,
         after_jpeg: bytes | None = None,
         before_luma: bytes | None = None,
@@ -778,9 +780,6 @@ class TaskProgress:
         # Case 3: Pure wait step.
         if all(v in (_INTERNAL_VERBS | {"wait"}) for v in norm_verbs):
             self.consecutive_waits += 1
-            self.consecutive_same_action = 0
-            self.consecutive_stalled_same_action = 0
-            self._last_action_sig = ""
             resolved_after_luma = _resolve_luma(after_jpeg, after_luma)
             fine_hash = _fine_frame_hash(after_jpeg)
             changed = _screen_changed(
@@ -792,6 +791,29 @@ class TaskProgress:
                 after_rgb=after_rgb,
             )
             page_changed = bool(pkey[0] and self._last_page_key[0] and pkey != self._last_page_key)
+            # A single quiet wait on the page we just reached is not another page turn.
+            # Keep both the repeated-key budget and the independent wait limits.
+            previous = self._state_ring[-1] if self._state_ring else None
+            settled_page = (
+                previous is not None
+                and previous.advanced_page
+                and not keys_held
+                and (before_luma is not None or before_jpeg is not None)
+                and previous.step_id + 1 == self._ring_step_seq
+                and previous.page_key == pkey
+                and previous.artifact_rev == self.artifact_rev
+                and norm_verbs == ("wait",)
+                and len(statuses) == 1
+                and statuses[0].startswith("waited(")
+                and not changed
+                and resolved_after_luma is not None
+                and previous.luma == resolved_after_luma
+                and previous.rgb == after_rgb
+            )
+            if not settled_page:
+                self.consecutive_same_action = 0
+                self.consecutive_stalled_same_action = 0
+                self._last_action_sig = ""
             if page_changed:
                 self.consecutive_waits = 0
                 self.consecutive_stalled_waits = 0
@@ -831,7 +853,9 @@ class TaskProgress:
             else:
                 self.consecutive_stalled_waits = 0
 
-            _, wait_cycle_repeats = self._action_cycle_repeats()
+            wait_period, wait_cycle_repeats = self._action_cycle_repeats()
+            if settled_page and wait_period == 2 and self.consecutive_same_action >= wait_cycle_repeats:
+                wait_cycle_repeats = 0
             wait_cycle_cap = (
                 0
                 if self.max_action_cycles <= 0
@@ -870,6 +894,9 @@ class TaskProgress:
                 return self._finalize_verdict(
                     progressed=False, stall_delta=stall_delta, is_cycle=False, is_observe_only=False
                 )
+
+            if settled_page:
+                return self._finalize_verdict(progressed=False, stall_delta=0.0, is_cycle=False, is_observe_only=False)
 
             if (changed and not no_visual_change and not oscillating_wait) or page_changed:
                 if not page_changed and wait_cycle_cap > 0 and wait_cycle_repeats >= max(3, wait_cycle_cap - 1):
@@ -938,6 +965,16 @@ class TaskProgress:
         else:
             self._action_sig_trail.append(trail_sig)
 
+        plain_page_key = (
+            norm_verbs == ("key",)
+            and len(action_signatures) == 1
+            and action_sig in ("key:pagedown", "key:pageup")
+            and not keys_held
+            and statuses == ("dispatched_check_new_frame",)
+        )
+        if plain_page_key:
+            before_luma = _resolve_luma(before_jpeg, before_luma)
+
         progressed = False
         stall_delta = 0.0
         is_cycle = False
@@ -987,7 +1024,22 @@ class TaskProgress:
                 if self.max_same_action_repeats > 0
                 else 0
             )
-            _, cycle_repeats = self._action_cycle_repeats()
+            page_turn = False
+            if plain_page_key and coarse_changed and not page_changed:
+                # Use the same contrast floor as _screen_changed for low-contrast pages,
+                # but require broad coverage. A caret or a small animation is insufficient.
+                page_turn = not localized_area_change or (
+                    before_luma is not None
+                    and resolved_after_luma is not None
+                    and TileDiffDetector(pixel_threshold=8)._change_ratio(before_luma, resolved_after_luma)
+                    >= _SAME_SCREEN_RATIO_LIMIT
+                )
+            period, cycle_repeats = self._action_cycle_repeats()
+            if page_turn and period == 2 and self.consecutive_same_action >= cycle_repeats > 1:
+                # The preceding wait retained the key count. Keep the trail intact
+                # so a refused, stuck or revisited page still sees the whole cycle.
+                if self._action_sig_trail[-2] == "wait":
+                    cycle_repeats = 0
             cycle_cap = (
                 0
                 if self.max_action_cycles <= 0
@@ -1115,6 +1167,7 @@ class TaskProgress:
                             page_key=pkey,
                             artifact_rev=self.artifact_rev,
                             fine_hash=fine_hash,
+                            advanced_page=page_turn and not is_cycle,
                         )
                     )
         if pkey[0]:

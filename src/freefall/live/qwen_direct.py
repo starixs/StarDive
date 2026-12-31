@@ -4107,6 +4107,11 @@ class QwenDirectLiveAgent:
         self._queue.put_nowait(("text", (cleaned, cursor, authority)))
         return True
 
+    def _progress_has_held_input(self) -> bool:
+        # An earlier turn can still have a modifier down. This only restricts
+        # the page-turn heuristic. It does not grant ownership of any key.
+        return bool(self._held_keys or self.s.held or self.s.state.get("held"))
+
     def _current_page_key(self) -> tuple[str, str]:
         state = getattr(self.s, "state", None)
         if not isinstance(state, dict):
@@ -5547,6 +5552,12 @@ class QwenDirectLiveAgent:
                 step_remapped_lines: list[str] = []
                 step_verbs: list[str] = []
                 step_action_sigs: list[str] = []
+                held_during_step = self._progress_has_held_input()
+
+                def observe_key_press():
+                    nonlocal held_during_step
+                    held_during_step = held_during_step or self._progress_has_held_input()
+
                 turn_steps += 1
                 scaled: ScaledFrame | None = None
                 if audio_only_confirm_step:
@@ -6592,6 +6603,7 @@ class QwenDirectLiveAgent:
                                     generation=_turn_write_gen(),
                                     barrier=barrier,
                                     dispatch_clock=step_dispatch_clock,
+                                    on_press=observe_key_press if cmd.verb == "key" else None,
                                 )
                         if (
                             cmd.verb == "ui"
@@ -7665,6 +7677,7 @@ class QwenDirectLiveAgent:
                     verbs=step_verbs,
                     receipts=executed,
                     action_signatures=step_action_sigs,
+                    keys_held=held_during_step or self._progress_has_held_input(),
                     before_jpeg=raw_frame.jpeg,
                     after_jpeg=after_frame.jpeg if after_frame is not None else None,
                     before_luma=frame_tile_grid_luma(raw_frame),
@@ -8638,6 +8651,7 @@ class QwenDirectLiveAgent:
         confirm_token: str | None = None,
         barrier: PostActionBarrier | None = None,
         dispatch_clock: StepDispatchClock | None = None,
+        on_press: Callable[[], None] | None = None,
     ) -> tuple[str, str]:
         is_click = cmd.verb in ("click", "double_click", "right_click")
         if not is_click:
@@ -8900,6 +8914,17 @@ class QwenDirectLiveAgent:
                 step.trace = lambda kind, **fields: self._trace(kind, step=self.context.step_count, **fields)
             if self.replay:
                 step.command_observer = self.replay.command
+            if on_press is not None and parsed.verb == "press":
+                # A modifier can appear during fresh() and disappear again before the ACK.
+                observer = step.command_observer
+
+                def record_press(item, reply):
+                    if item is not None:
+                        on_press()
+                    if observer is not None:
+                        observer(item, reply)
+
+                step.command_observer = record_press
             self._clicked_field = None
             self._last_action_pixel_changed = False
             self._last_action_local_roi_mutated = False
