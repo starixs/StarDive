@@ -699,3 +699,142 @@ def test_plan_live_visible_control_zero_ipc_on_non_control_and_safe_hit_on_uniqu
         assert sent_cmds[0]["ax_only"] is False
 
     asyncio.run(run())
+
+
+def test_session_live_act_and_qwen_direct_visible_control_lane_end_to_end(monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from brain_host import as_brain_host
+
+    from freefall.config import Config
+    from freefall.live.qwen_direct import QwenDirectLiveAgent
+    from freefall.server.dispatch import LiveStep
+    from freefall.server.session import Session
+    from freefall.types import Frame
+
+    as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        session = Session(Config(provider="raixis"))
+        session.mode = "drive"
+        session.local = False
+        session.owner = True
+        session.owner_proof = "verified"
+        session.platform = "macos"
+        session.capabilities = {"ax.controls", "ax.query", "seed.direct", "input.local_confirm", "live"}
+        session.displays = {1: {"id": 1, "width_pt": 1280, "height_pt": 800, "scale": 1.0}}
+        session.emit = AsyncMock()
+
+        frame = Frame(
+            b"\xff\xd8\xff\xd9",
+            1280,
+            800,
+            session.clock.now(),
+            seq=3,
+            meta={"meta_received": True, "display": 1, "region": [0, 0, 1280, 800]},
+        )
+        session.ring.push(frame)
+
+        sent_wire_cmds: list[dict] = []
+        next_cmd_reply: dict = {
+            "ok": True,
+            "at": 1.0,
+            "observed": {"via": "ax-insert", "ax_result": "insertion_verified"},
+        }
+
+        async def fake_request(_key, kind, _timeout, **kwargs):
+            if kind == "ax.query":
+                return {
+                    "query_id": kwargs["query_id"],
+                    "controls_table": "ui_abcdef0123456789abcdef0123456789",
+                    "frame": [1280, 800],
+                    "elements": [
+                        {
+                            "n": 1,
+                            "id": "u1|search_input",
+                            "role": "AXSearchField",
+                            "title": "搜索",
+                            "x": 200,
+                            "y": 60,
+                            "w": 240,
+                            "h": 32,
+                        },
+                        {
+                            "n": 2,
+                            "id": "u2|btn_settings",
+                            "role": "AXButton",
+                            "title": "设置",
+                            "x": 500,
+                            "y": 60,
+                            "w": 80,
+                            "h": 32,
+                        },
+                    ],
+                }
+            if kind == "computer.commands":
+                sent_wire_cmds.extend(kwargs["cmds"])
+                return dict(next_cmd_reply)
+            return {"ok": True}
+
+        session.request = fake_request
+
+        try:
+            # 1. Direct Session.live_act with elements + ax_only=False must NOT let fast_allow flip ax_only to True
+            from freefall.server.controls import plan_live_visible_control
+
+            planned = await plan_live_visible_control(session, frame, "在搜索框里输入 StarDive")
+            assert planned is not None
+            table, _choice, cmd = planned
+            step = LiveStep(source=frame, mode="drive", frame_ts=frame.t, epoch=0)
+            out = await session.live_act([cmd.raw], step=step, elements=table, ax_only=False)
+            assert out and out[0].endswith("(ok)")
+            assert len(sent_wire_cmds) == 1
+            assert sent_wire_cmds[0]["ax_only"] is False
+            assert sent_wire_cmds[0]["element"] == {"table": "ui_abcdef0123456789abcdef0123456789", "n": 1}
+            assert step.text_verified is True
+
+            # 2. QwenDirectLiveAgent.run_text_once hits Layer-1 visible control with 0 cloud adapter opens
+            sent_wire_cmds.clear()
+            next_cmd_reply = {"ok": True, "at": 2.0, "observed": {"via": "ax-press"}}
+            from types import SimpleNamespace
+
+            fake_adapter = SimpleNamespace(
+                open=AsyncMock(side_effect=AssertionError("cloud adapter must not be dialed on Layer-1 hit")),
+                close=AsyncMock(),
+            )
+            agent = QwenDirectLiveAgent(session, "qwen-direct:qwen3.8-omni-flash-realtime", adapter=fake_adapter)
+            await agent.run_text_once("点击设置")
+            assert len(sent_wire_cmds) == 1
+            assert sent_wire_cmds[0]["line"] == "press #2"
+            assert sent_wire_cmds[0]["ax_only"] is False
+            assert agent.stats["visible_control_lane_hits"] == 1
+
+            # 3. Zero-delivery refusal (e.g. stale_target / ax_focus_failed) returns False so caller falls back to visual model
+            sent_wire_cmds.clear()
+            next_cmd_reply = {
+                "ok": False,
+                "at": 3.0,
+                "error": "stale_target",
+                "observed": {"via": "none", "posted": "0"},
+            }
+            handled_zero = await agent._try_visible_control_lane("点击设置", text_input=True)
+            assert handled_zero is False
+            assert not agent._replay_lock.is_locked("press #2")
+
+            # 4. Partial/ambiguous delivery failure (press_unverified, posted="1") locks replay & stops without falling back
+            sent_wire_cmds.clear()
+            next_cmd_reply = {
+                "ok": False,
+                "at": 4.0,
+                "error": "press_unverified",
+                "observed": {"via": "ax-press", "posted": "1"},
+            }
+            handled_ambiguous = await agent._try_visible_control_lane("点击设置", text_input=True)
+            assert handled_ambiguous is True
+            assert agent._replay_lock.is_locked("press #2")
+            await agent.close()
+        finally:
+            await session.close()
+
+    asyncio.run(run())

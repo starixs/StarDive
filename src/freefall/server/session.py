@@ -4636,7 +4636,7 @@ class Session:
         finally:
             self.acting, self.acting_owner = False, None
 
-    async def live_act(self, lines, *, step=None):
+    async def live_act(self, lines, *, step=None, elements=None, ax_only: bool | None = None):
         """Live tool `act`: the same path as MCP act (safety gate, modes).
 
         Takes the one acting turn before the first await. Otherwise a typed
@@ -4695,8 +4695,8 @@ class Session:
                     brain.executor.live_action = line_action
                     brain.gate.confirm = partial(line_action.confirm, brain.gate.ask)
                 if step is not None:
-                    return await brain.raw(lines, frame=step.source)
-                return await brain.raw(lines)
+                    return await brain.raw(lines, frame=step.source, elements=elements, ax_only=ax_only)
+                return await brain.raw(lines, elements=elements, ax_only=ax_only)
             finally:
                 # A frame-driven turn or an outer live_turn batch owns the label
                 # until its last step. Listening releases the client's one-shot

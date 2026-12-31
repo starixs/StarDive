@@ -1852,6 +1852,7 @@ class QwenDirectLiveAgent:
             "readonly_blocks": 0,
             "local_fast_lane_hits": 0,
             "local_fast_lane_ms": deque(maxlen=200),
+            "visible_control_lane_hits": 0,
             "slow_brain_turns": 0,
             "watchdog_fires": 0,
             "stall_halts": 0,
@@ -4237,6 +4238,161 @@ class QwenDirectLiveAgent:
         )
         return True
 
+    async def _try_visible_control_lane(
+        self,
+        text: str,
+        *,
+        authority: _TurnAuthority | None = None,
+        text_input: bool = False,
+        readonly: bool = False,
+        prestreamed_audio: bool = False,
+    ) -> bool:
+        """Layer-1 AX/UIA visible-controls dispatch (0 cloud tokens) before visual model turns."""
+        cleaned = (text or "").strip()
+        if (
+            not cleaned
+            or self._closed
+            or readonly
+            or is_readonly_intent(cleaned)
+            or is_sensitive_intent(cleaned)
+            or self._pending_confirm is not None
+            or self._pending_ask_options
+            or self._checkpoint_paused
+            or self._takeover_paused
+            or self.context.steering
+            or is_slow_brain_qa_intent(cleaned)
+        ):
+            return False
+        if self._opened:
+            await self._confirm_latched_windows_open()
+
+        raw_frame = self.s.ring.newest() or self._latest_frame
+        if raw_frame is None or raw_frame.meta.get("discarded") or self.s.frame_hold(raw_frame) is not None:
+            return False
+        displays = getattr(self.s, "displays", None)
+        has_displays = isinstance(displays, dict) and bool(displays)
+        if (
+            has_displays
+            and not raw_frame.meta.get("meta_received")
+            and not raw_frame.meta.get("discarded")
+            and hasattr(self.s, "wait_for_frame_meta")
+        ):
+            await self.s.wait_for_frame_meta(raw_frame)
+        if (
+            raw_frame.meta.get("discarded")
+            or (has_displays and raw_frame.meta.get("meta_received") and raw_frame.meta.get("display") not in displays)
+            or self.s.frame_hold(raw_frame) is not None
+        ):
+            return False
+
+        turn_authority = self._capture_authority() if authority is None else authority
+        if self._turn_block_reason(turn_authority) is not None:
+            return False
+
+        from freefall.server.controls import plan_live_visible_control
+        from freefall.server.dispatch import LiveStep
+
+        planned = await plan_live_visible_control(self.s, raw_frame, cleaned)
+        if planned is None or self._turn_block_reason(turn_authority) is not None:
+            return False
+
+        table, choice, cmd = planned
+        line = cmd.raw
+        retired_prestream = False
+        if prestreamed_audio and self.duplex is not None:
+            await self._retire_prestreamed_audio("visible_control_lane")
+            retired_prestream = True
+
+        self._pending_ask_options.clear()
+        await self.s.label("Working")
+        frame_ts = time.monotonic()
+        wire_ts = self._frame_wire_ts(raw_frame, frame_ts)
+        step = LiveStep(
+            raw_frame,
+            self.s.mode,
+            frame_ts=wire_ts,
+            epoch=self._interrupt_seq,
+            readonly_mode=None,
+            sensitive_intent=None,
+            confirm_handoff=False,
+        )
+        step.target_valid = lambda: self._turn_block_reason(turn_authority) is None
+        if self.flywheel is not None:
+            step.trace = lambda kind, **fields: self._trace(kind, step=self.context.step_count, **fields)
+        if self.replay:
+            step.command_observer = self.replay.command
+
+        cx = int(choice.box[0] + choice.box[2] // 2)
+        cy = int(choice.box[1] + choice.box[3] // 2)
+        center_args = {"x": cx, "y": cy}
+        began_ai = self._begin_ai_pointer_move("click", center_args, raw_frame)
+        results: list[str] = []
+        busy_rejected = False
+        try:
+            results = await self.s.live_act([line], step=step, elements=table, ax_only=False) or []
+            busy_rejected = any(isinstance(r, str) and r.startswith("busy:") for r in results)
+        finally:
+            self.stats["commands_dispatched"] += int(step.sent)
+            actually_moved = bool(step.sent and not getattr(step, "not_executed", False))
+            if began_ai:
+                self._finish_ai_pointer_move("click", center_args, raw_frame, sent=actually_moved)
+            if actually_moved and step.acknowledged_at is None:
+                self._replay_lock.lock(
+                    line,
+                    unconfirmed=f"{cmd.verb}->{step.error or 'effect_unknown'}",
+                )
+
+        if busy_rejected:
+            return True
+
+        acknowledged = step.acknowledged_at is not None
+        if not step.sent or getattr(step, "not_executed", False):
+            # Zero-delivery refusal (e.g. stale_target, ax_focus_failed, or Gate 4 needing visual
+            # confirm_handoff): when audio was not retired, fall back seamlessly to the visual model.
+            if not retired_prestream:
+                return False
+            self.stats["last_error"] = step.error or "denied"
+            denied_msg = (
+                _failure_reply_message(step.error, platform=live_platform(self.s))
+                if step.error
+                in (
+                    "local_ax_guard_cancelled",
+                    "local_ax_guard_timeout",
+                    "stale_context",
+                    "no_frame",
+                    "frame_held",
+                    "post_permission_denied",
+                    "user_modifier_held",
+                )
+                else "操作未执行，请确认当前画面后再试。"
+            )
+            await self._emit_action_failure(denied_msg, text_input=text_input)
+        elif not acknowledged:
+            if prestreamed_audio and not retired_prestream:
+                await self._retire_prestreamed_audio("visible_control_lane")
+            self.stats["last_error"] = step.error or "effect_unknown"
+            await self._emit_action_failure(
+                _failure_reply_message(step.error or "effect_unknown", platform=live_platform(self.s)),
+                text_input=text_input,
+            )
+        else:
+            if prestreamed_audio and not retired_prestream:
+                await self._retire_prestreamed_audio("visible_control_lane")
+            self.stats["visible_control_lane_hits"] += 1
+            self._unconfirmed = ""
+            self.context.remember_action(line, "ok")
+
+        if not self._closed and not self.s.stopping and not self._has_queued_task():
+            await self.s.label("Listening")
+        self._trace(
+            "visible_control_lane",
+            verb=cmd.verb,
+            role=choice.role,
+            sent=bool(step.sent),
+            ack=acknowledged,
+        )
+        return True
+
     def submit_text(
         self,
         text: str,
@@ -4355,12 +4511,19 @@ class QwenDirectLiveAgent:
                 self._checkpoint_paused = False
                 self._pending_ask_options.clear()
         try:
-            if not confirm_reply and await self._try_local_fast_lane(
-                cleaned,
-                pointer=pointer,
-                speech_cursor=cursor,
-                authority=authority,
-                text_input=True,
+            if not confirm_reply and (
+                await self._try_local_fast_lane(
+                    cleaned,
+                    pointer=pointer,
+                    speech_cursor=cursor,
+                    authority=authority,
+                    text_input=True,
+                )
+                or await self._try_visible_control_lane(
+                    cleaned,
+                    authority=authority,
+                    text_input=True,
+                )
             ):
                 return
             # Adapter selection can change before start. Never dial a transport
@@ -5160,6 +5323,12 @@ class QwenDirectLiveAgent:
                 handled_fast_lane = await self._try_local_fast_lane(
                     fast_lane_text,
                     speech_cursor=speech_cursor,
+                    authority=turn_authority,
+                    text_input=text_input,
+                    readonly=readonly_intent,
+                    prestreamed_audio=prestreamed_audio,
+                ) or await self._try_visible_control_lane(
+                    fast_lane_text,
                     authority=turn_authority,
                     text_input=text_input,
                     readonly=readonly_intent,

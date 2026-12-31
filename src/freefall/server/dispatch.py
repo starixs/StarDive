@@ -750,6 +750,8 @@ class WireGate(SafetyGate):
         )
 
     def fast_allow(self, cmd, held=()):
+        if cmd.args.get("ax_only") is False:
+            return None
         return super().fast_allow(cmd, held)
 
     def reported_held(self) -> set[str]:

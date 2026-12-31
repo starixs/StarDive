@@ -121,14 +121,14 @@
       "summary": "Deterministic AX/UIA-first native control invocation (owner ui_<uuid> visible controls table + execution-level Drive/Background native press/type before R-ERR-05 mouse/keyboard fallback) with symmetric Gates 1-4, Web DOM keyboard fallback, and content-free insertion_verified receipts.",
       "macos": {
         "status": "pending",
-        "code": ["src/freefall/server/dispatch.py", "src/freefall/server/controls.py", "src/freefall/live/qwen_direct.py", "app/Sources/FreefallClient/Executor.swift", "app/Sources/FreefallClient/AX.swift", "app/Sources/FreefallClient/VisibleControls.swift", "app/Sources/FreefallClient/ClientSession.swift"],
+        "code": ["src/freefall/server/dispatch.py", "src/freefall/live/qwen_direct.py", "app/Sources/FreefallClient/Executor.swift", "app/Sources/FreefallClient/AX.swift", "app/Sources/FreefallClient/VisibleControls.swift", "app/Sources/FreefallClient/ClientSession.swift"],
         "tests": ["tests/test_client_contract.py", "tests/test_ax_first_controls.py", "app/Tests/FreefallClientTests/ClientContractClientTests.swift", "app/Tests/FreefallClientTests/ControlTests.swift"],
         "reason": "Stacked macOS AX-first execution & ClientSession visible-controls slice lands immediately atop this PR in antigravity/ax-first-macos.",
         "tracking": "ax-first-macos"
       },
       "windows": {
         "status": "pending",
-        "code": ["src/freefall/server/dispatch.py", "src/freefall/server/controls.py", "src/freefall/live/qwen_direct.py", "clients/core/src/session.rs", "clients/core/src/backend.rs", "clients/windows/src/uia.rs", "clients/windows/src/win/ax.rs"],
+        "code": ["src/freefall/server/dispatch.py", "src/freefall/live/qwen_direct.py", "clients/core/src/session.rs", "clients/core/src/backend.rs", "clients/windows/src/uia.rs", "clients/windows/src/win/ax.rs"],
         "tests": ["tests/test_client_contract.py", "tests/test_ax_first_controls.py", "clients/core/tests/client_contract.rs", "clients/core/tests/session_fake.rs"],
         "reason": "Stacked Windows UIA-first execution & clients/core visible-controls slice lands immediately atop this PR in antigravity/ax-first-windows.",
         "tracking": "ax-first-windows"
