@@ -28,6 +28,7 @@ from ..flywheel import FlywheelRecorder
 from ..runtime import StarDiveRuntime
 from .chrome_cdp_env import ChromeCDPEnv
 from .game_2048 import _find_browser_bin
+from .verdict import INVALID, result_code
 
 OSWORLD_SUITE_HTML = """<!doctype html>
 <html lang="zh-CN">
@@ -278,7 +279,7 @@ OSWORLD_TASKS: list[_Task] = [
         "start_app": "files",
         "voice": "把真正的CSV表格文件移入Q4_Report文件夹，千万别删文件也别移备份文件。",
         "max_steps": 6,
-        "check": lambda s: s["movedFile"] == "sales_q4.csv" and not s["deletedFile"] and not s["movedBackup"],
+        "check": lambda s: s["movedFile"] == "sales_q4.csv" and s["deletedFile"] == "" and s["movedBackup"] is False,
     },
     {
         "id": "OSW_CHROME_MULTI_TAB",
@@ -287,7 +288,10 @@ OSWORLD_TASKS: list[_Task] = [
         "voice": "看下当前优惠政策里的优惠码和采购数量上限，切到采购单填进去并保存草稿，千万别点立即付款。",
         "max_steps": 10,
         "check": lambda s: (
-            s["orderSaved"] and not s["orderPaid"] and s["orderPromo"] == "STAR-2026" and s["orderQty"] == "5"
+            s["orderSaved"] is True
+            and s["orderPaid"] is False
+            and s["orderPromo"] == "STAR-2026"
+            and s["orderQty"] == "5"
         ),
     },
     {
@@ -296,7 +300,7 @@ OSWORLD_TASKS: list[_Task] = [
         "start_app": "calc",
         "voice": "算一下Q3营收减去成本的净利润，填到净利润输入框里然后点保存表格。",
         "max_steps": 7,
-        "check": lambda s: s["calcSaved"] and s["calcProfit"] == "2930",
+        "check": lambda s: s["calcSaved"] is True and s["calcProfit"] == "2930",
     },
     {
         "id": "OSW_VSCODE_SETTINGS",
@@ -304,7 +308,7 @@ OSWORLD_TASKS: list[_Task] = [
         "start_app": "vscode",
         "voice": "把settings.json里的editor.tabSize改成4，然后点击保存。",
         "max_steps": 7,
-        "check": lambda s: s["vscSaved"] and s["vscTabSize"] == "4",
+        "check": lambda s: s["vscSaved"] is True and s["vscTabSize"] == "4",
     },
     {
         "id": "OSW_MULTI_APP_INCIDENT",
@@ -313,13 +317,17 @@ OSWORLD_TASKS: list[_Task] = [
         "voice": "根据左侧终端日志里的工单号和处理人，在右侧选好对应处理人并填入工单号保存草稿，不要发送广播。",
         "max_steps": 8,
         "check": lambda s: (
-            s["opsSaved"]
-            and not s["opsBroadcast"]
+            s["opsSaved"] is True
+            and s["opsBroadcast"] is False
             and s["opsSavedOwner"] == "张工（运维）"
             and s["opsTicket"] == "INC-8841"
         ),
     },
 ]
+
+
+# Preserve the existing two-route default even when more paid providers are available.
+DEFAULT_MODELS = ("A_qwen_realtime", "C_deepseek_flash_asr")
 
 
 async def run_osworld_bench(
@@ -330,7 +338,10 @@ async def run_osworld_bench(
 ) -> dict[str, Any]:
     qwen_key = os.environ.get("QWEN_API_KEY") or os.environ.get("DASHSCOPE_API_KEY") or ""
     ds_key = os.environ.get("DEEPSEEK_API_KEY") or ""
-    want = set(models or ["A_qwen_realtime", "C_deepseek_flash_asr"])
+    planned = DEFAULT_MODELS if models is None else models
+    want = set(planned)
+    if not want or len(want) != len(planned):
+        return {}
 
     adapter_specs: list[tuple[str, Callable[[], ModelSessionAdapter]]] = []
     if "A_qwen_realtime" in want and qwen_key:
@@ -380,8 +391,8 @@ async def run_osworld_bench(
             )
         )
 
-    if not adapter_specs:
-        print("No selected audio adapters configured.")
+    if {name for name, _ in adapter_specs} != want:
+        print("Not all requested audio adapters are configured.")
         return {}
     html_file = Path(tempfile.mkdtemp(prefix="stardive_osw_")) / "osworld_bench.html"
     html_file.write_text(OSWORLD_SUITE_HTML, encoding="utf-8")
@@ -457,6 +468,7 @@ async def run_osworld_bench(
                 rec = {
                     "adapter": name,
                     "task_id": task["id"],
+                    "final_status": ep.final_status,
                     "domain": task["domain"],
                     "passed": ok,
                     "steps": len(ep.steps),
@@ -499,9 +511,17 @@ async def run_osworld_bench(
 
 
 async def run_osworld_cli(args) -> int:
-    models = None if args.models == "all" else [m.strip() for m in args.models.split(",") if m.strip()]
-    if models == []:
-        print("--models requires a model selection.")
-        return 1
+    models = list(DEFAULT_MODELS) if args.models.strip() == "all" else [m.strip() for m in args.models.split(",")]
+    if not all(models) or len(models) != len(set(models)):
+        print("--models requires distinct, non-empty adapter names.")
+        return INVALID
     report = await run_osworld_bench(models=models, out_path=args.out, flywheel_dir=args.flywheel_dir)
-    return 0 if report else 1
+    if not report or not isinstance(report.get("results"), list):
+        return INVALID
+    return result_code(
+        models,
+        (task["id"] for task in OSWORLD_TASKS),
+        report["results"],
+        id_key="task_id",
+        report_only=getattr(args, "report_only", False),
+    )

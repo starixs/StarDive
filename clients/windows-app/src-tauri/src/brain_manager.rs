@@ -2346,31 +2346,32 @@ mod tests {
     }
 
     fn allocate_free_port_range(len: u16) -> u16 {
-        // Pick a contiguous block of `len` currently unused loopback ports.
+        reserve_fixture_ports(len).0
+    }
+
+    fn reserve_fixture_ports(len: u16) -> (u16, Vec<TcpListener>) {
+        // Return bound listeners so tests that need occupied ports can
+        // keep them without a release/rebind race on the runner.
         // Try OS-assigned ephemeral seeds first, then scan high unprivileged
         // non-ephemeral ranges so Windows Hyper-V excluded ranges or parallel
         // test threads never starve the search.
         static NEXT_SCAN: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(22_000);
-        let try_range = |base: u16| -> bool {
+        let try_range = |base: u16| -> Option<Vec<TcpListener>> {
             if base == 0 || base > 65_500 - len {
-                return false;
+                return None;
             }
             let mut held = Vec::with_capacity(len as usize);
             for offset in 0..len {
-                match TcpListener::bind(("127.0.0.1", base + offset)) {
-                    Ok(l) => held.push(l),
-                    Err(_) => return false,
-                }
+                held.push(TcpListener::bind(("127.0.0.1", base + offset)).ok()?);
             }
-            drop(held);
-            true
+            Some(held)
         };
         for _ in 0..20 {
             if let Ok(probe) = TcpListener::bind("127.0.0.1:0") {
                 let base = probe.local_addr().map(|a| a.port()).unwrap_or(0);
                 drop(probe);
-                if try_range(base) {
-                    return base;
+                if let Some(held) = try_range(base) {
+                    return (base, held);
                 }
             }
         }
@@ -2378,8 +2379,8 @@ mod tests {
         for _ in 0..2000 {
             let base = NEXT_SCAN.fetch_add(step, Ordering::Relaxed);
             let candidate = 18_000 + (base % 28_000);
-            if try_range(candidate) {
-                return candidate;
+            if let Some(held) = try_range(candidate) {
+                return (candidate, held);
             }
         }
         panic!("could not allocate contiguous free ports for test");
@@ -2515,14 +2516,12 @@ mod tests {
         let (tmp, paths) = temp_runtime("port-shift");
         let spawns = Arc::new(AtomicUsize::new(0));
         let mgr = make_fake_brain_manager(paths, spawns.clone(), None, false, Duration::from_secs(3));
-        let base_port = allocate_free_port_range(5);
+        let (base_port, mut held) = reserve_fixture_ports(5);
 
-        // Occupy base_port and base_port + 1 with non-StarDive HTTP listeners.
-        let blocker1 = TcpListener::bind(("127.0.0.1", base_port)).unwrap();
-        let blocker2 = TcpListener::bind(("127.0.0.1", base_port + 1)).unwrap();
+        // Keep the first two sockets continuously bound as the two test blockers.
         let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut threads = Vec::new();
-        for listener in [blocker1, blocker2] {
+        for listener in held.drain(..2) {
             listener.set_nonblocking(true).unwrap();
             let stop = stop_flag.clone();
             threads.push(std::thread::spawn(move || {
@@ -2542,6 +2541,8 @@ mod tests {
         let mut fp = BrainFingerprint::new("ollama:qwen3-vl:4b-instruct", false);
         fp.port = base_port;
 
+        // Release the remaining candidates only when the manager is ready to bind.
+        drop(held);
         let ep = mgr.ensure_running(fp).expect("should shift past occupied ports");
         assert_eq!(ep.requested_port, base_port);
         assert_eq!(ep.port, base_port + 2);

@@ -83,8 +83,9 @@ def test_pivot_report_uses_saved_recipient(tmp_path, monkeypatch, correct):
 
     monkeypatch.setattr(advanced.StarDiveEventLoop, "run_with_injected_barge_in", interrupt)
     out = tmp_path / "advanced.json"
-    args = SimpleNamespace(models="", html=None, calibrate=False, out=out)
-    assert asyncio.run(advanced.run_advanced_eval_cli(args)) == 0
+    args = SimpleNamespace(models="all", html=None, calibrate=False, out=out, report_only=False)
+    # Even a correct pivot cannot compensate for the two deliberately unsuccessful cases.
+    assert asyncio.run(advanced.run_advanced_eval_cli(args)) == 1
     assert json.loads(out.read_text(encoding="utf-8"))[2]["passed"] is correct
 
 

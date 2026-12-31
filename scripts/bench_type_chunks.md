@@ -12,8 +12,9 @@ python scripts/bench_type_chunks.py
 ```
 
 The script calls the real `plan_events` on text only. It opens no window,
-microphone or screen, uses no network, model or input device, and always exits
-0. It prints a summary; `--json` includes the per-case chunk sizes in UTF-16
+microphone or screen, uses no network, model or input device, and exits nonzero
+on a failed or empty control. It prints a summary; `--json` includes the
+per-case chunk sizes in UTF-16
 units.
 
 - `chunks_over_20`: emitted chunks holding more than 20 UTF-16 units.

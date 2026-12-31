@@ -58,3 +58,7 @@ equivalent numbers such as `1` and `1.0` still compare equal.
 Use only synthetic, independently collected state. The result includes
 case IDs, counts and timings. It omits field contents, instructions and
 the action text.
+
+All built-in task, language and condition combinations must be present.
+The lost-state controls must be flagged as false completions as well as
+having the wrong final state. A missing control exits 2.
