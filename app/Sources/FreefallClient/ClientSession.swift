@@ -3291,8 +3291,11 @@ public final class ClientSession {
                     }
                 }
                 // Drive own-floating-window safety (`CAP-UX-04` / #419): refuse Drive pointer
-                // actions targeting StarDive's own floating UI before querying AX.
-                if backend.mode == .drive, allPointerPoints.contains(where: { backend.hitsOwnFloatingWindow($0) }) {
+                // actions targeting StarDive's own interactive windows before querying AX.
+                if backend.mode == .drive,
+                   allPointerPoints.contains(where: {
+                       backend.hitsOwnFloatingWindow($0) || backend.clickReceivingWindowOwnerPID($0) == backend.ownPID
+                   }) {
                     self.onMainIfCurrent(ticket) { session in
                         session.finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
                         session.finish(
@@ -3680,6 +3683,9 @@ public final class ClientSession {
     /// re-read and act on the executor's queue (never on the main thread).
     func runElement(_ cmd: WireCommand, _ command: Command, backend: Executor, ticket: UUID,
                     claimedControl: (token: String?, seq: UInt32?, surface: UUID?)? = nil) {
+        if cmd.confirm_token != nil || command.isMutating {
+            gate3AnimatedMemo = nil
+        }
         let frameCapturedTs = cmd.frame_seq.flatMap { history.effectiveTs(for: $0) }
         let checkElementGate: () -> String? = { [weak self] in
             guard let self else { return "stale_context" }
@@ -3692,12 +3698,14 @@ public final class ClientSession {
             defer { clearControlToken() }
             if cmd.confirm_token != nil {
                 pendingConfirmApproval = nil
+                gate3AnimatedMemo = nil
                 finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
                 finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
                 return
             }
             if command.isMutating {
                 pendingConfirmApproval = nil
+                gate3AnimatedMemo = nil
             }
             let directReview = needsDirectReview(cmd)
             guard ref.n == command.element, claimed.token == ref.table,
@@ -3778,7 +3786,12 @@ public final class ClientSession {
                             && (backend.hitsOwnFloatingWindow(globalPoint)
                                 || backend.clickReceivingWindowOwnerPID(globalPoint) == backend.ownPID) {
                     self.finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
-                    outcome = ExecOutcome(ok: false, error: "off_target_window", via: "none", observed: ["posted": "0"])
+                    outcome = ExecOutcome(
+                        ok: false,
+                        error: "off_target_window",
+                        via: "none",
+                        observed: ["posted": "0", "reason": "own_floating_window"]
+                    )
                 } else if directReview, command.isMutating,
                           !Self.liveTargetsUnchanged(syntheticClick, since: sourceSeq, mapping: mapping,
                                                      history: self.history, afterMove: false) {

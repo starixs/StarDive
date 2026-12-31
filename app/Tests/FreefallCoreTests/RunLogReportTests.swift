@@ -60,6 +60,7 @@ import Testing
         let validVoiceContext = "agent.trace ts=2026-12-28T18:59:23Z agent=stardive sid=a1b2c3d4 turn=1 ev=voice_context context=independent asr=final utterance_id=1"
         let validVoiceIntent = "agent.trace ts=2026-12-28T18:59:24Z agent=stardive sid=a1b2c3d4 turn=1 ev=voice_context intent=target_conflict"
         let validAXFirstVia = "agent.trace ts=2026-12-31T08:00:00Z agent=stardive sid=a1b2c3d4 turn=1 step=1 idx=0 ev=step in=voice mode=drive verbs=click,el_press,el_type via=ax-press,workspace,hid-events ctrl=observe rcpt=dispatched,press_unverified,insertion_unverified err=insertion_unverified"
+        let validUpstreamReceipts = "agent.trace ts=2026-12-31T12:00:00Z agent=stardive sid=a1b2c3d4 turn=1 step=2 idx=1 ev=step in=voice mode=drive verbs=done,type ctrl=observe rcpt=done_needs_hires_verify,hollow_done_retry,user_utterance_echo_in_type"
         let validEnd = "agent.trace ts=2026-12-25T06:35:14Z agent=stardive sid=a1b2c3d4 turn=1 ev=turn_end in=voice mode=drive steps=2 outcome=done cruise=1 inspect=1 model_inspect=1 auto_inspect=0 hires_ok=1 hires_miss=0 verbs=inspect,click dur_ms=1200"
         let tampered = [
             "agent.trace ts=2026-12-25T06:35:12Z agent=stardive ev=step note=\"Dana secret\"",
@@ -79,9 +80,9 @@ import Testing
             "agent.trace ts=2026-12-28T18:59:23Z agent=stardive ev=voice_context utterance_id=secret",
             "agent.trace ts=2026-12-25T06:35:12Z agent=stardive",
         ]
-        let log = ([validStep, validTiming, validDowngraded, validCode, validPermDenied, validSpeaker, validVoiceContext, validVoiceIntent, validAXFirstVia] + tampered + [validEnd]).joined(separator: "\n")
+        let log = ([validStep, validTiming, validDowngraded, validCode, validPermDenied, validSpeaker, validVoiceContext, validVoiceIntent, validAXFirstVia, validUpstreamReceipts] + tampered + [validEnd]).joined(separator: "\n")
         let result = DiagnosticReport.safeLines(log, secrets: ["sk-proj-1234567890"])
-        #expect(result.lines == [validStep, validTiming, validDowngraded, validCode, validPermDenied, validSpeaker, validVoiceContext, validVoiceIntent, validAXFirstVia, validEnd])
+        #expect(result.lines == [validStep, validTiming, validDowngraded, validCode, validPermDenied, validSpeaker, validVoiceContext, validVoiceIntent, validAXFirstVia, validUpstreamReceipts, validEnd])
         #expect(result.left == tampered.count)
     }
 }

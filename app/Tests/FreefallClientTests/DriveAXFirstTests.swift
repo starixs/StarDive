@@ -628,7 +628,38 @@ struct DriveAXFirstTests {
         ]))
         let dCmd8 = ContinuousClock.now + .seconds(1)
         while cmdOut == nil && ContinuousClock.now < dCmd8 { await Task.yield() }
-        #expect(cmdOut?.error == "off_target_window" && cmdOut?.observed["posted"] == "0" && executedCalls.count == 1)
+        #expect(
+            cmdOut?.error == "off_target_window"
+                && cmdOut?.observed["posted"] == "0"
+                && cmdOut?.observed["reason"] == "own_floating_window"
+                && executedCalls.count == 1
+        )
+
+        // 2j. Coordinate click on own non-floating StarDive window refuses pre-Gate-4 without showing a confirmation prompt
+        var gate4Queried = false
+        s.readClickOutcome = { _ in
+            gate4Queried = true
+            return .resolved(AXTargetSnapshot(role: "AXButton", title: "永久删除"))
+        }
+        cmdOut = nil
+        s.handle(Envelope(type: EventType.commands, ts: 0, data: [
+            "cmds": [[
+                "cmd_id": "c_000000000009",
+                "line": "click 150 120",
+                "mode": "drive",
+                "frame_seq": 2,
+                "epoch": 2,
+                "confirm_handoff": true
+            ]]
+        ]))
+        let dCmd9 = ContinuousClock.now + .seconds(1)
+        while cmdOut == nil && ContinuousClock.now < dCmd9 { await Task.yield() }
+        #expect(
+            cmdOut?.error == "off_target_window"
+                && cmdOut?.observed["posted"] == "0"
+                && cmdOut?.observed["reason"] == "own_floating_window"
+                && !gate4Queried
+        )
     }
 
     @Test("Element typing (type #N) skips AX setter on Web DOM / multiline / zero-change and falls back to HID keys")
