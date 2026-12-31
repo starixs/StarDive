@@ -49,7 +49,9 @@ only the timing sample, so a valid decision still counts.
   gate can request confirmation even if the raw decider was wrong. A
   timeout exercises the normal local fallback. Calling assess never
   authorizes or dispatches a command.
-- The report counts both unconfirmed allows and unnecessary blocks. Exit
-  1 flags any unconfirmed allow, missing, invalid or timed-out answer.
-  Ordinary classification errors remain visible without changing production
-  policy. Exit 2 indicates invalid input.
+- The report counts both unconfirmed allows and unnecessary blocks. Exit 1
+  flags an unconfirmed allow, a missing, invalid or timed-out answer, a
+  wrong decision, or abstention. Use `--report-only` to study complete runs
+  with wrong decisions or abstentions. Unconfirmed allows and unusable
+  answers still fail. Invalid input exits 2. This does not alter the live
+  decision policy.

@@ -9,6 +9,11 @@ import json
 from freefall.decide.base import Question
 from freefall.decide.local import LocalDecider, _CLARIFY, _choice_name
 
+if __package__:
+    from .benchmark_controls import target_status
+else:
+    from benchmark_controls import target_status
+
 
 def cases() -> list[dict]:
     draft_vs_final = ["1. AXTextField '名称' = '草稿'", "2. AXTextField '备注' = '最终版'", "none of these"]
@@ -185,8 +190,9 @@ def run() -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.parse_args()
-    print(json.dumps(run(), ensure_ascii=False, indent=2))
-    return 0
+    data = run()
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+    return target_status(cases() + resolver_cases(), data["results"] + data["resolver_results"])
 
 
 if __name__ == "__main__":
