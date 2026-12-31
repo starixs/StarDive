@@ -315,7 +315,9 @@ STOP = {
 # Only presentation words may qualify a shorter visible name. In particular,
 # verbs such as "Open" can themselves be the entire requested button label.
 BUTTON_PREFIXES = frozenset(
-    "the a an click press tap please top bottom left right toolbar header footer sidebar "
+    "the a an click press tap please on at in of to top bottom left right upper lower "
+    "topmost bottommost leftmost rightmost corner side "
+    "toolbar header footer sidebar "
     "black white gray grey blue red green yellow orange purple pink".split()
 )
 # Mandarin writes the same qualifiers without spaces and before the name
@@ -469,6 +471,25 @@ _ZH_SPATIAL_RE = re.compile(
     r"(?:一下)?(?:那个|这个|这|那)?"
     r"(" + _ZH_SPATIAL_WORDS + r")"
     r"(?:那个|这个)?的?(.+)$"
+)
+# English spoken spatial qualifiers choose one same-name control:
+# "the top right Download button", "rightmost Close button",
+# "Save button in the bottom left corner".
+_EN_SPATIAL_CORE = (
+    r"(?:(?P<vert>top|upper|bottom|lower)[\s-]+(?P<horiz>left|right)"
+    r"|(?P<single>topmost|bottommost|leftmost|rightmost|top|upper|bottom|lower|left|right))"
+)
+_EN_SPATIAL_LEAD_RE = re.compile(
+    r"^(?:(?:please|kindly)\s+)?(?:(?:click|tap|press|select|choose|hit)(?:\s+on)?\s+)?"
+    r"(?:(?:on|at|in)\s+)?(?:(?:the|a|an)\s+)?" + _EN_SPATIAL_CORE + r"(?:\s+(?:corner|side))?"
+    r"(?:\s+(?:of|on|in)\s+(?:the\s+)?(?:screen|page|window|app|list|panel|dialog))?"
+    r"[\s,]+(?P<rest>\S.*)$",
+    re.IGNORECASE,
+)
+_EN_SPATIAL_TRAIL_RE = re.compile(
+    r"^(?P<rest>\S.*?)\s+(?:at|in|on|from)\s+(?:the\s+)?" + _EN_SPATIAL_CORE + r"(?:\s+(?:corner|side))?"
+    r"(?:\s+of\s+(?:the\s+)?(?:screen|page|window|app|list|panel|dialog))?$",
+    re.IGNORECASE,
 )
 
 INTERACTIVE = (
@@ -806,7 +827,7 @@ def _supports_button(requested: str, name: str, identifier: str) -> bool:
     if requested == label:
         return True
     prefix, _, rest = requested.rpartition(" " + label)
-    if prefix and not rest and set(prefix.split()) <= BUTTON_PREFIXES:
+    if prefix and not rest and set(re.split(r"[\s-]+", prefix)) <= BUTTON_PREFIXES:
         return True
     # Chinese qualifiers join the name without spaces: "请点击保存" and
     # "蓝色的保存" both name button "保存".
@@ -848,6 +869,28 @@ def _strip_zh_spatial(target: str) -> tuple[str, str] | None:
     if not rest:
         return None
     return rest, _ZH_SPATIAL_DIRECTIONS[match[1]]
+
+
+def _strip_en_spatial(target: str) -> tuple[str, str] | None:
+    """Return (target without the English spatial phrase, direction) when present."""
+    text = " ".join(target.casefold().split())
+    for pattern in (_EN_SPATIAL_LEAD_RE, _EN_SPATIAL_TRAIL_RE):
+        match = pattern.match(text)
+        if not match:
+            continue
+        rest = match["rest"].strip(" ,")
+        if not rest:
+            continue
+        vert = match.groupdict().get("vert")
+        if vert:
+            direction = f"{'top' if vert in ('top', 'upper') else 'bottom'}-{match['horiz']}"
+        else:
+            single = match["single"]
+            direction = (
+                single[:-4] if single.endswith("most") else {"upper": "top", "lower": "bottom"}.get(single, single)
+            )
+        return rest, direction
+    return None
 
 
 def _spatial_point(
@@ -923,8 +966,10 @@ def _match_ax(
 ) -> tuple[dict, float] | Ambiguous | None:
     result = _match_ax_once(target, candidates, threshold, allow_rows=allow_rows, spatial=None)
     if result is None or isinstance(result, Ambiguous):
-        parsed = _strip_zh_spatial(target)
-        if parsed:
+        for parser in (_strip_zh_spatial, _strip_en_spatial):
+            parsed = parser(target)
+            if not parsed:
+                continue
             stripped, direction = parsed
             retry = _match_ax_once(stripped, candidates, threshold, allow_rows=allow_rows, spatial=direction)
             if retry is not None:
