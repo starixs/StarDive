@@ -33,7 +33,7 @@ from ...server.session import HEADER, Session
 from ..adapters import ArkSeedAdapter, DeepSeekVLMAdapter, ModelSessionAdapter, QwenOmniHttpAdapter, QwenRealtimeAdapter
 from ..audio import QwenRealtimeASR, _find_ffmpeg, pcm16_to_wav, synthesize_mandarin_pcm
 from ..vision import TileDiffDetector
-from .chrome_cdp_env import ChromeCDPEnv
+from .chrome_cdp_env import ChromeCDPEnv, _find_browser_bin
 
 GAME_2048_HTML = """<!doctype html>
 <html lang="zh-CN">
@@ -290,19 +290,6 @@ Strict Pure-Vision Corner-Snake Policy:
 6. If `prev_receipt` says `rejected:board_unchanged`, immediately pick a DIFFERENT valid direction.
 7. Emit `done 2048` ONLY when you visually see a `2048` tile, `You win!`, or `Game over!`.
 """
-
-
-def _find_browser_bin() -> str:
-    candidates = (
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-    )
-    for c in candidates:
-        if os.path.exists(c):
-            return c
-    raise FileNotFoundError("Chrome/Edge binary not found")
 
 
 class _ChromeSessionBridgeWS:

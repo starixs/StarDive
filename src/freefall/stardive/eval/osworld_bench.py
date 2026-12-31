@@ -26,8 +26,7 @@ from ..audio import QwenRealtimeASR, synthesize_mandarin_pcm
 from ..context import CompactionPolicy, ContextManager
 from ..flywheel import FlywheelRecorder
 from ..runtime import StarDiveRuntime
-from .chrome_cdp_env import ChromeCDPEnv
-from .game_2048 import _find_browser_bin
+from .chrome_cdp_env import ChromeCDPEnv, _find_browser_bin
 
 OSWORLD_SUITE_HTML = """<!doctype html>
 <html lang="zh-CN">

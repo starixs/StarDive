@@ -26,6 +26,19 @@ from ..vision import CRUISE_TOKEN_BUDGET, INSPECT_TOKEN_BUDGET, ScaledFrame, sca
 CHROME_BIN = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 
 
+def _find_browser_bin() -> str:
+    candidates = (
+        CHROME_BIN,
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    )
+    for c in candidates:
+        if Path(c).is_file():
+            return c
+    raise FileNotFoundError("Chrome/Edge binary not found")
+
+
 def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
@@ -41,7 +54,7 @@ class ChromeCDPEnv(DesktopEnvironment):
         *,
         width: int = 1280,
         height: int = 800,
-        chrome_bin: str = CHROME_BIN,
+        chrome_bin: str | None = None,
     ) -> None:
         self.html_path = Path(html_path).resolve()
         self.width = width
@@ -68,7 +81,7 @@ class ChromeCDPEnv(DesktopEnvironment):
     async def _launch(self) -> None:
         url = self.html_path.as_uri()
         cmd = [
-            self.chrome_bin,
+            self.chrome_bin if self.chrome_bin is not None else _find_browser_bin(),
             "--headless=new",
             f"--remote-debugging-port={self._port}",
             f"--user-data-dir={self._user_data_dir}",
