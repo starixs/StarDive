@@ -508,6 +508,41 @@ fn waypoints_within_px(a: &[(f64, f64)], b: &[(f64, f64)], max_px: f64) -> bool 
             .all(|(&(ax, ay), &(bx, by))| (ax - bx).hypot(ay - by) <= max_px)
 }
 
+/// Symmetric Gate 3 continuous-animation re-observation window (`5 s`, `24 px`,
+/// strictly newer `frame_seq`, identical non-risky non-generic native AX/UIA control
+/// and owning process; matches macOS `ClientSession.Gate3AnimatedTargetMemo`).
+const ANIMATED_GATE3_TTL: Duration = Duration::from_secs(5);
+const ANIMATED_GATE3_MAX_DISTANCE_PX: f64 = 24.0;
+
+#[derive(Debug, Clone)]
+struct Gate3AnimatedTargetMemo {
+    point: (f64, f64),
+    frame_seq: u32,
+    recipient_supported: bool,
+    recipient: Option<TargetBinding>,
+    snapshot: ax_guard::AxTargetSnapshot,
+    recorded_at: Instant,
+}
+
+fn is_eligible_animated_gate3_target(snap: &ax_guard::AxTargetSnapshot) -> bool {
+    if matches!(
+        snap.role.as_str(),
+        "AXWebArea" | "AXScrollArea" | "AXWindow" | "AXApplication" | "Document" | "Pane" | "Window"
+    ) {
+        return false;
+    }
+    if ax_guard::is_generic_or_empty(Some(snap), false) {
+        return false;
+    }
+    if ax_guard::match_risk_keyword(snap, false).is_some() {
+        return false;
+    }
+    if ax_guard::is_high_risk_dialog_text(&snap.dialog) {
+        return false;
+    }
+    true
+}
+
 pub struct Client<T: Transport> {
     dialogue_confirm: Option<PendingDialogueConfirm>,
     dialogue_diagnostics: Vec<(&'static str, Option<&'static str>, Option<i64>)>,
@@ -602,6 +637,9 @@ pub struct Client<T: Transport> {
     /// Most recent `(owner, timestamp)` a high-risk dialog was observed (`DIALOG_HINT_TTL` = 750 ms)
     /// so Gate 4 AX timeouts fail closed on that process even on non-sensitive turns.
     last_high_risk_dialog: Option<(Option<TargetBinding>, Instant)>,
+    /// Last simple click vetoed by Gate 3 pixel mutation on an identified non-risky control
+    /// so a strictly newer re-observed click on continuous animation does not deadlock `replan_loop`.
+    gate3_animated_memo: Option<Gate3AnimatedTargetMemo>,
     /// Displays asleep, screen locked, or user session inactive (`CAP-LIFE-01`, symmetric
     /// with macOS `ClientSession.displayAsleep`/`screenLocked`/`sessionInactive`).
     display_asleep: bool,
@@ -671,6 +709,7 @@ impl<T: Transport> Client<T> {
             last_ax_focus_cmd_id: None,
             last_ax_focus: None,
             last_high_risk_dialog: None,
+            gate3_animated_memo: None,
             display_asleep: false,
             screen_locked: false,
             session_inactive: false,
@@ -748,6 +787,7 @@ impl<T: Transport> Client<T> {
         self.dialogue_confirm = None;
         self.last_ax_focus = None;
         self.last_high_risk_dialog = None;
+        self.gate3_animated_memo = None;
         if !self.queue.is_empty() {
             let at = self.now();
             while let Some(skipped) = self.queue.pop_front() {
@@ -1096,6 +1136,7 @@ impl<T: Transport> Client<T> {
         self.last_ax_focus_cmd_id = None;
         self.last_ax_focus = None;
         self.last_high_risk_dialog = None;
+        self.gate3_animated_memo = None;
         self.interrupted = false;
         let modes = vec![self.cfg.mode];
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
@@ -1438,6 +1479,7 @@ impl<T: Transport> Client<T> {
         self.last_ax_focus = None;
         self.last_ax_focus_cmd_id = None;
         self.last_high_risk_dialog = None;
+        self.gate3_animated_memo = None;
         self.clear_pending_inspect();
         self.last_open_id = None;
         self.last_action_posted_at = None;
@@ -1639,6 +1681,7 @@ impl<T: Transport> Client<T> {
                 let since = *self.frames_held_pending_since.get_or_insert(now);
                 if now - since >= 2.0 {
                     self.dialogue_confirm = None;
+                    self.gate3_animated_memo = None;
                     self.last_ax_focus = None;
                     if self.frames_held.is_none() {
                         self.frames_held = Some(("password".into(), since));
@@ -1958,6 +2001,7 @@ impl<T: Transport> Client<T> {
                 // Match macOS ClientSession.confirm(_:): a new explicit confirmation request
                 // supersedes any previously issued Dialogue Consent token.
                 self.dialogue_confirm = None;
+                self.gate3_animated_memo = None;
                 if self.cfg.confirm == ConfirmPolicy::Defer {
                     push_bounded(&mut self.log, format!("confirm deferred: {}", r.summary));
                 } else {
@@ -2102,6 +2146,7 @@ impl<T: Transport> Client<T> {
                 if cancels_actions {
                     let at = self.now();
                     self.dialogue_confirm = None;
+                    self.gate3_animated_memo = None;
                     self.final_gate.record_interrupt(at, false);
                     if let Some(ep) = activity.epoch.filter(|&e| e < u64::MAX) {
                         let _ = self.final_gate.check_temporal_and_epoch(None, None, Some(ep), true);
@@ -2836,6 +2881,8 @@ impl<T: Transport> Client<T> {
                 _ => {}
             }
             if let Some(seq) = seq_opt {
+                let is_simple_click = matches!(&line, Line::Click { .. } | Line::Double { .. });
+                let mut mutated = false;
                 for (fx, fy) in roi_points {
                     if self.b.capture.check_roi_mutated(
                         seq,
@@ -2843,12 +2890,74 @@ impl<T: Transport> Client<T> {
                         fy.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
                         FinalReviewGate::DEFAULT_ROI_PATCH_RADIUS,
                     ) {
+                        mutated = true;
+                        break;
+                    }
+                }
+                if mutated {
+                    let mut animated_reobserved_ok = false;
+                    let click_global = if is_simple_click {
+                        events.iter().find_map(|e| match e {
+                            plan::PlannedEvent::MouseMove { x, y } => Some((*x, *y)),
+                            _ => None,
+                        })
+                    } else {
+                        None
+                    };
+                    if is_simple_click
+                        && approved.is_none()
+                        && c.sensitive_intent != Some(true)
+                        && let Some(pt) = click_global
+                    {
+                        let (rec_supported, cur_recipient) = self.resolve_review_recipient(Some(pt));
+                        let has_recent_risk_dialog = self.last_high_risk_dialog.as_ref().is_some_and(|(owner, t)| {
+                            t.elapsed() < DIALOG_HINT_TTL && (*owner == cur_recipient || owner.is_none())
+                        });
+                        if !has_recent_risk_dialog
+                            && let ax_guard::AxReadOutcome::Resolved(snap) =
+                                self.b
+                                    .ax
+                                    .review_point_with_budget(pt.0, pt.1, None, ax_guard::QUERY_BUDGET_MS)
+                            && is_eligible_animated_gate3_target(&snap)
+                        {
+                            let matches_memo = self.gate3_animated_memo.as_ref().is_some_and(|memo| {
+                                seq > memo.frame_seq
+                                    && memo.recorded_at.elapsed() <= ANIMATED_GATE3_TTL
+                                    && points_within_px(Some(pt), Some(memo.point), ANIMATED_GATE3_MAX_DISTANCE_PX)
+                                    && memo.snapshot == snap
+                                    && (!memo.recipient_supported
+                                        || (rec_supported
+                                            && cur_recipient.is_some()
+                                            && cur_recipient == memo.recipient))
+                            });
+                            if matches_memo {
+                                self.gate3_animated_memo = None;
+                                animated_reobserved_ok = true;
+                            } else {
+                                self.gate3_animated_memo = Some(Gate3AnimatedTargetMemo {
+                                    point: pt,
+                                    frame_seq: seq,
+                                    recipient_supported: rec_supported,
+                                    recipient: cur_recipient,
+                                    snapshot: snap,
+                                    recorded_at: Instant::now(),
+                                });
+                            }
+                        } else {
+                            self.gate3_animated_memo = None;
+                        }
+                    } else {
+                        self.gate3_animated_memo = None;
+                    }
+                    if !animated_reobserved_ok {
                         if approved.is_some() {
                             self.push_dialogue_diag("dialogue_retry_reject", Some("gate3_roi"), None);
                         }
                         self.final_gate.record_veto(FinalReviewVetoGate::Gate3SurfaceMutation);
                         return Err("stale_target".into());
                     }
+                } else {
+                    self.gate3_animated_memo = None;
                 }
             }
         }
@@ -3224,6 +3333,7 @@ impl<T: Transport> Client<T> {
         if !preserve_dialogue_confirm {
             self.dialogue_confirm = None;
         }
+        self.gate3_animated_memo = None;
         let released = self.release(true);
         self.sync_agent_busy(false);
         released
@@ -3234,6 +3344,7 @@ impl<T: Transport> Client<T> {
     /// keeping the session connection reusable.
     pub fn stop_capture(&mut self) {
         self.dialogue_confirm = None;
+        self.gate3_animated_memo = None;
         self.last_frame_captured_at = None;
         self.frames_held = None;
         self.frames_held_pending_since = None;
