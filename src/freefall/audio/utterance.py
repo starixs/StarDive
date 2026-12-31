@@ -202,13 +202,15 @@ _ZH_LEAD = re.compile(r"^(?:请你?|請你?|麻烦你?|麻煩你?|帮我|幫我|
 _LEAD = re.compile(rf"^(?:(?:{_POLITE})\s+)+")
 _TRAIL = re.compile(rf"(?:\s+(?:{_POLITE}))+$")
 
+
 # A Chinese or Japanese transcript can omit either pause in a repeated
 # stop. Keep these whole utterances out of the list of repeatable words.
+def _joined_forms(word: str) -> tuple[str, ...]:
+    return word * 2, word * 3, f"{word} {word * 2}", f"{word * 2} {word}"
+
+
 _JOINED_STOPS = {
-    form
-    for word in _STOP_WORDS
-    if re.fullmatch(r"[\u3040-\u30ff\u4e00-\u9fff]+", word)
-    for form in (word * 2, word * 3, f"{word} {word * 2}", f"{word * 2} {word}")
+    form for word in _STOP_WORDS if re.fullmatch(r"[\u3040-\u30ff\u4e00-\u9fff]+", word) for form in _joined_forms(word)
 }
 
 
@@ -224,13 +226,30 @@ def _is_stop_word(s: str) -> bool:
     return s in _STOP_WORDS
 
 
+def _repeated_zh_stop(s: str, transcript: str) -> bool:
+    # A polite stop like 请停 need not be in the dictionary. Limit this extra
+    # match to plain speech so an unfinished quote like “快停快停 still waits.
+    if not _ZH_LEAD.match(s) or not re.fullmatch(r"[\u4e00-\u9fff\s，、。！,.!]+", transcript):
+        return False
+    size = len(s) - s.count(" ")
+    for count in (2, 3):
+        width, remainder = divmod(size, count)
+        if remainder:
+            continue
+        word = s[:width]
+        if s in _joined_forms(word) and _is_stop_word(word):
+            return True
+    return False
+
+
 def is_stop(text: str) -> bool:
-    s = _norm(clean_transcript(text))
+    transcript = clean_transcript(text)
+    s = _norm(transcript)
     s = _TRAIL.sub("", _LEAD.sub("", s)).strip()
     # Mandarin ASR can join the product name and the first Han character.
     # Only a complete stop phrase can win after removing this prefix.
     s = re.sub(r"^(?:star|seed) ?dive(?=[\u4e00-\u9fff])", "", s)
-    if s in _JOINED_STOPS or _is_stop_word(s):
+    if s in _JOINED_STOPS or _is_stop_word(s) or _repeated_zh_stop(s, transcript):
         return True
     # "stop, stop" / "arrête arrête" / "请停止，请停止！": each half is one
     # whole stop word, including a lead-in ("请停，请停"), but a joined

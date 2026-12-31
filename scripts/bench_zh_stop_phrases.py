@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from itertools import product
 
 from freefall.audio.utterance import is_stop
 from freefall.stardive.eou import evaluate_semantic_closure, is_abort_phrase
@@ -155,10 +156,36 @@ def run() -> dict:
     )
 
 
+def _forms(copies: int) -> list[str]:
+    return [
+        word + "".join(pause + word for pause in pauses)
+        for word in STOPS
+        for pauses in product(("", "，"), repeat=copies - 1)
+    ]
+
+
+def repeat_matrix() -> dict:
+    repeats = _forms(2) + _forms(3)
+    suffixes = ("播放", "音乐", "订阅", "，继续执行任务", "是什么意思？")
+    groups = (
+        ("repeated_stops", [text + "！" for text in repeats], True),
+        ("four_copies", [text + "！" for text in _forms(4)], False),
+        ("longer_requests", [text + tail for text in repeats for tail in suffixes], False),
+    )
+    report = {}
+    for name, texts, expected in groups:
+        mismatches = [
+            row for row in map(_row, texts) if any(row[key] != expected for key in ("is_stop", "abort", "fastpath"))
+        ]
+        report[name] = dict(total=len(texts), matched=len(texts) - len(mismatches), mismatches=mismatches)
+    return report
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.parse_args()
-    print(json.dumps(run(), ensure_ascii=False, indent=2))
+    parser.add_argument("--repeat-matrix", action="store_true", help="vary the pauses between repeated stop requests")
+    args = parser.parse_args()
+    print(json.dumps(repeat_matrix() if args.repeat_matrix else run(), ensure_ascii=False, indent=2))
     return 0
 
 

@@ -58,3 +58,30 @@ the same ambiguity as `请停止` against `请停止播放` and is covered by
 
 The cases are synthetic and verify whole-utterance classification only. They do
 not estimate recognition accuracy on real speech transcripts.
+
+## Repeated requests with missing pauses
+
+Run the optional matrix with the same environment as the default benchmark.
+
+```sh
+python scripts/bench_zh_stop_phrases.py --repeat-matrix
+```
+
+For each of the 69 phrases, each gap between copies can be a comma or
+nothing. Two copies give two variants and three copies give four. This
+covers both `快停，快停！` and `快停快停！`. The checks also cover four copies
+and five continuations such as `快停快停音乐`.
+
+Each group reports its total, the number of matching cases and the full
+rows for any disagreements. A match requires all three classifiers to
+agree with the expected outcome.
+
+| Group | Expected | With the classifier at 4fb14a0f | With this change |
+| --- | --- | ---: | ---: |
+| Two or three copies | Stop | 346 / 414 | 414 / 414 |
+| Four copies | Do not stop | 552 / 552 | 552 / 552 |
+| A longer request | Do not stop | 2,070 / 2,070 | 2,070 / 2,070 |
+
+These counts use complete synthetic transcripts. A partial transcript
+ending at `快停快停` can already stop a task before the next word arrives.
+The default command and its JSON output are unchanged.
