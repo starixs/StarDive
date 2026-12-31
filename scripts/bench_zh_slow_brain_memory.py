@@ -116,6 +116,14 @@ GUARDS = [
     "這張圖片的按鈕在哪裡",
     "这张图片的按钮在哪里",
 ]
+# Traditional forms of main's recipient / live-booking / calendar guards must stay on the desktop path.
+GUARDS_TRAD_NEW = [
+    "幫我訂機票去上海",
+    "明天下午3點提醒我開會",
+    "幫我把總結發送給張偉",
+    "在微信裡發訊息給媽媽",
+    "查一下高鐵票價",
+]
 HIRES_TRAD = [
     "幫我詳細總結螢幕上的內容",
     "請幫我總結這個視窗的內容",
@@ -169,6 +177,7 @@ def run() -> dict:
     long_trad = sum(is_slow_brain_qa_intent(q) for q in LONG_FORM_TRAD)
     long_simp = sum(is_slow_brain_qa_intent(q) for q in LONG_FORM_SIMP)
     guarded = sum(not is_slow_brain_qa_intent(q) for q in GUARDS)
+    guarded_trad_new = sum(not is_slow_brain_qa_intent(q) for q in GUARDS_TRAD_NEW)
     hires_trad = sum(needs_hires_screen_for_qa(q) for q in HIRES_TRAD)
 
     insert_ok = 0
@@ -182,8 +191,15 @@ def run() -> dict:
     for text in ("幫我打開對話框", "幫我打開聊天視窗"):
         insert_total += 1
         history = (DialogueExchange(turn_id=1, user_text=text, assistant_text=""),)
-        insert_ok += int(
-            should_auto_insert_slow_reply("写一个600字的总结", frontmost_app="Safari", dialogue_history=history)
+        # Unknown focused app falls back to the dialogue history keywords.
+        insert_ok += int(should_auto_insert_slow_reply("写一个600字的总结", dialogue_history=history))
+    insert_blocked = 0
+    insert_blocked_total = 0
+    for text in ("幫我打開對話框", "帮我打开对话框"):
+        insert_blocked_total += 1
+        history = (DialogueExchange(turn_id=1, user_text=text, assistant_text=""),)
+        insert_blocked += int(
+            not should_auto_insert_slow_reply("写一个600字的总结", frontmost_app="Safari", dialogue_history=history)
         )
 
     # Long-term memory.
@@ -270,8 +286,10 @@ def run() -> dict:
         slow_brain_long_form_trad=f"{long_trad} / {len(LONG_FORM_TRAD)}",
         slow_brain_long_form_simp=f"{long_simp} / {len(LONG_FORM_SIMP)}",
         slow_brain_guards=f"{guarded} / {len(GUARDS)}",
+        slow_brain_guards_trad_new=f"{guarded_trad_new} / {len(GUARDS_TRAD_NEW)}",
         hires_screen_trad=f"{hires_trad} / {len(HIRES_TRAD)}",
         auto_insert_trad=f"{insert_ok} / {insert_total}",
+        auto_insert_blocked_trad=f"{insert_blocked} / {insert_blocked_total}",
         app_aliases_trad=f"{aliases_ok} / {len(APP_ALIASES_TRAD)}",
         contact_extract_trad=f"{contact_ok} / {contact_total}",
         pref_extract_trad=f"{pref_ok} / 2",

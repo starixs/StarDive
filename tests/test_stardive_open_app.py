@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from pathlib import Path
 
 import pytest
 
@@ -11,6 +12,38 @@ from freefall.stardive.dsl import parse_dsl_line
 from test_qwen_direct_session import _jpeg, _pcm24k_tone
 from test_stardive_private_replay import isolate_replays as isolate_replays
 from test_stardive_private_replay import setup
+
+
+def _assert_open_policy(instructions):
+    # Bind the safety clauses to the open rule rather than matching unrelated text.
+    [rule] = [line for line in instructions.splitlines() if "open 应用名" in line]
+    assert "单独输出" in rule
+    assert "新画面" in rule and "核实目标" in rule
+    assert "结果未知不要重试" in rule
+
+
+def test_live_open_prompt_contract(monkeypatch):
+    fixture = Path(__file__).resolve().parents[1] / "protocol/client-contract/open_resolution.json"
+    cases = json.loads(fixture.read_text(encoding="utf-8"))["live_app_prompt"]
+    assert {(c["platform"], c["mode"]) for c in cases} == {
+        (platform, mode) for platform in ("macos", "windows") for mode in ("drive", "background")
+    }
+    for case in cases:
+        session, _, _ = setup(monkeypatch)
+        session.platform = case["platform"]
+        session.mode = case["mode"]
+        session.modes.add(session.mode)
+        session.capabilities.add("input.open_app")
+        agent = QwenDirectLiveAgent(session, db_path=":memory:")
+        try:
+            prompt = agent._effective_base_prompt()
+            assert ("- open APP_NAME" in prompt) is case["offer"], case
+            if case["offer"]:
+                _assert_open_policy(prompt)
+            else:
+                assert "open 应用名" not in prompt
+        finally:
+            agent.context.store.close()
 
 
 def test_application_name_only():
@@ -181,8 +214,6 @@ def test_open_wire(case, monkeypatch):
                 "repeat",
             )
             assert ("- open " in instructions) == allowed
-            if allowed:
-                assert "单独输出" in instructions and "不要重试" in instructions
             assert any(m["type"] == "input_audio_buffer.append" for m in peer.sent)
             expected = ['open "Quartz Finch"'] if allowed and case != "invalid" else []
             if case in ("drive", "background", "late"):
@@ -200,6 +231,8 @@ def test_open_wire(case, monkeypatch):
                     assert agent.stats["last_error"] == "effect_unknown"
                 assert commands == expected
                 assert sum(m["type"] == "response.create" for m in peer.sent) == (3 if case == "correct" else 2)
+            if allowed:
+                _assert_open_policy(instructions)
         finally:
             await agent.close()
 
@@ -315,6 +348,8 @@ def test_windows_desktop_open_wire(case, monkeypatch):
             else:
                 assert commands == ['open "Quartz Finch"']
                 assert agent.stats["last_error"] == "effect_unknown"
+            if allowed:
+                _assert_open_policy(instructions)
         finally:
             await agent.close()
 
@@ -688,9 +723,8 @@ def test_dispatch_handles_suffixed_canonical_rust_errors(monkeypatch):
             b2 = make_brain(err)
             await b2._dispatch(parse_line("click 100 100"), make_timing(), raw_frame)
             assert b2.killswitch.stopped
-            assert (
-                "客户端已暂停" in (b2.killswitch.reason or "")
-                or "paused or in a different mode" in (b2.killswitch.reason or "")
+            assert "客户端已暂停" in (b2.killswitch.reason or "") or "paused or in a different mode" in (
+                b2.killswitch.reason or ""
             ), b2.killswitch.reason
 
         # 3. Brain-internal approval_stale still triggers "approved target changed" (not swallowed by seed_trace.ERRORS).

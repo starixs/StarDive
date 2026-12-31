@@ -119,11 +119,15 @@ def test_traditional_app_names_auto_insert_slow_reply(app: str):
 def test_traditional_explicit_insert_query_and_history_keywords_auto_insert():
     assert should_auto_insert_slow_reply("把寫好的總結寫進飛書文檔", frontmost_app="Safari") is True
     assert should_auto_insert_slow_reply("把写好的总结写进飞书文档", frontmost_app="Safari") is True
+    # Unknown frontmost app: Traditional history keywords still enable auto-insert.
     history = (DialogueExchange(turn_id=1, user_text="幫我打開對話框", assistant_text=""),)
-    assert should_auto_insert_slow_reply("写一个600字的总结", frontmost_app="Safari", dialogue_history=history) is True
+    assert should_auto_insert_slow_reply("写一个600字的总结", dialogue_history=history) is True
     simplified = (DialogueExchange(turn_id=1, user_text="帮我打开对话框", assistant_text=""),)
+    assert should_auto_insert_slow_reply("写一个600字的总结", dialogue_history=simplified) is True
+    # A known non-writable frontmost app (Safari) blocks auto-insert for both scripts.
+    assert should_auto_insert_slow_reply("写一个600字的总结", frontmost_app="Safari", dialogue_history=history) is False
     assert (
-        should_auto_insert_slow_reply("写一个600字的总结", frontmost_app="Safari", dialogue_history=simplified) is True
+        should_auto_insert_slow_reply("写一个600字的总结", frontmost_app="Safari", dialogue_history=simplified) is False
     )
     assert should_auto_insert_slow_reply("写一个600字的总结", frontmost_app="Safari") is False
 
