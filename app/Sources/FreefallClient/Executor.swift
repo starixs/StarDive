@@ -779,7 +779,12 @@ public final class Executor {
                 }
             }
             if mode == .drive, let p, hitsOwnFloatingWindow(p) {
-                return ExecOutcome(ok: false, error: "off_target_window", via: "none")
+                return ExecOutcome(
+                    ok: false,
+                    error: "off_target_window",
+                    via: "none",
+                    observed: ["posted": "0", "reason": "own_floating_window"]
+                )
             }
         }
         if case .press(let keys) = cmd, let why = Self.refusedChord(held.keys + keys, appOnly: keysStayInApp) {
@@ -868,7 +873,12 @@ public final class Executor {
         // landing on StarDive's own floating UI (including a dragged Agent Island) with
         // zero-delivery `off_target_window` rather than letting `IslandPanel.sendEvent` swallow them.
         if mode == .drive, driveHitsOwnFloatingWindow(cmd, cursor: cursor, mapping: mapping) {
-            return ExecOutcome(ok: false, error: "off_target_window", via: "none")
+            return ExecOutcome(
+                ok: false,
+                error: "off_target_window",
+                via: "none",
+                observed: ["posted": "0", "reason": "own_floating_window"]
+            )
         }
         if case .wait(let ms) = cmd {
             guard waitCancelable(ms: ms) else {

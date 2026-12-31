@@ -56,6 +56,13 @@ are pinned and checksum-verified into `.tools/` by `scripts/ci/tools.sh`
 install 1.98.1 --component clippy,rustfmt` and `rustup target add
 x86_64-pc-windows-msvc --toolchain 1.98.1`).
 
+The Python gate measures 25 encrypted frame writes in
+`tests/test_lane_c_write_latency.py` before starting other pytest workers.
+Both enqueue time and callback jitter must stay strictly below 2 ms for every
+sample. The measurement runs once without line tracing. The ordinary suite
+runs the same workload and integrity assertions under coverage in
+`tests/test_lane_c_readonly_and_memory.py`. Either failure blocks the gate.
+
 Run `make tools` to install the full set. Individual CI targets install only
 their required binaries and share the same pinned Python tools environment
 when needed. The standalone `make ci-leaks` and `make ci-conflicts` scans

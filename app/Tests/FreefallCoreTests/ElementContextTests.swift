@@ -47,4 +47,28 @@ import Testing
         let bare = ClientState(held: [], frontmostApp: nil, pointerX: 1, pointerY: 2, axFocus: (role: "AXButton", title: "OK"), focusContext: " ")
         #expect(bare.ax_focus?.context == nil)
     }
+
+    @Test func titleFromLabelElementReadsStaticTextAndNeverReadsEditableOrSecureValues() {
+        #expect(ElementContext.titleFromLabelElement(
+            role: "AXStaticText", subrole: "", title: "", label: "", value: "收件人："
+        ) == "收件人：")
+        #expect(ElementContext.titleFromLabelElement(
+            role: "AXStaticText", subrole: "", title: "主题", label: "", value: "ignored"
+        ) == "主题")
+        // Never read value from editable text fields or password fields.
+        #expect(ElementContext.titleFromLabelElement(
+            role: "AXTextField", subrole: "", title: "", label: "", value: "user@example.com"
+        ) == "")
+        #expect(ElementContext.titleFromLabelElement(
+            role: "AXSecureTextField", subrole: "", title: "Password", label: "Password", value: "secret"
+        ) == "")
+    }
+
+    @Test func semanticFieldIdentifierAllowlistsOnlyKnownFormFieldTokens() {
+        #expect(ElementContext.semanticFieldIdentifier("toField") == "toField")
+        #expect(ElementContext.semanticFieldIdentifier("subjectField") == "subjectField")
+        #expect(ElementContext.semanticFieldIdentifier("compose_body") == "compose_body")
+        #expect(ElementContext.semanticFieldIdentifier("opaque-uuid-12345") == "")
+        #expect(ElementContext.semanticFieldIdentifier("alice@example.com") == "")
+    }
 }
