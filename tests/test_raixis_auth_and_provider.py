@@ -2907,7 +2907,9 @@ def test_session_raixis_missing_stt_wording_single_live_check_and_ping_specs(mon
             monkeypatch.setattr(local_speech.LocalTranscription, "transcribe", decode)
             await s.listen(pcm, None)
             decode.assert_awaited_once_with(pcm, 24000)
-            assert emitted == [("error", {"code": "audio", "message": "No speech heard"})]
+            assert emitted == [
+                ("error", {"code": "audio", "message": "No speech heard", "terminal": True, "category": "voice"})
+            ]
         finally:
             await s.close()
 

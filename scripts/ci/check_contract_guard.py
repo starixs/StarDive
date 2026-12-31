@@ -56,6 +56,7 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
         "src/freefall/server/session.py",
         "src/freefall/server/windows_memory.py",
         "src/freefall/server/__init__.py",
+        "src/freefall/live/agent.py",
         "src/freefall/live/qwen_direct.py",
         "src/freefall/live/seed_trace.py",
         "src/freefall/stardive/vision.py",

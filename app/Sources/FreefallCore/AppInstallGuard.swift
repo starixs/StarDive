@@ -15,18 +15,36 @@ public enum AppInstallGuard {
         case needsMoveToApplications(reason: MoveReason, targetPath: String)
     }
 
+    public struct ExecutableIdentity: Equatable, Sendable {
+        public let device: UInt64
+        public let inode: UInt64
+        public let statusChangedAt: Date?
+
+        public init(device: UInt64, inode: UInt64, statusChangedAt: Date? = nil) {
+            self.device = device
+            self.inode = inode
+            self.statusChangedAt = statusChangedAt
+        }
+    }
+
     public struct RunningPeer: Equatable, Sendable {
         public let pid: Int32
         public let bundlePath: String?
-        public init(pid: Int32, bundlePath: String?) {
+        public let launchDate: Date?
+        public init(pid: Int32, bundlePath: String?, launchDate: Date? = nil) {
             self.pid = pid
             self.bundlePath = bundlePath
+            self.launchDate = launchDate
         }
     }
 
     public enum RunningConflict: Equatable, Sendable {
         case none
         case sameInstall(pid: Int32)
+        /// A peer is running from the same bundle path, but the bundle on disk was
+        /// replaced after that peer launched (e.g. user dragged a new DMG over
+        /// `/Applications/StarDive.app` without quitting the old running app first).
+        case replacedSameInstall(peers: [RunningPeer])
         case differentInstall(peers: [RunningPeer])
     }
 
@@ -148,10 +166,26 @@ public enum AppInstallGuard {
         return true
     }
 
+    /// True when the on-disk bundle executable has been swapped to a different inode
+    /// since the current process launched (hot drag-replace over a running `.app`).
+    public static func isRunningBinaryReplaced(
+        launchIdentity: ExecutableIdentity?,
+        currentDiskIdentity: ExecutableIdentity?
+    ) -> Bool {
+        guard let launch = launchIdentity, let disk = currentDiskIdentity else { return false }
+        return launch.device != disk.device || launch.inode != disk.inode
+    }
+
     /// Classify other running processes that share StarDive's bundle identifier.
+    /// When `currentExecutableChangedAt` (POSIX `st_ctimespec` of the installed
+    /// executable) is newer than a same-path peer's `launchDate` beyond
+    /// `replacementGraceSeconds`, the running peer is a stale pre-overwrite process
+    /// rather than a normal duplicate launch of the same build.
     public static func evaluateRunningConflict(currentPID: Int32,
                                                currentBundlePath: String,
-                                               peers: [RunningPeer]) -> RunningConflict {
+                                               peers: [RunningPeer],
+                                               currentExecutableChangedAt: Date? = nil,
+                                               replacementGraceSeconds: TimeInterval = 2.0) -> RunningConflict {
         let current = normalizedPath(currentBundlePath)
         let others = peers.filter { $0.pid != currentPID && $0.pid > 0 }
         guard !others.isEmpty else { return .none }
@@ -161,6 +195,15 @@ public enum AppInstallGuard {
         }
         if !different.isEmpty {
             return .differentInstall(peers: different)
+        }
+        if let changedAt = currentExecutableChangedAt {
+            let stale = others.filter { peer in
+                guard let launched = peer.launchDate else { return false }
+                return changedAt.timeIntervalSince(launched) > replacementGraceSeconds
+            }
+            if !stale.isEmpty {
+                return .replacedSameInstall(peers: stale)
+            }
         }
         return .sameInstall(pid: others[0].pid)
     }
