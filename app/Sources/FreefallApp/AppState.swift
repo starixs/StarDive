@@ -4879,20 +4879,36 @@ final class AppState: ObservableObject {
     }
 
     static func readMigratedKeychainAccount(_ account: String) -> String? {
-        let needsMigrate = keychainMigrationLock.withLock {
-            migratedKeychainAccounts.insert(account).inserted
+        let alreadyMigrated = keychainMigrationLock.withLock {
+            migratedKeychainAccounts.contains(account)
         }
-        return needsMigrate
-            ? KeychainStore.migrateToAppOwnedACL(account: account)
-            : KeychainStore.read(account: account)
+        if alreadyMigrated {
+            return KeychainStore.read(account: account)
+        }
+        let result = KeychainStore.migrateToAppOwnedACLWithStatus(account: account)
+        switch result {
+        case .found(let value):
+            if !KeychainStore.isLegacySecurityOwned(account: account) {
+                keychainMigrationLock.withLock { _ = migratedKeychainAccounts.insert(account) }
+            }
+            return value
+        case .notFound:
+            keychainMigrationLock.withLock { _ = migratedKeychainAccounts.insert(account) }
+            return nil
+        case .error:
+            return nil
+        }
     }
 
     static func readAppOwnedKeychainSecrets() -> (raixisSession: String?, memoryKey: String?) {
         let session = readMigratedKeychainAccount(raixisSessionAccount)
-        let needsMemMigrate = keychainMigrationLock.withLock {
-            migratedKeychainAccounts.insert(KeychainStore.memoryKeyAccount).inserted
+        let alreadyMigratedMem = keychainMigrationLock.withLock {
+            migratedKeychainAccounts.contains(KeychainStore.memoryKeyAccount)
         }
-        let memoryKey = KeychainStore.ensureMemoryKey(migrate: needsMemMigrate)
+        let memoryKey = KeychainStore.ensureMemoryKey(migrate: !alreadyMigratedMem)
+        if memoryKey != nil && !KeychainStore.isLegacySecurityOwned(account: KeychainStore.memoryKeyAccount) {
+            keychainMigrationLock.withLock { _ = migratedKeychainAccounts.insert(KeychainStore.memoryKeyAccount) }
+        }
         return (session, memoryKey)
     }
 
@@ -4943,7 +4959,7 @@ final class AppState: ObservableObject {
                 var cleanStdout = stdout
                 if isAuthTool {
                     cleanStdout = consumeAppOwnedSession(from: stdout) { encoded in
-                        _ = KeychainStore.replaceWithAppOwnedACL(encoded, account: sessionAccount)
+                        _ = KeychainStore.saveAppOwned(encoded, account: sessionAccount)
                     }
                     if subcommand == "logout" && code == 0 {
                         _ = KeychainStore.delete(account: sessionAccount)
