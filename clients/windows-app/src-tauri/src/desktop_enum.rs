@@ -612,12 +612,14 @@ mod tests {
                 exe_path: Some(r"C:\Apps\SampleChat\SampleChat.exe".into()),
                 exe_stem: Some("samplechat".into()),
                 aumid: None,
+                ..CatalogEntry::default()
             },
             CatalogEntry {
                 display_name: "样例记事".into(),
                 exe_path: None,
                 exe_stem: None,
                 aumid: Some("Example.SampleNotes_8wekyb3d8bbwe!App".into()),
+                ..CatalogEntry::default()
             },
         ];
         let idx = CatalogIndex::build(&entries);
