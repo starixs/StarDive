@@ -148,6 +148,49 @@ pub(super) fn post_raw(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Resul
     Ok(at)
 }
 
+fn resolve_foreground_for_keys<H, FRead, FValid, FStopped, FNow, FSleep>(
+    budget: Duration,
+    step: Duration,
+    mut read: FRead,
+    mut is_valid: FValid,
+    mut stopped: FStopped,
+    mut now: FNow,
+    mut sleep: FSleep,
+) -> (H, bool)
+where
+    FRead: FnMut() -> H,
+    FValid: FnMut(&H) -> bool,
+    FStopped: FnMut() -> bool,
+    FNow: FnMut() -> Instant,
+    FSleep: FnMut(Duration),
+{
+    let mut front = read();
+    if is_valid(&front) || budget.is_zero() {
+        return (front, false);
+    }
+    let deadline = now() + budget;
+    let mut retried = false;
+    loop {
+        if stopped() {
+            return (front, retried);
+        }
+        let remaining = deadline.saturating_duration_since(now());
+        if remaining.is_zero() {
+            return (front, retried);
+        }
+        let wait = if step.is_zero() { remaining } else { remaining.min(step) };
+        sleep(wait);
+        retried = true;
+        if stopped() {
+            return (front, retried);
+        }
+        front = read();
+        if is_valid(&front) {
+            return (front, true);
+        }
+    }
+}
+
 pub(super) fn in_scope_for(h: HWND, display_spec: Option<&str>) -> bool {
     scoped_for(h, None, display_spec)
 }
@@ -882,8 +925,27 @@ impl WinInput {
         // full-screen single-screen Drive enforces own-UI and shared-display
         // isolation on both pointer and keyboard while allowing same-display
         // IME/popup windows (1:1 with macOS `acceptsSharedDisplayKey`).
+        let has_key_event = events
+            .iter()
+            .any(|e| matches!(e, PlannedEvent::KeyDown { .. } | PlannedEvent::Unicode { .. }));
         // SAFETY: plain foreground query.
-        let front = unsafe { GetForegroundWindow() };
+        let front = if has_key_event {
+            let (h, retried) = resolve_foreground_for_keys(
+                super::desktop_guard::DISPATCH_TRANSIENT_FOCUS_RETRY_WINDOW,
+                super::desktop_guard::DISPATCH_TRANSIENT_FOCUS_POLL_STEP,
+                || unsafe { GetForegroundWindow() },
+                |h| !h.0.is_null() && probe::pid_of(*h) != 0,
+                super::interrupt::token_stopped,
+                Instant::now,
+                std::thread::sleep,
+            );
+            if retried && !h.0.is_null() {
+                super::desktop_guard::require_dispatch()?;
+            }
+            h
+        } else {
+            unsafe { GetForegroundWindow() }
+        };
         let on_target = |x: f64, y: f64| {
             hit_at(
                 POINT {
@@ -1857,5 +1919,96 @@ mod motion_tests {
         input.apply_last_browser_update(LastBrowserUpdate::Set(r"C:\Program Files\Browser\browser.exe".into()));
         input.set_task_id(None);
         assert_eq!(input.last_opened_exe, None);
+    }
+
+    #[test]
+    fn transient_null_foreground_for_keys_recovers_within_15ms_budget() {
+        use std::cell::Cell;
+
+        let base = Instant::now();
+        let clock = Cell::new(base);
+        let mut sleeps = Vec::new();
+        let (hwnd, retried) = resolve_foreground_for_keys(
+            super::super::desktop_guard::DISPATCH_TRANSIENT_FOCUS_RETRY_WINDOW,
+            super::super::desktop_guard::DISPATCH_TRANSIENT_FOCUS_POLL_STEP,
+            || {
+                if clock.get().saturating_duration_since(base) >= Duration::from_millis(10) {
+                    42isize
+                } else {
+                    0isize
+                }
+            },
+            |&h| h != 0,
+            || false,
+            || clock.get(),
+            |d| {
+                sleeps.push(d);
+                clock.set(clock.get() + d);
+            },
+        );
+        assert_eq!((hwnd, retried), (42isize, true));
+        assert_eq!(sleeps, vec![Duration::from_millis(5), Duration::from_millis(5)]);
+    }
+
+    #[test]
+    fn persistent_null_foreground_for_keys_fails_after_15ms_budget() {
+        use std::cell::Cell;
+
+        let base = Instant::now();
+        let clock = Cell::new(base);
+        let mut sleeps = Vec::new();
+        let (hwnd, retried) = resolve_foreground_for_keys(
+            super::super::desktop_guard::DISPATCH_TRANSIENT_FOCUS_RETRY_WINDOW,
+            super::super::desktop_guard::DISPATCH_TRANSIENT_FOCUS_POLL_STEP,
+            || 0isize,
+            |&h| h != 0,
+            || false,
+            || clock.get(),
+            |d| {
+                sleeps.push(d);
+                clock.set(clock.get() + d);
+            },
+        );
+        assert_eq!((hwnd, retried), (0isize, true));
+        assert_eq!(
+            sleeps,
+            vec![
+                Duration::from_millis(5),
+                Duration::from_millis(5),
+                Duration::from_millis(5),
+            ]
+        );
+    }
+
+    #[test]
+    fn non_null_foreground_for_keys_never_retries_or_sleeps() {
+        let mut sleeps = 0usize;
+        let (hwnd, retried) = resolve_foreground_for_keys(
+            super::super::desktop_guard::DISPATCH_TRANSIENT_FOCUS_RETRY_WINDOW,
+            super::super::desktop_guard::DISPATCH_TRANSIENT_FOCUS_POLL_STEP,
+            || 99isize,
+            |&h| h != 0,
+            || false,
+            Instant::now,
+            |_| sleeps += 1,
+        );
+        assert_eq!((hwnd, retried), (99isize, false));
+        assert_eq!(sleeps, 0);
+    }
+
+    #[test]
+    fn transient_null_foreground_for_keys_aborts_when_token_stopped() {
+        let mut sleeps = 0usize;
+        let (hwnd, retried) = resolve_foreground_for_keys(
+            super::super::desktop_guard::DISPATCH_TRANSIENT_FOCUS_RETRY_WINDOW,
+            super::super::desktop_guard::DISPATCH_TRANSIENT_FOCUS_POLL_STEP,
+            || 0isize,
+            |&h| h != 0,
+            || true,
+            Instant::now,
+            |_| sleeps += 1,
+        );
+        assert_eq!((hwnd, retried), (0isize, false));
+        assert_eq!(sleeps, 0);
     }
 }
