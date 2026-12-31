@@ -53,6 +53,7 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
         "src/freefall/act/keys.py",
         "src/freefall/server/dispatch.py",
         "src/freefall/server/action_approval.py",
+        "src/freefall/server/app_quit.py",
         "src/freefall/server/session.py",
         "src/freefall/server/windows_memory.py",
         "src/freefall/server/__init__.py",
