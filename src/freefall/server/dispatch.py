@@ -1603,9 +1603,21 @@ class WireSink(Executor):
                 # Only a bound background type can carry after_click. Keep no field contents.
                 step.text_verified = _bound_text_verified(observed, cmd.args["text"])
             elif (
-                cmd.verb in ("type", "el_type")
+                cmd.verb == "type"
                 and s.mode == "drive"
                 and (s.direct_live_client or getattr(s, "direct_ws_drive_client", False))
+            ) or (
+                cmd.verb == "el_type"
+                and s.mode in ("drive", "background")
+                and (
+                    s.direct_live_client
+                    or getattr(s, "direct_ws_drive_client", False)
+                    or (
+                        bool(getattr(s, "owner", False))
+                        and bool(getattr(s, "owner_proof", None))
+                        and "ax.controls" in getattr(s, "capabilities", ())
+                    )
+                )
             ):
                 step.text_verified = _drive_text_verified(observed)
             elif (

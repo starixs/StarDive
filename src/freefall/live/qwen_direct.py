@@ -4238,6 +4238,21 @@ class QwenDirectLiveAgent:
         )
         return True
 
+    _VISIBLE_CONTROL_VISUAL_FALLBACK_ERRORS = frozenset(
+        {
+            "stale_target",
+            "stale_context",
+            "ax_focus_failed",
+            "background_focus",
+            "element_disabled",
+            "off_target_element",
+            "off_target_window",
+            "bad_command",
+            "local_ax_guard_cancelled",
+            "local_ax_guard_timeout",
+        }
+    )
+
     async def _try_visible_control_lane(
         self,
         text: str,
@@ -4336,36 +4351,67 @@ class QwenDirectLiveAgent:
             actually_moved = bool(step.sent and not getattr(step, "not_executed", False))
             if began_ai:
                 self._finish_ai_pointer_move("click", center_args, raw_frame, sent=actually_moved)
-            if actually_moved and step.acknowledged_at is None:
+            if actually_moved and step.acknowledged_at is None and not busy_rejected:
+                xn, yn = logical_to_norm(float(cx), float(cy), raw_frame.width, raw_frame.height)
                 self._replay_lock.lock(
                     line,
+                    f"norm:click:{xn},{yn}",
                     unconfirmed=f"{cmd.verb}->{step.error or 'effect_unknown'}",
                 )
+                if cmd.verb == "el_type" and isinstance(cmd.args.get("text"), str):
+                    from freefall.commands import quote
+
+                    self._replay_lock.lock(f"type {quote(cmd.args['text'])}")
 
         if busy_rejected:
+            if prestreamed_audio and not retired_prestream:
+                await self._retire_prestreamed_audio("visible_control_lane")
             return True
 
         acknowledged = step.acknowledged_at is not None
         if not step.sent or getattr(step, "not_executed", False):
-            # Zero-delivery refusal (e.g. stale_target, ax_focus_failed, or Gate 4 needing visual
-            # confirm_handoff): when audio was not retired, fall back seamlessly to the visual model.
-            if not retired_prestream:
-                return False
-            self.stats["last_error"] = step.error or "denied"
-            denied_msg = (
-                _failure_reply_message(step.error, platform=live_platform(self.s))
-                if step.error
-                in (
-                    "local_ax_guard_cancelled",
-                    "local_ax_guard_timeout",
-                    "stale_context",
-                    "no_frame",
-                    "frame_held",
-                    "post_permission_denied",
-                    "user_modifier_held",
-                )
-                else "操作未执行，请确认当前画面后再试。"
+            if reason := self._turn_block_reason(turn_authority):
+                if prestreamed_audio and not retired_prestream:
+                    await self._retire_prestreamed_audio("visible_control_lane")
+                if reason != "cancelled":
+                    await self._reject_blocked(reason, text_input=text_input)
+                if not self._closed and not self.s.stopping and not self._has_queued_task():
+                    await self.s.label("Listening")
+                return True
+            gate_denied = any(isinstance(r, str) and "denied" in r.lower() for r in results) or step.error in (
+                "denied",
+                "readonly_mode",
+                "skipped:readonly_mode",
             )
+            raw_err = (step.error or "").split(":", 1)[0].strip()
+            # Zero-delivery target/AX/Gate-4-handoff refusal: when audio was not retired,
+            # fall back seamlessly to the visual model. Hard OS/session blocks and SafetyGate
+            # denials stop immediately without dialing the cloud WebSocket.
+            if not retired_prestream and not gate_denied and raw_err in self._VISIBLE_CONTROL_VISUAL_FALLBACK_ERRORS:
+                return False
+            if prestreamed_audio and not retired_prestream:
+                await self._retire_prestreamed_audio("visible_control_lane")
+            self.stats["last_error"] = step.error or "denied"
+            if raw_err in (
+                "local_ax_guard_cancelled",
+                "local_ax_guard_timeout",
+                "stale_context",
+                "no_frame",
+                "frame_held",
+                "post_permission_denied",
+                "user_modifier_held",
+                "background_focus",
+                "mode_unavailable",
+            ):
+                denied_msg = _failure_reply_message(raw_err, platform=live_platform(self.s))
+            elif gate_denied:
+                denied_msg = (
+                    _failure_reply_message("readonly_mode", platform=live_platform(self.s))
+                    if step.error in ("readonly_mode", "skipped:readonly_mode")
+                    else "该操作已被安全规则拦截，未执行。"
+                )
+            else:
+                denied_msg = "操作未执行，请确认当前画面后再试。"
             await self._emit_action_failure(denied_msg, text_input=text_input)
         elif not acknowledged:
             if prestreamed_audio and not retired_prestream:
@@ -4380,7 +4426,14 @@ class QwenDirectLiveAgent:
                 await self._retire_prestreamed_audio("visible_control_lane")
             self.stats["visible_control_lane_hits"] += 1
             self._unconfirmed = ""
-            self.context.remember_action(line, "ok")
+            if cmd.verb == "el_type":
+                if step.text_verified:
+                    self.context.remember_action(line, "field_value_verified")
+                else:
+                    self.context.remember_action(line, "dispatched_unverified")
+                    await self._emit_reply("未能核实文字是否写入目标输入框。", text_input=text_input)
+            else:
+                self.context.remember_action(line, "ok")
 
         if not self._closed and not self.s.stopping and not self._has_queued_task():
             await self.s.label("Listening")

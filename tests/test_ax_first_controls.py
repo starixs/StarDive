@@ -716,7 +716,7 @@ def test_session_live_act_and_qwen_direct_visible_control_lane_end_to_end(monkey
     as_brain_host(monkeypatch, "macos")
 
     async def run():
-        session = Session(Config(provider="raixis"))
+        session = Session(Config(provider="fake:demo"))
         session.mode = "drive"
         session.local = False
         session.owner = True
@@ -822,7 +822,8 @@ def test_session_live_act_and_qwen_direct_visible_control_lane_end_to_end(monkey
             assert handled_zero is False
             assert not agent._replay_lock.is_locked("press #2")
 
-            # 4. Partial/ambiguous delivery failure (press_unverified, posted="1") locks replay & stops without falling back
+            # 4. Partial/ambiguous delivery failure (press_unverified, posted="1") locks replay
+            #    across BOTH element line and normalized pixel coordinates & stops without falling back
             sent_wire_cmds.clear()
             next_cmd_reply = {
                 "ok": False,
@@ -833,6 +834,62 @@ def test_session_live_act_and_qwen_direct_visible_control_lane_end_to_end(monkey
             handled_ambiguous = await agent._try_visible_control_lane("点击设置", text_input=True)
             assert handled_ambiguous is True
             assert agent._replay_lock.is_locked("press #2")
+            from freefall.live.qwen_direct import logical_to_norm
+
+            xn, yn = logical_to_norm(540.0, 76.0, 1280, 800)
+            assert agent._replay_lock.is_locked("click 540 76", f"norm:click:{xn},{yn}")
+
+            # 5. Hard OS zero-delivery refusal (post_permission_denied) does NOT dial cloud visual model
+            agent._replay_lock.reset()
+            sent_wire_cmds.clear()
+            next_cmd_reply = {
+                "ok": False,
+                "at": 5.0,
+                "error": "post_permission_denied",
+                "observed": {"via": "none", "posted": "0"},
+            }
+            handled_perm = await agent._try_visible_control_lane("点击设置", text_input=True)
+            assert handled_perm is True
+
+            # 6. Unverified el_type (hid-events fallback without AX insertion_verified) emits unverified warning
+            sent_wire_cmds.clear()
+            next_cmd_reply = {
+                "ok": True,
+                "at": 6.0,
+                "observed": {"via": "hid-events"},
+            }
+            replies: list[str] = []
+            orig_emit_reply = agent._emit_reply
+
+            async def capture_reply(msg, **kw):
+                replies.append(msg)
+                return await orig_emit_reply(msg, **kw)
+
+            agent._emit_reply = capture_reply
+            handled_unverified_type = await agent._try_visible_control_lane(
+                "在搜索框里输入 StarDive",
+                text_input=True,
+            )
+            assert handled_unverified_type is True
+            assert any("未能核实文字是否写入目标输入框" in r for r in replies)
+
+            # 7. Background mode el_type with ax_result="insertion_verified" sets step.text_verified = True
+            from freefall.server.session import parse_mode
+
+            session.mode = "background"
+            session.modes = set(session.modes) | {parse_mode("background")}
+            next_cmd_reply = {
+                "ok": True,
+                "at": 7.0,
+                "observed": {"via": "ax-value", "ax_result": "insertion_verified"},
+            }
+            bg_planned = await plan_live_visible_control(session, frame, "在搜索框里输入 StarDive")
+            assert bg_planned is not None
+            bg_table, _, bg_cmd = bg_planned
+            bg_step = LiveStep(source=frame, mode="background", frame_ts=frame.t, epoch=0)
+            await session.live_act([bg_cmd.raw], step=bg_step, elements=bg_table, ax_only=False)
+            assert bg_step.text_verified is True
+
             await agent.close()
         finally:
             await session.close()
