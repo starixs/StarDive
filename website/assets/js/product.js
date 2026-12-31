@@ -13,6 +13,14 @@
       .replace(/"/g, "&quot;");
   }
 
+  function assetBase() {
+    return document.body.dataset.root || ".";
+  }
+
+  function modeBase() {
+    return document.body.dataset.modeBase || "./product/mode/";
+  }
+
   function renderDownloadButtons(site) {
     const isCn = site.getRegion() === "cn" || site.getLang() === "zh";
     const macBtn = document.getElementById("prodMacBtn");
@@ -27,10 +35,11 @@
     const modes = site.t("prodModes") || [];
     const domainParam = new URLSearchParams(window.location.search).get("domain");
     const q = domainParam ? `?domain=${encodeURIComponent(domainParam)}` : "";
+    const base = modeBase();
     grid.innerHTML = modes
       .map(
         (m, i) => `
-      <a class="mode-card" href="./mode/${q}#${i + 1}">
+      <a class="mode-card" href="${base}${q}#${i + 1}">
         <span class="mode-badge" aria-hidden="true">${escapeHtml(m.num)}</span>
         <h3>${escapeHtml(m.title)}</h3>
         <p class="mode-card-lead">${escapeHtml(m.lead)}</p>
@@ -48,7 +57,7 @@
     const isNarrow = window.matchMedia("(max-width: 600px)").matches;
     const kind = isNarrow ? "tall" : "wide";
     if (img) {
-      img.src = `../assets/img/album/${kind}-${slideIdx + 1}.webp`;
+      img.src = `${assetBase()}/assets/img/album/${kind}-${slideIdx + 1}.webp`;
       img.alt = slides[slideIdx] || `StarDive photo album demo step ${slideIdx + 1}`;
       img.style.aspectRatio = isNarrow ? "27 / 32" : "16 / 9";
     }

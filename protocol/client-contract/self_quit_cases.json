@@ -1,0 +1,189 @@
+{
+  "schema": 1,
+  "description": "Shared CAP-QUIT-01 / R-QUIT-01 self-quit contract cases verified symmetrically across Python brain, macOS Swift ClientSession, and Windows/Linux Rust Client: wire schema validation, capability opt-in gating, and fail-closed client execution gates.",
+  "wire_cases": [
+    {
+      "id": "QUIT-WIRE-01/user-request-reason",
+      "rule": "R-QUIT-01",
+      "data": { "reason": "user_request" },
+      "expect_valid": true
+    },
+    {
+      "id": "QUIT-WIRE-02/empty-object-reason-omitted",
+      "rule": "R-QUIT-01",
+      "data": {},
+      "expect_valid": true
+    },
+    {
+      "id": "QUIT-WIRE-03/unknown-reason-rejected",
+      "rule": "R-QUIT-01",
+      "data": { "reason": "auto_idle" },
+      "expect_valid": false
+    },
+    {
+      "id": "QUIT-WIRE-04/extra-field-rejected",
+      "rule": "R-QUIT-01",
+      "data": { "reason": "user_request", "extra": 1 },
+      "expect_valid": false
+    },
+    {
+      "id": "QUIT-WIRE-05/non-string-reason-rejected",
+      "rule": "R-QUIT-01",
+      "data": { "reason": 123 },
+      "expect_valid": false
+    },
+    {
+      "id": "QUIT-WIRE-06/null-reason-rejected",
+      "rule": "R-QUIT-01",
+      "data": { "reason": null },
+      "expect_valid": false
+    }
+  ],
+  "capability_cases": [
+    {
+      "id": "QUIT-CAP-01/owner-interactive-advertises",
+      "rule": "R-QUIT-01",
+      "allows_app_quit": true,
+      "has_owner_token": true,
+      "expect_advertised": true
+    },
+    {
+      "id": "QUIT-CAP-02/default-false-omits",
+      "rule": "R-QUIT-01",
+      "allows_app_quit": false,
+      "has_owner_token": true,
+      "expect_advertised": false
+    },
+    {
+      "id": "QUIT-CAP-03/missing-owner-token-omits",
+      "rule": "R-QUIT-01",
+      "allows_app_quit": true,
+      "has_owner_token": false,
+      "expect_advertised": false
+    },
+    {
+      "id": "QUIT-CAP-04/blank-owner-token-omits",
+      "rule": "R-QUIT-01",
+      "allows_app_quit": true,
+      "has_owner_token": true,
+      "blank_owner_token": true,
+      "expect_advertised": false
+    }
+  ],
+  "client_gate_cases": [
+    {
+      "id": "QUIT-GATE-01/verified-owner-accepts-silently",
+      "rule": "R-QUIT-01",
+      "allows_app_quit": true,
+      "owner_verified": true,
+      "stopped": false,
+      "screens_asleep": false,
+      "takeover_active": false,
+      "data": { "reason": "user_request" },
+      "expect_accept": true,
+      "expect_voice_flushed": true,
+      "expect_input_released": true,
+      "expect_nack_sent": false
+    },
+    {
+      "id": "QUIT-GATE-02/empty-payload-accepts-silently",
+      "rule": "R-QUIT-01",
+      "allows_app_quit": true,
+      "owner_verified": true,
+      "stopped": false,
+      "screens_asleep": false,
+      "takeover_active": false,
+      "data": {},
+      "expect_accept": true,
+      "expect_voice_flushed": true,
+      "expect_input_released": true,
+      "expect_nack_sent": false
+    },
+    {
+      "id": "QUIT-GATE-03/disallowed-config-fails-closed",
+      "rule": "R-QUIT-01",
+      "allows_app_quit": false,
+      "owner_verified": true,
+      "stopped": false,
+      "screens_asleep": false,
+      "takeover_active": false,
+      "data": { "reason": "user_request" },
+      "expect_accept": false,
+      "expect_voice_flushed": false,
+      "expect_input_released": false,
+      "expect_nack_sent": false
+    },
+    {
+      "id": "QUIT-GATE-04/unverified-brain-fails-closed",
+      "rule": "R-QUIT-01",
+      "allows_app_quit": true,
+      "has_owner_token": false,
+      "owner_verified": false,
+      "stopped": false,
+      "screens_asleep": false,
+      "takeover_active": false,
+      "data": { "reason": "user_request" },
+      "expect_accept": false,
+      "expect_voice_flushed": false,
+      "expect_input_released": false,
+      "expect_nack_sent": false
+    },
+    {
+      "id": "QUIT-GATE-05/stopped-session-fails-closed",
+      "rule": "R-QUIT-01",
+      "allows_app_quit": true,
+      "owner_verified": true,
+      "stopped": true,
+      "screens_asleep": false,
+      "takeover_active": false,
+      "data": { "reason": "user_request" },
+      "expect_accept": false,
+      "expect_voice_flushed": false,
+      "expect_input_released": false,
+      "expect_nack_sent": false
+    },
+    {
+      "id": "QUIT-GATE-06/screens-asleep-fails-closed",
+      "rule": "R-QUIT-01",
+      "allows_app_quit": true,
+      "owner_verified": true,
+      "stopped": false,
+      "screens_asleep": true,
+      "takeover_active": false,
+      "data": { "reason": "user_request" },
+      "expect_accept": false,
+      "expect_voice_flushed": false,
+      "expect_input_released": false,
+      "expect_nack_sent": false
+    },
+    {
+      "id": "QUIT-GATE-07/takeover-active-fails-closed",
+      "rule": "R-QUIT-01",
+      "allows_app_quit": true,
+      "owner_verified": true,
+      "stopped": false,
+      "screens_asleep": false,
+      "takeover_active": true,
+      "data": { "reason": "user_request" },
+      "expect_accept": false,
+      "expect_voice_flushed": false,
+      "expect_input_released": false,
+      "expect_nack_sent": false
+    },
+    {
+      "id": "QUIT-GATE-08/owner-token-unverified-handshake-fails-closed",
+      "rule": "R-QUIT-01",
+      "allows_app_quit": true,
+      "has_owner_token": true,
+      "owner_verified": false,
+      "stopped": false,
+      "screens_asleep": false,
+      "takeover_active": false,
+      "data": { "reason": "user_request" },
+      "expect_accept": false,
+      "expect_voice_flushed": false,
+      "expect_input_released": false,
+      "expect_nack_sent": false
+    }
+  ]
+}
