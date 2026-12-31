@@ -3785,6 +3785,7 @@ class QwenDirectLiveAgent:
         *,
         pointer: Any = None,
         speech_cursor: tuple[Any, Any, tuple[int, int]] | None = None,
+        queued_scroll: tuple[float, float, float] | None = None,
         authority: _TurnAuthority | None = None,
         text_input: bool = False,
         readonly: bool = False,
@@ -3840,10 +3841,21 @@ class QwenDirectLiveAgent:
         if pointer_px is None and speech_cursor is not None:
             display, region, norm_pt = speech_cursor
             if display == raw_frame.meta.get("display") and region == raw_frame.meta.get("region"):
-                pointer_px = (
-                    int(round(norm_pt[0] * raw_frame.width / 1000.0)),
-                    int(round(norm_pt[1] * raw_frame.height / 1000.0)),
-                )
+                if queued_scroll is not None and intent.kind in ("scroll", "repeat"):
+                    # Reproject a valid queued pointer, without clamping an invalid one.
+                    x, y, captured = queued_scroll
+                    trail = self.s.pointer_trail
+                    if (
+                        self.s.state_t <= captured
+                        and not trail.has_ai_barrier
+                        and 0 <= time.monotonic() - captured <= trail.window_s
+                    ):
+                        pointer_px = self.s.pointer_px(raw_frame, {"x": x, "y": y})
+                else:
+                    pointer_px = (
+                        int(round(norm_pt[0] * raw_frame.width / 1000.0)),
+                        int(round(norm_pt[1] * raw_frame.height / 1000.0)),
+                    )
 
         planned = plan_fast_lane(intent, frame=raw_frame, pointer_px=pointer_px, match_ms=match_ms)
         if planned is None:
@@ -4084,7 +4096,7 @@ class QwenDirectLiveAgent:
         self,
         text: str,
         *,
-        pointer: tuple[int, int] | None = None,
+        pointer: tuple[int, int] | dict[str, Any] | None = None,
     ) -> bool:
         """Queue a typed user instruction on this live agent, superseding any active turn."""
         cleaned = text.strip()
@@ -4104,7 +4116,19 @@ class QwenDirectLiveAgent:
         self._cancel_event.set()
         if self._active_turn is not None and not self._active_turn.done():
             self._active_turn.cancel()
-        self._queue.put_nowait(("text", (cleaned, cursor, authority)))
+        # A valid edge pixel can round to 1000 on the model grid. Keep
+        # the explicit pointer with this request for local scrolling only.
+        queued_scroll = None
+        if (
+            cursor is not None
+            and 1000 in cursor[2]
+            and isinstance(pointer, dict)
+            and not pointer.get("injected")
+            and pointer.get("source", "human") == "human"
+            and all(type(pointer.get(k)) in (int, float) for k in ("x", "y"))
+        ):
+            queued_scroll = (pointer["x"], pointer["y"], self._last_interrupt_ts)
+        self._queue.put_nowait(("text", (cleaned, cursor, authority, queued_scroll)))
         return True
 
     def _current_page_key(self) -> tuple[str, str]:
@@ -4340,7 +4364,7 @@ class QwenDirectLiveAgent:
                     break
                 continue
             if kind == "text":
-                text_cmd, cursor, authority = payload
+                text_cmd, cursor, authority, *extra = payload
                 if self._active_turn is not None and not self._active_turn.done():
                     self._cancel_event.set()
                     self._active_turn.cancel()
@@ -4354,6 +4378,7 @@ class QwenDirectLiveAgent:
                         text_cmd,
                         prestreamed_audio=False,
                         speech_cursor=cursor,
+                        queued_scroll=extra[0] if extra else None,
                         authority=authority,
                         text_input=True,
                     )
@@ -4702,6 +4727,7 @@ class QwenDirectLiveAgent:
         stop: bool = False,
         audio_seq: int | None = None,
         speech_cursor: tuple[Any, Any, tuple[int, int]] | None = None,
+        queued_scroll: tuple[float, float, float] | None = None,
         speech: int | None = None,
         authority: _TurnAuthority | None = None,
         local_transcript: str = "",
@@ -4954,6 +4980,7 @@ class QwenDirectLiveAgent:
                 handled_fast_lane = await self._try_local_fast_lane(
                     fast_lane_text,
                     speech_cursor=speech_cursor,
+                    queued_scroll=queued_scroll,
                     authority=turn_authority,
                     text_input=text_input,
                     readonly=readonly_intent,
