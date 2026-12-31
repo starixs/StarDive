@@ -32,6 +32,9 @@ deliberately. The default can run multiple providers. Use a dedicated
 - `play-2048` drives a local game through Chrome. Set `--max-seconds` and
   `--max-keys` to limit a run. `osworld-bench` uses five local HTML simulations.
   Both use synthetic speech, as do the other Chrome experiments.
+  The OSWorld simulation defaults to `A_qwen_realtime,C_deepseek_flash_asr`.
+  Pass `--models all` to run every configured adapter supported by that simulation.
+  This can increase the number of metered requests.
 
 ## Windows host
 

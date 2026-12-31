@@ -87,7 +87,11 @@ def build_parser() -> argparse.ArgumentParser:
     g2048.add_argument("--flywheel-dir", default="", help="Optional FlywheelRecorder synchronized bundle directory")
 
     osw = sub.add_parser("osworld-bench", help="Five simulated Chrome tasks with synthetic speech (unofficial)")
-    osw.add_argument("--models", default="A_qwen_realtime,C_deepseek_flash_asr")
+    osw.add_argument(
+        "--models",
+        default="A_qwen_realtime,C_deepseek_flash_asr",
+        help="Comma-separated aliases (default: %(default)s). 'all' runs every configured adapter and may cost more.",
+    )
     osw.add_argument("--out", default="", help="Optional JSON result path")
     osw.add_argument("--flywheel-dir", default="", help="Optional FlywheelRecorder output directory")
     for command in (g, e, c, a, g2048, osw):

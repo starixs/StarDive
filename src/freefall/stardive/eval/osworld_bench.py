@@ -330,30 +330,33 @@ async def run_osworld_bench(
 ) -> dict[str, Any]:
     qwen_key = os.environ.get("QWEN_API_KEY") or os.environ.get("DASHSCOPE_API_KEY") or ""
     ds_key = os.environ.get("DEEPSEEK_API_KEY") or ""
-    want = set(models or ["A_qwen_realtime", "C_deepseek_flash_asr"])
+    want = set(models if models is not None else ["A_qwen_realtime", "C_deepseek_flash_asr"])
+
+    def selected(name: str) -> bool:
+        return want == {"all"} or name in want
 
     adapter_specs: list[tuple[str, Callable[[], ModelSessionAdapter]]] = []
-    if "A_qwen_realtime" in want and qwen_key:
+    if selected("A_qwen_realtime") and qwen_key:
         adapter_specs.append(("A_qwen_realtime", lambda: QwenRealtimeAdapter(qwen_key, max_hot_ws_turns=6)))
-    if "A1_qwen35_omni_plus_rt" in want and qwen_key:
+    if selected("A1_qwen35_omni_plus_rt") and qwen_key:
         adapter_specs.append(
             (
                 "A1_qwen35_omni_plus_rt",
                 lambda: QwenRealtimeAdapter(qwen_key, model="qwen3.5-omni-plus-realtime", max_hot_ws_turns=6),
             )
         )
-    if "B_qwen_omni_http" in want and qwen_key:
+    if selected("B_qwen_omni_http") and qwen_key:
         adapter_specs.append(("B_qwen_omni_http", lambda: QwenOmniHttpAdapter(qwen_key)))
-    if "B_qwen35_omni_plus" in want and qwen_key:
+    if selected("B_qwen35_omni_plus") and qwen_key:
         adapter_specs.append(("B_qwen35_omni_plus", lambda: QwenOmniHttpAdapter(qwen_key, model="qwen3.5-omni-plus")))
-    if "C_deepseek_flash_asr" in want and ds_key and qwen_key:
+    if selected("C_deepseek_flash_asr") and ds_key and qwen_key:
         adapter_specs.append(
             (
                 "C_deepseek_flash_asr",
                 lambda: DeepSeekVLMAdapter(ds_key, asr=QwenRealtimeASR(qwen_key)),
             )
         )
-    if "C_qwen4_max_asr" in want and qwen_key:
+    if selected("C_qwen4_max_asr") and qwen_key:
         adapter_specs.append(
             (
                 "C_qwen4_max_asr",
@@ -366,7 +369,7 @@ async def run_osworld_bench(
                 ),
             )
         )
-    if "C_qwen38_max_asr" in want and qwen_key:
+    if selected("C_qwen38_max_asr") and qwen_key:
         adapter_specs.append(
             (
                 "C_qwen38_max_asr",
@@ -499,7 +502,7 @@ async def run_osworld_bench(
 
 
 async def run_osworld_cli(args) -> int:
-    models = None if args.models == "all" else [m.strip() for m in args.models.split(",") if m.strip()]
+    models = [m.strip() for m in args.models.split(",") if m.strip()]
     if models == []:
         print("--models requires a model selection.")
         return 1
