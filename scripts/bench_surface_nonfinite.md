@@ -31,3 +31,6 @@ record registered before `emit` failed), while non-finite `duration_s` raises
 numeric leaf (`data`, `action.context`, `end_ts`, `duration_s`) with
 `SurfaceValidationError`, while finite floats still validate and serialize as
 strict JSON.
+
+The command exits nonzero if a surface or preset control is empty or
+rejects a malformed input through the wrong path.

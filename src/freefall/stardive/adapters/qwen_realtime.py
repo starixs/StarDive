@@ -1559,9 +1559,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 previous = self._ws_turn_items[-1] if self._ws_turn_items else None
                 if previous is None and self._ws_base_compactions is None:
                     self._ws_base_compactions = context.compactions
-                compacted = context.compactions != (
-                    previous.compactions if previous else self._ws_base_compactions
-                )
+                compacted = context.compactions != (previous.compactions if previous else self._ws_base_compactions)
                 snapshot = ""
                 if pruning or reopened or compacted:
                     if reopened and hasattr(context, "build_recovery_packet"):
@@ -2080,8 +2078,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         finally:
             if not completed and not idle_aborted and self._ws is ws:
                 keep_prior_goal = bool(
-                    recoverable_drop
-                    or (preserve_goal_on_cancel is not None and preserve_goal_on_cancel())
+                    recoverable_drop or (preserve_goal_on_cancel is not None and preserve_goal_on_cancel())
                 )
                 self._recovery_allowed = keep_prior_goal
                 await self._retire_socket(abort=True, preserve_goal=keep_prior_goal)
@@ -2456,9 +2453,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 user_text = f"{snapshot}\n{user_text}" if user_text else snapshot
 
         raw_ltm_query = (
-            initial_user_text
-            if (not has_audio and initial_user_text and not initial_user_text.startswith("["))
-            else ""
+            initial_user_text if (not has_audio and initial_user_text and not initial_user_text.startswith("[")) else ""
         )
         if self.live_context:
             extra = self.live_context()
