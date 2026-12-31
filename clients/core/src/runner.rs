@@ -637,6 +637,9 @@ impl<'a> RunEnd<'a> {
 const CHANGE_FRAME_INTERVAL: Duration = Duration::from_millis(250);
 /// Idle heartbeat when the screen has not changed (aligned with macOS `heartbeat`).
 const HEARTBEAT_FRAME_INTERVAL: Duration = Duration::from_secs(1);
+/// Periodic `client.state` sync cadence even while frames are static/throttled
+/// (1:1 with macOS `ClientSession.stateTimer` 0.5 s).
+pub const STATE_SYNC_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Answer the brain until the request `text` ends ([`RunEnd`]). `Ok` when its
 /// task is done or the user pressed Esc twice (their own stop, reported as a
@@ -670,6 +673,7 @@ fn wait_for_task_with_live<T: Transport>(
     let mut pacing_supported: Option<bool> = None;
     let mut action_armed_at: Option<Instant> = None;
     let mut last_sample = loop_origin;
+    let mut last_state_sync = loop_origin;
     loop {
         let remaining = budget.saturating_sub(elapsed());
         if remaining.is_zero() {
@@ -715,6 +719,10 @@ fn wait_for_task_with_live<T: Transport>(
             break;
         }
         let wall_now = Instant::now();
+        if wall_now.saturating_duration_since(last_state_sync) >= STATE_SYNC_INTERVAL {
+            last_state_sync = wall_now;
+            let _ = c.sync_state();
+        }
         let mut flush_now = false;
         if let Some(posted) = c.take_action_posted_at() {
             action_armed_at = Some(posted);
@@ -889,6 +897,7 @@ fn stay_connected<T: Transport>(
     mut elapsed: impl FnMut() -> Duration,
 ) -> Result<(), String> {
     let mut last_frame = Duration::ZERO;
+    let mut last_state_sync = Instant::now();
     loop {
         let remaining = budget.saturating_sub(elapsed());
         if remaining.is_zero() {
@@ -910,6 +919,11 @@ fn stay_connected<T: Transport>(
         let now = elapsed();
         if now >= budget {
             return Ok(());
+        }
+        let wall_now = Instant::now();
+        if wall_now.saturating_duration_since(last_state_sync) >= STATE_SYNC_INTERVAL {
+            last_state_sync = wall_now;
+            let _ = c.sync_state();
         }
         if let Some(max_edge) = c.take_pending_inspect() {
             let sent = c
@@ -1886,5 +1900,81 @@ mod tests {
         assert_eq!(parse_live_max_duration(Some("0")), None);
         assert_eq!(parse_live_max_duration(Some("invalid")), None);
         assert_eq!(parse_live_max_duration(Some("600")), Some(Duration::from_secs(600)));
+    }
+
+    #[test]
+    fn stay_connected_syncs_client_state_on_half_second_cadence_before_frame_heartbeat() {
+        use crate::privacy::{ProcessProbe, TargetBinding};
+        use crate::protocol::{Point, encode, ev};
+        use crate::transport::{Incoming, mem_pair};
+        use serde_json::{Value, json};
+        use std::sync::{Arc, Mutex};
+
+        assert_eq!(STATE_SYNC_INTERVAL, Duration::from_millis(500));
+
+        struct DynamicProbe(Arc<Mutex<String>>);
+        impl ProcessProbe for DynamicProbe {
+            fn start_time(&self, _pid: u32) -> Option<u64> {
+                Some(1)
+            }
+            fn frontmost(&self) -> Option<Option<TargetBinding>> {
+                Some(Some(TargetBinding { pid: 9, start_time: 1 }))
+            }
+            fn frontmost_bundle(&self, _binding: TargetBinding) -> Option<String> {
+                Some(self.0.lock().unwrap().clone())
+            }
+            fn pointer(&self) -> Option<Point> {
+                Some(Point { x: 10.0, y: 10.0 })
+            }
+        }
+
+        let bundle = Arc::new(Mutex::new("explorer.exe".to_string()));
+        let (wire, mut peer) = mem_pair();
+        let (mut backends, _) = fakes::backends();
+        backends.probe = Box::new(DynamicProbe(bundle.clone()));
+
+        let mut cfg = ClientConfig::new("stardive-windows/0.1");
+        cfg.mode = Mode::Drive;
+        cfg.platform = Some("windows".into());
+        let mut client = Client::new(cfg, wire, backends);
+
+        let peer_thread = std::thread::spawn(move || {
+            let _ = peer.recv(Duration::from_secs(2));
+            peer.send_text(encode(
+                ev::SESSION_CREATED,
+                Some("s_sync"),
+                0.0,
+                1,
+                &json!({"session": "s_sync", "brain": "test"}),
+            ))
+            .unwrap();
+            peer
+        });
+        client.start(Duration::from_secs(2)).unwrap();
+        let mut peer = peer_thread.join().unwrap();
+
+        // Simulate frontmost app changing to chrome.exe at 150ms while frames stay idle (< 1s heartbeat).
+        let bundle_bg = bundle.clone();
+        let switcher = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            *bundle_bg.lock().unwrap() = "chrome.exe".to_string();
+        });
+        let started = Instant::now();
+        stay_connected(&mut client, Duration::from_millis(750), || started.elapsed()).unwrap();
+        switcher.join().unwrap();
+
+        let mut bundles = Vec::new();
+        while let Ok(Some(Incoming::Text(line))) = peer.recv(Duration::ZERO) {
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            if msg["type"] == ev::CLIENT_STATE
+                && let Some(b) = msg["data"]["frontmost_bundle"].as_str()
+            {
+                bundles.push(b.to_string());
+            }
+        }
+        assert!(
+            bundles.iter().any(|b| b == "chrome.exe"),
+            "expected 0.5s periodic sync_state to publish chrome.exe before 1s frame heartbeat, got {bundles:?}"
+        );
     }
 }

@@ -132,6 +132,25 @@ pub fn raw_windows() -> Vec<RawWindow> {
     hwnds.into_iter().map(raw_window).collect()
 }
 
+/// Visible, non-minimized top-level windows, topmost first.
+/// Fast-paths away hidden/minimized HWNDs before invoking DWM IPC (`DwmGetWindowAttribute`).
+pub fn visible_raw_windows() -> Vec<RawWindow> {
+    let mut hwnds: Vec<HWND> = Vec::new();
+    // SAFETY: the callback only pushes into `hwnds`, which outlives the call.
+    if unsafe { EnumWindows(Some(collect), LPARAM(&mut hwnds as *mut Vec<HWND> as isize)) }.is_err() {
+        return Vec::new();
+    }
+    hwnds
+        .into_iter()
+        .filter(|&h| {
+            // SAFETY: plain read-only HWND visibility/minimized checks before DWM IPC.
+            unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() }
+        })
+        .map(raw_window)
+        .filter(|w| w.visible && !w.iconic)
+        .collect()
+}
+
 pub fn class_name(h: HWND) -> String {
     let mut buf = [0u16; 256];
     // SAFETY: buf is a valid out buffer; a stale handle yields 0 characters.
@@ -378,5 +397,14 @@ mod tests {
         {
             assert_eq!(owner_of(hwnd(w.hwnd)), (w.pid, w.hwnd));
         }
+    }
+
+    #[test]
+    fn visible_raw_windows_skips_hidden_and_minimized_windows() {
+        let visible = visible_raw_windows();
+        assert!(
+            visible.iter().all(|w| w.visible && !w.iconic),
+            "visible_raw_windows must only return visible, non-iconic windows"
+        );
     }
 }

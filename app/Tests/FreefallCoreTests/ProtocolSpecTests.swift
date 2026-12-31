@@ -57,6 +57,7 @@ import Testing
         "UIAction": { _ = try JSONDecoder().decode(UIAction.self, from: $0) },
         "UISurface": { _ = try JSONDecoder().decode(UISurface.self, from: $0) },
         "UISurfaceClose": { _ = try JSONDecoder().decode(UISurfaceClose.self, from: $0) },
+        "AppQuitEvent": { _ = try JSONDecoder().decode(AppQuitEvent.self, from: $0) },
     ]
 
     @Test func everySpecExampleDecodesIntoItsSwiftType() throws {
@@ -82,6 +83,25 @@ import Testing
         }
         let full = #"{"max_edge":1280,"inspect_id":21}"#
         #expect(throws: DecodingError.self) { try decoder.decode(FrameRequest.self, from: Data(full.utf8)) }
+    }
+
+    @Test func appQuitEventRejectsUnknownKeysNullAndNonUserRequestReason() throws {
+        let decoder = JSONDecoder()
+        let empty = try decoder.decode(AppQuitEvent.self, from: Data("{}".utf8))
+        #expect(empty.reason == nil)
+        let valid = try decoder.decode(AppQuitEvent.self, from: Data(#"{"reason":"user_request"}"#.utf8))
+        #expect(valid.reason == "user_request")
+        for invalid in [
+            #"{"reason":"auto_idle"}"#,
+            #"{"reason":123}"#,
+            #"{"reason":null}"#,
+            #"{"reason":"user_request","extra":1}"#,
+            #"{"extra":true}"#,
+        ] {
+            #expect(throws: DecodingError.self, "expected reject for \(invalid)") {
+                try decoder.decode(AppQuitEvent.self, from: Data(invalid.utf8))
+            }
+        }
     }
 
     @Test func clientPayloadsEncodeOnlySpecKeys() throws {
