@@ -110,6 +110,14 @@ def test_traditional_continuation_with_new_task_is_a_new_goal(text: str):
 
 @pytest.mark.parametrize(
     "text",
+    ["匯出這個年度報表", "繼續匯出年度報表", "導出這份年度報表", "导出这个年度报表", "继续导出年度报表"],
+)
+def test_export_report_goal_with_deictic_stays_a_new_goal(text: str):
+    assert classify_utterance(text, has_active_goal=True) == "new_goal"
+
+
+@pytest.mark.parametrize(
+    "text",
     ["继续", "继续刚才的任务", "继续执行", "继续做吧", "继续一下", "接着做", "接着干", "接着执行", "恢复", "请继续"],
 )
 def test_simplified_resume_phrases_and_trailing_ba(text: str):
