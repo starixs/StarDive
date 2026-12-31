@@ -1975,3 +1975,150 @@ fn owner_drive_live_sessions_advertise_seed_direct_but_never_implicit_jev() {
         assert!(!caps.contains(&json!("seed.jev")));
     }
 }
+
+#[test]
+fn gate3_continuous_animation_reobservation_allows_identical_non_risky_click_and_keeps_boundaries_strict() {
+    use crate::ax_guard::{AxReadOutcome, AxTargetSnapshot};
+    use crate::backend::{Accessibility, AxAction};
+
+    struct MutatingCap {
+        seq: u32,
+        mutated: Rc<Cell<bool>>,
+    }
+    impl crate::backend::Capture for MutatingCap {
+        fn displays(&self) -> Vec<DisplayInfo> {
+            vec![DisplayInfo {
+                id: 1,
+                width_pt: 1280.0,
+                height_pt: 800.0,
+                scale: 1.0,
+                origin: [0.0, 0.0],
+            }]
+        }
+        fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
+            (display == 1).then_some([0.0, 0.0, 1280.0, 800.0])
+        }
+        fn grab(&mut self, _: u32, _: &crate::privacy::CapturePlan) -> Result<crate::backend::Frame, String> {
+            self.seq += 1;
+            Ok(crate::backend::Frame {
+                jpeg: vec![0xff, 0xd8, self.seq as u8, 0xff, 0xd9],
+                width: 1280,
+                height: 800,
+            })
+        }
+        fn check_roi_mutated(&mut self, _: u32, _: i32, _: i32, _: u32) -> bool {
+            self.mutated.get()
+        }
+    }
+
+    struct DynamicAx {
+        outcome: Rc<RefCell<AxReadOutcome>>,
+    }
+    impl Accessibility for DynamicAx {
+        fn tree(&mut self, _: TargetBinding, _: [f64; 4], _: [u32; 2]) -> Result<Vec<privacy::AxNode>, String> {
+            Ok(Vec::new())
+        }
+        fn act(&mut self, _: TargetBinding, _: &AxElement, _: &AxAction) -> Result<&'static str, String> {
+            Ok("ax")
+        }
+        fn review_point_with_budget(&mut self, _: f64, _: f64, _: Option<TargetBinding>, _: u64) -> AxReadOutcome {
+            self.outcome.borrow().clone()
+        }
+    }
+
+    let mutated = Rc::new(Cell::new(true));
+    let outcome = Rc::new(RefCell::new(AxReadOutcome::Resolved(AxTargetSnapshot {
+        role: "Button".into(),
+        title: "播放".into(),
+        ..Default::default()
+    })));
+    let (tx, _peer) = mem_pair();
+    let (mut b, _h) = fakes::backends();
+    b.capture = Box::new(MutatingCap {
+        seq: 0,
+        mutated: Rc::clone(&mutated),
+    });
+    b.ax = Box::new(DynamicAx {
+        outcome: Rc::clone(&outcome),
+    });
+    let mut cfg = ClientConfig::new("stardive-windows/0.1");
+    cfg.platform = Some("windows".into());
+    cfg.mode = Mode::Drive;
+    let mut c = Client::new(cfg, tx, b);
+    assert!(c.capture_once().unwrap()); // seq 1
+    assert!(c.capture_once().unwrap()); // seq 2
+    assert!(c.capture_once().unwrap()); // seq 3
+
+    let run_click = |c: &mut Client<_>, id: &str, line: &str, seq: u32, sensitive: bool| {
+        let cmd = serde_json::from_value::<crate::protocol::WireCommand>(json!({
+            "cmd_id": id,
+            "line": line,
+            "mode": "drive",
+            "seq": seq,
+            "frame_seq": seq,
+            "epoch": 0,
+            "sensitive_intent": sensitive
+        }))
+        .unwrap();
+        c.execute(&cmd)
+    };
+
+    // 1) First click on animated non-risky button MUST veto (anti-clickjacking).
+    let first = run_click(&mut c, "a1", "click 400 300", 1, false);
+    assert!(!first.ok && first.error.as_deref() == Some("stale_target"));
+
+    // 2) Replaying same frame_seq=1 MUST still veto.
+    let replay = run_click(&mut c, "a2", "click 400 300", 1, false);
+    assert!(!replay.ok && replay.error.as_deref() == Some("stale_target"));
+
+    // 3) Strictly newer frame_seq=2 on identical non-risky control passes Gate 3!
+    let second = run_click(&mut c, "a3", "click 400 300", 2, false);
+    assert!(
+        second.ok,
+        "expected re-observed click on identical animated button to pass, got {second:?}"
+    );
+
+    // 4) High-risk button ("永久删除") NEVER bypasses Gate 3.
+    *outcome.borrow_mut() = AxReadOutcome::Resolved(AxTargetSnapshot {
+        role: "Button".into(),
+        title: "永久删除".into(),
+        ..Default::default()
+    });
+    let r1 = run_click(&mut c, "a4", "click 400 300", 1, false);
+    let r2 = run_click(&mut c, "a5", "click 400 300", 2, false);
+    assert!(!r1.ok && r1.error.as_deref() == Some("stale_target"));
+    assert!(!r2.ok && r2.error.as_deref() == Some("stale_target"));
+
+    // 5) Sensitive intent stays strict even on identical non-risky button.
+    *outcome.borrow_mut() = AxReadOutcome::Resolved(AxTargetSnapshot {
+        role: "Button".into(),
+        title: "播放".into(),
+        ..Default::default()
+    });
+    let s1 = run_click(&mut c, "a6", "click 400 300", 1, false);
+    let s2 = run_click(&mut c, "a7", "click 400 300", 2, true);
+    assert!(!s1.ok && s1.error.as_deref() == Some("stale_target"));
+    assert!(!s2.ok && s2.error.as_deref() == Some("stale_target"));
+
+    // 6) Control swap ("播放" -> "取消") between clicks still vetoes.
+    let w1 = run_click(&mut c, "a8", "click 400 300", 1, false);
+    *outcome.borrow_mut() = AxReadOutcome::Resolved(AxTargetSnapshot {
+        role: "Button".into(),
+        title: "取消".into(),
+        ..Default::default()
+    });
+    let w2 = run_click(&mut c, "a9", "click 400 300", 2, false);
+    assert!(!w1.ok && w1.error.as_deref() == Some("stale_target"));
+    assert!(!w2.ok && w2.error.as_deref() == Some("stale_target"));
+
+    // 7) Container role (`Document`) stays fail-closed.
+    *outcome.borrow_mut() = AxReadOutcome::Resolved(AxTargetSnapshot {
+        role: "Document".into(),
+        title: "Canvas".into(),
+        ..Default::default()
+    });
+    let d1 = run_click(&mut c, "a10", "click 400 300", 1, false);
+    let d2 = run_click(&mut c, "a11", "click 400 300", 2, false);
+    assert!(!d1.ok && d1.error.as_deref() == Some("stale_target"));
+    assert!(!d2.ok && d2.error.as_deref() == Some("stale_target"));
+}

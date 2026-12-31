@@ -1,5 +1,6 @@
 import AppKit
 import CoreServices
+import Darwin
 import Foundation
 import FreefallCore
 
@@ -18,8 +19,65 @@ enum AppInstallLifecycle {
 
     private(set) static var isMoving = false
     private static var progressPanel: NSPanel?
+    private static var launchExecutableIdentity: AppInstallGuard.ExecutableIdentity?
+    private static var promptedReplacedRelaunch = false
 
     private static var applicationsDir: String { "/Applications" }
+
+    private static func readExecutableIdentity(at url: URL?) -> AppInstallGuard.ExecutableIdentity? {
+        guard let path = url?.path, !path.isEmpty else { return nil }
+        var st = stat()
+        guard stat(path, &st) == 0 else { return nil }
+        let sec = Double(st.st_ctimespec.tv_sec) + Double(st.st_ctimespec.tv_nsec) / 1_000_000_000.0
+        return AppInstallGuard.ExecutableIdentity(
+            device: UInt64(st.st_dev),
+            inode: UInt64(st.st_ino),
+            statusChangedAt: Date(timeIntervalSince1970: sec)
+        )
+    }
+
+    static func recordLaunchExecutableIdentityIfNeeded() {
+        if launchExecutableIdentity == nil {
+            launchExecutableIdentity = readExecutableIdentity(at: Bundle.main.executableURL)
+        }
+    }
+
+    /// True when the bundle on disk was overwritten while this process stayed running.
+    static func isRunningStaleReplacedBinary() -> Bool {
+        guard AppInstallGuard.isInApplications(
+            Bundle.main.bundleURL.path,
+            applicationsDir: applicationsDir,
+            userApplicationsDir: userApplicationsDir
+        ) else { return false }
+        recordLaunchExecutableIdentityIfNeeded()
+        return AppInstallGuard.isRunningBinaryReplaced(
+            launchIdentity: launchExecutableIdentity,
+            currentDiskIdentity: readExecutableIdentity(at: Bundle.main.executableURL)
+        )
+    }
+
+    /// Called on reopen (e.g. user dragged a new DMG into `/Applications` without
+    /// quitting the running app, then double-clicked `/Applications/StarDive.app`).
+    /// Prompts to relaunch into the newly installed binary instead of silently staying on the old build.
+    @discardableResult
+    static func promptRelaunchIfReplacedOnDisk() -> Bool {
+        guard !isMoving, !promptedReplacedRelaunch, isRunningStaleReplacedBinary() else { return false }
+        promptedReplacedRelaunch = true
+        let response = presentAlert(
+            title: tr("检测到 StarDive 已更新为新版本", "StarDive was updated on disk"),
+            info: tr(
+                "「应用程序」中的 StarDive 已替换为新版本，当前后台仍在运行旧版本。重启后即可切换到新版。",
+                "StarDive in Applications was replaced with a newer build while this older copy stayed running. Relaunch to switch to the new version."
+            ),
+            buttons: [tr("立即重启到新版", "Relaunch New Version"), tr("稍后", "Later")],
+            safeDefault: 0
+        )
+        if response == .alertFirstButtonReturn {
+            return relaunch(at: Bundle.main.bundleURL)
+        }
+        promptedReplacedRelaunch = false
+        return false
+    }
 
     private static var userApplicationsDir: String? {
         FileManager.default.urls(for: .applicationDirectory, in: .userDomainMask).first?.path
@@ -54,12 +112,18 @@ enum AppInstallLifecycle {
     static func currentRunningConflict() -> AppInstallGuard.RunningConflict {
         guard let bundleID = Bundle.main.bundleIdentifier, !bundleID.isEmpty else { return .none }
         let peers = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).map {
-            AppInstallGuard.RunningPeer(pid: $0.processIdentifier, bundlePath: $0.bundleURL?.path)
+            AppInstallGuard.RunningPeer(
+                pid: $0.processIdentifier,
+                bundlePath: $0.bundleURL?.path,
+                launchDate: $0.launchDate
+            )
         }
+        let diskIdentity = readExecutableIdentity(at: Bundle.main.executableURL)
         return AppInstallGuard.evaluateRunningConflict(
             currentPID: ProcessInfo.processInfo.processIdentifier,
             currentBundlePath: Bundle.main.bundleURL.path,
-            peers: peers
+            peers: peers,
+            currentExecutableChangedAt: diskIdentity?.statusChangedAt
         )
     }
 
@@ -67,6 +131,7 @@ enum AppInstallLifecycle {
     /// Returns `.terminateNow` when an existing copy is running or this copy is moving to
     /// Applications in the background (invoking `onMoveFailed` if the copy fails).
     static func prepareLaunch(onMoveFailed: @escaping @MainActor () -> Void = {}) -> LaunchDecision {
+        recordLaunchExecutableIdentityIfNeeded()
         // 1. Check duplicate running copies first so two StarDive instances never fight over permissions.
         switch currentRunningConflict() {
         case .none:
@@ -75,6 +140,22 @@ enum AppInstallLifecycle {
             // Leave the running copy and the user's foreground app untouched.
             NSApp.terminate(nil)
             return .terminateNow
+        case .replacedSameInstall(let peers):
+            let response = presentAlert(
+                title: tr("检测到正在运行的旧版 StarDive", "An older StarDive is still running"),
+                info: tr(
+                    "「应用程序」中的 StarDive 已替换为新版本，但旧进程仍在后台运行。关闭旧版本后才能启用本次安装的新版。",
+                    "StarDive in Applications was replaced while an older copy stayed running. Quit the older copy to start the newly installed version."
+                ),
+                buttons: [tr("关闭旧版并启动新版", "Quit Old & Launch New"), tr("退出本次打开", "Quit This Copy")],
+                safeDefault: 0
+            )
+            if response == .alertFirstButtonReturn {
+                terminatePeers(peers)
+            } else {
+                NSApp.terminate(nil)
+                return .terminateNow
+            }
         case .differentInstall(let peers):
             let paths = peers.compactMap(\.bundlePath).joined(separator: "\n")
             let info = tr(
@@ -150,8 +231,12 @@ enum AppInstallLifecycle {
 
     @discardableResult
     static func terminateOtherCopies() -> Int {
-        guard case .differentInstall(let peers) = currentRunningConflict() else { return 0 }
-        return terminatePeers(peers)
+        switch currentRunningConflict() {
+        case .differentInstall(let peers), .replacedSameInstall(let peers):
+            return terminatePeers(peers)
+        case .none, .sameInstall:
+            return 0
+        }
     }
 
     @discardableResult

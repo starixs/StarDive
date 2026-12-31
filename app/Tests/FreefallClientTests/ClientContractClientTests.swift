@@ -682,9 +682,9 @@ struct ClientContractClientTests {
         }
         // Single-letter Windows drive-letter paths must never trigger open_scheme_refused on macOS;
         // they pass through linkURL as nil and fail closed as nil (open_not_found) in resolve.
-        #expect(try OpenTarget.linkURL(#"C:\Users\alice\Desktop"#) == nil)
+        #expect(try OpenTarget.linkURL(#"C:\Fixtures\Demo\Desktop"#) == nil)
         #expect(try OpenTarget.linkURL("D:/Projects") == nil)
-        #expect(OpenTarget.resolve(#"C:\Users\alice\Desktop"#, home: "/SyntheticHome/tester", isFolder: { _ in true }, list: { _ in [] }) == nil)
+        #expect(OpenTarget.resolve(#"C:\Fixtures\Demo\Desktop"#, home: "/SyntheticHome/tester", isFolder: { _ in true }, list: { _ in [] }) == nil)
         #expect(throws: OpenTarget.LinkError.scheme) { try OpenTarget.linkURL("x:foo") }
 
         // 2. Folder resolution cases against OpenTarget.resolve
