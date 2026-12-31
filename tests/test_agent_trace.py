@@ -533,3 +533,33 @@ def test_duplex_emits_sanitized_stderr_traces_for_speaker_rejected_and_live_4400
     for ln in (*spk, *ws4400):
         assert sanitize_agent_trace_line(ln) == ln, ln
         assert "private-secret-marker" not in ln
+
+
+def test_agent_trace_formats_and_sanitizes_via_and_el_verbs():
+    from freefall.agent_trace import format_agent_trace, sanitize_agent_trace_line
+
+    line = format_agent_trace(
+        ts="2026-12-31T08:00:00Z",
+        agent="stardive",
+        sid="a1b2c3d4",
+        turn=1,
+        step=2,
+        idx=0,
+        ev="step",
+        **{"in": "voice"},
+        mode="drive",
+        verbs=["click", "el_press", "el_type"],
+        via=["ax-press", "windows-app", "hid-events"],
+        ctrl="observe",
+        rcpt=["dispatched", "press_unverified"],
+    )
+    assert "verbs=click,el_press,el_type" in line
+    assert "via=ax-press,workspace,hid-events" in line
+    assert "rcpt=dispatched,press_unverified" in line
+    assert sanitize_agent_trace_line(line) == line
+
+    tampered = (
+        "agent.trace ts=2026-12-31T08:00:00Z agent=stardive sid=a1b2c3d4 "
+        "ev=step verbs=click via=ax-press,secret_text ctrl=observe"
+    )
+    assert sanitize_agent_trace_line(tampered) is None

@@ -1755,6 +1755,7 @@ class QwenDirectLiveAgent:
         self._last_pixel_diff_display: int | None = None
         self._last_action_pixel_changed = False
         self._last_action_local_roi_mutated = False
+        self._last_action_via = ""
 
         self._record_replay = record_replay and not hosted
         self.replay: PrivateReplay | None = None
@@ -4440,10 +4441,31 @@ class QwenDirectLiveAgent:
 
         if not self._closed and not self.s.stopping and not self._has_queued_task():
             await self.s.label("Listening")
+        step_vias = list(step.vias) if step.vias else ([step.via] if step.via else ["none"])
+        self._emit_diag_trace(
+            turn=self.stats["turns"],
+            step=self.context.step_count,
+            idx=0,
+            ev="step",
+            **{"in": "text" if text_input else "voice"},
+            mode=self.s.mode,
+            tier="cruise",
+            inspect_src="none",
+            hires="none",
+            verbs=[cmd.verb],
+            via=step_vias,
+            ctrl="done" if acknowledged else "failed",
+            rcpt=[
+                "verified"
+                if (acknowledged and cmd.verb == "el_type" and step.text_verified)
+                else ("ok" if acknowledged else (step.error or "denied"))
+            ],
+        )
         self._trace(
             "visible_control_lane",
             verb=cmd.verb,
             role=choice.role,
+            via=step.via or "none",
             sent=bool(step.sent),
             ack=acknowledged,
         )
@@ -5708,6 +5730,7 @@ class QwenDirectLiveAgent:
                             confirm_token=approved_item.token,
                             barrier=barrier,
                         )
+                        confirm_via = [self._last_action_via] if self._last_action_via else None
                         dispatched_ok = ctrl in ("observe", "continue") and rcpt in (
                             "ok",
                             "dispatched",
@@ -5732,6 +5755,7 @@ class QwenDirectLiveAgent:
                                 inspect_src="none",
                                 hires="none",
                                 verbs=[approved_item.cmd.verb],
+                                **({"via": confirm_via} if confirm_via else {}),
                                 ctrl="cancelled",
                                 rcpt=[rcpt],
                                 err=rcpt,
@@ -5760,6 +5784,7 @@ class QwenDirectLiveAgent:
                                 inspect_src="none",
                                 hires="none",
                                 verbs=[approved_item.cmd.verb],
+                                **({"via": confirm_via} if confirm_via else {}),
                                 ctrl="failed",
                                 rcpt=[rcpt],
                                 err=rcpt,
@@ -5977,6 +6002,7 @@ class QwenDirectLiveAgent:
                 frame_ts = step_t0
                 step_remapped_lines: list[str] = []
                 step_verbs: list[str] = []
+                step_vias: list[str] = []
                 step_action_sigs: list[str] = []
                 turn_steps += 1
                 scaled: ScaledFrame | None = None
@@ -6697,6 +6723,7 @@ class QwenDirectLiveAgent:
                     turn_rec=turn_rec,
                     executed=executed,
                     step_verbs=step_verbs,
+                    step_vias=step_vias,
                     step_action_sigs=step_action_sigs,
                     step_click_points=step_click_points,
                     step_crop_box=step_crop_box,
@@ -7020,6 +7047,8 @@ class QwenDirectLiveAgent:
                                     barrier=barrier,
                                     dispatch_clock=step_dispatch_clock,
                                 )
+                                if self._last_action_via:
+                                    step_vias.append(self._last_action_via)
                             else:
                                 rcpt, control = "ignored", "continue"
                         elif cmd.verb == "confirm_deny":
@@ -7602,6 +7631,8 @@ class QwenDirectLiveAgent:
                                     barrier=barrier,
                                     dispatch_clock=step_dispatch_clock,
                                 )
+                                if self._last_action_via:
+                                    step_vias.append(self._last_action_via)
                         if rcpt == "own_floating_window" and control == "failed" and own_floating_window_retries < 2:
                             own_floating_window_retries += 1
                             roi_origin_global_point = None
@@ -8301,6 +8332,7 @@ class QwenDirectLiveAgent:
                             sent=step_sent,
                             tiles=step_tiles,
                             verbs=step_verbs or ["none"],
+                            **({"via": step_vias} if step_vias else {}),
                             ctrl="cancelled",
                             rcpt=executed or [blocked_reason],
                             dur_ms=round((time.monotonic() - step_t0) * 1000),
@@ -8363,6 +8395,7 @@ class QwenDirectLiveAgent:
                             sent=step_sent,
                             tiles=step_tiles,
                             verbs=step_verbs or ["none"],
+                            **({"via": step_vias} if step_vias else {}),
                             ctrl="cancelled",
                             rcpt=executed or ["frame_held"],
                             dur_ms=round((time.monotonic() - step_t0) * 1000),
@@ -8434,6 +8467,7 @@ class QwenDirectLiveAgent:
                         sent=step_sent,
                         tiles=step_tiles,
                         verbs=step_verbs or ["none"],
+                        **({"via": step_vias} if step_vias else {}),
                         ctrl="failed",
                         rcpt=executed or ["error"],
                         dur_ms=round((time.monotonic() - step_t0) * 1000),
@@ -8711,6 +8745,8 @@ class QwenDirectLiveAgent:
                     "rcpt": executed or ([f"error:{tel.error}"] if tel.error else ["no_command"]),
                     "dur_ms": round((step_end_t - step_t0) * 1000),
                 }
+                if step_vias:
+                    step_trace_fields["via"] = step_vias
                 if scaled is not None and scaled.jpeg_quality > 0:
                     step_trace_fields["jpeg_q"] = scaled.jpeg_quality
                 if scaled is not None and scaled.subsampling >= 0:
@@ -9770,6 +9806,7 @@ class QwenDirectLiveAgent:
         barrier: PostActionBarrier | None = None,
         dispatch_clock: StepDispatchClock | None = None,
     ) -> tuple[str, str]:
+        self._last_action_via = ""
         is_click = cmd.verb in ("click", "double_click", "right_click")
         if not is_click:
             self._roi_reobserved_target = None
@@ -10079,6 +10116,8 @@ class QwenDirectLiveAgent:
                             client_at=step.posted_client_at if step.posted_client_at is not None else step.client_at,
                         )
                     self.stats["commands_dispatched"] += int(step.sent)
+                    if step.via:
+                        self._last_action_via = step.via
                     actually_moved = bool(step.sent and not getattr(step, "not_executed", False))
                     if began_ai:
                         self._finish_ai_pointer_move(parsed.verb, parsed.args, raw_frame, sent=actually_moved)

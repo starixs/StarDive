@@ -85,6 +85,8 @@ VERBS = frozenset(
         "type",
         "key",
         "press",
+        "el_press",
+        "el_type",
         "open",
         "wait",
         "inspect",
@@ -147,6 +149,7 @@ RECEIPTS = frozenset(
         "local_ax_guard_cancelled",
         "local_ax_guard_timeout",
         "confirm_target_changed",
+        "press_unverified",
         "rejected",
         "blocked_readonly",
         "open_not_found",
@@ -183,6 +186,7 @@ ERROR_CODES = frozenset(
         "local_ax_guard_cancelled",
         "local_ax_guard_timeout",
         "confirm_target_changed",
+        "press_unverified",
         "loop_blocked_same_zone",
         "skipped_roi_mutated",
         "open_not_found",
@@ -202,6 +206,26 @@ ERROR_CODES = frozenset(
         "stuck",
         "stopped",
         "unverified",
+        "other",
+    }
+)
+VIAS = frozenset(
+    {
+        "ax-confirm",
+        "ax-focus",
+        "ax-insert",
+        "ax-press",
+        "ax-read",
+        "ax-select-all",
+        "ax-value",
+        "clipboard",
+        "hid-events",
+        "none",
+        "noop",
+        "workspace",
+        "windows-app",
+        "pid-events",
+        "overlay",
         "other",
     }
 )
@@ -232,6 +256,7 @@ _KEY_ORDER: tuple[str, ...] = (
     "zooms",
     "tool",
     "verbs",
+    "via",
     "ctrl",
     "rcpt",
     "err",
@@ -425,6 +450,15 @@ def normalize_verb(raw: object) -> str:
     return v if v in VERBS else "other"
 
 
+def normalize_via(raw: object) -> str:
+    if not isinstance(raw, str):
+        return "other"
+    v = raw.strip().lower()
+    if v == "windows-app":
+        return "workspace"
+    return v if v in VIAS else "other"
+
+
 def normalize_receipt(raw: object) -> str:
     if not isinstance(raw, str):
         return "other"
@@ -509,6 +543,8 @@ def _sanitize_field(key: str, value: object) -> str | None:
         return normalize_model(value)
     if key == "verbs":
         return _normalize_list(value, VERBS, normalize_verb, max_items=8)
+    if key == "via":
+        return _normalize_list(value, VIAS, normalize_via, max_items=8)
     if key == "rcpt":
         return _normalize_list(value, RECEIPTS, normalize_receipt, max_items=6)
     if key == "caps":
@@ -601,6 +637,8 @@ def sanitize_agent_trace_line(line: str) -> str | None:
         if key == "task" and not _TASK_RE.fullmatch(val):
             return None
         if key == "verbs" and not all(v in VERBS for v in val.split(",")):
+            return None
+        if key == "via" and not all(v in VIAS for v in val.split(",")):
             return None
         if key == "rcpt" and not all(r in RECEIPTS for r in val.split(",")):
             return None

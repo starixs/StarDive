@@ -14,7 +14,7 @@ import uuid
 from asyncio import CancelledError, current_task
 from collections.abc import Callable
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from io import BytesIO
 
 from PIL import Image, ImageChops
@@ -1030,6 +1030,8 @@ class LiveStep:
     client_at: float | None = None
     posted_client_at: float | None = None
     readback_at: float | None = None
+    via: str = ""
+    vias: list[str] = field(default_factory=list)
     error: str = "not_dispatched"
     trace: Callable[..., None] | None = None
 
@@ -1493,6 +1495,13 @@ class WireSink(Executor):
         pre_open_bundle = raw_pre_bundle if isinstance(raw_pre_bundle, str) and raw_pre_bundle else None
         ack_timeout = command_ack_timeout_s(cmd.verb, wait_ms=cmd.args.get("ms") if cmd.verb == "wait" else None)
         reply = await s.request(s.cmd_id, "computer.commands", ack_timeout, cmds=[item])
+        if step and isinstance(reply, dict):
+            observed_via = reply.get("observed")
+            raw_via = observed_via.get("via") if isinstance(observed_via, dict) else None
+            if isinstance(raw_via, str) and raw_via.strip():
+                via_clean = raw_via.strip()
+                step.via = via_clean
+                step.vias.append(via_clean)
         if step and step.record_command:
             step.record_command(None, reply)
             step.record_confirmation(item, reply)

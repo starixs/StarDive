@@ -906,9 +906,192 @@ def test_session_live_act_and_qwen_direct_visible_control_lane_end_to_end(monkey
             bg_step = LiveStep(source=frame, mode="background", frame_ts=frame.t, epoch=0)
             await session.live_act([bg_cmd.raw], step=bg_step, elements=bg_table, ax_only=False)
             assert bg_step.text_verified is True
+            assert bg_step.via == "ax-value"
+            assert bg_step.vias == ["ax-value"]
 
             await agent.close()
         finally:
             await session.close()
 
     asyncio.run(run())
+
+
+def test_live_step_and_agent_trace_report_execution_via_channel(monkeypatch, capsys):
+    """Both Layer-1 visible-control lane and Layer-2 visual click emit content-free via= in brain.log."""
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from brain_host import as_brain_host
+
+    from freefall.agent_trace import sanitize_agent_trace_line
+    from freefall.config import Config
+    from freefall.live.qwen_direct import QwenDirectLiveAgent
+    from freefall.server.dispatch import LiveStep
+    from freefall.server.session import Session
+    from freefall.stardive.dsl import parse_dsl_line
+    from freefall.types import Frame
+
+    as_brain_host(monkeypatch, "macos")
+
+    async def run():
+        session = Session(Config(provider="fake:demo"))
+        session.mode = "drive"
+        session.local = False
+        session.owner = True
+        session.owner_proof = "verified"
+        session.platform = "macos"
+        session.capabilities = {"ax.controls", "ax.query", "seed.direct", "input.local_confirm", "live"}
+        session.displays = {1: {"id": 1, "width_pt": 1280, "height_pt": 800, "scale": 1.0}}
+        session.emit = AsyncMock()
+
+        from io import BytesIO
+
+        from PIL import Image
+
+        buf = BytesIO()
+        Image.new("RGB", (64, 64), (20, 30, 40)).save(buf, format="JPEG")
+        valid_jpeg = buf.getvalue()
+
+        frame = Frame(
+            valid_jpeg,
+            1280,
+            800,
+            session.clock.now(),
+            seq=10,
+            meta={"meta_received": True, "display": 1, "region": [0, 0, 1280, 800]},
+        )
+        session.ring.push(frame)
+
+        next_reply: dict = {
+            "ok": True,
+            "at": 10.1,
+            "observed": {"via": "ax-press", "role": "AXButton"},
+        }
+
+        async def fake_request(cmd_id, kind, timeout, **payload):
+            if kind == "ax.query":
+                return {
+                    "controls_table": "ui_0123456789abcdef0123456789abcdef",
+                    "frame": [1280, 800],
+                    "elements": [
+                        {
+                            "n": 1,
+                            "id": "u1|settings",
+                            "role": "AXButton",
+                            "title": "设置",
+                            "x": 100,
+                            "y": 100,
+                            "w": 60,
+                            "h": 40,
+                        },
+                    ],
+                }
+            if kind == "computer.commands":
+                return dict(next_reply)
+            return {}
+
+        session.request = fake_request
+
+        class _SingleClickAdapter:
+            arch = "realtime_ws"
+            model = "qwen3.8-omni-flash-realtime"
+            max_hot_ws_turns = 1
+
+            def __init__(self):
+                self._ws = object()
+                self.calls = 0
+                self.last_telemetry = type(
+                    "Tel",
+                    (),
+                    {
+                        "error": None,
+                        "cancelled": False,
+                        "ttft_ms": 10.0,
+                        "input_tokens": 10,
+                        "output_tokens": 2,
+                        "image_tokens": 0,
+                        "cached_tokens": 0,
+                    },
+                )()
+
+            async def open(self, system_prompt):
+                pass
+
+            async def close(self, **kw):
+                pass
+
+            async def retire_socket(self, **kw):
+                pass
+
+            async def stream_turn(self, **kw):
+                self.calls += 1
+                if self.calls == 1:
+                    yield "click 500 500\n"
+                else:
+                    yield "done 已点击\n"
+
+        agent = QwenDirectLiveAgent(
+            session,
+            "qwen-direct:qwen3.8-omni-flash-realtime",
+            adapter=_SingleClickAdapter(),
+            record_replay=False,
+            bypass_gate=False,
+        )
+        try:
+            # 1. Layer-1 visible-control hit emits ev=step with via=ax-press
+            handled = await agent._try_visible_control_lane("点击设置", text_input=True)
+            assert handled is True
+
+            # 2. Failed press_unverified still records step.via = "ax-press"
+            next_reply = {
+                "ok": False,
+                "at": 10.2,
+                "error": "press_unverified",
+                "observed": {"via": "ax-press", "posted": "1"},
+            }
+            step_err = LiveStep(source=frame, mode="drive", frame_ts=frame.t, epoch=0)
+            await session.live_act(["click 120 120"], step=step_err)
+            assert step_err.via == "ax-press"
+            assert step_err.vias == ["ax-press"]
+
+            # 3. Layer-2 visual click records via=ax-press via _dispatch_dsl -> _last_action_via
+            next_reply = {
+                "ok": True,
+                "at": 10.3,
+                "observed": {"via": "ax-press", "screen_x": "640.5", "screen_y": "400.5"},
+            }
+            click_cmd = parse_dsl_line("click 500 500")
+            assert click_cmd is not None
+            rcpt, ctrl = await agent._dispatch_dsl(click_cmd, frame, 10.3)
+            assert ctrl in ("observe", "continue")
+            assert agent._last_action_via == "ax-press"
+
+            # 4. End-to-end visual turn emits agent.trace ev=step with verbs=click via=ax-press
+            next_reply = {
+                "ok": True,
+                "at": 10.4,
+                "observed": {"via": "ax-press", "screen_x": "640.5", "screen_y": "400.5"},
+            }
+            frame2 = Frame(
+                valid_jpeg,
+                1280,
+                800,
+                session.clock.now(),
+                seq=11,
+                meta={"meta_received": True, "display": 1, "region": [0, 0, 1280, 800]},
+            )
+            session.ring.push(frame2)
+            # Clear replay lock from step 3 and run visual turn (misses Layer-1 because prompt is not single control)
+            agent._reset_replay_state()
+            await agent.run_text_once("帮我算 15 乘以 18")
+            await agent.close()
+        finally:
+            await session.close()
+
+    asyncio.run(run())
+    err = capsys.readouterr().err
+    step_lines = [ln for ln in err.splitlines() if ln.startswith("agent.trace ") and "ev=step" in ln]
+    assert any("verbs=el_press" in ln and "via=ax-press" in ln for ln in step_lines), step_lines
+    assert any("verbs=click" in ln and "via=ax-press" in ln for ln in step_lines), step_lines
+    for ln in step_lines:
+        assert sanitize_agent_trace_line(ln) == ln, ln
