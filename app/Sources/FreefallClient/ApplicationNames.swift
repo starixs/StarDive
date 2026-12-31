@@ -13,6 +13,7 @@ enum ApplicationNames {
         var localizedName: String? { get }
         var executableURL: URL? { get }
         var bundleURL: URL? { get }
+        var activationPolicy: NSApplication.ActivationPolicy { get }
     }
 
     static func running<App: Running>(_ name: String, in apps: [App],
@@ -22,14 +23,37 @@ enum ApplicationNames {
         func keepLooking(_ hits: [App]) -> Bool {
             hits.count <= 1 && hits.first?.bundleURL == nil
         }
-        var hits = apps.filter { $0.bundleIdentifier?.lowercased() == q }
-        if keepLooking(hits) { hits = apps.filter { $0.localizedName?.lowercased() == q } }
-        if keepLooking(hits) { hits = apps.filter { $0.executableURL?.lastPathComponent.lowercased() == q } }
-        guard let first = hits.first else { return installed() }
-        let path = first.bundleURL?.path
-        guard hits.dropFirst().allSatisfy({ $0.bundleURL?.path == path }) else { return nil }
-        guard let path else { return hits.count == 1 ? installed() : nil }
-        return .app(path: path)
+        func singleBundle(_ hits: [App]) -> OpenTarget? {
+            guard let path = hits.first?.bundleURL?.path,
+                  hits.dropFirst().allSatisfy({ $0.bundleURL?.path == path }) else { return nil }
+            return .app(path: path)
+        }
+
+        let identifiers = apps.filter { $0.bundleIdentifier?.lowercased() == q }
+        if !keepLooking(identifiers) { return singleBundle(identifiers) }
+        let names = apps.filter { $0.localizedName?.lowercased() == q }
+        if !keepLooking(names) { return singleBundle(names) ?? hostOfHelpers(in: names) }
+        let executables = apps.filter { $0.executableURL?.lastPathComponent.lowercased() == q }
+        return keepLooking(executables) ? installed() : singleBundle(executables)
+    }
+
+    /// Break display-name ties only when the matching regular app contains
+    /// every other matching bundle as a non-regular helper.
+    private static func hostOfHelpers<App: Running>(in hits: [App]) -> OpenTarget? {
+        guard let host = hits.first(where: { $0.activationPolicy == .regular })?.bundleURL,
+              host.isFileURL, host.pathExtension.lowercased() == "app" else { return nil }
+        let contents = host.path + "/Contents/"
+        let resolvedContents = host.resolvingSymlinksInPath().path + "/Contents/"
+        for app in hits {
+            guard let url = app.bundleURL else { return nil }
+            if url.path == host.path { continue }
+            // A stale path or a link into or out of the bundle cannot break a tie.
+            guard app.activationPolicy != .regular, url.isFileURL, url.pathExtension.lowercased() == "app",
+                  url.path.hasPrefix(contents),
+                  (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
+                  url.resolvingSymlinksInPath().path.hasPrefix(resolvedContents) else { return nil }
+        }
+        return .app(path: host.path)
     }
 
     /// How a name matched a bundle. `identity`: its filename, bundle

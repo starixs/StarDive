@@ -11,6 +11,7 @@ import Testing
 
     func executor(_ mode: InputMode, opens: Opens) -> Executor {
         let e = Executor(mode: mode)
+        e.runningPID = { _ in nil }
         e.resolveOpen = { name in
             switch name.lowercased() {
             case "safari": return .app(path: "/Applications/Safari.app")
@@ -238,6 +239,20 @@ import Testing
         #expect(opens.calls.count == 2)
     }
 
+    @Test func backgroundBindsAnExistingAppWithoutSendingReopen() {
+        let opens = Opens()
+        let e = executor(.background, opens: opens)
+        e.runningPID = { $0 == "/Applications/Safari.app" ? 4242 : nil }
+        let result = e.execute(.open(target: "Safari"), mapping: nil)
+        #expect(result.ok && result.via == "noop" && result.observed["open"] == "app" && result.postedAt == nil)
+        #expect(opens.calls.isEmpty && e.lastPID == 4242 && e.launchingPath == nil)
+
+        let drive = executor(.drive, opens: opens)
+        drive.runningPID = e.runningPID
+        #expect(drive.execute(.open(target: "Safari"), mapping: nil).ok)
+        #expect(opens.calls.count == 1 && opens.calls.first?.1 == true)
+    }
+
     /// Background mode stopped on step 1 with `no_target_app`: `open "Safari"`
     /// opened it without bringing it forward, and the next key had nowhere to
     /// go. The app just opened now receives keys and typing.
@@ -278,23 +293,24 @@ import Testing
             return running
         }
         try #require(e.execute(.open(target: "Browser"), mapping: nil).ok)
-        try #require(lookups == 1 && e.launchingPath == path)
+        // One check for reuse and one for the newly launched process.
+        try #require(lookups == 2 && e.launchingPath == path)
         func report() -> String? {
             ClientSession.reportedBundle("fixture.front", frontPID: 4343,
                                          keysPID: e.targetPID(at: nil, waitForLaunch: false))
         }
         #expect(report() == nil)
-        #expect(lookups == 1)
+        #expect(lookups == 2)
         // A missed key lookup keeps the path, even if the app appears before the next report.
         #expect(e.targetPID(at: nil) == nil)
-        #expect(lookups == 2 && e.launchingPath == path && e.lastPID == nil)
+        #expect(lookups == 3 && e.launchingPath == path && e.lastPID == nil)
         running = 4343
         #expect(report() == nil)
-        #expect(lookups == 2 && e.launchingPath == path && e.lastPID == nil)
+        #expect(lookups == 3 && e.launchingPath == path && e.lastPID == nil)
         #expect(e.targetPID(at: nil) == 4343)
-        #expect(lookups == 3 && e.launchingPath == nil && e.lastPID == 4343)
+        #expect(lookups == 4 && e.launchingPath == nil && e.lastPID == 4343)
         #expect(report() == "fixture.front")
-        #expect(lookups == 3 && e.postedCount == 0)
+        #expect(lookups == 4 && e.postedCount == 0)
     }
 
     /// Public benchmark: "open calculator and add 2 and 2" typed into Finder.

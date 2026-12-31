@@ -1959,9 +1959,18 @@ public final class Executor {
         case .folder:
             kind = "folder"
         }
+        // A running app may activate itself on reopen even when NSWorkspace
+        // requests no activation. Background only needs its exact process.
+        var existingPID: pid_t?
+        if mode == .background, case .app(let path) = target, let pid = runningPID(path), pid > 0 {
+            existingPID = pid
+        }
         if let veto = activePreDispatchCheck?() { return fail(veto) }
-        let t = clock.now()
-        if let err = performOpen(target, mode == .drive) { return fail(err) }
+        var postedAt: Double?
+        if existingPID == nil {
+            postedAt = clock.now()
+            if let err = performOpen(target, mode == .drive) { return fail(err) }
+        }
         switch target {
         case .app(let path): taskOpens?.lastApp = URL(fileURLWithPath: path)
         case .folder: taskOpens?.lastApp = nil
@@ -1971,7 +1980,7 @@ public final class Executor {
             launchingPath = nil
             switch target {
             case .app(let path):
-                let running = runningPID(path)
+                let running = existingPID ?? runningPID(path)
                 if bindLive {
                     let instance = running.flatMap(processIdentity)
                     stateLock.withLock { openedLive = (path, instance) }
@@ -1994,7 +2003,7 @@ public final class Executor {
                 observed["opened_app"] = app.localizedName
             }
         }
-        return ExecOutcome(ok: true, via: "workspace", postedAt: t, observed: observed)
+        return ExecOutcome(ok: true, via: existingPID == nil ? "workspace" : "noop", postedAt: postedAt, observed: observed)
     }
 
     // MARK: - copy X Y W H
