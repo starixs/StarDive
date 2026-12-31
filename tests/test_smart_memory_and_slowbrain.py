@@ -999,6 +999,12 @@ def test_prompt_slimmed_by_default_and_mounts_specialized_rules_on_demand(tmp_pa
     assert "For voice-spoken Chinese person/contact lookup" in standby
     assert "6-24个轮廓点" not in standby
     assert "copy X Y W H" not in standby
+    # Audio already appended on the standby session must not be cleared simply
+    # because an ordinary transcript or a local denial became available.
+    for text in ("拒绝", "打开文件", "帮我把"):
+        assert agent._effective_base_prompt(user_hint=text, voice_turn=True) == standby
+    voice_copy = agent._effective_base_prompt(user_hint="把这张卡片截图", voice_turn=True)
+    assert "copy X Y W H" in voice_copy and "For voice-spoken Chinese person/contact lookup" in voice_copy
 
     # On-demand triggers mount only the relevant rule block.
     canvas_prompt = agent._effective_base_prompt(user_hint="在白板上画一个圆")

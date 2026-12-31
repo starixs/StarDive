@@ -161,7 +161,12 @@ fn check_desktop_loss(background: bool) {
     }
     use win::{desktop_guard::Reason, monitor::Monitor};
     let _com = win::init().unwrap();
-    let fx = fixture();
+    // The fixture reports its PID before we know who owns foreground focus.
+    // Give the real capture guard a verifiable, ordinary control before the
+    // monitor starts. Neither execution mode may activate a window for us.
+    const NAME_ID: i32 = 1; // src/bin/fixture.rs
+    let fx = launch_fixture(&["--arrow-edit"]);
+    foreground_fixture(&fx, Some(NAME_ID));
     let target = TargetBinding {
         pid: fx.pid,
         start_time: win::probe::start_time(fx.pid).unwrap(),

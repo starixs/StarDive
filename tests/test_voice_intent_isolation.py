@@ -894,9 +894,7 @@ def test_voice_floor_preserves_in_task_goal_notes_compacted_and_history():
     ctx._step_counter = 16
     ctx.remember_action("click 500 680", "dispatched")
 
-    header = ctx._compact_header(
-        "- step 11: act=click 500 680 | receipt=dispatched\n- step 12: act=note | receipt=ok"
-    )
+    header = ctx._compact_header("- step 11: act=click 500 680 | receipt=dispatched\n- step 12: act=note | receipt=ok")
     snap = ctx.live_snapshot(include_compacted=True, include_goal=True, include_history_index=True)
 
     # All in-task memory survives compaction and WS pruning.

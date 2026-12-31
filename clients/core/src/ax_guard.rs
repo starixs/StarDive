@@ -841,7 +841,9 @@ pub fn is_search_or_address_field(snap: &AxTargetSnapshot) -> bool {
     if !snap.is_text_role() {
         return false;
     }
-    let lower = snap.name_text().trim().to_lowercase();
+    let lower = join_non_empty(&[&snap.title, &snap.label, &snap.help])
+        .trim()
+        .to_lowercase();
     if lower.is_empty() {
         return false;
     }
@@ -875,11 +877,14 @@ pub fn is_chat_or_mail_composer(snap: &AxTargetSnapshot) -> bool {
     if !snap.is_text_role() || is_search_or_address_field(snap) {
         return false;
     }
-    let lower = snap.name_text().trim().to_lowercase();
-    if lower.is_empty() {
+    let lower_name = snap.name_text().trim().to_lowercase();
+    if !lower_name.is_empty() && DOCUMENT_FILE_EXTENSIONS.iter().any(|ext| lower_name.ends_with(ext)) {
         return false;
     }
-    if DOCUMENT_FILE_EXTENSIONS.iter().any(|ext| lower.ends_with(ext)) {
+    let lower = join_non_empty(&[&snap.title, &snap.label, &snap.help])
+        .trim()
+        .to_lowercase();
+    if lower.is_empty() {
         return false;
     }
     CHAT_OR_MAIL_COMPOSER_HINTS.iter().any(|hint| {
@@ -1364,6 +1369,34 @@ mod tests {
         };
         assert!(is_search_or_address_field(&search));
         assert_eq!(match_risk_keyword(&search, true), None);
+
+        // Electron/Chromium chat composers often expose placeholder hints via help text rather than title.
+        let help_composer = AxTargetSnapshot {
+            role: "Edit".into(),
+            help: "发给 林清河".into(),
+            ..Default::default()
+        };
+        assert!(is_chat_or_mail_composer(&help_composer));
+        assert_eq!(match_risk_keyword(&help_composer, false), None);
+        assert_eq!(match_risk_keyword(&help_composer, true), Some("发送"));
+
+        let help_search = AxTargetSnapshot {
+            role: "Edit".into(),
+            help: "搜索聊天记录".into(),
+            ..Default::default()
+        };
+        assert!(is_search_or_address_field(&help_search));
+        assert!(!is_chat_or_mail_composer(&help_search));
+        assert_eq!(match_risk_keyword(&help_search, true), None);
+
+        let doc_with_help = AxTargetSnapshot {
+            role: "Document".into(),
+            title: "chat_notes.md".into(),
+            help: "按 Enter 发送".into(),
+            ..Default::default()
+        };
+        assert!(!is_chat_or_mail_composer(&doc_with_help));
+        assert_eq!(match_risk_keyword(&doc_with_help, true), None);
     }
 
     #[test]

@@ -53,6 +53,19 @@ struct LocalAXGuardTests {
         #expect(LocalAXGuard.matchRiskKeyword(in: chatFocusInsideDialog, forReturnSubmit: false) == nil)
         let baiduSupportChat = AXTargetSnapshot(role: "AXTextArea", title: "输入消息给百度客服")
         #expect(LocalAXGuard.matchRiskKeyword(in: baiduSupportChat, forReturnSubmit: true) == "发送")
+        // Electron/web chat composers exposing placeholder text via help/AXPlaceholderValue must confirm on Return,
+        // while search fields whose placeholder mentions chat ("搜索聊天记录") stay safe and document editors stay excluded.
+        let placeholderChat = AXTargetSnapshot(role: "AXTextArea", title: "", label: "", help: "发给 林清河")
+        #expect(LocalAXGuard.isChatOrMailComposer(placeholderChat))
+        #expect(LocalAXGuard.matchRiskKeyword(in: placeholderChat, forReturnSubmit: false) == nil)
+        #expect(LocalAXGuard.matchRiskKeyword(in: placeholderChat, forReturnSubmit: true) == "发送")
+        let placeholderSearch = AXTargetSnapshot(role: "AXTextField", title: "", label: "", help: "搜索聊天记录")
+        #expect(LocalAXGuard.isSearchOrAddressField(placeholderSearch))
+        #expect(!LocalAXGuard.isChatOrMailComposer(placeholderSearch))
+        #expect(LocalAXGuard.matchRiskKeyword(in: placeholderSearch, forReturnSubmit: true) == nil)
+        let docWithHelp = AXTargetSnapshot(role: "AXTextArea", title: "chat_notes.md", help: "按 Enter 发送")
+        #expect(!LocalAXGuard.isChatOrMailComposer(docWithHelp))
+        #expect(LocalAXGuard.matchRiskKeyword(in: docWithHelp, forReturnSubmit: true) == nil)
         // Search boxes and ordinary/document editors must never prompt on Return, even if surrounding dialog mentions send.
         let searchBox = AXTargetSnapshot(role: "AXSearchField", title: "百度搜索")
         #expect(LocalAXGuard.matchRiskKeyword(in: searchBox, forReturnSubmit: true) == nil)
