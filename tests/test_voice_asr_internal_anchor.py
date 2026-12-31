@@ -568,3 +568,493 @@ def test_terminal_blocked_unknown_retire_goal_and_unwindowed_adapter_skips_pin(m
             assert any(f"[当前用户语音指令：{goal_b}]" in t for t in created_b), created_b
 
     asyncio.run(run())
+
+
+def test_cancelled_and_failed_turns_skip_dialogue_history_and_ltm_updates(monkeypatch):
+    """Track A-direct: Cancelled, failed, and errored turns must NOT pollute dialogue history or LTM."""
+
+    async def run():
+        # 1. Cancelled turn (voice barge-in / user stop mid-turn after mutating `type`) must skip dialogue & LTM writes.
+        client_c = _client(monkeypatch)
+        peer_c = _NativeVadPeer(
+            vad_replies=[{"transcript": "帮我算一下十五乘十八", "reply": 'type "15*8"\n'}],
+            manual_replies=["click 300 400\n", "done 270\n"],
+            vad_trigger_audio_bytes=3200,
+        )
+        async with _native_live(monkeypatch, [peer_c], client=client_c) as (agent, _, mic, _dial):
+            orig_dispatch = agent._dispatch_dsl
+
+            async def cancel_on_step1(cmd, *args, **kwargs):
+                res = await orig_dispatch(cmd, *args, **kwargs)
+                if cmd.verb == "click":
+                    agent._interrupt_reason = "user_stop"
+                    agent._cancel_event.set()
+                return res
+
+            monkeypatch.setattr(agent, "_dispatch_dsl", cancel_on_step1)
+            ltm_local_calls: list[dict] = []
+            ltm_distill_calls: list[dict] = []
+            monkeypatch.setattr(
+                agent.context,
+                "queue_ltm_local_update",
+                lambda **kw: ltm_local_calls.append(kw) or False,
+            )
+            monkeypatch.setattr(
+                agent,
+                "_schedule_ltm_distillation",
+                lambda **kw: ltm_distill_calls.append(kw),
+            )
+
+            await mic.feed(12, VOICE)
+            await _until(lambda: agent.turn is not None and agent.turn.done())
+            assert list(agent.context._dialogue_history) == []
+            assert ltm_local_calls == []
+            assert ltm_distill_calls == []
+
+        # 2. Failed/errored turn (even after an earlier action in the turn) must skip dialogue & LTM writes,
+        # while a later clean done turn DOES record.
+        client_f = _client(monkeypatch)
+        peer_f = _NativeVadPeer(
+            vad_replies=[
+                {"transcript": "打开不存在的应用", "reply": 'type "broken"\n'},
+                {"transcript": "你好", "reply": "done 你好，有什么可以帮你？\n"},
+            ],
+            manual_replies=["open NonExistentApp\n"],
+            vad_trigger_audio_bytes=3200,
+        )
+        async with _native_live(monkeypatch, [peer_f], client=client_f) as (agent, _, mic, _dial):
+            orig_dispatch = agent._dispatch_dsl
+
+            async def fail_open(cmd, *args, **kwargs):
+                if cmd.verb == "open":
+                    return "open_unavailable", "failed"
+                return await orig_dispatch(cmd, *args, **kwargs)
+
+            monkeypatch.setattr(agent, "_dispatch_dsl", fail_open)
+            ltm_local_calls2: list[dict] = []
+            monkeypatch.setattr(
+                agent.context,
+                "queue_ltm_local_update",
+                lambda **kw: ltm_local_calls2.append(kw) or False,
+            )
+            monkeypatch.setattr(agent, "_schedule_ltm_distillation", lambda **kw: None)
+
+            await mic.feed(12, VOICE)
+            await _until(lambda: agent.turn is not None and agent.turn.done())
+            assert list(agent.context._dialogue_history) == [], "failed turn must not pollute dialogue history"
+            assert ltm_local_calls2 == [], "failed turn must not trigger LTM update"
+
+            peer_f._vad_triggered = False
+            await mic.feed(12, VOICE)
+            await _until(lambda: agent.stats["turns"] >= 2 and agent.turn.done())
+            assert len(agent.context._dialogue_history) == 1
+            assert agent.context._dialogue_history[0].user_text == "你好"
+            assert len(ltm_local_calls2) == 1
+
+    asyncio.run(run())
+
+
+def test_step1_recall_hint_uses_clean_goal_never_step_receipt(monkeypatch):
+    """Track A-direct: Step 1+ `set_recall_hint` must pass the clean voice/text goal, never `[step N] ...`."""
+
+    async def run():
+        goal = "算一下15乘18"
+        client = _client(monkeypatch)
+        peer = _NativeVadPeer(
+            vad_replies=[{"transcript": goal, "reply": "click 300 400\n"}],
+            manual_replies=["done 270\n"],
+            vad_trigger_audio_bytes=3200,
+        )
+        peer2 = _NativeVadPeer(
+            vad_replies=[],
+            manual_replies=["click 400 500\n", "done 已完成\n"],
+            vad_trigger_audio_bytes=3200,
+        )
+        async with _native_live(monkeypatch, [peer, peer2], client=client) as (agent, _, mic, _dial):
+            seen_queries: list[str] = []
+            orig_hint = agent.context.set_recall_hint
+
+            def spy_hint(*, query=None, frontmost_app=None):
+                seen_queries.append(str(query or ""))
+                return orig_hint(query=query, frontmost_app=frontmost_app)
+
+            monkeypatch.setattr(agent.context, "set_recall_hint", spy_hint)
+
+            await mic.feed(12, VOICE)
+            await _until(lambda: agent.turn is not None and agent.turn.done() and agent.stats["steps"] >= 2)
+            assert len(seen_queries) >= 2
+            assert all(not q.startswith("[step ") for q in seen_queries), seen_queries
+            assert all("dispatched_" not in q for q in seen_queries), seen_queries
+            assert seen_queries[-1] == goal, seen_queries
+
+            # Multi-step typed-text turn must also keep the clean user prompt on Step 1+.
+            seen_queries.clear()
+            assert agent.submit_text("把结果复制到备忘录") is True
+            await _until(lambda: agent.stats["turns"] >= 2 and agent.turn.done() and agent.stats["steps"] >= 4)
+            assert len(seen_queries) >= 2
+            assert all(q == "把结果复制到备忘录" for q in seen_queries), seen_queries
+
+    asyncio.run(run())
+
+
+def test_typed_text_isolates_unrelated_task_even_when_voice_floor_is_none(monkeypatch):
+    """Track A-direct: An unrelated typed-text task must isolate prior task state even if `voice_floor` is None."""
+
+    async def run():
+        client = _client(monkeypatch)
+        peer = _NativeVadPeer(
+            vad_replies=[],
+            manual_replies=["done 昨天天气晴\n", "done 270\n"],
+            vad_trigger_audio_bytes=3200,
+        )
+        async with _native_live(monkeypatch, [peer], client=client) as (agent, _, _mic, _dial):
+            assert agent.context.voice_floor is None
+            assert agent.submit_text("帮我查一下天气") is True
+            await _until(lambda: agent.turn is not None and agent.turn.done())
+            # Seed a prior-task failure & compacted note from Task 1 while voice_floor is still None.
+            agent.context.queue_failure("click", "click 100 100", "stale_target")
+            agent.context._compacted_summary = "- step 1: old weather task failed"
+            assert agent.context.voice_floor is None
+
+            # Brand-new unrelated typed-text Task 2 must isolate Task 1!
+            assert agent.submit_text("打开计算器算 15 乘 18") is True
+            await _until(lambda: agent.stats["turns"] >= 2 and agent.turn.done())
+            assert agent.context.voice_floor is not None
+            assert agent.context.retire_previous_items is True
+            snap = agent.context.live_snapshot(include_compacted=True, include_goal=True)
+            assert "old weather task failed" not in snap
+            assert "click 100 100" not in snap
+
+    asyncio.run(run())
+
+
+def test_click_loop_monotonic_l0_to_l1_to_l2_never_ping_pongs_to_fullscreen(monkeypatch):
+    """Track B-direct: Repeated zero-visual-change clicks must drill monotonically L0 -> L1 -> L2
+    (and stay in L2), never bouncing L1 -> L0 fullscreen -> L1 ping-pong."""
+    from freefall.types import Frame
+
+    async def run():
+        import pytest
+
+        client = _client(monkeypatch)
+        client.session.capabilities = ("frame.inspect", "frame.inspect.region", "seed.direct", "live")
+
+        peer = _NativeVadPeer(
+            vad_replies=[],
+            manual_replies=[
+                "click 500 500\n",  # Step 0 (L0 fullscreen) -> pre_click_roi or L0->L1
+                "click 500 500\n",  # Step 1 (L1 ROI) -> dispatched_no_visual_change -> MUST drill L1 -> L2!
+                "click 500 500\n",  # Step 2 (L2 ROI) -> dispatched_no_visual_change -> MUST stay in L2, NOT L0!
+                "done ok\n",        # Step 3 (still L2 ROI)
+            ],
+            vad_trigger_audio_bytes=3200,
+        )
+        async with _native_live(monkeypatch, [peer], client=client) as (agent, _, _mic, _dial):
+            import io
+            from PIL import Image
+
+            buf = io.BytesIO()
+            Image.new("RGB", (1152, 640), (40, 44, 52)).save(buf, format="JPEG", quality=80)
+            base_jpeg = buf.getvalue()
+            # High-res display (2560x1440) with cruise frame (1152x640) so native ROI is eligible.
+            cruise = Frame(
+                jpeg=base_jpeg,
+                width=1152,
+                height=640,
+                seq=10,
+                t=1.0,
+                meta={"display": 1, "region": [0, 0, 2560, 1440], "scale": 1.0, "meta_received": True},
+            )
+            client.session.ring.push(cruise)
+            agent._latest_frame = cruise
+            requested_regions: list[tuple[int, int, int, int]] = []
+            roi_seq = [100]
+
+            async def fake_request_roi(raw_f, req_region, *, authority=None):
+                requested_regions.append(tuple(req_region))
+                roi_seq[0] += 1
+                agent._last_hires_status = "ok"
+                roi_f = Frame(
+                    jpeg=base_jpeg,
+                    width=1152,
+                    height=640,
+                    seq=roi_seq[0],
+                    t=raw_f.t + 0.05,
+                    meta={
+                        "display": 1,
+                        "region": [0, 0, 2560, 1440],
+                        "scale": 1.0,
+                        "meta_received": True,
+                        "crop_region": [float(v) for v in req_region],
+                    },
+                )
+                return roi_f, raw_f
+
+            async def fake_request_inspect(raw_f, *, authority=None):
+                pytest.fail("click_loop inside native ROI must NOT bounce to fullscreen _request_inspect_frame")
+
+            async def fake_dispatch(cmd, *args, **kwargs):
+                if cmd.verb == "click":
+                    return "dispatched_no_visual_change", "observe"
+                if cmd.verb == "done":
+                    return "done", "done"
+                return "ok", "continue"
+
+            monkeypatch.setattr(agent, "_request_roi_frame", fake_request_roi)
+            monkeypatch.setattr(agent, "_request_inspect_frame", fake_request_inspect)
+            monkeypatch.setattr(agent, "_dispatch_dsl", fake_dispatch)
+
+            assert agent.submit_text("点击关闭按钮") is True
+            await _until(lambda: agent.turn is not None and agent.turn.done())
+
+            # Verify monotonic funnel progression:
+            # 1) requested_regions[0] = L1 ROI (from pre_click_roi on Step 0)
+            # 2) requested_regions[1] = L2 ROI (strictly narrower than L1 after L1 no-visual-change!)
+            # 3) requested_regions[2] = stays at L2 ROI (sticky, NEVER bounces back to L0 fullscreen!)
+            assert len(requested_regions) >= 3, requested_regions
+            l1 = requested_regions[0]
+            l2 = requested_regions[1]
+            l2_stay = requested_regions[2]
+            assert l2[2] < l1[2] and l2[3] < l1[3], f"expected L2 narrower than L1: L1={l1}, L2={l2}"
+            assert l2_stay == l2, f"expected sticky stay at L2, got {l2_stay} vs {l2}"
+
+    asyncio.run(run())
+
+
+def test_roi_single_quantization_avoids_integer_norm_double_rounding():
+    """Track B-direct: ROI local 0..1000 coords must map directly to full-screen pixels in ONE
+    rounding step without intermediate integer 0..1000 quantization."""
+    from freefall.live.qwen_direct import dsl_to_stardive_line
+    from freefall.stardive.dsl import ActionCommand
+
+    # Exact global norm = (312.5 + 417 * 0.24, 405.2 + 521 * 0.24) = (412.58, 530.24)
+    # On 1920x1080: exact pixels = (792.1536, 572.6592) -> nearest integer = (792, 573).
+    # Double-quantizing through integer 0..1000 gives round(412.58)=413 -> round(413*1.92)=793 (WRONG!).
+    crop_region = (312.5, 405.2, 240.0, 240.0)
+    local_click = ActionCommand(verb="click", args={"x": 417, "y": 521}, raw="click 417 521")
+    line = dsl_to_stardive_line(local_click, 1920, 1080, crop_region=crop_region)
+    assert line == "click 792 573", line
+
+    # Also verify drag (2-point & polyline) and copy avoid intermediate 0..1000 rounding.
+    local_drag = ActionCommand(
+        verb="drag",
+        args={"x1": 417, "y1": 521, "x2": 500, "y2": 600},
+        raw="drag 417 521 500 600",
+    )
+    # x2 = 312.5 + 120.0 = 432.5 -> 432.5 * 1.92 = 830.4 -> 830 (old int round(432.5)=432 -> 829)
+    # y2 = 405.2 + 144.0 = 549.2 -> 549.2 * 1.08 = 593.136 -> 593
+    drag_line = dsl_to_stardive_line(local_drag, 1920, 1080, crop_region=crop_region)
+    assert drag_line == "drag 792 573 830 593", drag_line
+
+    # P2-1 regression: `crop_box` supplied without `crop_src_dim` must default to (width, height)
+    # rather than silently treating crop-local coords as full-screen!
+    box_click = ActionCommand(verb="click", args={"x": 500, "y": 500}, raw="click 500 500")
+    assert dsl_to_stardive_line(box_click, 1920, 1080, crop_box=(0, 0, 480, 270)) == "click 240 135"
+
+
+def test_round1_regressions_typed_continuations_secrets_roi_fallback_and_dialogue_hygiene(monkeypatch):
+    """Round 1 adversarial review regressions:
+    - P1-1: Open-ended `ask` answers, Gate 4 confirm replies, and `references_previous_answer` follow-ups
+      preserve active task context without wiping WS items or hiding behind `voice_floor`.
+    - P1-2: Secrets/sensitive typed inputs clear `_ltm_recall_query`; resumed tasks recall the original goal.
+    - P1-3: `_request_roi_frame` returning None during `click_loop` drill resets cleanly to cruise (no blurry software crop).
+    - P1-4: Partial unconfirmed ASR, unconfirmed `confirm_handoff`, and `sensitive_intent` turns skip dialogue/LTM writes."""
+    from freefall.types import Frame
+
+    async def run():
+        # 1. P1-1: Open-ended `ask` (no options) -> typed answer preserves context + `references_previous_answer`
+        client1 = _client(monkeypatch)
+        peer1a = _NativeVadPeer(vad_replies=[], manual_replies=["ask 会议时间定在几点？\n"], vad_trigger_audio_bytes=3200)
+        peer1b = _NativeVadPeer(vad_replies=[], manual_replies=["done 已安排下午三点\n"], vad_trigger_audio_bytes=3200)
+        peer1c = _NativeVadPeer(vad_replies=[], manual_replies=["done 会议时长为30分钟\n"], vad_trigger_audio_bytes=3200)
+        async with _native_live(monkeypatch, [peer1a, peer1b, peer1c], client=client1) as (agent, _, _mic, _dial):
+            assert agent.submit_text("在日历新建会议") is True
+            await _until(lambda: agent.turn is not None and agent.turn.done())
+            assert agent._awaiting_ask_reply is True
+            # Open-ended typed reply MUST NOT isolate or retire Turn 1 WS items!
+            assert agent.submit_text("下午三点") is True
+            await _until(lambda: agent.stats["turns"] >= 2 and agent.turn.done())
+            assert agent.context.retire_previous_items is False
+            assert agent.context.voice_floor is None
+
+            # Follow-up referencing previous answer ("再详细一点") preserves context!
+            assert agent.submit_text("再详细一点") is True
+            await _until(lambda: agent.stats["turns"] >= 3 and agent.turn.done())
+            assert agent.context.retire_previous_items is False
+
+        # 2. P1-2 & P1-4: Sensitive typed turn clears `_ltm_recall_query` and skips dialogue/LTM writes.
+        client2 = _client(monkeypatch)
+        peer2 = _NativeVadPeer(
+            vad_replies=[],
+            manual_replies=["done 已完成\n"],
+            vad_trigger_audio_bytes=3200,
+        )
+        async with _native_live(monkeypatch, [peer2], client=client2) as (agent, _, _mic, _dial):
+            assert agent.submit_text("输入密码 MyS3cret!99") is True
+            await _until(lambda: agent.turn is not None and agent.turn.done())
+            assert agent.context._ltm_recall_query == ""
+            assert list(agent.context._dialogue_history) == []
+
+        # 3. P1-3: `_request_roi_frame` returning None during `click_loop` drill falls back cleanly to cruise
+        # without software-cropping the low-res cruise frame into a tiny L2 patch.
+        client3 = _client(monkeypatch)
+        client3.session.capabilities = ("frame.inspect", "frame.inspect.region", "seed.direct", "live")
+        peer3 = _NativeVadPeer(
+            vad_replies=[],
+            manual_replies=["click 500 500\n", "click 500 500\n", "done ok\n"],
+            vad_trigger_audio_bytes=3200,
+        )
+        async with _native_live(monkeypatch, [peer3], client=client3) as (agent, _, _mic, _dial):
+            import io
+            from PIL import Image
+
+            buf = io.BytesIO()
+            Image.new("RGB", (1152, 640), (40, 44, 52)).save(buf, format="JPEG", quality=80)
+            base_jpeg = buf.getvalue()
+            cruise = Frame(
+                jpeg=base_jpeg,
+                width=1152,
+                height=640,
+                seq=10,
+                t=1.0,
+                meta={"display": 1, "region": [0, 0, 2560, 1440], "scale": 1.0, "meta_received": True},
+            )
+            client3.session.ring.push(cruise)
+            agent._latest_frame = cruise
+            roi_calls = [0]
+
+            async def fail_on_l2_roi(raw_f, req_region, *, authority=None):
+                roi_calls[0] += 1
+                if roi_calls[0] == 1:
+                    agent._last_hires_status = "ok"
+                    return (
+                        Frame(
+                            jpeg=base_jpeg,
+                            width=1152,
+                            height=640,
+                            seq=101,
+                            t=raw_f.t + 0.05,
+                            meta={
+                                "display": 1,
+                                "region": [0, 0, 2560, 1440],
+                                "scale": 1.0,
+                                "meta_received": True,
+                                "crop_region": [float(v) for v in req_region],
+                            },
+                        ),
+                        raw_f,
+                    )
+                # Second call (L1->L2 click_loop drill) fails -> must fall back cleanly to full cruise!
+                agent._last_hires_status = "timeout"
+                return None, raw_f
+
+            async def fake_dispatch(cmd, *args, **kwargs):
+                if cmd.verb == "click":
+                    return "dispatched_no_visual_change", "observe"
+                if cmd.verb == "done":
+                    return "done", "done"
+                return "ok", "continue"
+
+            monkeypatch.setattr(agent, "_request_roi_frame", fail_on_l2_roi)
+            monkeypatch.setattr(agent, "_dispatch_dsl", fake_dispatch)
+            seen_crops: list[object] = []
+            orig_start_turn = agent.context.start_turn
+
+            def spy_start_turn(*args, **kwargs):
+                fr = kwargs.get("frame")
+                seen_crops.append((fr.crop_region if fr else None, fr.crop_box if fr else None))
+                return orig_start_turn(*args, **kwargs)
+
+            monkeypatch.setattr(agent.context, "start_turn", spy_start_turn)
+
+            assert agent.submit_text("点击关闭按钮") is True
+            await _until(lambda: agent.turn is not None and agent.turn.done())
+            assert roi_calls[0] >= 2
+            # Step 2 (after failed L2 ROI request) must NOT have a software crop_region or crop_box!
+            assert seen_crops[2] == (None, None), seen_crops
+            assert seen_crops[-1] == (None, None), seen_crops
+
+        # 4. P1-1b & R2-P1/P2: Gate 4 confirm reply ("允许") preserves context (exercising real step_count > 0),
+        # while abandoning an optioned `ask`, abandoning a Gate 4 `confirm_handoff`, or cancelling an open `ask`
+        # with `cancel_tools()` all isolate a brand-new unrelated typed task.
+        from freefall.live.qwen_direct import _PendingConfirm
+        from freefall.stardive.dsl import ActionCommand
+
+        client4 = _client(monkeypatch)
+        peer4a = _NativeVadPeer(vad_replies=[], manual_replies=["done 已发送\n"], vad_trigger_audio_bytes=3200)
+        peer4b = _NativeVadPeer(vad_replies=[], manual_replies=["ask 发给谁？ | 张三 | 李四\n"], vad_trigger_audio_bytes=3200)
+        peer4c = _NativeVadPeer(vad_replies=[], manual_replies=["done 270\n"], vad_trigger_audio_bytes=3200)
+        peer4d = _NativeVadPeer(vad_replies=[], manual_replies=["done 北京晴\n"], vad_trigger_audio_bytes=3200)
+        peer4e = _NativeVadPeer(vad_replies=[], manual_replies=["ask 几点开始？\n"], vad_trigger_audio_bytes=3200)
+        peer4f = _NativeVadPeer(vad_replies=[], manual_replies=["done 已完成\n"], vad_trigger_audio_bytes=3200)
+        async with _native_live(
+            monkeypatch, [peer4a, peer4b, peer4c, peer4d, peer4e, peer4f], client=client4
+        ) as (agent, _, _mic, _dial):
+            retire_flags_at_stream: list[bool] = []
+            orig_stream_turn = agent.adapter.stream_turn
+
+            def spy_stream_turn(*args, **kwargs):
+                retire_flags_at_stream.append(bool(agent.context.retire_previous_items))
+                return orig_stream_turn(*args, **kwargs)
+
+            monkeypatch.setattr(agent.adapter, "stream_turn", spy_stream_turn)
+
+            agent.context._step_counter = 2
+            assert agent.context.step_count == 2
+            agent.context.queue_goal("给张三发微信", "active", source="text")
+            agent._pending_confirm = _PendingConfirm(
+                token="cfm_abc123",
+                summary="发送消息",
+                cmd=ActionCommand(verb="click", args={"x": 500, "y": 500}, raw="click 500 500"),
+                line="click 320 200",
+                mode="drive",
+                sensitive_intent=True,
+                goal_text="给张三发微信",
+            )
+            agent._pending_ask_options = []
+            assert agent.submit_text("允许") is True
+            await _until(lambda: agent.turn is not None and agent.turn.done())
+            assert retire_flags_at_stream[-1] is False
+            assert agent.context.voice_floor is None
+
+            # Abandoning an optioned `ask` with an unrelated text task MUST isolate!
+            assert agent.submit_text("发年报") is True
+            await _until(lambda: agent.stats["turns"] >= 2 and agent.turn.done())
+            assert agent._pending_ask_options == ["张三", "李四"]
+            assert agent._awaiting_ask_reply is False
+            floor_before = agent.context.step_count
+            assert agent.submit_text("打开计算器算 15 乘 18") is True
+            await _until(lambda: agent.stats["turns"] >= 3 and agent.turn.done())
+            assert retire_flags_at_stream[-1] is True
+            assert agent.context.voice_floor is not None and agent.context.voice_floor >= floor_before
+
+            # Abandoning a Gate 4 `confirm_handoff` (with goal.status == "asked") MUST isolate!
+            agent.context.voice_floor = None
+            agent.context.queue_goal("给张三转账", "asked", source="text")
+            agent._pending_confirm = _PendingConfirm(
+                token="cfm_def456",
+                summary="确认转账",
+                cmd=ActionCommand(verb="click", args={"x": 500, "y": 500}, raw="click 500 500"),
+                line="click 320 200",
+                mode="drive",
+                sensitive_intent=True,
+                goal_text="给张三转账",
+            )
+            assert agent.submit_text("帮我查一下今天北京天气") is True
+            await _until(lambda: agent.stats["turns"] >= 4 and agent.turn.done())
+            assert retire_flags_at_stream[-1] is True
+            assert agent.context.voice_floor is not None
+
+            # Cancelling an open-ended `ask` via `cancel_tools()` clears `_awaiting_ask_reply`; next unrelated task isolates!
+            agent.context.voice_floor = None
+            assert agent.submit_text("新建日程") is True
+            await _until(lambda: agent.stats["turns"] >= 5 and agent.turn.done())
+            assert agent._awaiting_ask_reply is True
+            agent.cancel_tools()
+            assert agent._awaiting_ask_reply is False
+            assert agent.submit_text("打开记事本") is True
+            await _until(lambda: agent.stats["turns"] >= 6 and agent.turn.done())
+            assert retire_flags_at_stream[-1] is True
+            assert agent.context.voice_floor is not None
+
+    asyncio.run(run())
