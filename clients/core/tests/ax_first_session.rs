@@ -340,6 +340,28 @@ fn visible_control_element_commands_enforce_single_use_safety_gates_and_fallback
     assert_eq!(r5[0]["observed"]["screen_y"], json!("215"));
     assert!(!h.posted.borrow().is_empty());
 
+    // 4b. `type #2 "StarDive"` with `ax_only: false` and fallback clicks center + types via SendInput.
+    h.posted.borrow_mut().clear();
+    brain.say("ax.query", json!({"query_id": "q_4b", "controls_frame": seq1}));
+    c.pump(T).unwrap();
+    assert_eq!(brain.expect("ax.result")["controls_table"], json!(token));
+    let r5b = run_cmds(
+        &mut brain,
+        &mut c,
+        json!([{
+            "cmd_id": "c_000000000055",
+            "line": "type #2 \"StarDive\"",
+            "mode": "drive",
+            "frame_seq": seq1,
+            "epoch": 3,
+            "ax_only": false,
+            "element": {"table": token, "n": 2}
+        }]),
+    );
+    assert_eq!(r5b[0]["ok"], json!(true));
+    assert_eq!(r5b[0]["observed"]["via"], json!("hid-events"));
+    assert!(!h.posted.borrow().is_empty());
+
     // 5. Early `readonly_mode` veto on a `ui_` command consumes the single-use token,
     //    and held keys block `ui_` dispatch.
     *h.visible_fallback.borrow_mut() = false;

@@ -345,6 +345,63 @@ pub fn plan_point_press(
     }
 }
 
+/// Whether a UIA element belongs to a browser / Electron / WebView2 Web DOM
+/// subtree (where `ValuePattern.SetValue` can bypass JS `keydown`/`input`
+/// handlers or corrupt controlled React/IME state) rather than native desktop UI.
+///
+/// - Any `control::DOCUMENT` (`RootWebArea` / web document) ancestor marks a
+///   Web DOM subtree across Chromium, Electron, WebView2, Firefox, and MSHTML
+///   (even when an inner ARIA `role="dialog"` exposes `control::WINDOW`).
+/// - Legacy MSHTML / EdgeHTML (`"InternetExplorer"` / `"MicrosoftEdge"`) always
+///   denotes a web control.
+/// - For `"Chrome"` / `"Gecko"`, if the bounded ancestor walk did not complete to
+///   the process root (`walk_completed == false`), fail closed (`true`) so typing
+///   falls back safely to `SendInput`. Top-level browser Views chrome (such as the
+///   address bar) completes the walk without a `control::DOCUMENT` ancestor and
+///   remains eligible as native UI.
+pub fn is_web_dom_text_context(framework_id: &str, ancestor_control_types: &[i32], walk_completed: bool) -> bool {
+    let fw = framework_id.trim();
+    if fw.eq_ignore_ascii_case("InternetExplorer") || fw.eq_ignore_ascii_case("MicrosoftEdge") {
+        return true;
+    }
+    if ancestor_control_types.contains(&control::DOCUMENT) {
+        return true;
+    }
+    if !walk_completed && (fw.eq_ignore_ascii_case("Chrome") || fw.eq_ignore_ascii_case("Gecko")) {
+        return true;
+    }
+    false
+}
+
+/// Guardrails for foreground `Drive` `ValuePattern.SetValue` text insertion
+/// (shared across `WinAx::try_focused_insert` and `WinAx::act_visible_control`):
+/// - Only single-line text without `\n`, `\r`, or `\t` (which require real keystrokes).
+/// - Excludes Web DOM text inputs and fields exceeding `max_utf16_len`.
+/// - ComboBoxes (rejecting non-editable dropdowns) and non-empty fields require
+///   `TextPattern` proof that keyboard focus has a collapsed caret at the end.
+pub fn allows_drive_value_insert(
+    role: &str,
+    text: &str,
+    before_utf16_len: usize,
+    max_utf16_len: usize,
+    is_web_dom: bool,
+    caret_at_end: bool,
+) -> bool {
+    if !matches!(role, "field" | "combobox") {
+        return false;
+    }
+    if text.is_empty() || text.chars().any(|c| matches!(c, '\n' | '\r' | '\t')) {
+        return false;
+    }
+    if is_web_dom || before_utf16_len > max_utf16_len {
+        return false;
+    }
+    if (role == "combobox" || before_utf16_len > 0) && !caret_at_end {
+        return false;
+    }
+    true
+}
+
 /// Strip a raw table row down to the privacy-safe `VisibleControls` wire representation
 /// (`ui_<uuid>`), matching macOS `VisibleControls.label` + `VisibleControls.read`:
 /// - Only actionable leaf control roles outside dialogs/menu layers and enabled (`enabled != Some(false)`).
@@ -1090,5 +1147,54 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn web_dom_and_multiline_and_non_end_caret_skip_drive_value_insert() {
+        // 1. Web DOM detection across Chromium/Electron/WebView2/Firefox/MSHTML vs native desktop & browser Views chrome.
+        assert!(is_web_dom_text_context(
+            "Chrome",
+            &[50033, control::DOCUMENT, control::WINDOW],
+            true,
+        ));
+        assert!(is_web_dom_text_context(
+            "Gecko",
+            &[control::WINDOW, control::DOCUMENT, control::WINDOW],
+            true,
+        ));
+        assert!(is_web_dom_text_context("InternetExplorer", &[control::WINDOW], true));
+        assert!(is_web_dom_text_context("MicrosoftEdge", &[control::WINDOW], true));
+        // Truncated/uncompleted ancestor walk inside Chromium/Gecko fails closed to Web DOM (safe SendInput fallback).
+        assert!(is_web_dom_text_context("Chrome", &[50033; 12], false));
+        assert!(is_web_dom_text_context("Gecko", &[50033; 12], false));
+        // Native Win32/WPF/WinUI and top-level browser Views chrome (no Document ancestor, walk completed) remain eligible.
+        assert!(!is_web_dom_text_context("Win32", &[50033, control::WINDOW], true));
+        assert!(!is_web_dom_text_context("XAML", &[50033, control::WINDOW], true));
+        assert!(!is_web_dom_text_context("Chrome", &[50033, control::WINDOW], true));
+
+        // 2. Drive ValuePattern.SetValue guardrails (shared by try_focused_insert and act_visible_control).
+        let max = crate::drive_readback::DRIVE_TYPE_MAX_AX_CHARS;
+        assert!(allows_drive_value_insert("field", "StarDive", 0, max, false, false));
+        assert!(allows_drive_value_insert("field", "StarDive", 5, max, false, true));
+        assert!(allows_drive_value_insert("combobox", "StarDive", 0, max, false, true));
+
+        // Web DOM, multiline/tab, empty text, oversized value, non-field roles, unfocused/non-end caret, or dropdown combobox -> false.
+        assert!(!allows_drive_value_insert("field", "StarDive", 0, max, true, true));
+        assert!(!allows_drive_value_insert("field", "StarDive\n", 0, max, false, true));
+        assert!(!allows_drive_value_insert("field", "Star\rDive", 0, max, false, true));
+        assert!(!allows_drive_value_insert("field", "Star\tDive", 0, max, false, true));
+        assert!(!allows_drive_value_insert("field", "", 0, max, false, true));
+        assert!(!allows_drive_value_insert(
+            "field",
+            "StarDive",
+            max + 1,
+            max,
+            false,
+            true
+        ));
+        assert!(!allows_drive_value_insert("field", "StarDive", 5, max, false, false));
+        assert!(!allows_drive_value_insert("combobox", "StarDive", 0, max, false, false));
+        assert!(!allows_drive_value_insert("button", "StarDive", 0, max, false, true));
+        assert!(!allows_drive_value_insert("document", "StarDive", 0, max, false, true));
     }
 }

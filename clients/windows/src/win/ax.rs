@@ -125,6 +125,38 @@ unsafe fn is_non_password_chain(uia: &IUIAutomation, leaf: &IUIAutomationElement
     }
 }
 
+unsafe fn is_web_dom_element(uia: &IUIAutomation, leaf: &IUIAutomationElement, pid: u32) -> bool {
+    unsafe {
+        let Ok(walker) = uia.ControlViewWalker() else {
+            // Fail closed to SendInput fallback if the UIA tree walker cannot be acquired.
+            return true;
+        };
+        let framework_id = leaf.CurrentFrameworkId().map(|s| s.to_string()).unwrap_or_default();
+        let mut ancestor_types = Vec::with_capacity(16);
+        let mut current = leaf.clone();
+        let mut walk_completed = false;
+        for _ in 0..MAX_DEPTH {
+            let Ok(parent) = walker.GetParentElement(&current) else {
+                walk_completed = true;
+                break;
+            };
+            if parent.CurrentProcessId().ok().map(|p| p as u32) != Some(pid) {
+                walk_completed = true;
+                break;
+            }
+            let Ok(ct) = parent.CurrentControlType() else {
+                return true;
+            };
+            ancestor_types.push(ct.0);
+            if ct.0 == uia::control::DOCUMENT {
+                return true;
+            }
+            current = parent;
+        }
+        uia::is_web_dom_text_context(&framework_id, &ancestor_types, walk_completed)
+    }
+}
+
 unsafe fn is_visible_element_at(uia: &IUIAutomation, expected: &IUIAutomationElement, pt: POINT, pid: u32) -> bool {
     unsafe {
         let Ok(mut hit) = uia.ElementFromPoint(pt) else {
@@ -1048,27 +1080,98 @@ impl Accessibility for WinAx {
             e.is_enabled = enabled;
         }
         e.patterns = Self::patterns(&live);
-        let current = if matches!(action, AxAction::Insert(_)) {
-            unsafe {
-                let p = live
-                    .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                    .ok();
-                if let Some(p) = &p
-                    && p.CurrentIsReadOnly().map(|b| b.as_bool()).unwrap_or(true)
-                {
-                    None
-                } else {
-                    p.and_then(|p| p.CurrentValue().ok()).map(|v| v.to_string())
-                }
-            }
-        } else {
-            None
-        };
         let fallback_center = || VisibleControlOutcome::FallbackCenter {
             frame_x: raw.x + raw.w / 2,
             frame_y: raw.y + raw.h / 2,
         };
-        match uia::plan_act(&e, action, current.as_deref(), false) {
+        let fallback_or_ax_only = || {
+            if ax_only {
+                Err("ax_focus_failed".into())
+            } else {
+                Ok(fallback_center())
+            }
+        };
+        if let AxAction::Insert(text) = action {
+            if e.is_password {
+                return Err("bad_command: secure text fields are never read or typed by element".into());
+            }
+            let role = uia::role(e.control_type);
+            // SAFETY: live non-password element verified against `target.pid` and `hwnd` above.
+            return unsafe {
+                let Ok(vp) = live.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) else {
+                    return fallback_or_ax_only();
+                };
+                if vp.CurrentIsReadOnly().map(|b| b.as_bool()).unwrap_or(true) {
+                    return fallback_or_ax_only();
+                }
+                let Ok(raw_before) = vp.CurrentValue() else {
+                    return fallback_or_ax_only();
+                };
+                let before = raw_before.to_string();
+                if let Some(snap_before) = &e.value
+                    && *snap_before != uia::clip_value(&before)
+                {
+                    return Err("stale_target".into());
+                }
+                let before_utf16_len = before.encode_utf16().count();
+                let is_web_dom = is_web_dom_element(&self.uia, &live, target.pid);
+                let caret_ok = (role != "combobox" && before_utf16_len == 0)
+                    || (live.CurrentHasKeyboardFocus().is_ok_and(|f| f.as_bool()) && is_collapsed_caret_at_end(&live));
+                if !uia::allows_drive_value_insert(
+                    role,
+                    text,
+                    before_utf16_len,
+                    DRIVE_TYPE_MAX_AX_CHARS,
+                    is_web_dom,
+                    caret_ok,
+                ) {
+                    return fallback_or_ax_only();
+                }
+                let next_val = if before.is_empty() {
+                    text.clone()
+                } else {
+                    format!("{before}{text}")
+                };
+                let epoch = monitor::motion_epoch().ok_or("mode_unavailable: stopped")?;
+                super::desktop_guard::require_dispatch()?;
+                super::interrupt::check()?;
+                if normalize_root_hwnd(GetForegroundWindow()) != fg_root
+                    || probe::start_time(target.pid) != Some(target.start_time)
+                {
+                    return Err("stale_target".into());
+                }
+                let bstr = BSTR::from(next_val.as_str());
+                let at = Instant::now();
+                if vp.SetValue(&bstr).is_err() {
+                    if vp.CurrentValue().ok().map(|v| v.to_string()).as_deref() == Some(before.as_str()) {
+                        return fallback_or_ax_only();
+                    }
+                    self.posted_at = Some(at);
+                    return Err("insertion_unverified".into());
+                }
+                self.posted_at = Some(at);
+                let verified = wait_for_field(|| {
+                    super::desktop_guard::check_active_session().map_err(|_| "screen_unavailable")?;
+                    if !field_readback_allowed(epoch, monitor::motion_epoch(), true) {
+                        return Err("stale_context");
+                    }
+                    if live.CurrentProcessId().ok().map(|p| p as u32) != Some(target.pid)
+                        || probe::start_time(target.pid) != Some(target.start_time)
+                        || !is_non_password_chain(&self.uia, &live, target.pid)
+                    {
+                        return Err("insertion_unverified");
+                    }
+                    let after = vp.CurrentValue().map_err(|_| "insertion_unverified")?.to_string();
+                    Ok(text_insertion_verified(text, &before, &after))
+                });
+                match verified {
+                    Ok(()) => Ok(VisibleControlOutcome::Dispatched("ax-value")),
+                    Err(err) if err == "focus_unverified" => Err("insertion_unverified".into()),
+                    Err(err) => Err(err),
+                }
+            };
+        }
+        match uia::plan_act(&e, action, None, false) {
             Ok(act) => match self.dispatch_uia_act(&live, target, &e, &act) {
                 Ok(via) => Ok(VisibleControlOutcome::Dispatched(via)),
                 Err(err)
@@ -1076,17 +1179,12 @@ impl Accessibility for WinAx {
                         && self.posted_at.is_none()
                         && (err.starts_with("ax_focus_failed") || err == "focus_unverified") =>
                 {
-                    if ax_only {
-                        Err("ax_focus_failed".into())
-                    } else {
-                        Ok(fallback_center())
-                    }
+                    fallback_or_ax_only()
                 }
                 Err(err) => Err(err),
             },
             Err(err) if err.starts_with("stale_target") => Err(err),
-            Err(_) if ax_only => Err("ax_focus_failed".into()),
-            Err(_) => Ok(fallback_center()),
+            Err(_) => fallback_or_ax_only(),
         }
     }
 
@@ -1303,13 +1401,20 @@ impl Accessibility for WinAx {
                 return Ok(None);
             };
             let before = raw_before.to_string();
-            if before.encode_utf16().count() > DRIVE_TYPE_MAX_AX_CHARS {
-                return Ok(None);
-            }
-            // ValuePattern.SetValue replaces the entire string; for ComboBoxes always require
-            // TextPattern (rejecting non-editable dropdown ComboBoxes), and for non-empty fields
-            // require TextPattern proof that the caret is collapsed at the end of the text.
-            if (role == "combobox" || !before.is_empty()) && !is_collapsed_caret_at_end(&focused) {
+            let before_utf16_len = before.encode_utf16().count();
+            let is_web_dom = is_web_dom_element(&self.uia, &focused, owner_pid);
+            // ValuePattern.SetValue replaces the entire string and can bypass DOM JS handlers;
+            // exclude Web DOM inputs, require TextPattern for ComboBoxes (rejecting non-editable
+            // dropdown ComboBoxes), and require collapsed caret at end for non-empty fields.
+            let caret_ok = (role != "combobox" && before_utf16_len == 0) || is_collapsed_caret_at_end(&focused);
+            if !uia::allows_drive_value_insert(
+                role,
+                text,
+                before_utf16_len,
+                DRIVE_TYPE_MAX_AX_CHARS,
+                is_web_dom,
+                caret_ok,
+            ) {
                 return Ok(None);
             }
             let next_val = if before.is_empty() {
