@@ -294,6 +294,12 @@ pub trait Input {
         "unknown"
     }
 
+    /// Notify the input backend of the current active task ID (`None` when idle).
+    /// Implementations that scope `open` state (such as last opened browser for
+    /// follow-up URLs) to the active task clear that state whenever the task ID
+    /// changes or becomes `None` (1:1 with macOS `ClientSession.activeTaskID`).
+    fn set_task_id(&mut self, _task_id: Option<&str>) {}
+
     /// Resolve a screen point to a single process for a background batch.
     fn screen_background(&self) -> bool {
         false
