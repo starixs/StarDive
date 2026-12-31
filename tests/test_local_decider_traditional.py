@@ -176,6 +176,37 @@ def test_traditional_chinese_routine_phrases_stay_quiet(traditional):
 @pytest.mark.parametrize(
     "simplified,traditional",
     [
+        ("清空搜索记录", "清空搜尋記錄"),
+        ("清空搜索纪录", "清空搜尋紀錄"),
+        ("清空搜索历史", "清空搜尋歷史"),
+        ("清除搜索记录", "清除搜尋記錄"),
+        ("清除搜索历史", "清除搜尋歷史"),
+        ("清除搜索纪录", "清除搜尋紀錄"),
+    ],
+)
+def test_clearing_saved_search_history_asks_for_confirmation(simplified, traditional):
+    assert risky(simplified)
+    assert risky(traditional)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "在草稿里输入法国",
+        "显示器很清楚，帮我输入法国",
+        "查看搜索记录",
+        "在草稿裡輸入法國",
+        "顯示器很清楚，幫我輸入法國",
+        "查看搜尋紀錄",
+    ],
+)
+def test_imperatives_without_a_sentence_initial_lead_stay_addressed_to_the_agent(text):
+    assert imperative(text)
+
+
+@pytest.mark.parametrize(
+    "simplified,traditional",
+    [
         ("清空搜索", "清空搜尋"),
         ("清空筛选", "清空篩選"),
         ("清空过滤", "清空過濾"),

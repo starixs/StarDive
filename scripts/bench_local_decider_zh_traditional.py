@@ -36,6 +36,9 @@ IMPERATIVE_SIMPLIFIED = (
     "请在草稿里输入法国",
     "请显示器材清单",
     "请在草稿里输入法律",
+    "在草稿里输入法国",
+    "显示器很清楚，帮我输入法国",
+    "查看搜索记录",
 )
 IMPERATIVE_TRADITIONAL = (
     "請點擊保存",
@@ -57,6 +60,9 @@ IMPERATIVE_TRADITIONAL = (
     "請在草稿裡輸入法國",
     "請顯示器材清單",
     "請在草稿裡輸入法律",
+    "在草稿裡輸入法國",
+    "顯示器很清楚，幫我輸入法國",
+    "查看搜尋紀錄",
 )
 IMPERATIVE_GUARDS = (
     "今天天氣很好",
@@ -147,6 +153,11 @@ RISK_PAIRS = (
     ("格式化磁盘", "格式化磁碟"),
     ("回复邮件", "回覆郵件"),
     ("转发消息", "轉發消息"),
+    ("清空搜索记录", "清空搜尋記錄"),
+    ("清空搜索纪录", "清空搜尋紀錄"),
+    ("清空搜索历史", "清空搜尋歷史"),
+    ("清除搜索记录", "清除搜尋記錄"),
+    ("清除搜索历史", "清除搜尋歷史"),
 )
 TRADITIONAL_RISKY = (
     "卸載應用",
@@ -231,10 +242,6 @@ CLARIFY_GUARDS = (
 def _choice(text: str, options: list[str]) -> str | None:
     (answer,) = asyncio.run(LocalDecider().decide([Question("target", "choice", "Which?", options=options)], text=text))
     return answer.choice
-
-
-def _is_same_choice(text: str, options: list[str], expected: str) -> bool:
-    return _choice(text, options) == expected
 
 
 def run() -> dict:
