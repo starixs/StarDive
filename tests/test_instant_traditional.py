@@ -208,6 +208,8 @@ def test_traditional_polite_prefixes_keep_the_instant_command(prefix, base, kind
         ("打開系統設定軟體", "系統設定"),
         ("打開系統設定程式", "系統設定"),
         ("打開“備忘錄”", "備忘錄"),
+        ("打開瀏覽器", "瀏覽器"),
+        ("打開預設瀏覽器", "預設瀏覽器"),
     ],
 )
 def test_traditional_open_requests(text, name):

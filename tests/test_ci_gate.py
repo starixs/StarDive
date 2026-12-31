@@ -106,6 +106,43 @@ def test_leak_patterns(gate):
     assert not gate.EMAIL.search("cargo-deny" + "@" + "0.22.1")  # a version, not an address
 
 
+@pytest.mark.parametrize(
+    "page",
+    [
+        "website/index.html",
+        "website/download/index.html",
+        "website/opensource/index.html",
+        "website/product/index.html",
+    ],
+)
+def test_public_contact_is_limited_to_one_exact_footer_line(gate, tmp_path, monkeypatch, page):
+    monkeypatch.setattr(gate, "ROOT", tmp_path)
+    address = "contact" + "@" + "starixs.com"
+    line = f'          <div class="footer-contact">{address}</div>'
+    footer = f'  <footer class="site-footer">\n{line}\n  </footer>\n'
+    assert not gate.EMAIL_OK.search(address)
+
+    def scan(text, path=page):
+        file = tmp_path / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(text, encoding="utf-8")
+        monkeypatch.setattr(gate, "tracked_text_files", lambda: [file])
+        return [problem.split(": ")[1] for problem in gate.leaks()]
+
+    assert scan(footer) == []
+    assert scan(footer, "website/other/index.html") == ["email"]
+    assert scan(footer, "other/" + page) == ["email"]
+    assert scan(line) == ["email"]
+    assert scan(footer + line) == ["email"]
+    assert scan(footer.replace(line, line + "\n" + line)) == ["email"]
+    assert scan(footer.replace("contact@", "staff@")) == ["email"]
+    assert scan(footer.replace("starixs.com", "mail.test")) == ["email"]
+    assert scan(footer.replace(line, line.strip())) == ["email"]
+    assert scan(footer.replace(line, line + " extra")) == ["email"]
+    assert scan(footer.replace(line, line + " " + address)) == ["email", "email"]
+    assert scan(footer + "/" + "Users/" + "someone/project") == ["machine path"]
+
+
 def test_iter_emails_matches_finditer_and_stays_linear(gate):
     import random
     import time
@@ -362,27 +399,52 @@ def test_python_shards_handle_empty_selections_together(tmp_path, monkeypatch, c
         assert f"exit {codes[1]}" in output.err
 
 
-@pytest.mark.parametrize("timing_status", [0, 1])
-def test_timing_file_runs_alone_once_and_still_blocks_ci(tmp_path, monkeypatch, timing_status):
+@pytest.mark.parametrize(("times", "message"), [((2.0, 0.0), "enqueue"), ((0.0, 2.0), "callback")])
+def test_each_write_latency_limit_is_strict(tmp_path, monkeypatch, times, message):
+    import test_lane_c_write_latency as latency
+
+    monkeypatch.setattr(latency, "_exercise_25_frame_writes", lambda *_: times)
+    with pytest.raises(AssertionError, match=message):
+        latency.test_25_frame_encrypted_async_write_event_loop_jitter_under_2ms(tmp_path, monkeypatch)
+
+
+@pytest.mark.parametrize(("timing_status", "integrity_status"), [(0, 0), (1, 0), (0, 1)])
+def test_timing_file_runs_alone_once_and_still_blocks_ci(tmp_path, monkeypatch, timing_status, integrity_status):
     runner = load_script("run_python_tests")
     monkeypatch.setattr(runner, "ROOT", tmp_path)
     tests = tmp_path / "tests"
     tests.mkdir()
-    timing = tests / "test_lane_c_readonly_and_memory.py"
-    other = tests / "test_another.py"
+    timing = tests / "test_lane_c_write_latency.py"
+    other = tests / "test_lane_c_readonly_and_memory.py"
     for path in [timing, other]:
         path.touch()
     seen = []
 
     def record(idx, files, **kwargs):
-        if timing not in files:
+        if timing in files:
+            assert kwargs["coverage_dir"] is None
+        else:
             assert seen == [[timing]]
+            assert kwargs["coverage_dir"] == tmp_path / "cov"
+            (kwargs["coverage_dir"] / ".coverage.shard2").write_bytes(b"covered")
         seen.append(files)
-        return idx, 0.0, subprocess.CompletedProcess([], timing_status if timing in files else 0, "", "")
+        return idx, 0.0, subprocess.CompletedProcess([], timing_status if timing in files else integrity_status, "", "")
 
     monkeypatch.setattr(runner, "_run_shard", record)
-    assert runner.main(["--workers", "4"]) == timing_status
+    reports = []
+
+    def report(cmd, **kwargs):
+        reports.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(runner.subprocess, "run", report)
+    args = ["--workers", "4", "--coverage", "--coverage-dir", str(tmp_path / "cov")]
+    assert runner.main(args) == (timing_status or integrity_status)
     assert seen == [[timing], [other]]
+    if timing_status or integrity_status:
+        assert not reports
+    else:
+        assert len(reports) == 1 and "report" in reports[0]
 
 
 def test_python_shards_accept_relative_test_directory(tmp_path, monkeypatch):

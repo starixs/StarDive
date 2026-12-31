@@ -487,7 +487,7 @@ fn normalize_windows_dir(raw: &str) -> Option<String> {
 
 /// Format a verified Windows folder path as an explicit raw command-line argument
 /// for `explorer.exe`: non-root paths are double-quoted so paths containing commas
-/// (e.g. `C:\Users\alice\Photos,2026`) are never split by Explorer's parser; drive
+/// (e.g. `C:\Fixtures\Demo\Photos,2026`) are never split by Explorer's parser; drive
 /// roots (`C:\`) stay unquoted so a trailing backslash never escapes a closing quote.
 pub fn format_explorer_folder_arg(folder: &str) -> Option<String> {
     let trimmed = folder.trim();
@@ -2078,27 +2078,31 @@ mod tests {
         );
         // Well-known folder aliases trim leading/trailing whitespace symmetrically with macOS,
         // while raw filesystem paths preserve strict trailing-space rejection (`C:\Temp\bar `, `~/bar `).
-        let dirs = [r"C:\Users\alice", r"C:\Users\alice\Desktop", r"C:\Users\alice\Videos"];
+        let dirs = [
+            r"C:\Fixtures\Demo",
+            r"C:\Fixtures\Demo\Desktop",
+            r"C:\Fixtures\Demo\Videos",
+        ];
         let is_dir = |p: &str| dirs.iter().any(|d| d.eq_ignore_ascii_case(p));
         assert_eq!(
-            resolve_folder("  桌面  ", r"C:\Users\alice", &is_dir).as_deref(),
-            Some(r"C:\Users\alice\Desktop")
+            resolve_folder("  桌面  ", r"C:\Fixtures\Demo", &is_dir).as_deref(),
+            Some(r"C:\Fixtures\Demo\Desktop")
         );
         assert_eq!(
-            resolve_folder(r"C:\Users\alice\Desktop", r"C:\Users\alice", &is_dir).as_deref(),
-            Some(r"C:\Users\alice\Desktop")
+            resolve_folder(r"C:\Fixtures\Demo\Desktop", r"C:\Fixtures\Demo", &is_dir).as_deref(),
+            Some(r"C:\Fixtures\Demo\Desktop")
         );
         assert_eq!(
-            resolve_folder(r"C:\Users\alice\Desktop ", r"C:\Users\alice", &is_dir),
+            resolve_folder(r"C:\Fixtures\Demo\Desktop ", r"C:\Fixtures\Demo", &is_dir),
             None
         );
         assert_eq!(
-            resolve_folder(" videos ", r"C:\Users\alice", &is_dir).as_deref(),
-            Some(r"C:\Users\alice\Videos")
+            resolve_folder(" videos ", r"C:\Fixtures\Demo", &is_dir).as_deref(),
+            Some(r"C:\Fixtures\Demo\Videos")
         );
         assert_eq!(
-            resolve_folder(" 视频 ", r"C:\Users\alice", &is_dir).as_deref(),
-            Some(r"C:\Users\alice\Videos")
+            resolve_folder(" 视频 ", r"C:\Fixtures\Demo", &is_dir).as_deref(),
+            Some(r"C:\Fixtures\Demo\Videos")
         );
     }
 
