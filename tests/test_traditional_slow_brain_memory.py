@@ -100,6 +100,22 @@ def test_traditional_explicit_insert_target_is_allowed_like_simplified():
     assert is_slow_brain_qa_intent("把600字总结写进右侧备忘录") is True
 
 
+def test_traditional_recipient_guard_stays_off_slow_brain():
+    # Named-recipient send requests stay on the desktop path in both scripts.
+    assert is_slow_brain_qa_intent("帮我写200字的新年祝词发给林清河") is False
+    assert is_slow_brain_qa_intent("幫我寫200字的新年祝詞發給林清河") is False
+    assert is_slow_brain_qa_intent("幫我寫200字的新年祝詞發送給林清河") is False
+    assert is_slow_brain_qa_intent("幫我寫一篇關於郵件發送狀態的詳細總結") is True
+    assert is_slow_brain_qa_intent("帮我写一篇关于邮件发送状态的详细总结") is True
+
+
+@pytest.mark.parametrize("word", ["全員群", "反饋群", "群裡", "視窗", "郵件", "輸入框", "對話框", "郵箱", "訊息"])
+def test_traditional_non_contact_words_are_not_extracted_as_contacts(word: str):
+    store = LongTermMemoryStore()
+    extract_local_memories(store, user_text=f"打開飛書給{word}發消息", frontmost_app="飛書", now=1_700_000_000.0)
+    assert [e.key for e in store.entries if e.category == "contact"] == []
+
+
 @pytest.mark.parametrize("traditional,simplified", HIRES_SCREEN_PAIRS)
 def test_traditional_screen_and_summary_references_request_hires_frame(traditional: str, simplified: str):
     assert needs_hires_screen_for_qa(simplified) is True

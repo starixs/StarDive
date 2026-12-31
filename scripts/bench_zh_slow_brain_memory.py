@@ -122,7 +122,12 @@ GUARDS_TRAD_NEW = [
     "明天下午3點提醒我開會",
     "幫我把總結發送給張偉",
     "在微信裡發訊息給媽媽",
+    "幫我寫200字的新年祝詞發給林清河",
+    "幫我寫200字的新年祝詞發送給林清河",
     "查一下高鐵票價",
+]
+LONG_FORM_TRAD_ALLOWED = [
+    "幫我寫一篇關於郵件發送狀態的詳細總結",
 ]
 HIRES_TRAD = [
     "幫我詳細總結螢幕上的內容",
@@ -174,7 +179,7 @@ def run() -> dict:
     t0 = 1_700_000_000.0
 
     # Slow brain routing.
-    long_trad = sum(is_slow_brain_qa_intent(q) for q in LONG_FORM_TRAD)
+    long_trad = sum(is_slow_brain_qa_intent(q) for q in LONG_FORM_TRAD + LONG_FORM_TRAD_ALLOWED)
     long_simp = sum(is_slow_brain_qa_intent(q) for q in LONG_FORM_SIMP)
     guarded = sum(not is_slow_brain_qa_intent(q) for q in GUARDS)
     guarded_trad_new = sum(not is_slow_brain_qa_intent(q) for q in GUARDS_TRAD_NEW)
@@ -283,7 +288,7 @@ def run() -> dict:
         recall_ok += int("会议纪要要写清决定事项" in recall_store.format_recall_block(query=query, now=now))
 
     return dict(
-        slow_brain_long_form_trad=f"{long_trad} / {len(LONG_FORM_TRAD)}",
+        slow_brain_long_form_trad=f"{long_trad} / {len(LONG_FORM_TRAD) + len(LONG_FORM_TRAD_ALLOWED)}",
         slow_brain_long_form_simp=f"{long_simp} / {len(LONG_FORM_SIMP)}",
         slow_brain_guards=f"{guarded} / {len(GUARDS)}",
         slow_brain_guards_trad_new=f"{guarded_trad_new} / {len(GUARDS_TRAD_NEW)}",
