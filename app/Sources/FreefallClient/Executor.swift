@@ -613,6 +613,8 @@ public final class Executor {
     var activateProcess: (pid_t) -> Bool
     /// Resolves the focused writable AX text field in foreground `drive` mode for native `ax-insert` / `ax-value`.
     var driveFocusedTextField: (pid_t) -> AXTextField?
+    /// True when an AX node sits inside a WebKit/Chromium/Electron DOM subtree (`AXWebArea` / `AXDOMClassList`).
+    var isWebDOMNode: (AXNode, pid_t) -> Bool
     /// Bounded read-only recheck window for Finder's File -> Open (⌘O) menu item
     /// after selecting a row from an initially empty selection (G8). Never replays input.
     public var folderMenuSettleTimeout: Double = 0.8
@@ -648,6 +650,11 @@ public final class Executor {
         self.driveFocusedTextField = isLivePoster
             ? { pid in Self.defaultDriveFocusedTextField(pid: pid, isSecureInputEnabled: secureCheck) }
             : { _ in nil }
+        self.isWebDOMNode = isLivePoster
+            ? { node, pid in
+                Self.isWebDOMTextInput(node, pid: pid, deadline: DispatchTime.now().uptimeNanoseconds &+ 50_000_000)
+            }
+            : { _, _ in false }
     }
 
     private static func defaultActivateProcess(_ pid: pid_t) -> Bool {
@@ -683,17 +690,8 @@ public final class Executor {
         }
         // Exclude WebKit / Chromium DOM inputs (AXWebArea descendants / AXDOMClassList):
         // web DOM fields can accept AXSelectedText without firing JS input events or editing state.
-        if LocalAXGuard.prepare(focused, until: deadline), focused.attr("AXDOMClassList") != nil {
+        if isWebDOMTextInput(focused, pid: pid, deadline: deadline) {
             return nil
-        }
-        var ancestor = focused.parent
-        for _ in 0..<12 {
-            guard let cur = ancestor else { break }
-            guard cur.pid == pid, LocalAXGuard.prepare(cur, until: deadline) else { return nil }
-            let aRole = cur.role
-            if aRole == "AXWebArea" { return nil }
-            if aRole == "AXWindow" || aRole == "AXApplication" { break }
-            ancestor = cur.parent
         }
         guard LocalAXGuard.prepare(focused, until: deadline),
               !isSecureInputEnabled(),
@@ -2528,11 +2526,20 @@ public final class Executor {
                 if out.ok { out.cursor = center }
                 return out
             }
+            let allowZeroChange = mode == .drive || !axOnly
             var out = typeIntoElement(text, pid: pid, mapping: mapping, focus: focus, axOnly: axOnly,
                                       axInsert: {
-                                          self.axType(text, app: app, planned: [], expected: node,
-                                                      bound: contentFree,
-                                                      contentFreeObserved: contentFree)
+                                          guard self.shouldAllowElementAXInsert(
+                                              text: text,
+                                              axOnly: axOnly,
+                                              isWebDOM: self.mode == .drive && self.isWebDOMNode(node, pid)
+                                          ) else {
+                                              return nil
+                                          }
+                                          return self.axType(text, app: app, planned: [], expected: node,
+                                                             bound: contentFree,
+                                                             contentFreeObserved: contentFree,
+                                                             allowZeroChangeFallback: allowZeroChange)
                                       },
                                       clickCenter: { atCenter(.click(x: 0, y: 0, button: .left, count: 1)) })
             if out.ok { out.cursor = center }
@@ -2552,6 +2559,42 @@ public final class Executor {
     /// posts keys to the target's pid, so it needs no such check.
     /// `axOnly`: no click at the centre; a field that refuses AX focus, or a
     /// drive-mode target that is not frontmost, refuses with `ax_focus_failed`.
+    static func isWebDOMRoleChain(hasDOMClassList: Bool, ancestorRoles: [String]) -> Bool {
+        if hasDOMClassList { return true }
+        for role in ancestorRoles.prefix(12) {
+            if role == "AXWebArea" { return true }
+            if role == "AXWindow" || role == "AXApplication" { return false }
+        }
+        return false
+    }
+
+    static func isWebDOMTextInput(_ node: AXNode, pid: pid_t, deadline: UInt64) -> Bool {
+        if LocalAXGuard.prepare(node, until: deadline), node.attr("AXDOMClassList") != nil {
+            return true
+        }
+        var roles: [String] = []
+        var ancestor = node.parent
+        for _ in 0..<12 {
+            guard let cur = ancestor else { break }
+            guard cur.pid == pid, LocalAXGuard.prepare(cur, until: deadline) else { return true }
+            let aRole = cur.role
+            roles.append(aRole)
+            if aRole == "AXWebArea" || aRole == "AXWindow" || aRole == "AXApplication" { break }
+            ancestor = cur.parent
+        }
+        return isWebDOMRoleChain(hasDOMClassList: false, ancestorRoles: roles)
+    }
+
+    func shouldAllowElementAXInsert(text: String, axOnly: Bool, isWebDOM: Bool) -> Bool {
+        if (mode == .drive || !axOnly), text.contains(where: { $0 == "\n" || $0 == "\r" || $0 == "\t" }) {
+            return false
+        }
+        if mode == .drive && isWebDOM {
+            return false
+        }
+        return true
+    }
+
     static let axFocusFailed = ExecOutcome(ok: false, error: "ax_focus_failed", via: "none",
                                            observed: ["detail": "the field refused AX focus; nothing was clicked or typed"])
 

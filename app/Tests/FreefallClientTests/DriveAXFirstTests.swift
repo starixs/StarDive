@@ -630,4 +630,60 @@ struct DriveAXFirstTests {
         while cmdOut == nil && ContinuousClock.now < dCmd8 { await Task.yield() }
         #expect(cmdOut?.error == "off_target_window" && cmdOut?.observed["posted"] == "0" && executedCalls.count == 1)
     }
+
+    @Test("Element typing (type #N) skips AX setter on Web DOM / multiline / zero-change and falls back to HID keys")
+    func elementTypeSkipsWebDOMAndMultilineAndZeroChangeSetter() {
+        // 1. Web DOM role chain helper recognizes AXDOMClassList and AXWebArea ancestors, stopping at AXWindow
+        #expect(Executor.isWebDOMRoleChain(hasDOMClassList: true, ancestorRoles: []))
+        #expect(Executor.isWebDOMRoleChain(hasDOMClassList: false, ancestorRoles: ["AXGroup", "AXWebArea", "AXWindow"]))
+        #expect(!Executor.isWebDOMRoleChain(hasDOMClassList: false, ancestorRoles: ["AXGroup", "AXWindow", "AXWebArea"]))
+
+        let poster = RecordingPoster()
+        let ex = Executor(mode: .drive, poster: poster)
+        ex.frontmostPID = { 42 }
+
+        // 2. Web DOM input on `type #N` skips `axInsert` and types via HID unicode events
+        #expect(!ex.shouldAllowElementAXInsert(text: "StarDive", axOnly: false, isWebDOM: true))
+        #expect(!ex.shouldAllowElementAXInsert(text: "line1\nline2", axOnly: false, isWebDOM: false))
+        #expect(!ex.shouldAllowElementAXInsert(text: "col1\tcol2", axOnly: false, isWebDOM: false))
+        #expect(ex.shouldAllowElementAXInsert(text: "StarDive", axOnly: false, isWebDOM: false))
+
+        var axSetterCalled = false
+        let webOut = ex.typeIntoElement(
+            "StarDive",
+            pid: 42,
+            mapping: Self.map,
+            focus: { true },
+            axOnly: false,
+            axInsert: {
+                guard ex.shouldAllowElementAXInsert(text: "StarDive", axOnly: false, isWebDOM: true) else { return nil }
+                axSetterCalled = true
+                return ExecOutcome(ok: true, via: "ax-insert", observed: ["ax_result": "insertion_verified"])
+            },
+            clickCenter: {
+                Issue.record("Should not click center when AX focus succeeded on frontmost window")
+                return ExecOutcome(ok: false, error: "unexpected_click", via: "none")
+            }
+        )
+        #expect(webOut.ok && webOut.via == "hid-events")
+        #expect(!axSetterCalled)
+        #expect(!poster.log.isEmpty)
+
+        // 3. Zero-change AX setter failure (`set` returns false, `readValue` unchanged) returns nil -> HID fallback
+        let field = Executor.AXTextField(
+            isSecure: false,
+            readValue: { "已有" },
+            isSettable: { $0 == kAXSelectedTextAttribute },
+            set: { _, _ in false }
+        )
+        let zeroChange = ex.axType(
+            "新增",
+            field: field,
+            planned: [],
+            bound: true,
+            contentFreeObserved: true,
+            allowZeroChangeFallback: true
+        )
+        #expect(zeroChange == nil)
+    }
 }
