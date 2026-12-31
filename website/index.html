@@ -4,10 +4,10 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>StarDive — Native Voice &amp; Screen Desktop AI Assistant for macOS &amp; Windows</title>
-  <meta name="description" content="Control macOS and Windows with voice or text. Native background AX/UIA execution without hijacking your mouse, Agent Island, local perception, Ollama &amp; MCP." />
+  <meta name="description" content="Control macOS and Windows with voice or text. Point, Preview, Background AX/UIA without hijacking your cursor, or Foreground execution — open source with Ollama &amp; MCP." />
   <meta property="og:type" content="website" />
-  <meta property="og:title" content="StarDive — Native Voice &amp; Screen Desktop AI Assistant" />
-  <meta property="og:description" content="Control macOS and Windows with one sentence. Native background AX/UIA, Agent Island, Ollama &amp; 11 MCP tools." />
+  <meta property="og:title" content="StarDive — Control Mac &amp; Windows with Voice" />
+  <meta property="og:description" content="Point, Preview, Background, or Foreground — choose how StarDive operates on macOS and Windows." />
   <meta property="og:image" content="./assets/img/social-preview-en.png" />
   <meta name="twitter:card" content="summary_large_image" />
   <link rel="icon" type="image/png" href="./assets/img/stardive-mark.png" />
@@ -17,17 +17,17 @@
     "@context": "https://schema.org",
     "@type": "SoftwareSourceCode",
     "name": "StarDive",
-    "description": "Native voice and screen desktop AI assistant for macOS and Windows with background AX/UIA execution, Agent Island, local perception, Ollama & 11 stdio MCP tools.",
+    "description": "Native voice and screen desktop AI assistant for macOS and Windows with Point, Preview, Background AX/UIA, and Foreground modes.",
     "url": "https://stardive.ai/",
     "codeRepository": "https://github.com/starixs/StarDive",
     "programmingLanguage": ["Swift", "Python", "Rust", "JavaScript"],
     "runtimePlatform": ["macOS 14+ (Apple Silicon)", "Windows 10/11 (x64)"],
     "license": "https://github.com/starixs/StarDive/blob/main/NOTICE.md",
-    "author": { "@type": "Organization", "name": "Starixs", "url": "https://github.com/starixs" }
+    "author": { "@type": "Organization", "name": "Starixs", "url": "https://www.starixs.com" }
   }
   </script>
 </head>
-<body data-page="home">
+<body data-page="home" data-root="." data-mode-base="./product/mode/">
   <header class="site-header">
     <div class="container header-inner">
       <a class="brand" href="./" aria-label="StarDive Home">
@@ -37,10 +37,9 @@
 
       <nav class="nav-links" aria-label="Primary">
         <a href="./" aria-current="page" data-i18n="navHome">Overview</a>
-        <a href="./product/" data-i18n="navProduct">Product</a>
-        <a href="#demos" data-i18n="navDemos">Workflow</a>
         <a href="./opensource/" data-i18n="navOpenSource">Open Source</a>
-        <a href="#faq" data-i18n="navFaq">FAQ</a>
+        <a href="./download/" data-i18n="navDownload">Download</a>
+        <a href="https://www.starixs.com" target="_blank" rel="noopener">Starixs</a>
       </nav>
 
       <div class="header-actions">
@@ -60,237 +59,140 @@
 
   <div id="mobileDrawer" class="mobile-drawer" role="dialog" aria-label="Mobile menu">
     <a href="./" data-i18n="navHome">Overview</a>
-    <a href="./product/" data-i18n="navProduct">Product</a>
-    <a href="#demos" data-i18n="navDemos">Workflow</a>
     <a href="./opensource/" data-i18n="navOpenSource">Open Source</a>
-    <a href="#faq" data-i18n="navFaq">FAQ</a>
+    <a href="./download/" data-i18n="navDownload">Download</a>
+    <a href="https://www.starixs.com" target="_blank" rel="noopener">Starixs</a>
     <div class="mobile-drawer-actions">
       <a class="btn btn-primary" href="./download/" data-i18n="navDownload">Download</a>
       <a class="btn btn-secondary" href="https://github.com/starixs/StarDive" target="_blank" rel="noopener">GitHub · starixs/StarDive</a>
     </div>
   </div>
 
+  <!-- Sub-Navigation Bar matching #product Blueprint -->
+  <nav class="prod-subnav" aria-label="Product sections">
+    <div class="container prod-subnav-inner">
+      <a href="#modes" data-i18n="prodSubModes">Work Modes</a>
+      <a href="#album-demo" data-i18n="prodSubAlbum">Album Demo</a>
+      <a href="#before-start" data-i18n="prodSubFaq">Before You Start</a>
+      <a href="./download/" data-i18n="prodSubInstall">Install</a>
+      <a href="./opensource/" data-i18n="navOpenSource">Open Source</a>
+      <a href="https://github.com/starixs/StarDive" target="_blank" rel="noopener">GitHub</a>
+    </div>
+  </nav>
+
   <main>
-    <!-- Section 1: Asymmetric Hero with Live Keynote Demo -->
-    <section class="hero-section">
-      <div class="container hero-grid">
+    <!-- Hero Section (#product Blueprint) -->
+    <section class="prod-hero">
+      <div class="container prod-hero-grid">
         <div>
-          <div class="hero-pill">
-            <span class="hero-pill-dot" aria-hidden="true"></span>
-            <span data-i18n="heroPill">macOS v0.0.32 · Windows v0.0.33 · Open Source</span>
+          <div class="prod-eyebrow" data-i18n="prodEyebrow">Doubao Seed · Qwen · BYOK &amp; Ollama</div>
+          <h1 class="prod-hero-title" data-i18n="prodHeroTitle">StarDive</h1>
+          <p class="prod-hero-lead" data-i18n="prodHeroLead">Control Mac and Windows with voice</p>
+          <p class="prod-hero-desc" data-i18n="prodHeroDesc">“Where is the search box?” StarDive points it out inside your shared window. Ask what to do next, or authorize it to click buttons and enter text for you.</p>
+          <div class="prod-hero-actions">
+            <a id="prodMacBtn" class="btn-dl-dark" href="./download/">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 17v3h16v-3"/></svg>
+              <span data-i18n="prodBtnMac">Download for Mac</span>
+            </a>
+            <a id="prodWinBtn" class="btn-dl-dark" href="./download/">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 17v3h16v-3"/></svg>
+              <span data-i18n="prodBtnWin">Download for Windows</span>
+            </a>
           </div>
-          <h1 class="hero-title" data-i18n="heroTitle">Control your desktop with one sentence.</h1>
-          <p class="hero-sub" data-i18n="heroSub">Share the window for your current task and ask StarDive by voice or text. It points out controls, explains steps, or executes in the background without hijacking your cursor.</p>
-          <div class="hero-ctas">
-            <a id="heroPrimaryCta" class="btn btn-primary" href="./download/" data-i18n="heroPrimaryDefault">Download StarDive</a>
-            <a class="btn btn-secondary" href="./product/" data-i18n="heroSecondary">Explore Product Tour</a>
+          <div class="prod-hero-meta">
+            <span data-i18n="prodHeroMeta">macOS 14+ (Apple Silicon) · Windows x64</span>
+            <a href="./download/" data-i18n="prodHeroInstallLink">Installation guide</a>
           </div>
         </div>
 
-        <div class="hero-stage">
-          <div class="media-shell">
-            <video id="heroVideo" controls playsinline preload="none" poster="./assets/media/demo-keynote-poster.webp" aria-label="StarDive Keynote voice control demo">
-              <source src="./assets/media/demo-keynote.mp4" type="video/mp4" />
-            </video>
-            <button type="button" id="heroPlayOverlay" class="video-play-overlay" aria-label="Play Keynote demo">
-              <span class="play-fab">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
-                <span data-i18n="heroPlayBtn">Play Keynote Demo (20s)</span>
-              </span>
-            </button>
+        <div class="prod-laptop-stage">
+          <div class="laptop-screen">
+            <img src="./assets/img/product-hero-screen.webp" alt="StarDive voice control demo on macOS" />
           </div>
-          <div class="stage-caption">
-            <span><strong data-i18n="heroCaptionLead">Voice-Controlled Keynote:</strong> <span data-i18n="heroCaptionText">“Move the aurora slide to the front” → “Change title to Chasing the Light, then play”</span></span>
-          </div>
+          <img class="laptop-frame" src="./assets/img/product-hero-frame.webp" alt="" />
         </div>
       </div>
     </section>
 
-    <!-- Section 2: Interactive 6-Step Chapter-Synced Workflow -->
-    <section id="demos" class="section section-tinted">
-      <div class="container">
-        <div class="section-head" data-reveal>
-          <h2 class="section-title" data-i18n="wfTitle">From shared window to finished task</h2>
-          <p class="section-desc" data-i18n="wfDesc">Click any step to jump straight to that moment in the 38-second Notes checklist demo. You control the shared screen, execution mode, and can stop anytime.</p>
-        </div>
-
-        <div class="workflow-layout" data-reveal>
-          <div class="workflow-player-card">
-            <div class="media-shell">
-              <video id="workflowVideo" controls playsinline preload="none" poster="./assets/media/demo-notes-poster.jpg" aria-label="StarDive 6-step Notes checklist demo">
-                <source src="./assets/media/demo-notes.mp4" type="video/mp4" />
-              </video>
-              <button type="button" id="wfPlayOverlay" class="video-play-overlay" aria-label="Play 6-step workflow demo">
-                <span class="play-fab">
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
-                  <span data-i18n="wfPlayBtn">Play 6-Step Demo (38s)</span>
-                </span>
-              </button>
-            </div>
-            <div class="workflow-bar">
-              <span id="wfCurrentStep" class="workflow-bar-step">Step 1 · Launch StarDive</span>
-              <span id="wfCurrentTime" class="workflow-bar-time">0:02 / 0:38</span>
-            </div>
-          </div>
-
-          <div id="stepsRail" class="steps-rail" aria-label="Video chapters"></div>
-        </div>
-      </div>
-    </section>
-
-    <!-- Section 3: Asymmetric 4-Cell Capabilities Bento -->
-    <section id="capabilities" class="section">
-      <div class="container">
-        <div class="section-head" data-reveal>
-          <h2 class="section-title" data-i18n="capTitle">Engineered native, not bolted on</h2>
-          <p class="section-desc" data-i18n="capDesc">Swift 6 + Metal on macOS, Rust + Tauri 2 + D3D11 on Windows, and an open Python brain you can inspect and extend.</p>
-        </div>
-
-        <div class="bento-grid">
-          <article class="bento-card bento-span-7 bento-mist" data-reveal>
-            <div>
-              <h3 class="bento-title" data-i18n="cap1Title">Background AX/UIA &amp; Floating Agent Island</h3>
-              <p class="bento-text" data-i18n="cap1Text">StarDive acts directly on macOS Accessibility and Windows UI Automation controls so your hands stay free. Native 60fps A2UI micro-widgets display timers, checklists, and structured cards without blocking your workflow.</p>
-            </div>
-            <div class="bento-media">
-              <img src="./assets/img/agent-island.webp" alt="StarDive Agent Island floating bar and background control" loading="lazy" />
-            </div>
-          </article>
-
-          <article class="bento-card bento-span-5 bento-cobalt" data-reveal>
-            <div>
-              <h3 class="bento-title" data-i18n="cap2Title">Local FastBrain &amp; Strict Single-Screen Isolation</h3>
-              <p class="bento-text" data-i18n="cap2Text">On-device Swift Metal 32×32 (macOS) and D3D11 30fps (Windows) perception detects screen changes in milliseconds. Only the single screen you authorize is visible, while stealth overlays never pollute screenshots.</p>
-            </div>
-            <div class="cobalt-metrics">
-              <div class="cobalt-metric">
-                <strong>&lt;1 ms</strong>
-                <span data-i18n="cap2Metric1">Streaming DSL fast path</span>
-              </div>
-              <div class="cobalt-metric">
-                <strong>32×32</strong>
-                <span data-i18n="cap2Metric2">macOS Metal ROI grid</span>
-              </div>
-              <div class="cobalt-metric">
-                <strong>30 fps</strong>
-                <span data-i18n="cap2Metric3">Windows D3D11 capture</span>
-              </div>
-              <div class="cobalt-metric">
-                <strong>2× Esc</strong>
-                <span data-i18n="cap2Metric4">Instant hardware halt</span>
-              </div>
-            </div>
-            <div class="spec-chips">
-              <span class="spec-chip" data-i18n="cap2Chip1">Single-Screen Isolation</span>
-              <span class="spec-chip" data-i18n="cap2Chip4">10s Voiceprint Lock</span>
-            </div>
-          </article>
-
-          <article class="bento-card bento-span-5 bento-white" data-reveal>
-            <div>
-              <h3 class="bento-title" data-i18n="cap3Title">Auditable History &amp; Encrypted Local Memory</h3>
-              <p class="bento-text" data-i18n="cap3Text">Every voice command, target application, and executed action is recorded locally with 4-table SQLite encryption. Review or revoke permissions whenever you want.</p>
-            </div>
-            <div class="bento-media">
-              <img src="./assets/img/task-history.webp" alt="StarDive auditable task history view" loading="lazy" />
-            </div>
-          </article>
-
-          <article class="bento-card bento-span-7 bento-white" data-reveal>
-            <div>
-              <h3 class="bento-title" data-i18n="cap4Title">Zero Model Lock-In &amp; 11 stdio MCP Tools</h3>
-              <p class="bento-text" data-i18n="cap4Text">Source builds include zero proprietary account gates. Bring your own API keys, run local Ollama / LM Studio / vLLM, use on-device Qwen3-ASR / SenseVoice / Whisper, or wire external coding agents directly via stardive mcp.</p>
-            </div>
-            <div class="provider-strip" aria-label="Supported model and protocol ecosystems">
-              <span class="provider-badge"><img src="./assets/img/icons/k-doubao.svg" alt="" width="18" height="18" />Doubao Seed</span>
-              <span class="provider-badge"><img src="./assets/img/icons/k-qwen.svg" alt="" width="18" height="18" />Qwen</span>
-              <span class="provider-badge"><img src="./assets/img/icons/k-deepseek.svg" alt="" width="18" height="18" />DeepSeek</span>
-              <span class="provider-badge"><img src="./assets/img/icons/k-openai.svg" alt="" width="18" height="18" />OpenAI</span>
-              <span class="provider-badge"><img src="./assets/img/icons/k-gemini.svg" alt="" width="18" height="18" />Gemini</span>
-              <span class="provider-badge"><img src="./assets/img/icons/k-ollama.svg" alt="" width="18" height="18" />Ollama</span>
-              <span class="provider-badge"><img src="./assets/img/icons/k-openrouter.svg" alt="" width="18" height="18" />OpenRouter</span>
-              <span class="provider-badge"><img src="./assets/img/icons/k-local.svg" alt="" width="18" height="18" />Local ASR</span>
-              <span class="provider-badge"><img src="./assets/img/icons/k-mcp.svg" alt="" width="18" height="18" />11 MCP Tools</span>
-            </div>
-          </article>
-        </div>
-      </div>
-    </section>
-
-    <!-- Section 4: Manual Steps vs StarDive Assistance (Faithful to Designer Blueprint) -->
-    <section id="compare" class="section section-tinted">
-      <div class="container">
-        <div class="section-head" data-reveal>
-          <div class="step-eyebrow" data-i18n="cmpEyebrow">Workflow Comparison</div>
-          <h2 class="section-title" data-i18n="cmpTitle">Manual steps vs. StarDive assistance</h2>
-          <p class="section-desc" data-i18n="cmpDesc">Inside the same window, you can always work manually or let StarDive guide and execute on your behalf.</p>
-        </div>
-
-        <div class="table-scroll" data-reveal>
-          <table class="compare-table">
-            <thead>
-              <tr>
-                <th scope="col" data-i18n="cmpColStage">Stage</th>
-                <th scope="col" data-i18n="cmpColManual">Manual</th>
-                <th scope="col" class="col-stardive" data-i18n="cmpColSd">With StarDive</th>
-              </tr>
-            </thead>
-            <tbody id="compareBody"></tbody>
-          </table>
-        </div>
-      </div>
-    </section>
-
-    <!-- Section 5: System Architecture Visual -->
-    <section id="architecture" class="section">
+    <!-- Step 1: Four Work Modes -->
+    <section id="modes" class="section">
       <div class="container">
         <div class="section-head section-head-center" data-reveal>
-          <h2 class="section-title" data-i18n="archTitle">One open pipeline from screen perception to action</h2>
-          <p class="section-desc" data-i18n="archDesc">Every boundary — capture, planning, safety gate, and platform execution — is auditable in the repository.</p>
+          <div class="step-eyebrow" data-i18n="prodStep1Eyebrow">Step 1 · Work Modes</div>
+          <h2 class="section-title" data-i18n="prodStep1Title">How it executes is up to you</h2>
+          <p class="section-desc" data-i18n="prodStep1Desc">With the exact same voice instruction, switching modes changes who holds mouse and keyboard control.</p>
         </div>
 
-        <div class="arch-frame" data-reveal>
-          <img
-            src="./assets/img/architecture-en.webp"
-            data-i18n-src-en="./assets/img/architecture-en.webp"
-            data-i18n-src-zh="./assets/img/architecture-zh.webp"
-            alt="StarDive end-to-end system architecture diagram"
-            loading="lazy"
-          />
-        </div>
+        <div id="prodModesGrid" class="modes-grid" data-reveal></div>
 
-        <div class="doc-links-row" data-reveal>
-          <a class="doc-pill" href="./product/" data-i18n="archDoc1">Product Tour</a>
-          <a class="doc-pill" href="./opensource/" data-i18n="archDoc2">Open Source Overview</a>
-          <a class="doc-pill" href="https://github.com/starixs/StarDive/blob/main/MCP-CLIENTS.md" target="_blank" rel="noopener" data-i18n="archDoc3">MCP Integration Guide</a>
-          <a class="doc-pill" href="https://github.com/starixs/StarDive/blob/main/SECURITY.md" target="_blank" rel="noopener" data-i18n="archDoc4">Security &amp; Privacy</a>
+        <div class="section-cta-center" data-reveal>
+          <a class="btn-dl-dark" href="./product/mode/">
+            <span data-i18n="prodModeCta">See how one sentence becomes a click</span>
+            <span class="btn-dl-arrow" aria-hidden="true">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14m-6-6 6 6-6 6"/></svg>
+            </span>
+          </a>
         </div>
       </div>
     </section>
 
-    <!-- Section 6: Interactive Collapsible FAQ -->
-    <section id="faq" class="section section-tinted">
+    <!-- Step 2: Multi-Turn Photo Album Observation -->
+    <section id="album-demo" class="section section-tinted">
       <div class="container">
-        <div class="section-head" data-reveal>
-          <h2 class="section-title" data-i18n="faqTitle">Frequently asked questions</h2>
-          <p class="section-desc" data-i18n="faqDesc">Direct answers on privacy, controls, supported systems, and open-source builds.</p>
+        <div class="section-head section-head-center" data-reveal>
+          <div class="step-eyebrow" data-i18n="prodStep2Eyebrow">Step 2 · Multi-Turn Observation</div>
+          <h2 class="section-title" data-i18n="prodStep2Title">Open the second photo</h2>
+          <p class="section-desc" data-i18n="prodStep2Desc">StarDive filters 3 Hangzhou photos out of 5. Say “open the second photo” to open West Lake Sunset, then favorite it and verify in Favorites.</p>
         </div>
-        <div id="faqGrid" class="faq-grid" data-reveal></div>
+
+        <div class="album-showcase-card" data-reveal>
+          <p class="album-note" data-i18n="prodAlbumNote">Operates the Mac demo photo album using spoken commands and verifies each step against live UI control state.</p>
+          <div class="album-inline-frame">
+            <img id="prodAlbumImg" class="album-inline-img" src="./assets/img/album/wide-1.webp" alt="StarDive photo album walkthrough" />
+          </div>
+          <div class="album-inline-bar">
+            <span id="prodAlbumCaption" class="album-inline-caption">Step 1/5</span>
+            <div class="album-inline-controls">
+              <button type="button" id="prodAlbumPrev" class="album-nav-btn" aria-label="Previous slide">‹</button>
+              <button type="button" class="album-dot-btn active" data-album-dot="0" aria-label="Slide 1"></button>
+              <button type="button" class="album-dot-btn" data-album-dot="1" aria-label="Slide 2"></button>
+              <button type="button" class="album-dot-btn" data-album-dot="2" aria-label="Slide 3"></button>
+              <button type="button" class="album-dot-btn" data-album-dot="3" aria-label="Slide 4"></button>
+              <button type="button" class="album-dot-btn" data-album-dot="4" aria-label="Slide 5"></button>
+              <button type="button" id="prodAlbumNext" class="album-nav-btn" aria-label="Next slide">›</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="section-cta-center" data-reveal>
+          <a class="btn-dl-dark" href="./product/album/">
+            <span data-i18n="prodAlbumCta">Inspect frame by frame &amp; timings</span>
+            <span class="btn-dl-arrow" aria-hidden="true">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14m-6-6 6 6-6 6"/></svg>
+            </span>
+          </a>
+        </div>
       </div>
     </section>
 
-    <!-- Section 7: Closing CTA Band -->
-    <section class="section">
+    <!-- Step 3: Before You Start FAQ -->
+    <section id="before-start" class="section">
       <div class="container">
-        <div class="cta-band" data-reveal>
-          <div>
-            <h2 data-i18n="ctaTitle">Ready to hand routine clicks to StarDive?</h2>
-            <p data-i18n="ctaDesc">Download the signed macOS or Windows installer, or build the login-free open-source edition in minutes.</p>
-          </div>
-          <div class="cta-band-actions">
-            <a class="btn btn-primary" href="./download/" data-i18n="ctaPrimary">Go to Download Page</a>
-            <a class="btn btn-secondary" href="./opensource/" data-i18n="ctaSecondary">Explore Open Source</a>
-          </div>
+        <div class="section-head section-head-center" data-reveal>
+          <div class="step-eyebrow" data-i18n="prodStep3Eyebrow">Step 3 · FAQ</div>
+          <h2 class="section-title" data-i18n="prodStep3Title">Before you start</h2>
+          <p class="section-desc" data-i18n="prodStep3Desc">Try one sentence in a test window, confirm your sharing scope, then decide whether to enable your microphone.</p>
+        </div>
+
+        <div id="prodFaqList" class="faq-list-single" data-reveal></div>
+
+        <div class="section-cta-center" data-reveal>
+          <a class="btn-dl-dark" href="./download/">
+            <span data-i18n="prodInstallCta">View installation &amp; permission setup</span>
+            <span class="btn-dl-arrow" aria-hidden="true">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14m-6-6 6 6-6 6"/></svg>
+            </span>
+          </a>
         </div>
       </div>
     </section>
@@ -311,9 +213,9 @@
         <div class="footer-col">
           <h4 data-i18n="footerColProduct">Product</h4>
           <ul>
-            <li><a href="./product/" data-i18n="navProduct">Product</a></li>
             <li><a href="./download/" data-i18n="navDownload">Download</a></li>
-            <li><a href="#demos" data-i18n="navDemos">Workflow</a></li>
+            <li><a href="#modes" data-i18n="prodSubModes">Work Modes</a></li>
+            <li><a href="#album-demo" data-i18n="prodSubAlbum">Album Demo</a></li>
             <li><a href="https://www.raixis.com/" target="_blank" rel="noopener" data-i18n="footerLinkRaixis">Raixis AI</a></li>
           </ul>
         </div>
@@ -331,8 +233,8 @@
         <div class="footer-col">
           <h4 data-i18n="footerColResources">Company &amp; Docs</h4>
           <ul>
+            <li><a href="https://www.starixs.com" target="_blank" rel="noopener">Starixs</a></li>
             <li><a href="https://www.starixs.com/about" target="_blank" rel="noopener" data-i18n="footerLinkAbout">About Starixs</a></li>
-            <li><a href="https://www.starixs.com/solutions/ai-research" target="_blank" rel="noopener" data-i18n="footerLinkSolutions">AI Research Solutions</a></li>
             <li><a href="https://github.com/starixs/StarDive/blob/main/NOTICE.md" target="_blank" rel="noopener" data-i18n="footerLinkLicense">License (NOTICE.md)</a></li>
             <li><a href="https://github.com/starixs/StarDive/blob/main/SECURITY.md" target="_blank" rel="noopener" data-i18n="footerLinkSecurity">Security Policy</a></li>
           </ul>
@@ -348,6 +250,6 @@
 
   <script src="./assets/js/i18n.js"></script>
   <script src="./assets/js/site.js"></script>
-  <script src="./assets/js/home.js"></script>
+  <script src="./assets/js/product.js"></script>
 </body>
 </html>

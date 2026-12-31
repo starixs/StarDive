@@ -551,8 +551,12 @@ def test_arrow_feedback_requires_plain_arrows_and_a_fresh_unchanged_screen(case)
         _arrow_frames(
             brain, moved_first=case == "moved_first", meta={"captured": 1.4} if case == "late_capture" else None
         )
-    asyncio.run(brain.run("navigate the grid"))
-    assert "No visible screen change after arrow keys" not in provider.calls[1]["messages"][1].content
+    result = asyncio.run(brain.run("navigate the grid"))
+    if case == "late_capture":
+        assert result.status == "unverified" and len(provider.calls) == 1
+        assert not any("No visible screen change after arrow keys" in line for line in brain.feedback)
+    else:
+        assert "No visible screen change after arrow keys" not in provider.calls[1]["messages"][1].content
 
 
 def test_takeover_discards_arrow_advice():

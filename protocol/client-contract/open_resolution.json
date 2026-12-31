@@ -433,6 +433,48 @@
       ],
       "expect_outcome": "not_found",
       "expect_winner_id": null
+    },
+    {
+      "id": "OPEN-APP-10/msix-localized-en-on-zh-os",
+      "rule": "R-OPEN-04",
+      "query": "Sample Calculator",
+      "catalog": [
+        {
+          "id": "sample_calc",
+          "display_name": "样例计算器",
+          "bundle_id": "com.example.samplecalc",
+          "bundle_name": "SampleCalc",
+          "localized_display_names": { "en": "Sample Calculator", "zh-Hans": "样例计算器" },
+          "exe_path": null,
+          "exe_stem": null,
+          "aumid": "Example.SampleCalc_8wekyb3d8bbwe!App",
+          "product_names": [],
+          "file_descriptions": []
+        }
+      ],
+      "expect_outcome": "found",
+      "expect_winner_id": "sample_calc"
+    },
+    {
+      "id": "OPEN-APP-11/msix-localized-zh-on-en-os",
+      "rule": "R-OPEN-04",
+      "query": "样例计算器",
+      "catalog": [
+        {
+          "id": "sample_calc",
+          "display_name": "Sample Calculator",
+          "bundle_id": "com.example.samplecalc",
+          "bundle_name": "SampleCalc",
+          "localized_display_names": { "en": "Sample Calculator", "zh-Hans": "样例计算器" },
+          "exe_path": null,
+          "exe_stem": null,
+          "aumid": "Example.SampleCalc_8wekyb3d8bbwe!App",
+          "product_names": [],
+          "file_descriptions": []
+        }
+      ],
+      "expect_outcome": "found",
+      "expect_winner_id": "sample_calc"
     }
   ]
 }
