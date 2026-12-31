@@ -146,7 +146,15 @@ def test_small_roi_single_clear_allowed_while_repeated_clear_loop_still_halts():
             click_frame_size=(1088, 704),
         )
         assert v.progressed and not v.is_cycle and not v.watchdog_hint, f"step {i}: {v}"
-        assert prog.consume_inspect_flag() is None
+        if i < 7:
+            assert prog.consume_inspect_flag() is None, f"step {i}: unexpected inspect flag"
+        else:
+            # Step 8 reaches #1037's `DEFAULT_LOCALIZED_CLICK_WARN_STEPS = 8` 1-shot reflection
+            # while still progressing (`stall_score == 0.0`, no cycle / no false page_revisit).
+            assert v.stall_score == 0.0
+            assert prog.consume_inspect_flag() == ("watchdog", None)
+            hint = prog.next_hint(after_j, frame_luma=luma)
+            assert "局部控件区" in hint or "改用键盘" in hint or "Watchdog" in hint
 
     # Repeatedly clearing back to initial state (3rd total visit to j0) MUST trigger page_revisit:
     loop_prog = TaskProgress()
@@ -1096,3 +1104,180 @@ def test_same_zone_click_custom_thresholds_precision_and_stepper_allowance():
             click_frame_size=(1088, 704),
         )
     assert v.stall_delta == 1.8 and v.stall_score == 3.0
+
+
+def test_same_zone_click_watchdog_allows_refined_recovery_click_once_and_halts_repeat_cheese():
+    """After Hit #4 `same_zone_click` Watchdog, obeying `inspect` and landing a refined click within
+    16px (`verified_pixel_change=True`) must succeed once instead of falsely hard-halting on
+    `click_cycle` or `repeat_action_loop`; repeating dead-zone misses + small change a 2nd time still halts."""
+    from freefall.stardive.dsl import parse_dsl_line
+
+    luma, rgb = _flat_grid(72)
+    f0 = b"empty_frame_0"
+    f1 = b"refined_ok_1"
+    f2 = b"refined_ok_2"
+    prog = TaskProgress(stall_limit=5.0, watchdog_threshold=3.0)
+    sig = "click@31,31"
+
+    # 4 empty misses at (500, 500) -> Hit #4 fires `same_zone_click` Watchdog (`stall_score=3.0`).
+    for i in range(4):
+        prog.observe_click(
+            parse_dsl_line("click 500 500"),
+            frame_jpeg=f0,
+            frame_w=1088,
+            frame_h=704,
+            receipt="dispatched_no_visual_change",
+            failed=False,
+            after_jpeg=f0,
+            frame_luma=luma,
+            after_luma=luma,
+        )
+        v = prog.evaluate_step(
+            verbs=["click"],
+            receipts=["click->dispatched_no_visual_change"],
+            action_signatures=[sig],
+            before_jpeg=f0,
+            after_jpeg=f0,
+            before_luma=luma,
+            after_luma=luma,
+            before_rgb=rgb,
+            after_rgb=rgb,
+            click_points=[(500, 500)],
+            click_frame_size=(1088, 704),
+        )
+        if i == 3:
+            assert v.stall_score == 3.0 and v.watchdog_hint and not v.should_halt
+
+    # Model obeys Watchdog: `inspect` then refines aim 6px to (506, 502) (same 16px bucket) and succeeds!
+    v_obs = prog.evaluate_step(
+        verbs=["inspect"],
+        receipts=["inspect->scheduled_inspect"],
+        is_pure_observe=True,
+    )
+    assert not v_obs.should_halt
+    prog.observe_click(
+        parse_dsl_line("click 506 502"),
+        frame_jpeg=f0,
+        frame_w=1088,
+        frame_h=704,
+        receipt="dispatched_check_new_frame",
+        failed=False,
+        after_jpeg=f1,
+        frame_luma=luma,
+        after_luma=luma,
+    )
+    v_ok = prog.evaluate_step(
+        verbs=["click"],
+        receipts=["click->dispatched_check_new_frame"],
+        action_signatures=[sig],
+        before_jpeg=f0,
+        after_jpeg=f1,
+        before_luma=luma,
+        after_luma=luma,
+        before_rgb=rgb,
+        after_rgb=rgb,
+        verified_pixel_change=True,
+        click_points=[(506, 502)],
+        click_frame_size=(1088, 704),
+    )
+    assert v_ok.progressed and not v_ok.is_cycle and not v_ok.should_halt and v_ok.stall_score == 0.0
+
+    # A 2nd dead-zone cycle + refined click MUST NOT get another free pass (anti-cheese bound):
+    for _ in range(4):
+        prog.observe_click(
+            parse_dsl_line("click 500 500"),
+            frame_jpeg=f1,
+            frame_w=1088,
+            frame_h=704,
+            receipt="dispatched_no_visual_change",
+            failed=False,
+            after_jpeg=f1,
+            frame_luma=luma,
+            after_luma=luma,
+        )
+        prog.evaluate_step(
+            verbs=["click"],
+            receipts=["click->dispatched_no_visual_change"],
+            action_signatures=[sig],
+            before_jpeg=f1,
+            after_jpeg=f1,
+            before_luma=luma,
+            after_luma=luma,
+            before_rgb=rgb,
+            after_rgb=rgb,
+            click_points=[(500, 500)],
+            click_frame_size=(1088, 704),
+        )
+    v_cheese = prog.evaluate_step(
+        verbs=["click"],
+        receipts=["click->dispatched_check_new_frame"],
+        action_signatures=[sig],
+        before_jpeg=f1,
+        after_jpeg=f2,
+        before_luma=luma,
+        after_luma=luma,
+        before_rgb=rgb,
+        after_rgb=rgb,
+        verified_pixel_change=True,
+        click_points=[(506, 502)],
+        click_frame_size=(1088, 704),
+    )
+    assert v_cheese.should_halt
+
+
+def test_case1_note_vfs_and_case3_page_change_clear_small_click_trail_and_localized_counter():
+    """Standalone novel `note` / `vfs_patch` and `wait` with `page_changed=True` must clear
+    `_small_click_trail` and `consecutive_localized_clicks` cleanly."""
+    luma, rgb = _flat_grid(80)
+    prog = TaskProgress()
+    for i in range(3):
+        prog.evaluate_step(
+            verbs=["click"],
+            receipts=["click->dispatched_check_new_frame"],
+            before_jpeg=f"a{i}".encode(),
+            after_jpeg=f"a{i + 1}".encode(),
+            before_luma=luma,
+            after_luma=luma,
+            before_rgb=rgb,
+            after_rgb=rgb,
+            page_key=("AppA", "Main"),
+            verified_pixel_change=True,
+            click_points=[(500, 500)],
+            click_frame_size=(1088, 704),
+        )
+    assert len(prog._small_click_trail) == 3 and prog.consecutive_localized_clicks == 3
+    # Standalone novel note (Case 1) clears both trail and localized counter:
+    assert prog.record_note_output("recorded partial subtotal") is True
+    v_note = prog.evaluate_step(verbs=["note"], receipts=["note->note_in_session"], novel_note_written=True)
+    assert v_note.progressed
+    assert len(prog._small_click_trail) == 0 and prog.consecutive_localized_clicks == 0
+
+    # Repopulate trail and verify Case 3 wait with `page_changed=True` clears both:
+    prog.evaluate_step(
+        verbs=["click"],
+        receipts=["click->dispatched_check_new_frame"],
+        before_jpeg=b"b0",
+        after_jpeg=b"b1",
+        before_luma=luma,
+        after_luma=luma,
+        before_rgb=rgb,
+        after_rgb=rgb,
+        page_key=("AppA", "Main"),
+        verified_pixel_change=True,
+        click_points=[(500, 500)],
+        click_frame_size=(1088, 704),
+    )
+    assert len(prog._small_click_trail) == 1 and prog.consecutive_localized_clicks == 1
+    v_wait = prog.evaluate_step(
+        verbs=["wait"],
+        receipts=["wait->waited"],
+        before_jpeg=b"b1",
+        after_jpeg=b"b2",
+        before_luma=luma,
+        after_luma=luma,
+        before_rgb=rgb,
+        after_rgb=rgb,
+        page_key=("AppB", "Loaded"),
+    )
+    assert v_wait.progressed
+    assert len(prog._small_click_trail) == 0 and prog.consecutive_localized_clicks == 0

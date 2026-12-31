@@ -869,6 +869,9 @@ class TaskProgress:
                 self.consecutive_stalled_same_action = 0
                 self._last_action_sig = ""
                 self._action_sig_trail.clear()
+                self._clear_small_click_trail()
+                self.consecutive_localized_clicks = 0
+                self._localized_thrash_warned = False
                 self.stall_score = 0.0
                 self.stall_reason = ""
                 return self._finalize_verdict(progressed=True, stall_delta=0.0, is_cycle=False, is_observe_only=False)
@@ -879,6 +882,9 @@ class TaskProgress:
                 self.consecutive_stalled_same_action = 0
                 self._last_action_sig = ""
                 self._action_sig_trail.clear()
+                self._clear_small_click_trail()
+                self.consecutive_localized_clicks = 0
+                self._localized_thrash_warned = False
                 self.stall_score = 0.0
                 self.stall_reason = ""
                 return self._finalize_verdict(progressed=True, stall_delta=0.0, is_cycle=False, is_observe_only=False)
@@ -921,6 +927,9 @@ class TaskProgress:
                 self.consecutive_waits = 0
                 self.consecutive_stalled_waits = 0
                 self._action_sig_trail.clear()
+                self._clear_small_click_trail()
+                self.consecutive_localized_clicks = 0
+                self._localized_thrash_warned = False
             else:
                 self._action_sig_trail.append("wait")
 
@@ -1141,9 +1150,28 @@ class TaskProgress:
                 (coarse_changed and not no_visual_change and not small_local_change)
                 or page_changed
                 or novel_note_written
+                or vfs_write_committed
                 or not any(v in _CLICK_VERBS for v in norm_verbs)
             ):
                 self._clear_small_click_trail()
+            elif (
+                not no_progress
+                and small_local_change
+                and click_points
+                and self._watchdog_fired
+                and self._watchdog_reason == "same_zone_click"
+                and not self._click_cycle_recovery_trimmed
+            ):
+                # One-shot recovery when the model obeys `same_zone_click` Watchdog
+                # (e.g., zooms via `inspect` and refines aim within 16px, achieving real change):
+                # drop stale pre-Watchdog empty misses and reset the stalled-same-action counter
+                # once so the successful recovery click is not immediately halted as `click_cycle`
+                # or `repeat_action_loop`. Repeating dead-zone cycles still halts on the 2nd pass.
+                self._clear_small_click_trail()
+                self._click_cycle_recovery_trimmed = True
+                if action_sig:
+                    self.consecutive_same_action = 1
+                    self.consecutive_stalled_same_action = 1 if stalled_or_local else 0
             elif no_progress and click_points:
                 self._append_small_clicks(click_points, click_frame_size)
             if norm_verbs == ("scroll",) and no_progress:
@@ -1333,7 +1361,7 @@ class TaskProgress:
         if progressed:
             if (
                 self._watchdog_fired
-                and self._watchdog_reason == "click_cycle"
+                and self._watchdog_reason in ("click_cycle", "same_zone_click")
                 and not self._click_cycle_recovery_trimmed
                 and recovery_click_keep > 0
             ):
