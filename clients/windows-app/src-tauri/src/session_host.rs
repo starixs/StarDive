@@ -4807,6 +4807,7 @@ fn execute_live(
     let mut pending_turn_error: Option<BrainErrorDecision> = None;
     let mut last_live_emitted_error: Option<BrainErrorDecision> = None;
     let mut recorded_results_total = slot.as_ref().map_or(0, |s| s.client.results_total());
+    let mut last_muted_state_sync = Instant::now();
 
     loop {
         let now_idle = Instant::now();
@@ -5715,6 +5716,11 @@ fn execute_live(
                             }
                         }
                     }
+                } else if now_idle.saturating_duration_since(last_muted_state_sync)
+                    >= freefall_client_core::runner::STATE_SYNC_INTERVAL
+                {
+                    last_muted_state_sync = now_idle;
+                    let _ = session.client.sync_state();
                 }
             }
         }

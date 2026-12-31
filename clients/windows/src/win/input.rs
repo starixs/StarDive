@@ -89,6 +89,7 @@ pub struct WinInput {
     swapped: bool,
     posted_at: Option<Instant>,
     posted_via: Option<&'static str>,
+    opened_bundle: Option<String>,
     /// True only when the last foreground Drive `type` passed bounded content-free
     /// UIA value readback (`#721`). Cleared on every subsequent command or take.
     drive_type_verified: bool,
@@ -1106,7 +1107,9 @@ impl Input for WinInput {
     fn open_app(&mut self, name: &str) -> Result<(), String> {
         self.posted_at = None;
         self.posted_via = None;
+        self.opened_bundle = None;
         self.activated = None;
+        let started = Instant::now();
         let display_spec = self.display_filter.resolve();
         let outcome = super::launch::activate(
             name,
@@ -1115,8 +1118,9 @@ impl Input for WinInput {
             self.last_opened_exe.as_deref(),
         )?;
         self.activated = outcome.activation;
+        self.opened_bundle = outcome.opened_bundle;
         self.apply_last_browser_update(outcome.last_browser_update);
-        self.posted_at = Some(Instant::now());
+        self.posted_at = Some(started);
         self.posted_via = Some(match outcome.kind {
             super::launch::OpenKind::App => "workspace:app",
             super::launch::OpenKind::Url => "workspace:url",
@@ -1269,6 +1273,10 @@ impl Input for WinInput {
 
     fn take_posted_via(&mut self) -> Option<&'static str> {
         self.posted_via.take()
+    }
+
+    fn take_opened_bundle(&mut self) -> Option<String> {
+        self.opened_bundle.take()
     }
 
     fn take_drive_type_verified(&mut self) -> bool {

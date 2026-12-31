@@ -4514,7 +4514,7 @@ class QwenDirectLiveAgent:
                     open_name = raw_name or str(planned.commands[0].args.get("text", ""))
                 else:
                     open_name = str(planned.commands[0].args.get("text", ""))
-                if windows_desktop_open(self.s):
+                if windows_desktop_open(self.s) and not open_bundle:
                     if not step.opened or not step.open_cmd_id:
                         win_open_ok = False
                     else:
@@ -10188,7 +10188,8 @@ class QwenDirectLiveAgent:
             w["needs_ax_verify"] = True
             return True
         if bundle:
-            return state_map.get("frontmost_bundle") == bundle
+            cur_bundle = state_map.get("frontmost_bundle")
+            return isinstance(cur_bundle, str) and cur_bundle.casefold() == bundle.casefold()
         front = state_map.get("frontmost_app")
         return isinstance(front, str) and front.casefold() == name.casefold()
 
@@ -11430,7 +11431,13 @@ class QwenDirectLiveAgent:
                     if parsed.verb == "open" and self.heartbeat_s >= 1.0
                     else self.heartbeat_s
                 )
-                if parsed.verb == "open" and step.open_cmd_id is not None and windows_desktop_open(self.s):
+                has_open_bundle = bool(self._opened and self._opened[1])
+                if (
+                    parsed.verb == "open"
+                    and step.open_cmd_id is not None
+                    and windows_desktop_open(self.s)
+                    and not has_open_bundle
+                ):
                     ok, wire_fg, changed = await self._verify_windows_open(
                         step.open_cmd_id,
                         raw_frame,
@@ -11469,8 +11476,9 @@ class QwenDirectLiveAgent:
                             if settled is None:
                                 break
                             changed = settled
-                # The Mac reports frontmost identity independently of the JPEG.
-                elif parsed.verb == "open" and not windows_desktop_open(self.s):
+                # Unified bundle-based verification (macOS + Windows clients emitting `opened_bundle`):
+                # client reports frontmost identity independently of the JPEG via `client.state`.
+                elif parsed.verb == "open":
                     if changed is not None and not self._target_valid():
                         first_seq = changed.seq
                         changed = await self.s.ring.wait_for(
@@ -11478,6 +11486,16 @@ class QwenDirectLiveAgent:
                             max(0, acknowledged_at + open_obs_s - self.s.clock.now()),
                             poll=0.02,
                         )
+                        if changed is not None:
+                            newest = self.s.ring.newest()
+                            if (
+                                newest is not None
+                                and newest.seq > changed.seq
+                                and newest.jpeg != raw_frame.jpeg
+                                and self.s.frame_hold(newest) is None
+                                and (step.client_at is None or bool(newest.meta.get("meta_received")))
+                            ):
+                                changed = newest
                     elif changed is None:
                         # Opening an app that is already frontmost produces no pixel diff;
                         # verify foreground identity + a live post-action frame before continuing.
@@ -11517,6 +11535,31 @@ class QwenDirectLiveAgent:
                                     evidence_seq=post_open.seq,
                                 )
                                 return "already_open_foreground", "observe"
+                    if (
+                        changed is not None
+                        and self._target_valid()
+                        and windows_desktop_open(self.s)
+                        and self.heartbeat_s >= 1.0
+                    ):
+                        settle_cap = min(
+                            self.s.clock.now() + 0.55,
+                            acknowledged_at + open_obs_s,
+                        )
+                        while self.s.clock.now() < settle_cap:
+                            rem = min(0.24, max(0.0, settle_cap - self.s.clock.now()))
+                            if rem <= 0:
+                                break
+                            settled = await self.s.ring.wait_for(
+                                lambda f, prev=changed: (
+                                    f.seq > prev.seq
+                                    and f.jpeg != prev.jpeg
+                                    and (step.client_at is None or f.meta.get("meta_received"))
+                                ),
+                                rem,
+                            )
+                            if settled is None:
+                                break
+                            changed = settled
                 # Recovery can make the new frame usable while invalidating the action’s original view.
                 if (
                     (self._opened and not self._target_valid())

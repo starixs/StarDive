@@ -1028,6 +1028,14 @@ impl<T: Transport> Client<T> {
         self.send_state_wire(held, Some(rounded), probe_front)
     }
 
+    /// Force-publish `client.state` bypassing unchanged-state deduplication
+    /// (1:1 with macOS `ClientSession.publishState(force: true)` after `open` app).
+    pub fn sync_state_force(&mut self) -> Result<(), String> {
+        self.last_state_wire = None;
+        self.last_state_sent_at = None;
+        self.sync_state()
+    }
+
     fn resolve_frontmost_bundle(&self, frontmost: Option<TargetBinding>) -> Option<String> {
         if self.cfg.mode != Mode::Drive || self.frames_held.is_some() || self.stopped {
             return None;
@@ -2302,6 +2310,7 @@ impl<T: Transport> Client<T> {
             return Ok(());
         }
         let mut had_finished = !self.finished.is_empty();
+        let mut had_open_app = false;
         while let Some(c) = self.queue.front().cloned() {
             if self.screens_asleep() {
                 self.on_screen_unavailable_transition();
@@ -2353,6 +2362,9 @@ impl<T: Transport> Client<T> {
             }
             let failed_flush =
                 !result.ok && (is_direct_review || result.error.as_deref() == Some("effect_unknown") || is_close_cmd);
+            if result.ok && result.observed.get("open").and_then(Value::as_str) == Some("app") {
+                had_open_app = true;
+            }
             if !self.queue.is_empty() {
                 self.finished.push(result);
                 self.queue.pop_front();
@@ -2379,7 +2391,11 @@ impl<T: Transport> Client<T> {
         self.sync_agent_busy(false);
         self.send_results()?;
         if had_finished && !self.sharing_stopped()? {
-            self.sync_state()?;
+            if had_open_app {
+                self.sync_state_force()?;
+            } else {
+                self.sync_state()?;
+            }
         }
         Ok(())
     }
@@ -3521,6 +3537,12 @@ impl<T: Transport> Client<T> {
                 return Err(err);
             }
             let reported_via = self.b.input.take_posted_via();
+            let opened_bundle = self
+                .b
+                .input
+                .take_opened_bundle()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && s.len() <= 255);
             let kind = match reported_via {
                 Some("workspace:app") => "app",
                 Some("workspace:url") => "url",
@@ -3529,7 +3551,11 @@ impl<T: Transport> Client<T> {
                 _ => open_receipt_kind(name),
             };
             return if kind == "app" {
-                Ok(json!({"via": "workspace", "open": "app", "opened_app": name}))
+                let mut obs = json!({"via": "workspace", "open": "app", "opened_app": name});
+                if let Some(bundle) = opened_bundle {
+                    obs["opened_bundle"] = json!(bundle);
+                }
+                Ok(obs)
             } else {
                 Ok(json!({"via": "workspace", "open": kind}))
             };
