@@ -245,3 +245,18 @@ def test_traditional_strip_polite_prefix_and_platform_keys():
     assert instant.strip_polite_prefix("麻煩你開新分頁。") == "開新分頁"
     assert instant.match("請幫我縮小", platform="windows").keys == ("control", "-")
     assert instant.match("請幫我縮小", platform="macos").keys == ("cmd", "-")
+
+
+def test_traditional_pagination_guard_keeps_fast_lane_browser_only():
+    from freefall.stardive.fast_lane import match_fast_lane
+
+    now = 100.0
+    cases = (("下一頁", 1), ("上一頁", -1), ("下一页", 1), ("上一页", -1))
+    for phrase, direction in cases:
+        # Outside a browser the page key is ambiguous and must fall through to the model.
+        intent, _ = match_fast_lane(phrase, mode="drive", platform="macos", app="Notes", last_scroll=None, now=now)
+        assert intent is None
+        # Inside a browser both scripts keep the fast-lane page shortcut.
+        intent, _ = match_fast_lane(phrase, mode="drive", platform="macos", app="Safari", last_scroll=None, now=now)
+        assert intent is not None and intent.kind == "scroll"
+        assert intent.pages == float(direction)
