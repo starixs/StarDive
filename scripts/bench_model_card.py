@@ -228,10 +228,11 @@ def build(meta, root, as_of, previous=None):
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     p.add_argument("manifest", type=Path)
     p.add_argument("--as-of", type=date.fromisoformat, default=date.today())
     p.add_argument("--previous", type=Path)
+    p.add_argument("--report-only", action="store_true", help="Inspect scores without using them as a pass condition")
     args = p.parse_args(argv)
     try:
         meta = json.loads(args.manifest.read_text(encoding="utf-8"))
@@ -240,7 +241,9 @@ def main(argv=None):
     except (ValueError, TypeError, OSError, KeyError, AttributeError, OverflowError):
         p.error("invalid manifest, settings or evidence file")
     print(json.dumps(card, indent=2))
-    return 0
+    if "incomplete_run" in card["flags"]:
+        return 2
+    return int(not args.report_only and bool(card["flags"]))
 
 
 if __name__ == "__main__":

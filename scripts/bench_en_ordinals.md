@@ -9,7 +9,8 @@ python scripts/bench_en_ordinals.py
 ```
 
 This calls the real `match_ax` on in-memory element tables. It opens no
-screen, uses no network, model, key or input device, and always exits 0.
+screen, uses no network, model, key or input device, and exits nonzero on a
+failed or empty control.
 The JSON lists every case with the selected control index and the expected
 index, and a summary with three exclusive outcomes:
 
