@@ -287,6 +287,39 @@ def test_names_it_does_not_understand_fail_closed(name):
     assert not fast_name_ok(name)
 
 
+@pytest.mark.parametrize(
+    "name",
+    [
+        "key_input",  # key
+        "id_field",  # id
+        "field_id",  # id after a separator
+        "my_id",  # id after a separator
+        "api_key",  # key after a separator
+        "Keys_input",  # keys, casefolded
+        "sign_in_field",  # multi-word Latin stem
+        "one_time_code",  # multi-word Latin stem
+        "otp_code",  # contained stem
+        "pin_field",  # pin
+    ],
+)
+def test_underscore_separated_sensitive_ids_take_the_normal_path(name):
+    # An accessibility id is often snake_case; underscores must read as spaces
+    # so the word boundary finds `key`, `id`, `pin` and the multi-word stems.
+    assert not fast_name_ok(name)
+    field = el(3, "AXTextField", "Notes", id=name)
+    for line in ("press #3", 'type #3 "x"'):
+        v, calls = element_verdict(field, line)
+        assert not v.fast and calls == 1, (name, line)
+
+
+@pytest.mark.parametrize("name", ["search_field", "notes_field", "first_name_field", "keyboard_input"])
+def test_underscore_separated_ordinary_ids_still_take_the_fast_path(name):
+    assert fast_name_ok(name)
+    field = el(3, "AXTextField", "Notes", id=name)
+    v, calls = element_verdict(field, 'type #3 "x"')
+    assert v.fast and calls == 0, name
+
+
 def test_a_secure_subrole_is_never_fast():
     field = el(3, "AXTextField", "Notes", subrole="AXSecureTextField")
     assert not SafetyGate(None, platform="macos").fast_field(field)

@@ -6,10 +6,9 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..commands import MUTATING, Command, command_element, element_dialog, element_name, parse_line, quote
-from ..decide.local import readings
 from ..elements import ACTIONABLE, ElementTable
 from ..redact import redact
-from ..safety.gate import SENSITIVE_FIELD, SafetyGate, fast_name_ok
+from ..safety.gate import SafetyGate, fast_name_ok, has_sensitive_stem
 
 MAX_STEPS = 40
 
@@ -49,11 +48,7 @@ def _word(request: str, index: int | None) -> str:
 
 
 def _valid_goal(request: str, target: str) -> bool:
-    return (
-        _public_line(request, 512)
-        and _public_line(target, 256)
-        and not any(SENSITIVE_FIELD.search(r) for r in readings(request))
-    )
+    return _public_line(request, 512) and _public_line(target, 256) and not has_sensitive_stem(request)
 
 
 @dataclass(frozen=True)
@@ -139,7 +134,7 @@ class Routine:
         request, target, steps = data["request"], data["target"], data["steps"]
         if not _public_line(request, 512):
             raise RoutineError(f"{where}: the request must be 1-512 printable characters with nothing secret in it")
-        if any(SENSITIVE_FIELD.search(r) for r in readings(request)):
+        if has_sensitive_stem(request):
             raise RoutineError(f"{where}: the request reads like it holds a secret, so it is never saved")
         if not _public_line(target, 256):
             raise RoutineError(f"{where}: the target must be 1-256 printable characters with nothing secret in it")
