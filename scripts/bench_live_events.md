@@ -49,3 +49,6 @@ Each external Live backend is marked `not_run` in `vendor_sessions`.
 Exit 1 flags a failed expectation or timeout. The clock orders fixture events.
 Do not interpret it as network latency or the frame rate of a real model.
 This does not test a vendor's actual reconnection protocol.
+
+Every requested scenario, phase and seed must occur once. Duplicate seeds
+or incomplete schedules exit 2. An unexpected event outcome exits 1.

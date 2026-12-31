@@ -93,6 +93,11 @@ def build_parser() -> argparse.ArgumentParser:
     for command in (g, e, c, a, g2048, osw):
         command.allow_abbrev = False
         command.add_argument(
+            "--report-only",
+            action="store_true",
+            help="Keep the report without failing on a complete, low-scoring run. Invalid runs still fail.",
+        )
+        command.add_argument(
             "--env-file", type=Path, help="Defaults to ~/.config/seeddive/stardive_eval.env if present"
         )
         command.add_argument(

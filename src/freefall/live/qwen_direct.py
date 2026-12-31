@@ -1600,9 +1600,10 @@ class _LiveContext(ContextManager):
             if target_store.path == ":memory:":
                 persist_one()
                 return
-            if step is not None:
-                # Let ready stop/disable callbacks run before dispatching a disk turn.
-                # Check again under the store lock if revocation races the worker.
+            if raw_fn != target_store.purge_scope:
+                # Notes and checkpoints share the same worker as frames. Give ready
+                # controls a turn before each disk write, without delaying a purge.
+                # The check under the store lock still covers a later revocation.
                 await asyncio.sleep(0)
                 if rev != self._rev:
                     return

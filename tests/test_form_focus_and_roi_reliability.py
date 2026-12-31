@@ -15,6 +15,7 @@ import asyncio
 import json
 from io import BytesIO
 
+import pytest
 from PIL import Image, ImageDraw
 
 from freefall.agent_trace import format_agent_trace, sanitize_agent_trace_line
@@ -1834,7 +1835,10 @@ def test_tab_no_visual_change_hint_and_draw_box_clamping():
     assert normalize_receipt("type->focus_in_subject_field") == "focus_in_subject_field"
 
 
-def test_qwen_direct_pre_click_blocks_premature_type_and_subject_long_body():
+@pytest.mark.parametrize(
+    ("delay_s", "refresh_screen"), [(0.0, True), (3.0, True), (3.0, False)], ids=["normal", "refreshed", "expired"]
+)
+def test_qwen_direct_pre_click_blocks_premature_type_and_subject_long_body(delay_s, refresh_screen):
     """After pre_click_roi intercepts a cruise click, skipping straight to `type` while focus is on a
     non-text/unknown control must be blocked (`pre_click_not_executed`), and typing long body prose while
     focused in a single-line Subject field must be blocked (`focus_in_subject_field`) and exit ROI."""
@@ -1848,6 +1852,24 @@ def test_qwen_direct_pre_click_blocks_premature_type_and_subject_long_body():
             self.holder = holder
             self.dispatched: list[str] = []
             self._color_step = 0
+            self.click_seqs: list[int] = []
+            self.screen = _solid_frame((20, 30, 40))
+
+        async def push_screen(self, s: Session) -> None:
+            seq = max(s.ring.seq, s.roi_ring.seq) + 1
+            ts = s.clock.now()
+            s.media(HEADER.pack(1, ts, seq) + self.screen)
+            await s.receive(
+                json.dumps(
+                    {
+                        "type": "media.frame.meta",
+                        "id": f"m_{seq}",
+                        "session": s.id,
+                        "ts": ts,
+                        "data": {"seq": seq, "width": 1024, "height": 640, "display": 1, "scale": 2, "captured": ts},
+                    }
+                )
+            )
 
         async def send(self, raw: str) -> None:
             msg = json.loads(raw)
@@ -1858,6 +1880,9 @@ def test_qwen_direct_pre_click_blocks_premature_type_and_subject_long_body():
             if mtype == "frame.request":
                 req = dict(msg.get("data") or {})
                 reg = req.get("region")
+                # A fresh crop alone does not renew the full-screen anchor.
+                if reg and refresh_screen and s.ring.seq == 1:
+                    await self.push_screen(s)
                 self._color_step += 1
                 size = (992, 640) if reg else (1376, 896)
                 img = _solid_frame((40 + self._color_step * 9, 55, 70), size=size)
@@ -1888,6 +1913,7 @@ def test_qwen_direct_pre_click_blocks_premature_type_and_subject_long_body():
                     line = item["line"]
                     self.dispatched.append(line)
                     if line.startswith("click "):
+                        self.click_seqs.append(item["frame_seq"])
                         if s.state.get("ax_focus", {}).get("title") == "主题":
                             s.state["ax_focus"] = {"role": "AXTextArea", "title": "正文"}
                         else:
@@ -1964,23 +1990,19 @@ def test_qwen_direct_pre_click_blocks_premature_type_and_subject_long_body():
         agent = QwenDirectLiveAgent(s, adapter=adapter, db_path=":memory:", enable_roi_guard=False, heartbeat_s=0.1)
         s.live = agent
         await agent.start()
-        s.media(HEADER.pack(1, 0.1, 1) + _solid_frame((20, 30, 40)))
-        await s.receive(
-            json.dumps(
-                {
-                    "type": "media.frame.meta",
-                    "id": "m_1",
-                    "session": s.id,
-                    "ts": 0.1,
-                    "data": {"seq": 1, "width": 1024, "height": 640, "display": 1, "scale": 2, "captured": 0.1},
-                }
-            )
-        )
+        await ws.push_screen(s)
+        # Model a slow first turn without sleeping or extending the real 2.5 s age limit.
+        s.clock.t0_mono -= delay_s
         await agent._run_utterance(None, "正文写一段新春祝词", text_input=True)
         await agent.close()
-        return ws, adapter
+        return ws, adapter, agent.stats["last_error"]
 
-    ws, adapter = asyncio.run(run())
+    ws, adapter, error = asyncio.run(run())
+    if not refresh_screen:
+        assert not ws.dispatched
+        assert error == "stale_target"
+        return
+    assert ws.click_seqs and ws.click_seqs[0] == 2
     dispatched_types = [c for c in ws.dispatched if c.startswith("type ")]
     assert len(dispatched_types) == 1, ws.dispatched
     assert "亲爱的朋友" in dispatched_types[0]

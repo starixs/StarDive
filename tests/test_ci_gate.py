@@ -408,27 +408,34 @@ def test_each_write_latency_limit_is_strict(tmp_path, monkeypatch, times, messag
         latency.test_25_frame_encrypted_async_write_event_loop_jitter_under_2ms(tmp_path, monkeypatch)
 
 
-@pytest.mark.parametrize(("timing_status", "integrity_status"), [(0, 0), (1, 0), (0, 1)])
-def test_timing_file_runs_alone_once_and_still_blocks_ci(tmp_path, monkeypatch, timing_status, integrity_status):
+@pytest.mark.parametrize("failed_shard", [None, 1, 2, 3])
+def test_timing_files_run_alone_once_and_still_block_ci(tmp_path, monkeypatch, failed_shard):
     runner = load_script("run_python_tests")
     monkeypatch.setattr(runner, "ROOT", tmp_path)
     tests = tmp_path / "tests"
     tests.mkdir()
     timing = tests / "test_lane_c_write_latency.py"
+    observed = [
+        tests / "test_gate_backtracking.py",
+        tests / "test_configurable_token_limit.py",
+        tests / "test_realtime_inspect_roi.py",
+        tests / "test_fastbrain_post_wait_and_roi.py",
+    ]
     other = tests / "test_lane_c_readonly_and_memory.py"
-    for path in [timing, other]:
+    for path in [timing, *observed, other]:
         path.touch()
     seen = []
 
     def record(idx, files, **kwargs):
-        if timing in files:
+        assert files == [[timing], observed, [other]][idx - 1]
+        if idx == 1:
             assert kwargs["coverage_dir"] is None
         else:
-            assert seen == [[timing]]
+            assert seen == [[timing], observed][: idx - 1]
             assert kwargs["coverage_dir"] == tmp_path / "cov"
-            (kwargs["coverage_dir"] / ".coverage.shard2").write_bytes(b"covered")
+            (kwargs["coverage_dir"] / f".coverage.shard{idx}").write_bytes(b"covered")
         seen.append(files)
-        return idx, 0.0, subprocess.CompletedProcess([], timing_status if timing in files else integrity_status, "", "")
+        return idx, 0.0, subprocess.CompletedProcess([], int(idx == failed_shard), "", "")
 
     monkeypatch.setattr(runner, "_run_shard", record)
     reports = []
@@ -439,12 +446,13 @@ def test_timing_file_runs_alone_once_and_still_blocks_ci(tmp_path, monkeypatch, 
 
     monkeypatch.setattr(runner.subprocess, "run", report)
     args = ["--workers", "4", "--coverage", "--coverage-dir", str(tmp_path / "cov")]
-    assert runner.main(args) == (timing_status or integrity_status)
-    assert seen == [[timing], [other]]
-    if timing_status or integrity_status:
+    assert runner.main(args) == int(failed_shard is not None)
+    assert seen == [[timing], observed, [other]]
+    if failed_shard is not None:
         assert not reports
     else:
-        assert len(reports) == 1 and "report" in reports[0]
+        assert len(reports) == 2 and "combine" in reports[0] and "report" in reports[1]
+        assert [Path(path).name for path in reports[0][-2:]] == [".coverage.shard2", ".coverage.shard3"]
 
 
 def test_python_shards_accept_relative_test_directory(tmp_path, monkeypatch):
