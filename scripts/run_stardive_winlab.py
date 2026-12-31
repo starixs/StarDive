@@ -86,27 +86,42 @@ def _scp_base(cfg) -> list[str]:
     return cmd
 
 
-def _check_report(path: Path, case_ids: set[str], source: str) -> None:
+def _check_report(path: Path, case_ids: set[str], source: str, selection: str) -> bool:
     data = json.loads(path.read_text(encoding="utf-8"))
     if data["environment"] != "mock_desktop" or data["audio_source"] != source:
         raise ValueError("Unexpected remote evaluation source")
     summaries, rows = data["summaries"], data["cases"]
     if (
-        not summaries
+        not isinstance(summaries, list)
+        or not isinstance(rows, list)
+        or not summaries
+        or not case_ids
+        or not all(isinstance(s["adapter"], str) and s["adapter"].strip() for s in summaries)
         or len(rows) != len(summaries) * len(case_ids)
         or len({summary["adapter"] for summary in summaries}) != len(summaries)
     ):
         raise ValueError("Incomplete remote report")
+    if selection.strip() != "all":
+        from types import SimpleNamespace
+
+        from freefall.stardive.eval.verdict import select_adapters
+
+        specs = [(s["adapter"], SimpleNamespace(model=s.get("model"), name=s.get("adapter_name"))) for s in summaries]
+        if len(select_adapters(specs, selection)) != len(specs):
+            raise ValueError("Incomplete remote model selection")
     for summary in summaries:
         cases = [row for row in rows if row["adapter"] == summary["adapter"]]
         if (
             {row["case_id"] for row in cases} != case_ids
             or len(cases) != len(case_ids)
+            or type(summary["total"]) is not int
+            or type(summary["passed"]) is not int
             or len(cases) != summary["total"]
             or any(type(row["passed"]) is not bool for row in cases)
             or sum(row["passed"] for row in cases) != summary["passed"]
         ):
             raise ValueError("Inconsistent remote scores")
+    return all(r["passed"] for r in rows)
 
 
 def main() -> int:
@@ -134,7 +149,11 @@ def main() -> int:
             ap.error("WinLab evaluation is only available in open-source developer builds")
         if not args.env_file:
             ap.error("--env-file is required for remote evaluation")
-        if not re.fullmatch(r"[a-zA-Z0-9_.-]+(?:,[a-zA-Z0-9_.-]+)*", args.models):
+        # Match route labels, model IDs and provider:model names. Send only
+        # normalized tokens, never arbitrary whitespace or shell punctuation.
+        args.models = ",".join(token.strip() for token in args.models.split(","))
+        part = r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*"
+        if not all(re.fullmatch(rf"{part}(?::{part})?", token) for token in args.models.split(",")):
             ap.error("invalid model list")
         helper = args.helper.expanduser().resolve()
         if not helper.is_file():
@@ -198,8 +217,9 @@ def main() -> int:
     remote_cmd = f'set "PYTHONPATH={PureWindowsPath(cfg.remote_repo)}\\src" && '
     if source == "cached_synthetic":
         remote_cmd += f'set "STARDIVE_AUDIO_CACHE={remote_audio}" && '
+    # Retrieve failed trials as well. The local check below enforces the score after download.
     remote_cmd += (
-        f'"{lab}\\.venv\\Scripts\\python.exe" -m freefall.stardive eval --allow-paid '
+        f'"{lab}\\.venv\\Scripts\\python.exe" -m freefall.stardive eval --allow-paid --report-only '
         f'--env-file "{remote_env}" --models {args.models} --out "{remote_out}"'
     )
     if args.calibrate:
@@ -236,7 +256,7 @@ def main() -> int:
             local_out.parent.mkdir(parents=True, exist_ok=True)
             subprocess.run([*_scp_base(cfg), f"{cfg.ssh_target}:{remote_out.as_posix()}", str(local_out)], check=True)
             stage = "report validation"
-            _check_report(local_out, {case.case_id for case in cases}, source)
+            passed = _check_report(local_out, {case.case_id for case in cases}, source, args.models)
         finally:
             paths = ",".join(f"'{path}'" for path in cleanup)
             remove = (
@@ -250,11 +270,11 @@ def main() -> int:
                 print(f"Remote cleanup unconfirmed for run {run_id}. Check the temporary inputs.", file=sys.stderr)
                 stage = "remote cleanup"
                 raise
-    except (OSError, subprocess.CalledProcessError, ValueError, KeyError, TypeError) as exc:
+    except (OSError, subprocess.CalledProcessError, ValueError, KeyError, TypeError, AttributeError) as exc:
         print(f"WinLab failed during {stage} ({type(exc).__name__}).", file=sys.stderr)
-        return 1
+        return 2
     print(f"Validated mock desktop report -> {local_out}")
-    return 0
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":

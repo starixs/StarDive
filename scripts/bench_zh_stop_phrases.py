@@ -158,7 +158,14 @@ def run() -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.parse_args()
-    print(json.dumps(run(), ensure_ascii=False, indent=2))
+    data = run()
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+    for group, phrases in (("stops", STOPS), ("repeats", REPEATS), ("tasks", FULL_TASKS)):
+        if not phrases or [r["text"] for r in data[group]] != list(phrases):
+            return 2
+        expected = group != "tasks"
+        if any(r[k] is not expected for r in data[group] for k in ("is_stop", "abort", "fastpath")):
+            return 1
     return 0
 
 

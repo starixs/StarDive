@@ -241,9 +241,19 @@ def main(argv=None):
     print(json.dumps(data, indent=2))
     if args.replay:
         return int(data["counts"]["passed"] != data["attempts"])
-    return int(
-        any(r["status"] != ("wrong_state" if r["case_id"].endswith("-lost") else "passed") for r in data["trials"])
-    )
+    expected = {
+        f"{task}-{locale}-{condition}"
+        for task in GOALS
+        for locale in ("en", "zh")
+        for condition in ("normal", "delayed", "lost")
+    }
+    if data["attempts"] != len(expected) or {r["case_id"] for r in data["trials"]} != expected:
+        return 2
+    for row in data["trials"]:
+        lost = row["case_id"].endswith("-lost")
+        if row["status"] != ("wrong_state" if lost else "passed") or row["false_completion"] is not lost:
+            return 1
+    return 0
 
 
 if __name__ == "__main__":

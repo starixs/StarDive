@@ -12,7 +12,13 @@ python scripts/bench_grounding.py --ambiguous > clarification.json
 By default the tool calls Freefall's current `match_ax` on synthetic element
 tables. No screen, input, model, key or network is used. The output measures
 this resolver on purpose-built stress cases. It does not estimate typical
-desktop accuracy. A successful command means the measurement ran.
+desktop accuracy. Scoring commands exit 1 on unexpected answers and 2 on
+invalid or missing predictions. The elements-only view may abstain when a
+candidate has been trimmed or has no label. A raw matcher can only abstain
+on ambiguous controls. Live find and imported ambiguity answers must ask
+for clarification. A comparison applies these checks to the second run.
+Snapshots and exports only generate data. For descriptive score reports
+without a pass requirement, use `--report-only` on complete inputs.
 
 There are ten confusing names in sparse and dense layouts. Each has a base
 case, renumbered candidates, a missing candidate, a missing label and a
