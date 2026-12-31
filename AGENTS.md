@@ -15,7 +15,7 @@
 | 规划、实时语音、MCP | [规划](src/freefall/brain/)、[实时语音](src/freefall/live/)、[MCP](src/freefall/mcp/) | 入口把请求转成动作序列。共享脑保持单一策略，禁止新增 `session.platform` / `sys.platform` 业务分叉（受 `protocol/client-contract/platform_forks_allowlist.json` 守卫）。 |
 | 会话、审批、接管 | [会话](src/freefall/server/session.py)、[派发](src/freefall/server/dispatch.py)、[安全策略](src/freefall/safety/) | 会话协调执行顺序，逐条检查目标和权限。新画面、焦点变化或用户接管可能让排队中的动作失效；消费 `client.state` 须按真实线协议夹具（`client_state_cases.json`）验证。 |
 | macOS 输入与安全 | [ClientSession](app/Sources/FreefallClient/ClientSession.swift) → [Executor](app/Sources/FreefallClient/Executor.swift) → [EventPoster](app/Sources/FreefallClient/EventPoster.swift) | 客户端核对共享范围和目标进程，且不得单边自造未入册错误码或脱离 Windows 的产品/安全策略（须同步更新 `parity_matrix.json` 与 `error_codes.json`）。 |
-| 跨端契约与双端行为 | [双端契约](docs/design/client-contract.md)、[契约夹具](protocol/client-contract/README.md)、[协议](protocol/README.md)、[Windows 和 Linux 客户端](clients/README.md) | 涉及指令、规划、回执、错误码、门禁阈值、Token 上限、安全加固或 UX 变更时，先同步契约与共享 JSON 夹具，再对齐 Python、Swift、Rust 三端并运行三端契约测试。 |
+| 跨端契约与双端行为 | [双端契约](docs/design/client-contract.md)、[契约夹具](protocol/client-contract/README.md)、[协议](protocol/README.md)、[Windows 和 Linux 客户端](clients/README.md) | **开发期同步写入契约（Contract-as-You-Build）**：凡新增、修改或修复任何跨端能力、系统应用/URL/文件夹 `open` 解析规则、OS 输入合成保真不变量（硬件键码/扫描码）、UI/动效对齐规则或脱敏诊断观测字段，**必须在同一 PR 的开发阶段直接写入 `docs/design/client-contract.md`、`protocol/client-contract/parity_matrix.json`、共享 JSON 夹具与 `scripts/ci/check_contract_guard.py`**，对齐 Python、Swift、Rust 三端并运行三端契约测试，严禁留作事后补录或后续审计。 |
 | 界面、权限、数据 | [设计规范](docs/design/README.md)、[安全与隐私](SECURITY.md) | 用户能看清共享对象、是否正在操作、如何停止。默认模式为 `drive`；仅在任务因错停止时弹右上角报错，未停任务单步失败保持静默并记入历史。 |
 
 ## 新增或修复动作

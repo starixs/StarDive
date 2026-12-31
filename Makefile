@@ -181,6 +181,7 @@ test-contract: venv
 		app/scripts/test.sh --filter ClientContract; \
 	else echo "swift contract tests: macOS only, skipped on $$(uname -s)"; fi
 	cargo test --locked --manifest-path $(CLIENTS) -p freefall-client-core --test client_contract
+	cargo test --locked --manifest-path $(CLIENTS) -p freefall-windows --lib
 
 # The Rust brain's safety gate against the Python gate's verdicts
 # (the Rust brain plan, phase 1): the fixture still matches the Python gate,
