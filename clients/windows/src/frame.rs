@@ -745,7 +745,7 @@ pub fn composite(region: [f64; 4], layers: &[Layer]) -> Bgra {
     out
 }
 
-// At 3840x2160 or 2160x3840 the default cap gives exact 2x2 boxes. Add all four
+// A 4K display at 200% scaling uses exact 2x2 boxes in either orientation. Add all four
 // samples before dividing so the box filter rounds only once.
 fn half_size(src: &Bgra, width: u32, height: u32) -> Bgra {
     let mut data = vec![0u8; width as usize * height as usize * 4];
@@ -758,6 +758,33 @@ fn half_size(src: &Bgra, width: u32, height: u32) -> Bgra {
             for c in 0..4 {
                 let sum = a[c] as u16 + a[c + 4] as u16 + b[c] as u16 + b[c + 4] as u16;
                 pixel[c] = (sum / 4) as u8;
+            }
+        }
+    }
+    Bgra { width, height, data }
+}
+
+// 3840x2160 -> 2560x1440 is a common adaptive capture. At exactly 3:2,
+// box_edge rounds the 1.5-pixel tie down, so each axis repeats widths 1, 2.
+// Reduce each 3x3 block to 2x2 without dividing to find each source box.
+fn two_thirds(src: &Bgra, width: u32, height: u32) -> Bgra {
+    let stride = src.width as usize * 4;
+    let out_stride = width as usize * 4;
+    let mut data = vec![0u8; out_stride * height as usize];
+    let blocks = src.data.chunks_exact(3 * stride);
+    for (rows, out) in blocks.zip(data.chunks_exact_mut(2 * out_stride)) {
+        let (top, bottom) = out.split_at_mut(out_stride);
+        for (x, (a, b)) in top.chunks_exact_mut(8).zip(bottom.chunks_exact_mut(8)).enumerate() {
+            let block = &rows[x * 12..];
+            let first = &block[..12];
+            let second = &block[stride..stride + 12];
+            let third = &block[2 * stride..2 * stride + 12];
+            for c in 0..4 {
+                a[c] = first[c];
+                a[c + 4] = ((first[c + 4] as u16 + first[c + 8] as u16) / 2) as u8;
+                b[c] = ((second[c] as u16 + third[c] as u16) / 2) as u8;
+                let sum = second[c + 4] as u16 + second[c + 8] as u16 + third[c + 4] as u16 + third[c + 8] as u16;
+                b[c + 4] = (sum / 4) as u8;
             }
         }
     }
@@ -785,6 +812,9 @@ fn box_edge(i: u32, source: u32, target: u32) -> u64 {
 fn resize(src: Bgra, w: u32, h: u32) -> Bgra {
     if src.width as u64 == 2 * w as u64 && src.height as u64 == 2 * h as u64 {
         return half_size(&src, w, h);
+    }
+    if 2 * src.width as u64 == 3 * w as u64 && 2 * src.height as u64 == 3 * h as u64 {
+        return two_thirds(&src, w, h);
     }
     let mut data = vec![0u8; w as usize * h as usize * 4];
     for y in 0..h {
@@ -1251,6 +1281,34 @@ mod tests {
             small.data,
             [3, 252, 255, 32, 4, 250, 255, 58, 10, 244, 255, 136, 12, 242, 255, 162]
         );
+    }
+
+    #[test]
+    fn two_thirds_keeps_lower_ties_and_rounds_each_channel_only_once() {
+        let mut src = Bgra::black(3, 3);
+        for (i, pixel) in src.data.chunks_exact_mut(4).enumerate() {
+            let v = i as u8;
+            pixel.copy_from_slice(&[v, 255 - v, 255, v * 23]);
+        }
+        // Bottom right uses 4, 5, 7 and 8. Averaging each row first would give 5.
+        let small = fit(src, 2);
+        assert_eq!((small.width, small.height), (2, 2));
+        assert_eq!(
+            small.data,
+            [0, 255, 255, 0, 1, 253, 255, 34, 4, 250, 255, 103, 6, 249, 255, 138]
+        );
+    }
+
+    #[test]
+    fn two_thirds_repeats_boxes_in_both_orientations_and_requires_both_axes() {
+        for (w, h, expected) in [(6, 3, (4, 2)), (3, 6, (2, 4)), (6, 5, (4, 3)), (5, 6, (3, 4))] {
+            let mut src = Bgra::black(w, h);
+            let last = src.data.len() - 4;
+            src.data[last..].copy_from_slice(&[255, 128, 4, 255]);
+            let small = fit(src, 4);
+            assert_eq!((small.width, small.height), expected);
+            assert_eq!(&small.data[small.data.len() - 4..], &[63, 32, 1, 255]);
+        }
     }
 
     #[test]
