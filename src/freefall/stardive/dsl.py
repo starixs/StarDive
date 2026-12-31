@@ -56,6 +56,7 @@ VERBS = frozenset(
         "ui",
         "done",
         "answer",
+        "quit_self",
         "confirm_allow",
         "confirm_deny",
     }
@@ -609,7 +610,7 @@ def parse_dsl_line(line: str) -> ActionCommand | None:
         ms = max(0, min(10_000, round(float(nums[0])))) if nums is not None else 300
         return ActionCommand("wait", {"ms": ms}, raw=raw)
 
-    if verb in ("clear", "confirm_allow", "confirm_deny"):
+    if verb in ("clear", "confirm_allow", "confirm_deny", "quit_self"):
         return ActionCommand(verb, {}, raw=raw) if not rest else None
 
     if verb == "inspect":

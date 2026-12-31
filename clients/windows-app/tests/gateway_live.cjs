@@ -359,5 +359,54 @@ const path=require("node:path"),assert=require("node:assert/strict");
    console.log("PASS idle pause resists ambient noise and resets on sustained speech or backend events");
    await page.close();
   }
+  {
+   const page=await browser.newPage({viewport:{width:540,height:82},reducedMotion:"no-preference",locale:"zh-CN"});
+   const errors=[];
+   page.on("pageerror",e=>errors.push(e.message));
+   await page.route("**/*",route=>{
+    const u=new URL(route.request().url());
+    if(u.hostname!=="island.invalid"||!["/island.html","/i18n.js","/surface.js","/island.js","/app.js","/style.css","/mark.png"].includes(u.pathname))return route.abort();
+    return route.fulfill({path:path.resolve(__dirname,"../ui",u.pathname.slice(1))});
+   });
+   await page.addInitScript(()=>{
+    localStorage.prefs=JSON.stringify({provider:"raixis",speech:"raixis-live",mode:"drive",speechLanguage:"zh"});
+    window.handlers={};window.panels=[];window.activities=[];window.micStops=0;
+    window.__TAURI__={event:{listen(name,fn){handlers[name]=fn;return ()=>{};}},core:{invoke:async(name,args)=>{
+     if(name==="official_build"||name==="confirmation_default")return true;
+     if(name==="native_mic_start")return {ok:true};
+     if(name==="native_mic_stop"){window.micStops++;return null;}
+     if(name==="island_activity"){window.activities.push(args.active);return null;}
+     if(name==="panel"){window.panels.push(args.action);return null;}
+     if(name==="native_mic_gate"||name==="island_shape"||name==="set_overlay_visible"||name==="set_voice_shortcut")return null;
+     if(name==="request"&&args.req.op==="live"){window.req=args.req;return new Promise(resolve=>window.finishLive=resolve);}
+    }}};
+   });
+   await page.goto("https://island.invalid/island.html");
+   await page.locator(".pill").hover();
+   await page.waitForFunction(()=>document.querySelector(".pill").offsetHeight===58);
+   await page.click("#mic",{timeout:4000});
+   await page.waitForFunction(()=>window.req,null,{timeout:4000});
+   await page.evaluate(()=>handlers.live({payload:{stream:req.stream,kind:"state",on:true}}));
+   const snap=await page.evaluate(async()=>{
+    localStorage.removeItem("raixisBalanceRefresh");
+    const panelsBefore=window.panels.length;
+    const activitiesBefore=window.activities.length;
+    window.finishLive({text:"",app_quit:true});
+    await new Promise(r=>setTimeout(r,30));
+    return {
+     refresh:localStorage.getItem("raixisBalanceRefresh"),
+     panelsAfter:window.panels.slice(panelsBefore),
+     activitiesAfter:window.activities.slice(activitiesBefore),
+     micStops:window.micStops,
+    };
+   });
+   assert.equal(snap.refresh,null,"live app_quit must not trigger raixisBalanceRefresh");
+   assert.equal(snap.panelsAfter.includes("stop"),false,"live app_quit must not emit panel('stop')");
+   assert.equal(snap.activitiesAfter.includes(false),false,"live app_quit must not reset island_activity to idle");
+   assert.ok(snap.micStops>=1,"live app_quit must stop native microphone capture cleanly");
+   assert.deepEqual(errors,[]);
+   console.log("PASS liveCall silent app_quit stops mic without panel stop, idle render, or balance refresh");
+   await page.close();
+  }
  }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});
