@@ -2146,6 +2146,17 @@ fn live_playback(app: AppHandle, window: WebviewWindow, stream: String, enabled:
 }
 
 #[tauri::command]
+fn typed_stop(app: AppHandle, window: WebviewWindow, ticket: String, text: String) -> Result<(), String> {
+    if window.label() != "island"
+        || !island::is_hwnd_visible(&window)
+        || !text.trim_matches([' ', '\t']).eq_ignore_ascii_case("stop")
+    {
+        return Err("拒绝请求".into());
+    }
+    app.state::<session_host::SessionHost>().typed_stop(ticket)
+}
+
+#[tauri::command]
 async fn live_text(app: AppHandle, window: WebviewWindow, stream: String, text: String) -> Result<(), String> {
     if window.label() != "island" || !island::is_hwnd_visible(&window) {
         return Err("拒绝请求".into());
@@ -2726,6 +2737,7 @@ fn main() {
             live_audio,
             live_playback,
             live_text,
+            typed_stop,
             native_mic_devices,
             native_mic_start,
             native_mic_gate,

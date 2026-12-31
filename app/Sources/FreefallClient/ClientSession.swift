@@ -103,6 +103,7 @@ public struct SessionEvents {
     public var disconnected: (String) -> Void = { _ in }
     public var label: (LabelUpdated) -> Void = { _ in }
     public var task: (TaskUpdated) -> Void = { _ in }
+    public var typedStopChanged: () -> Void = {}
     public var clock: (ClockReport) -> Void = { _ in }
     public var say: (String) -> Void = { _ in }
     /// Structured clarification question with optional clickable choices (`say` with `kind == "question"`).
@@ -481,6 +482,7 @@ public final class ClientSession {
     /// What this client tells the brain it can do.
     var capabilities: [String] {
         var c = StarDive.capabilities
+        if supportsTypedStop { c.append("task.typed_stop") }
         if supportsScreenDirectory {
             c.append("ax.controls")
             if overlay != nil { c.append("ax.controls.confirm") }
@@ -615,6 +617,8 @@ public final class ClientSession {
         muteModifierSuppressedUntil = 0
         generationLock.withLock { _ownIslandDragOrigin = .none }
         closed = true
+        invalidateTypedStop()
+        seenStopRefs.removeAll()
         canDiscardAudio = false
         captureEpoch = UUID()
         tableEpoch = UUID()
@@ -1408,7 +1412,9 @@ public final class ClientSession {
     /// Insert while anything else runs, so the next `type` is the Insert's).
     var insertPending = false
 
-    public var canRecordStarDive: Bool {
+    public var canRecordStarDive: Bool { verifiedLocalBrain }
+
+    private var verifiedLocalBrain: Bool {
         !closed && brainVerified && expectedBrainProof != nil && config.ownerToken?.isEmpty == false
             && BrainLaunch.localEndpoint(config.brainURL.absoluteString) != nil
     }
@@ -1758,6 +1764,87 @@ public final class ClientSession {
         events.frame(f)
     }
 
+    // A stop reference is local to the connection. Only a disposable UI
+    // ticket leaves this client, never the service's reference.
+    private var stopActivation: (id: Int, since: Double)?
+    private var stopTicket: (ref: String, ticket: UUID, at: Double)?
+    private var seenStopRefs = Set<Int>()
+
+    private var supportsTypedStop: Bool {
+        config.mode == .background && !config.interruptsOnInput && !config.recordInputOnly
+            && config.ownerToken?.isEmpty == false && BrainLaunch.localEndpoint(config.brainURL.absoluteString) != nil
+    }
+
+    private var canRequestTypedStop: Bool {
+        supportsTypedStop && verifiedLocalBrain && connection.isOpen && !stopped && !takeoverPending
+            && !hasPendingTakeoverStop && !inputMonitoringFailed && overlay?.model.confirm == nil
+    }
+
+    // Match Session._lookup_task. Synthetic fb_N updates record completed
+    // work in history and must never acquire an editor.
+    private static func storedTaskNumber(_ id: String) -> Int? {
+        let digits = id.drop(while: { $0 == "0" })
+        // The Hub allocates JSON-safe IDs. Envelope's Double-backed
+        // JSONValue cannot distinguish adjacent integers above this range.
+        guard (1...16).contains(digits.utf8.count), digits.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let number = Int(digits), number < 1 << 53 else { return nil }
+        return number
+    }
+
+    private func trackStopTask(_ task: TaskUpdated, envelope: Envelope) {
+        guard task.state == "active" else {
+            if activeTaskID == task.task_id { invalidateTypedStop() }
+            return
+        }
+        guard task.startedByUser, let sessionID, !sessionID.isEmpty, envelope.session == sessionID,
+              envelope.ts.isFinite, envelope.ts >= 0, canRequestTypedStop,
+              let number = Self.storedTaskNumber(task.task_id) else {
+            invalidateTypedStop()
+            return
+        }
+        guard task.task_id != activeTaskID || !userDirectoryTask else { return }
+        invalidateTypedStop()
+        stopActivation = (number, envelope.ts)
+    }
+
+    private func receiveStopTarget(_ envelope: Envelope) {
+        guard let sessionID, envelope.session == sessionID, userDirectoryTask, canRequestTypedStop,
+              let activation = stopActivation, envelope.ts.isFinite, envelope.ts >= activation.since,
+              envelope.data.object?.count == 2,
+              let target = try? envelope.payload(TaskStopTarget.self), target.task_id == activation.id,
+              target.stop_ref.utf8.count == 32,
+              target.stop_ref.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return }
+        if let stopTicket, envelope.ts < stopTicket.at { return }
+        // Remember only process-local hashes until disconnect. A repeated
+        // delivery cannot rearm a consumed reference or open a later task.
+        guard seenStopRefs.insert(target.stop_ref.hashValue).inserted else { return }
+        stopTicket = (target.stop_ref, UUID(), envelope.ts)
+        events.typedStopChanged()
+    }
+
+    public func invalidateTypedStop() {
+        stopActivation = nil
+        guard stopTicket != nil else { return }
+        stopTicket = nil
+        events.typedStopChanged()
+    }
+
+    public var typedStopTarget: (id: String, activation: UUID)? {
+        guard let stopTicket, let activeTaskID, userDirectoryTask, canRequestTypedStop else { return nil }
+        return (activeTaskID, stopTicket.ticket)
+    }
+
+    public func requestTypedStop(_ ticket: UUID) -> Bool {
+        guard let target = typedStopTarget, target.activation == ticket, let ref = stopTicket?.ref else { return false }
+        // No takeover, speech reset or second stop. The service owns the
+        // final check against its running job, even if client events lag.
+        stopTicket = nil
+        stopActivation = nil
+        send(EventType.taskStopRequest, TaskStopRequest(stop_ref: ref))
+        events.typedStopChanged()
+        return true
+    }
+
     var activeTaskID: String? {
         didSet {
             guard activeTaskID != oldValue else { return }
@@ -2034,7 +2121,10 @@ public final class ClientSession {
         case EventType.confirmRequest:
             readingAnswerID = nil
             guard !takeoverPending || canAskManuallyAfterInterrupt else { return }
-            if let r = try? env.payload(ConfirmRequest.self) { confirm(r) }
+            if let r = try? env.payload(ConfirmRequest.self) {
+                invalidateTypedStop()
+                confirm(r)
+            }
         case EventType.inkDraw:
             guard !liveBlocked else { return }
             if let i = try? env.payload(InkDraw.self) { ink(i) }
@@ -2054,9 +2144,12 @@ public final class ClientSession {
             if let close = try? env.payload(UISurfaceClose.self) {
                 DispatchQueue.main.async { [weak self] in self?.events.uiSurfaceClose(close) }
             }
+        case EventType.taskStopTarget:
+            receiveStopTarget(env)
         case EventType.taskUpdated:
             readingAnswerID = nil
             if let t = try? env.payload(TaskUpdated.self) {
+                trackStopTask(t, envelope: env)
                 if t.state == "active" {
                     if t.task_id != activeTaskID {
                         screenDirectory = nil
@@ -4011,6 +4104,7 @@ public final class ClientSession {
         muteModifierSuppressedUntil = 0
         generationLock.withLock { _ownIslandDragOrigin = .none }
         if scope != nil {
+            invalidateTypedStop()
             // Preserve exact hardware event timestamp once without speculatively advancing epoch
             // until we confirm an input.nack is actually emitted to the server.
             if !alreadyRecorded {

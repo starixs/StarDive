@@ -454,6 +454,7 @@ final class AppState: ObservableObject {
     @Published var consent: Disclosure.Consent {
         didSet {
             if consent != oldValue {
+                session?.invalidateTypedStop()
                 refreshTestScope()
                 cancelLiveStart()
                 if (live || session?.hasDrainingLive == true) && (usesSeedRealtime || usesStarDive) && !disclosureAccepted {
@@ -1516,12 +1517,24 @@ final class AppState: ObservableObject {
     @Published var raixisStatus: RaixisAccount.Status = .unchecked {
         willSet {
             guard usesRaixis else { return }
+            // A balance refresh for the same account keeps the current task.
+            let sameAccount: Bool
+            if case .signedIn(let before) = raixisStatus, case .signedIn(let after) = newValue {
+                sameAccount = before.email == after.email && (!before.email.isEmpty || before.label == after.label)
+            } else {
+                sameAccount = false
+            }
+            if !sameAccount || newValue.realtimeProvider != raixisStatus.realtimeProvider {
+                session?.invalidateTypedStop()
+            }
             if newValue.realtimeProvider != raixisStatus.realtimeProvider || (raixisStatus.isSignedIn && !newValue.isSignedIn) {
                 endLiveForProviderChange()
             }
         }
     }
-    @Published var raixisSigningOut = false
+    @Published var raixisSigningOut = false {
+        didSet { if raixisSigningOut { session?.invalidateTypedStop() } }
+    }
     private var raixisSignInCancel: (() -> Void)?
     @Published private var raixisRefreshCancel: (() -> Void)?
     @Published private var raixisRechargeCancel: (() -> Void)?
@@ -1647,6 +1660,7 @@ final class AppState: ObservableObject {
                     sentEvents: prev.connection.sentEvents
                 )
                 lastSessionFinalReviewStats = prev.finalReviewGate.stats
+                prev.invalidateTypedStop()
             }
             audioWatchLock.withLock {
                 audioSessionRef = session
@@ -2086,7 +2100,10 @@ final class AppState: ObservableObject {
             .sink { [weak self] decision in
                 guard let self else { return }
                 self.pendingDecision = decision
-                if decision != nil { self.cancelLiveStart() }
+                if decision != nil {
+                    self.session?.invalidateTypedStop()
+                    self.cancelLiveStart()
+                }
                 self.refreshIdleSilenceTimer(forceReset: decision == nil)
             }
         overlay.drawing.setVisibleToModel(drawingsVisible)
@@ -3270,6 +3287,10 @@ final class AppState: ObservableObject {
         // The companion shows the brain's resting Listening only while the
         // mic is open; the stall stop (`checkMicrophoneAudio`) closes it too.
         s.microphoneOpen = { [weak self] in self.map { $0.listening || $0.live } ?? false }
+        s.events.typedStopChanged = { [weak self, weak s] in
+            guard let self, let s, self.session === s else { return }
+            self.objectWillChange.send()
+        }
         s.events.task = { [weak self, weak s] t in
             guard let self, let s, self.session === s else { return }
             self.taskUpdated(t)
@@ -3554,6 +3575,10 @@ final class AppState: ObservableObject {
         demo = t.state == "done" ? .done(planned: planned, said: demoSaid)
             : .failed(t.notes?.last ?? tr("演示在完成前已停止。", "The demo stopped before it finished."))
         connect()
+    }
+
+    func requestTypedStop(_ ticket: UUID) {
+        if session?.requestTypedStop(ticket) == true { userInitiatedStop = true }
     }
 
     func stop() {

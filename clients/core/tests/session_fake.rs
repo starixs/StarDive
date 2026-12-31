@@ -862,6 +862,49 @@ fn a_failed_post_releases_and_so_do_release_all_and_exit() {
 }
 
 #[test]
+fn typed_stop_requires_an_opted_in_paired_background_client_and_only_sends_the_reference() {
+    for (platform, mode, enabled, owner, expected) in [
+        ("windows", Mode::Background, true, Some("paired"), true),
+        ("windows", Mode::Drive, true, Some("paired"), false),
+        ("windows", Mode::Background, false, Some("paired"), false),
+        ("windows", Mode::Background, true, None, false),
+        ("windows", Mode::Background, true, Some(""), false),
+        ("linux", Mode::Background, true, Some("paired"), false),
+    ] {
+        let (backends, handles) = fakes::backends();
+        let mut cfg = ClientConfig::new("stardive-windows/0.2");
+        assert!(!cfg.advertise_typed_stop);
+        cfg.platform = Some(platform.into());
+        cfg.owner_token = owner.map(str::to_owned);
+        cfg.advertise_typed_stop = enabled;
+        cfg.mode = mode;
+        let (mut c, mut brain, hello) = start_with_owner(cfg, backends);
+        let caps = hello["capabilities"].as_array().unwrap();
+        assert_eq!(caps.contains(&json!("task.typed_stop")), expected);
+
+        let reference = "a".repeat(32);
+        brain.say(ev::TASK_STOP_TARGET, json!({"stop_ref":reference,"task_id":42}));
+        let Some(BrainEvent::TaskStopTarget(target)) = c.pump(T).unwrap() else {
+            panic!("expected a target")
+        };
+        assert!(brain.0.recv(Duration::ZERO).unwrap().is_none());
+        assert_eq!(c.request_typed_stop(target).is_ok(), expected);
+        if expected {
+            let Some(Incoming::Text(raw)) = brain.0.recv(T).unwrap() else {
+                panic!("expected stop request")
+            };
+            let msg: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(msg["type"], ev::TASK_STOP_REQUEST);
+            assert_eq!(msg["session"], "s_1");
+            assert_eq!(msg["data"], json!({"stop_ref":reference}));
+        }
+        assert!(brain.0.recv(Duration::ZERO).unwrap().is_none());
+        assert!(!c.stopped() && !c.interrupted());
+        assert!(handles.posted.borrow().is_empty());
+    }
+}
+
+#[test]
 fn windows_open_capability_requires_native_input_and_owner_full_screen_drive() {
     for (mode, owner, native, offered) in [
         (Mode::Drive, true, true, true),

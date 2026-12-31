@@ -3209,6 +3209,7 @@ function island(){
   const pill=caption.closest(".pill");
   let journalId="", paint=0, draftId="";
   let activeConfirmId="", activeConfirmVoice=false, savedDraftBeforeConfirm="", confirmInputMode=false;
+  let pendingConfirmReply=null;
   const confirmPromptPlaceholder=()=>globalThis.StarDiveI18n?.resolveLang?.(prefs().uiLanguage)==="en"
     ?'Type "yes" to confirm or "cancel"'
     :"输入「同意」确认，或「取消」拒绝";
@@ -3668,6 +3669,7 @@ function island(){
     }
     clearChoices();
     clearConfirm();
+    clearStopTarget();
     if(editing)edit(false);
     // Dialogue Consent (macOS CornerAnswer.swift + BuddyModel.swift 1:1 parity):
     // no click buttons, no scope prefix, localized question in CornerAnswer;
@@ -3792,7 +3794,7 @@ function island(){
       if(live!==call)return;
       view?.render();
       $("mic").disabled=busy&&(!connected||!!call.pendingAudio);
-      $("keyboard").disabled=(busy&&!connected)||Boolean(call.working||call.planning);
+      syncKeyboard();
       $("mic").classList.toggle("listening",connected&&!muted&&!call.pendingAudio);
     }
     function stopMicCapture(){
@@ -4106,6 +4108,7 @@ function island(){
         if(!active&&m.taskId!=null&&m.taskId!==live.taskId)return;
         live.taskId=active?m.taskId:null;
         live.planning=live.working=active;
+        if(active)syncKeyboard();else clearStopTarget();
         if(active){
           liveTerminalError=null;
           clearIdlePauseTimer();liveConfirmationNote=false;live.problem=false;live.hasReply=false;
@@ -4128,6 +4131,7 @@ function island(){
           }
         }
       }else if(m.kind==="status"&&connected){
+        if(m.label==="Waiting for you")clearStopTarget();
         if(m.label==="Working"){
           clearIdlePauseTimer();live.working=true;live.hasReply=false;live.problem=false;
           view?.status("正在执行","","working");
@@ -4136,8 +4140,13 @@ function island(){
           view?.status("正在理解","","thinking");
         }else if(m.label==="Waiting for you"){
           view?.render();
+        }else if(m.label==="Paused"){
+          live.working=live.planning=false;
+          clearStopTarget();
+          view?.render();
         }else if(m.label==="Listening"){
           live.working=false;
+          clearStopTarget();
           if(gateway&&!live.planning&&reply&&!live.problem)finishGatewayTurn(Boolean(choiceHandler)?"asked":"done");
           if(!live.planning){
             live.problem=false;
@@ -4156,6 +4165,7 @@ function island(){
         const problemMeta={code:m.code,problemKind:m.problemKind,settingsPane:m.settingsPane};
         liveTerminalError={text:m.text||"",...problemMeta};
         clearChoices();
+        clearStopTarget();
         stopSpeech();reply="";
         live.hearing=false;live.problem=true;live.lastAnswer="";
         scheduleIdlePause(true);
@@ -4165,6 +4175,7 @@ function island(){
         finishGatewayTurn(m.state);
       }else if(m.kind==="interrupted"){
         clearChoices();
+        clearStopTarget();
         stopSpeech();reply="";
         scheduleIdlePause(true);
         flush();
@@ -4173,6 +4184,7 @@ function island(){
         liveTerminalError=null;
         clearOutput();
         clearChoices();
+        clearStopTarget();
         liveConfirmationNote=false;
         stopSpeech();reply="";
         scheduleIdlePause(true);
@@ -4298,6 +4310,7 @@ function island(){
   });
   addEventListener("pagehide",()=>{
     try{
+      discardStopEdit();
       if(recording){generation++;recording.cancel();}
       if(live){generation++;live.close();panel("stop");}
       if(corner)present(null);
@@ -4306,8 +4319,95 @@ function island(){
       try{localStorage.setItem(TASK_TOKEN_LIMIT_BUSY_KEY,"0");}catch{}
     }
   });
+  // Reuse the command box in a separate, stop-only edit. A stale edit must
+  // never become an ordinary request, even after the original task exits.
+  let stopTarget=null, stopEdit=null, stopDraftGeneration=null;
+  function discardStopEdit(){
+    if(stopEdit?.inline)stopEdit=null;
+    else if(stopEdit)edit(false);
+  }
+  document.addEventListener?.("visibilitychange",()=>{if(document.hidden)discardStopEdit();});
+  const typedStopMatches=raw=>/^[ \t]*[sS][tT][oO][pP][ \t]*$/.test(raw);
+  function canTypeStop(){
+    return !!stopTarget&&stopTarget.journalId===journalId&&stopTarget.generation===generation&&
+      busy&&!recording&&!activeConfirmId&&!cancellingTask&&prefs().mode==="background"&&
+      (!live||(live.connected&&!live.closing&&!live.hearing&&(live.working||live.planning)));
+  }
+  function syncKeyboard(){
+    $("keyboard").disabled=!activeConfirmId&&!canTypeStop()&&((busy&&!live?.connected)||Boolean(live?.working||live?.planning));
+  }
+  function clearStopTarget(){
+    // Keep an unchanged ordinary draft out of the next working turn while
+    // the local host retires one ticket and has not yet offered another.
+    if(stopTarget&&editing&&!stopEdit&&typedStopMatches(input.value))stopDraftGeneration=stopTarget.generation;
+    stopTarget=null;
+    if(stopEdit?.inline&&!typedStopMatches(input.value))stopEdit=null;
+    if(stopEdit)edit(false);
+    syncKeyboard();
+  }
+  listen("typed-stop-target",({payload:m})=>{
+    // The host retires the task ticket before presenting a confirmation.
+    if(!m?.journalId||m.journalId!==journalId||!busy||activeConfirmId)return;
+    clearStopTarget();
+    if(typeof m.ticket==="string"&&m.ticket)stopTarget={journalId,generation,ticket:m.ticket};
+    syncKeyboard();
+    view?.render();
+  });
+  // A single-line input can drop line breaks or truncate the pasted suffix
+  // before the input event. Check each physical edit before it changes value.
+  function rejectStopEdit(e){
+    if(!stopEdit)return;
+    if(stopEdit.inline){stopEdit=null;return;}
+    e.preventDefault();
+    stopEdit.key=stopEdit.pending=null;
+    stopEdit.ready=false;
+    $("sendCommand").disabled=true;
+  }
+  for(const kind of ["paste","drop"])input.addEventListener?.(kind,rejectStopEdit);
+  input.addEventListener?.("compositionstart",()=>{
+    if(stopEdit?.inline){stopEdit=null;return;}
+    if(stopEdit){
+      stopEdit.key=stopEdit.pending=null;
+      stopEdit.ready=false;
+      $("sendCommand").disabled=true;
+    }
+  });
+  for(const kind of ["keyup","blur"])input.addEventListener?.(kind,()=>{
+    if(stopEdit)stopEdit.key=stopEdit.pending=null;
+  });
+  input.addEventListener?.("beforeinput",e=>{
+    if(!stopEdit)return;
+    const key=stopEdit.key, text=input.value;
+    stopEdit.key=stopEdit.pending=null;
+    if(!key||!e.isTrusted||e.isComposing||text!==stopEdit.typed)return rejectStopEdit(e);
+    let a=input.selectionStart,b=input.selectionEnd,add="";
+    if(a==null||b==null)return rejectStopEdit(e);
+    if(key==="Backspace"&&e.inputType==="deleteContentBackward"){
+      if(a===b)a=Math.max(0,a-1);
+    }else if(key==="Delete"&&e.inputType==="deleteContentForward"){
+      if(a===b)b++;
+    }else if(e.inputType==="insertText"&&key.length===1&&key===e.data&&!/[\r\n]/.test(key)){
+      add=key;
+    }else return rejectStopEdit(e);
+    stopEdit.pending=text.slice(0,a)+add+text.slice(b);
+    if(stopEdit.pending.length>input.maxLength)rejectStopEdit(e);
+  });
+  function openStopEdit(){
+    if(editing||!canTypeStop())return;
+    stopEdit={target:stopTarget,draft:input.value,placeholder:input.placeholder,typed:"",ready:false};
+    input.value="";
+    input.placeholder=globalThis.StarDiveI18n?.t?.("仅输入 stop 停止本次任务","Type stop to stop this task",prefs().uiLanguage)||"stop";
+    edit(true);
+  }
   function edit(open,{forConfirm=false}={}){
-    if(open&&!cornerEnabled)clearChoices();
+    if(!open)stopDraftGeneration=null;
+    if(!open&&stopEdit?.inline)stopEdit=null;
+    if(stopEdit&&!open){
+      input.value=stopEdit.draft;
+      input.placeholder=stopEdit.placeholder;
+      stopEdit=null;
+    }
+    if(open&&!cornerEnabled&&!stopEdit)clearChoices();
     if(open&&(forConfirm||activeConfirmId)){
       if(!confirmInputMode){
         savedDraftBeforeConfirm=input.value||"";
@@ -4317,11 +4417,12 @@ function island(){
       input.placeholder=confirmPromptPlaceholder();
     }else if(!open&&confirmInputMode){
       confirmInputMode=false;
+      pendingConfirmReply=null;
       input.value=savedDraftBeforeConfirm;
       savedDraftBeforeConfirm="";
       input.placeholder=defaultPromptPlaceholder();
       input.setCustomValidity?.("");
-    }else if(open){
+    }else if(open&&!stopEdit){
       input.placeholder=defaultPromptPlaceholder();
     }
     editing=open?prefs():null;
@@ -4371,9 +4472,10 @@ function island(){
     }
   }
   function state(value){
+    if(!value)clearStopTarget();
     if(busy!==value)resetEscape();
     busy=value;$("mic").disabled=busy&&!live?.connected;
-    $("keyboard").disabled=(busy&&!live?.connected)||Boolean(live?.working||live?.planning);
+    syncKeyboard();
     publishActivity();
   }
   function openInput(){
@@ -4489,24 +4591,48 @@ function island(){
     }
   }
   async function send(event){
+    // A live turn can start while the ordinary editor is open. Never
+    // reinterpret an existing draft or submit it as a replacement task.
+    if(stopEdit?.inline&&!typedStopMatches(input.value))stopEdit=null;
+    if(!stopEdit&&editing&&typedStopMatches(input.value)){
+      const pending=stopDraftGeneration===generation&&live?.connected&&(live.working||live.planning);
+      if(canTypeStop()||(pending&&prefs().mode==="background"))return;
+    }
+    if(stopEdit){
+      if(!event?.isTrusted||event.repeat||event.isComposing||event.keyCode===229)return;
+      if(stopEdit.target!==stopTarget||!canTypeStop()){edit(false);return;}
+      if(document.hidden||$("editor").hidden||input.hidden||!editing||!stopEdit.ready||stopEdit.typed!==input.value||!typedStopMatches(input.value))return;
+      const ticket=stopTarget.ticket,text=input.value;
+      if(stopEdit.inline){input.value="";edit(false);}
+      clearStopTarget();
+      await invoke("typed_stop",{ticket,text}).catch(()=>{});
+      return;
+    }
     const text=input.value.trim(), p=prefs();
     if(!event?.isTrusted||event.repeat||event.isComposing||event.keyCode===229||!editing||!text||recording)return;
     if(activeConfirmId){
-      const cid=activeConfirmId;
+      const cid=activeConfirmId, editor=editing, draft=input.value, attempt={};
+      pendingConfirmReply=attempt;
+      // A new edit or submission supersedes a late reply, even if the text is identical.
+      const stillEditing=()=>pendingConfirmReply===attempt&&activeConfirmId===cid&&
+        confirmInputMode&&editing===editor&&input.value===draft;
       try{
         const res=await invoke("confirm_text_reply",{confirmId:cid,text});
+        if(!stillEditing())return;
         if(res==="approved"||res==="declined"){
           input.value="";
-        }else if(res==="unrecognized"&&activeConfirmId===cid){
+        }else if(res==="unrecognized"){
           input.value="";
           input.setCustomValidity?.(confirmPromptPlaceholder());
           input.reportValidity?.();
         }
       }catch(e){
-        if(activeConfirmId===cid){
+        if(stillEditing()){
           input.setCustomValidity?.(String(e||"确认提交失败"));
           input.reportValidity?.();
         }
+      }finally{
+        if(pendingConfirmReply===attempt)pendingConfirmReply=null;
       }
       return;
     }
@@ -4659,6 +4785,7 @@ function island(){
     else await startSingleVoice();
   });
   listen("task-stop",()=>{
+    clearStopTarget();
     if(live?.connected){
       live.working=false;
       live.planning=false;
@@ -4682,6 +4809,7 @@ function island(){
   listen("ui_surface_escape",()=>{dismissOutput();islandSurfaceStore?.handleEscapeStop();});
   listen("cancel",event=>{
     try{
+      clearStopTarget();
       resetEscape();cancelledGeneration=++generation;lastTaskJournalId="";lastLiveStream="";clearOutput();clearChoices();clearConfirm();islandSurfaceStore?.handleEscapeStop();stopSpeech();
       listeningPaused=continuous(prefs());pausedByIdleSilence=false;liveConfirmationNote=false;
       if(busy&&!live)cancellingTask=true;
@@ -4738,6 +4866,7 @@ function island(){
   });
   view=window.createIslandView?.({
     snapshot:()=>({p:prefs(),live,editing,busy,cancelling:cancellingTask,recording,approval:activeConfirmId,card:corner,
+      canTypeStop:canTypeStop(),typedStopReady:stopEdit?.inline?undefined:stopEdit?.ready,
       pausedByIdleSilence,listeningPaused,liveConfirmationNote}),
     edit,send,submit:text=>submitTask(text,prefs()),pause:()=>live?.toggleMute(),
     stopTask:()=>panel("stop-task-only"),
@@ -4761,10 +4890,51 @@ function island(){
     if(e.key===RAIXIS_AUTH_STATE_KEY){syncSigninProblemState(e.newValue);return;}
     if(e.key?.startsWith(prefKey()+"-"))view?.render();
   });
-  input.addEventListener?.("input",()=>input.setCustomValidity(""));
+  input.addEventListener?.("input",e=>{
+    pendingConfirmReply=null;
+    stopDraftGeneration=null;
+    if(stopEdit){
+      const ok=e.isTrusted&&!e.isComposing&&stopEdit.pending===input.value;
+      stopEdit.pending=null;
+      if(stopEdit.inline){
+        if(ok){
+          stopEdit.typed=input.value;
+          stopEdit.ready=typedStopMatches(input.value);
+        }else stopEdit=null;
+        input.setCustomValidity("");
+        return;
+      }
+      if(ok)stopEdit.typed=input.value;
+      else input.value=stopEdit.typed;
+      stopEdit.ready=ok&&typedStopMatches(input.value);
+      $("sendCommand").disabled=!stopEdit.ready;
+    }
+    input.setCustomValidity("");
+  });
   if(!view)$("more").onclick=()=>panel("settings");
-  $("keyboard").onclick=e=>input.hidden?openInput():view?edit(false):send(e);
-  input.onkeydown=e=>{if(e.isComposing)return;if(e.key==="Enter")send(e);if(e.key==="Escape"){e.stopPropagation?.();edit(false);}};
+  $("keyboard").onclick=e=>{
+    if(input.hidden&&canTypeStop()){
+      if(e?.isTrusted)openStopEdit();
+      return;
+    }
+    if(input.hidden)openInput();
+    else if(view)edit(false);
+    else send(e);
+  };
+  input.onkeydown=e=>{
+    if(!stopEdit&&editing&&!input.hidden&&!input.value&&canTypeStop()&&e.isTrusted
+      &&!e.isComposing&&e.keyCode!==229&&["s","S"," ","Tab"].includes(e.key)){
+      stopEdit={target:stopTarget,inline:true,typed:"",ready:false};
+    }
+    if(stopEdit){
+      stopEdit.pending=null;
+      stopEdit.key=e.isTrusted&&!e.isComposing&&e.keyCode!==229&&!e.altKey&&!e.ctrlKey&&!e.metaKey
+        ?(e.key==="Tab"?"\t":e.key):null;
+    }
+    if(e.isComposing||input.hidden)return;
+    if(e.key==="Enter")send(e);
+    if(e.key==="Escape"){e.stopPropagation?.();edit(false);}
+  };
   $("mic").innerHTML=svg("M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0zM5 11a7 7 0 0 0 14 0M12 18v4m-4 0h8");
   async function startSingleVoice(){
     clearOutput();edit(false);const gen=++generation, recordingPrefs=prefs();let stream,signal,timer;

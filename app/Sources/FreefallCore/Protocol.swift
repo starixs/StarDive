@@ -8,6 +8,7 @@ public enum EventType {
     public static let inputAudioEnd = "input.audio.end"
     public static let commandResults = "computer.command.results"
     public static let inputNack = "computer.input.nack"
+    public static let taskStopRequest = "task.stop_request"
     public static let taskActivate = "task.activate"
     public static let taskDismiss = "task.dismiss"
     public static let taskFinish = "task.finish"
@@ -41,6 +42,7 @@ public enum EventType {
     public static let inkDraw = "ink.draw"
     public static let say = "say"
     public static let taskUpdated = "task.updated"
+    public static let taskStopTarget = "task.stop_target"
     public static let clockReport = "clock.report"
     public static let error = "error"
     public static let uiSurface = "ui.surface"
@@ -484,6 +486,15 @@ public struct InputNack: Codable, Equatable, Sendable {
     }
 }
 
+/// A one-use request for the task activation named by the service.
+public struct TaskStopRequest: Codable, Equatable, Sendable {
+    public var stop_ref: String
+
+    public init(stop_ref: String) {
+        self.stop_ref = stop_ref
+    }
+}
+
 /// A typed request. `replay: true` starts it as a model task (origin "model"):
 /// a replayed title may be model text, so it never becomes a remembered task
 /// or preference. Absent = typed by the user.
@@ -838,6 +849,17 @@ public struct NamedRoutine: Codable, Equatable, Sendable {
     public init(name: String, plan: RoutinePlan) {
         self.name = name
         self.plan = plan
+    }
+}
+
+/// The ID is absent for a live-only turn. The Mac requires a stored task.
+public struct TaskStopTarget: Codable, Equatable, Sendable {
+    public var stop_ref: String
+    public var task_id: Int?
+
+    public init(stop_ref: String, task_id: Int? = nil) {
+        self.stop_ref = stop_ref
+        self.task_id = task_id
     }
 }
 

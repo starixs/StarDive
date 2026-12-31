@@ -79,6 +79,7 @@ fn full(spec: &Value, schema: &Value) -> Value {
         other => panic!("no type in {s} ({other})"),
     };
     match ty.as_str() {
+        "string" if s["pattern"] == "^[0-9a-f]{32}$" => json!("a".repeat(32)),
         "string" => json!("x"),
         "integer" => json!(s.get("minimum").and_then(Value::as_i64).unwrap_or(0).max(1)),
         "number" => json!(1.0),
@@ -190,6 +191,7 @@ fn client_payloads_round_trip_with_every_field() {
     check::<CommandResult>(&s, "CommandResult");
     check::<InputNack>(&s, "InputNack");
     check::<TaskAction>(&s, "TaskAction");
+    check::<TaskStopRequest>(&s, "TaskStopRequest");
     check::<ConfirmReply>(&s, "ConfirmReply");
     check::<ClientState>(&s, "ClientState");
     check::<FrameMeta>(&s, "FrameMeta");
@@ -209,6 +211,7 @@ fn client_payloads_round_trip_with_every_field() {
 fn brain_payloads_round_trip_with_every_field() {
     let s = spec();
     check::<SafetyEvent>(&s, "SafetyEvent");
+    check::<TaskStopTarget>(&s, "TaskStopTarget");
     check::<ClockReport>(&s, "ClockReport");
     check::<InkDraw>(&s, "InkDraw");
     check::<LiveState>(&s, "LiveState");
@@ -589,5 +592,55 @@ fn client_types_match_mac_protocol_parity() {
             ClientEvent::decode("computer.command.results", bad.clone()).is_err(),
             "expected decode rejection for {bad}"
         );
+    }
+}
+
+#[test]
+fn typed_stop_wire_is_directional_strict_and_redacted() {
+    let contract = spec();
+    let token = contract["$defs"]["TaskStopRequest"]["examples"][0]["stop_ref"]
+        .as_str()
+        .unwrap();
+    let request = |data: Value| ClientEvent::decode("task.stop_request", data);
+    let target = |data: Value| BrainEvent::parse(&json!({"type":"task.stop_target","data":data}).to_string());
+    let no_id = json!({"stop_ref":token});
+    let decoded = request(no_id.clone()).unwrap();
+    assert_eq!(decoded.kind(), "task.stop_request");
+    assert!(!format!("{decoded:?}").contains(token));
+    for data in [no_id.clone(), json!({"stop_ref":token,"task_id":i64::MAX})] {
+        let event = target(data.clone()).unwrap();
+        assert!(!format!("{event:?}").contains(token));
+        let BrainEvent::TaskStopTarget(t) = event else {
+            panic!("target payload expected")
+        };
+        assert_eq!(serde_json::to_value(t).unwrap(), data);
+    }
+    assert!(ClientEvent::decode("task.stop_target", no_id).is_err());
+    assert!(BrainEvent::parse(&json!({"type":"task.stop_request","data":{"stop_ref":token}}).to_string()).is_err());
+    assert!(request(json!({"stop_ref":token,"task_id":7})).is_err());
+    for data in [
+        json!({}),
+        json!([token]),
+        json!({"stop_ref":null}),
+        json!({"stop_ref":"a".repeat(31)}),
+        json!({"stop_ref":"0".repeat(33)}),
+        json!({"stop_ref":"g".repeat(32)}),
+        json!({"stop_ref":"A".repeat(32)}),
+        json!({"stop_ref":"０".repeat(32)}),
+        json!({"stop_ref":token,"extra":true}),
+    ] {
+        assert!(!request(data.clone()).unwrap_err().contains(token));
+        assert!(!target(data).unwrap_err().contains(token));
+    }
+    for id in [
+        json!(null),
+        json!(0),
+        json!(-1),
+        json!("1"),
+        json!(true),
+        json!(1.0),
+        json!(u64::MAX),
+    ] {
+        assert!(target(json!({"stop_ref":token,"task_id":id})).is_err());
     }
 }

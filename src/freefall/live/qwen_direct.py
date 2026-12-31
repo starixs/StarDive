@@ -3690,6 +3690,30 @@ class QwenDirectLiveAgent:
             self._track_bg_task(asyncio.create_task(retire(self)))
         return True
 
+    def typed_stop_turn(self) -> tuple[asyncio.Task, int] | None:
+        """A working turn with no successor or pending approval."""
+        task = self._active_turn
+        if (
+            task is None
+            or task.done()
+            or task.cancelling()
+            or self._closed
+            or not self._busy
+            or self._cancel_event.is_set()
+            or self._has_queued_task()
+            or self._pending_confirm is not None
+        ):
+            return None
+        return task, self._interrupt_seq
+
+    def stop_typed_turn(self) -> None:
+        """Cancel just the current turn, keeping the microphone and its next input."""
+        self._interrupt_seq += 1
+        self._last_interrupt_ts = time.monotonic()
+        self._interrupt_reason = "typed_stop"
+        self._cancel_event.set()
+        self._active_turn.cancel()
+
     def cancel_tools(self) -> list[asyncio.Task]:
         takeover_input = self._last_takeover_scope == "input"
         self._last_takeover_scope = ""

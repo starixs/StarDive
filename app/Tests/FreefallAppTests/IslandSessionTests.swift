@@ -443,3 +443,238 @@ func aFailedRequestRespectsEditsEvenWhenTheUserClearedTheField(timeout: Bool) {
     #expect(state.draft == "未发送的草稿")
     #expect(state.confirmDraft.isEmpty)
 }
+
+@Test func aTypedStopAcceptsOnlyTheEnglishWordWithSpacesOrTabs() {
+    for text in ["stop", "StOp", "STOP", " \tstop \t"] {
+        #expect(IslandSession.StopEditor.matches(text))
+    }
+    for text in ["", "停止", "please stop", "stop now", "'stop'", "\"stop\"", "stop!", "\nstop",
+                 "stop\r\n", "s top", "ſtop", "ＳＴＯＰ", "stop\u{a0}"] {
+        #expect(!IslandSession.StopEditor.matches(text))
+    }
+}
+
+@MainActor
+@Test func typedStopStaysOnOneVerifiedBackgroundTaskWithoutSendingText() throws {
+    let state = onboardingState()
+    state.quietSessions = true
+    state.onboarded = true
+    state.mode = .background
+    state.status = .connected
+    state.brainSession = "local"
+    state.tasks = []
+    state.draft = "unsent draft"
+    var config = SessionConfig()
+    config.mode = .background
+    config.captureEnabled = false
+    config.inputTap = false
+    config.ownerToken = "synthetic"
+    let client = ClientSession(config: config, overlay: nil, poster: RecordingPoster())
+    let transport = URLSession(configuration: .ephemeral)
+    defer { client.close(); transport.invalidateAndCancel() }
+    // Simulate the open callback without starting the socket or any capture.
+    let socket = transport.webSocketTask(with: client.connection.url)
+    client.connection.task = socket
+    client.connection.urlSession(transport, webSocketTask: socket, didOpenWithProtocol: nil)
+    client.connection.task = nil
+    client.expectedBrainProof = "synthetic"
+    client.handle(Envelope(type: EventType.sessionCreated, ts: 0, data: [
+        "session": "local", "owner_proof": "synthetic"
+    ]))
+    state.session = client
+    let island = IslandSession(state: state)
+    var sent: [Envelope] = []
+    client.connection.sentTap = { sent.append($0) }
+    #expect(client.capabilities.contains("task.typed_stop"))
+    var stamp = 10.0
+    func update(_ id: String, _ status: String, origin: String? = "user") {
+        stamp += 1
+        var data: [String: JSONValue] = ["task_id": .string(id), "state": .string(status), "title": "example"]
+        if let origin { data["origin"] = .string(origin) }
+        client.handle(Envelope(type: EventType.taskUpdated, session: "local", ts: stamp, data: .object(data)))
+        TaskBook.update(TaskUpdated(taskID: id, state: status, title: "example", origin: origin),
+                        session: "local", mode: "background", in: &state.tasks)
+    }
+    func target(_ ref: String, id: JSONValue? = 1, session: String? = "local", at: Double? = nil, extra: Bool = false) {
+        var data: [String: JSONValue] = ["stop_ref": .string(ref)]
+        data["task_id"] = id
+        if extra { data["unknown"] = true }
+        client.handle(Envelope(type: EventType.taskStopTarget, session: session, ts: at ?? stamp, data: .object(data)))
+    }
+    let firstRef = String(repeating: "a", count: 32)
+    let secondRef = String(repeating: "b", count: 32)
+    let thirdRef = String(repeating: "c", count: 32)
+    var changes = 0
+    client.events.typedStopChanged = { changes += 1 }
+    target(firstRef)
+    #expect(island.typedStopTask == nil)
+    for origin in ["model", "unknown", nil] {
+        update("3", "active", origin: origin)
+        target(firstRef, id: 3)
+        #expect(island.typedStopTask == nil)
+        update("3", "done", origin: origin)
+    }
+    for id in ["fb_1", "", "0", "000", "-1", "+1", "1.0", "１", "1 ", "1\n", "9223372036854775808",
+               String(repeating: "9", count: 256)] {
+        update(id, "active")
+        target(firstRef)
+        #expect(island.typedStopTask == nil)
+        update(id, "done")
+    }
+    // WebSocket JSONValue represents 2^53 and 2^53+1 identically.
+    update("9007199254740992", "active")
+    target(firstRef, id: 9007199254740992)
+    #expect(island.typedStopTask == nil)
+    update("9007199254740992", "done")
+    update("9007199254740991", "active")
+    target(String(repeating: "7", count: 32), id: 9007199254740991)
+    #expect(island.typedStopTask != nil)
+    update("9007199254740991", "done")
+    changes = 0
+    update("0001", "active")
+    #expect(island.typedStopTask == nil)  // Older service, no target.
+    for ref in ["", "z" + String(firstRef.dropFirst()), firstRef.uppercased(), firstRef + "0", String(firstRef.dropLast())] {
+        target(ref)
+    }
+    target(firstRef, id: nil)
+    target(firstRef, id: 2)
+    target(firstRef, id: "1")
+    target(firstRef, id: 1.5)
+    target(firstRef, id: true)
+    target(firstRef, session: nil)
+    target(firstRef, session: "older")
+    target(firstRef, at: stamp - 1)
+    target(firstRef, extra: true)
+    client.expectedBrainProof = nil
+    target(firstRef)
+    #expect(island.typedStopTask == nil && changes == 0)
+    client.expectedBrainProof = "synthetic"
+    target(firstRef)
+    target(firstRef)
+    #expect(changes == 1)
+    #expect(client.typedStopTarget?.id == "0001")
+    state.questionOptions = ["stop"]
+    #expect(island.typedStopTask == nil)
+    state.questionOptions = []
+    var lookups = 0
+    state.keyIsSaved = { _ in lookups += 1; return false }
+    for _ in 0..<20 { _ = island.typedStopTask }
+    #expect(lookups == 0)
+    // A delayed ordinary Return cannot send the draft or stop the newly active task.
+    state.readPermissions = { .init(screenRecording: true, accessibility: true, microphone: .denied) }
+    state.recordReadiness = { _ in }
+    state.draft = "stop"
+    island.submit(for: nil)
+    #expect(state.draft == "stop" && state.pendingText.isEmpty && sent.isEmpty)
+    state.draft = "unsent draft"
+    island.send(.edit)
+    let first = try #require(island.stopEditor)
+    #expect(island.phase == .typing && !island.showsStarterRow)
+    island.submit()
+    island.submitStop("\nSTOP", in: first)
+    #expect(island.stopEditor == first && sent.isEmpty)
+    island.cancelStop(first)
+    #expect(island.phase == .working && state.draft == "unsent draft")
+    island.send(.edit)
+    let second = try #require(island.stopEditor)
+    island.submitStop("stop", in: first)
+    #expect(island.stopEditor == second && sent.isEmpty)
+    update("0001", "queued")
+    update("0001", "active")
+    target(firstRef)
+    #expect(island.typedStopTask == nil)
+    target(secondRef)
+    island.submitStop("stop", in: second)
+    #expect(island.stopEditor == nil && sent.isEmpty)
+    island.send(.edit)
+    let third = try #require(island.stopEditor)
+    update("0001", "done")
+    island.refresh()
+    island.openStopEditor(for: third.task)
+    #expect(island.phase != .typing && island.stopEditor == nil)
+    update("2", "active")
+    target(thirdRef, id: 2)
+    island.openStopEditor(for: third.task)
+    island.submitStop("stop", in: third)
+    #expect(island.stopEditor == nil && sent.isEmpty)
+    island.openStopEditor(for: try #require(island.typedStopTask))
+    let current = try #require(island.stopEditor)
+    update("2", "active")
+    island.submitStop("\tStOP ", in: current)
+    island.submitStop("stop", in: current)
+    target(thirdRef, id: 2)
+    #expect(island.typedStopTask == nil && !client.stopped)
+    try #require(sent.count == 1)
+    #expect(sent[0].type == EventType.taskStopRequest && sent[0].session == "local")
+    #expect(sent[0].data == ["stop_ref": .string(thirdRef)])
+    #expect(island.stopEditor == nil && state.draft == "unsent draft" && state.pendingText.isEmpty)
+
+    // A confirmation can arrive while the dedicated stop editor still owns Return.
+    update("2", "done")
+    update("4", "active")
+    target(String(repeating: "d", count: 32), id: 4)
+    island.openStopEditor(for: try #require(island.typedStopTask))
+    let retired = try #require(island.stopEditor)
+    let model = state.overlay.model
+    var decisions: [(String, Bool)] = []
+    model.onConfirm = { id, allowed in decisions.append((id, allowed)) }
+    model.requestConfirm(id: "review", summary: "Example", countdown: 30, voice: false)
+    #expect(island.typedStopTask == nil)
+    island.submitStop("stop", in: retired)
+    island.refresh()
+    #expect(island.phase == .approval && island.pillPhase == .typing && island.stopEditor == nil)
+    #expect(state.pendingDecision?.id == "review" && decisions.isEmpty && state.confirmDraft.isEmpty)
+    island.submitStop("stop", in: retired)
+    #expect(sent.count == 1 && decisions.isEmpty && state.pendingText.isEmpty)
+    // In the actual confirmation field the same word is still an explicit decline.
+    let review = try #require(island.decisionID)
+    island.updateDraft("stop", for: review)
+    island.submit(for: review)
+    #expect(decisions.count == 1 && decisions[0].0 == "review" && !decisions[0].1)
+    #expect(sent.count == 1 && state.draft == "unsent draft" && state.pendingText.isEmpty)
+    #expect(island.typedStopTask == nil && state.pendingDecision == nil)
+}
+
+@MainActor
+@Test func delayedIslandEditsAndReturnStayWithTheirDisplayedConfirmation() throws {
+    let state = onboardingState()
+    state.onboarded = true
+    state.quietSessions = true
+    state.status = .connected
+    state.overlay.islandMode = true
+    state.draft = "unsent draft"
+    let model = state.overlay.model
+    var now = BuddyModel.now - 1
+    model.clock = { now }
+    model.injectedReason = { nil }
+    var decisions: [(String, Bool)] = []
+    model.onConfirm = { id, allowed in decisions.append((id, allowed)) }
+    let island = IslandSession(state: state)
+    model.requestConfirm(id: "a", summary: "First", countdown: 30)
+    island.refresh()
+    let first = try #require(island.decisionID)
+    model.requestConfirm(id: "b", summary: "Second", countdown: 30)
+    island.refresh()
+    let second = try #require(island.decisionID)
+    #expect(second != first)
+    now += 1
+    model.requestConfirm(id: "b", summary: "Replacement", countdown: 30)
+    island.refresh()
+    let current = try #require(island.decisionID)
+    #expect(current != second)
+    now += BuddyModel.approveSettle + 0.1
+    island.updateDraft("yes", for: first)
+    island.updateDraft("yes", for: second)
+    #expect(state.confirmDraft.isEmpty)
+    island.updateDraft("yes", for: current)
+    island.submit(for: nil)
+    island.submit(for: first)
+    island.submit(for: second)
+    #expect(decisions.isEmpty && island.decisionID == current && state.confirmDraft == "yes")
+    island.updateDraft("cancel", for: current)
+    island.submit(for: current)
+    island.submit(for: current)
+    #expect(decisions.count == 1 && decisions[0].0 == "b" && !decisions[0].1)
+    #expect(state.pendingDecision == nil && state.confirmDraft.isEmpty)
+    #expect(state.draft == "unsent draft" && state.pendingText.isEmpty && state.session == nil)
+}

@@ -2,6 +2,7 @@
 
 import asyncio
 import contextvars
+import ipaddress
 import json
 import logging
 import math
@@ -829,6 +830,17 @@ async def _prepare_raixis_planner(cfg):
         pass
 
 
+@dataclass(frozen=True, repr=False)
+class _StopRun:
+    """Identity of one running job, private to its original desktop connection."""
+
+    job: asyncio.Task
+    owner: str
+    task_id: int | None
+    agent: object | None = None
+    epoch: int | None = None
+
+
 class Session:
     def __init__(self, cfg, ws=None, task_ids=None):
         self.ws = ws
@@ -880,6 +892,7 @@ class Session:
         self.current = None
         self.stopping = False
         self._stop_lock = asyncio.Lock()
+        self._typed_stop: tuple[str, _StopRun] | None = None
         self.stopped = set()
         # Tasks whose last run ended on a question to the user (public #1164):
         # MCP reports them as needing input, not completed.
@@ -1076,6 +1089,96 @@ class Session:
             self.media_seq += 1
             await self.ws.send(HEADER.pack(kind, self.clock.now(), self.media_seq) + payload)
 
+    def _stop_run(self) -> _StopRun | None:
+        if (
+            "task.typed_stop" not in self.capabilities
+            or not self.owner
+            or not self.owner_proof
+            or self.mode != "background"
+            or self._closed
+            or self.stopping
+        ):
+            return None
+        peer = getattr(self.ws, "remote_address", None)
+        if not isinstance(peer, tuple) or not peer or not isinstance(peer[0], str):
+            return None
+        try:
+            if not ipaddress.ip_address(peer[0]).is_loopback:
+                return None
+        except ValueError:
+            return None
+        if (task_id := self.current) is not None:
+            job = self.job
+            if job is None or job.done() or job.cancelling() or job is self.finishing_job:
+                return None
+            if task_id not in self.user_tasks or task_id in self.stopped:
+                return None
+            task = self.tasks.get(task_id)
+            if task is not None and task.status == "active":
+                return _StopRun(job, self.owner_proof, task_id)
+            return None
+
+        from ..live.qwen_direct import QwenDirectLiveAgent
+
+        agent = self.live or self._qwen_text_agent
+        if not isinstance(agent, QwenDirectLiveAgent):
+            return None
+        turn = agent.typed_stop_turn()
+        if turn is None or (agent is self._qwen_text_agent and self.job is not turn[0]):
+            return None
+        return _StopRun(turn[0], self.owner_proof, None, agent, turn[1])
+
+    async def _offer_typed_stop(self, task_id: int | None) -> None:
+        run = self._stop_run()
+        if run is None or run.task_id != task_id or run.job is not asyncio.current_task():
+            return
+        if self._typed_stop is not None and self._typed_stop[1] == run:
+            return
+        ref = uuid.uuid4().hex
+        self._typed_stop = (ref, run)
+
+        def retired(job: asyncio.Task) -> None:
+            if self._typed_stop is not None and self._typed_stop[1].job is job:
+                self._typed_stop = None
+
+        run.job.add_done_callback(retired)
+        await self.emit("task.stop_target", stop_ref=ref, **({"task_id": task_id} if task_id is not None else {}))
+
+    async def _request_typed_stop(self, data: dict) -> None:
+        ref = data.get("stop_ref")
+        if len(data) != 1 or not isinstance(ref, str) or not re.fullmatch("[a-f0-9]{32}", ref):
+            return
+        async with self._stop_lock:
+            target = self._typed_stop
+            if target is None or target[0] != ref:
+                return
+            self._typed_stop = None
+            run = target[1]
+            if run != self._stop_run() or run.job is asyncio.current_task():
+                return
+            # A later utterance can already be transcribing. Session.stop()
+            # also cancels that work and cannot be used for a single job.
+            self._invalidate_observations()
+            self.fresh_after = self.clock.now()
+            if run.agent is not None:
+                run.agent.stop_typed_turn()
+            else:
+                if not hasattr(run.job, "voice_cause"):
+                    run.job.voice_cause = "stop"
+                run.job.cancel()  # plan/run_instant publish their own stopped state
+        await asyncio.wait([run.job], timeout=STOP_CANCEL_WAIT_TIMEOUT_S)
+        if (
+            run.agent is not None
+            and run.job.done()
+            and not self._closed
+            and not self.stopping
+            and self.status == "Working"
+            and run.agent is (self.live or self._qwen_text_agent)
+            and not run.agent._has_active_or_queued_task()
+            and not self.turn_busy()
+        ):
+            await self.label("Listening")
+
     async def label(self, value, *, nack_id=None):
         if value in ("Paused", "Listening"):
             self.held.clear()
@@ -1083,6 +1186,8 @@ class Session:
         if value != self.status or (value == "Paused" and "audio.fallback_id" in self.capabilities):
             self.status = value
             await self.emit("computer.label.updated", label=value, **({"nack_id": nack_id} if nack_id else {}))
+        if value == "Working" and "task.typed_stop" in self.capabilities:
+            await self._offer_typed_stop(None)
 
     async def request(self, key, kind, timeout, **data):
         future = self.pending[key] = asyncio.get_running_loop().create_future()
@@ -2101,6 +2206,8 @@ class Session:
             case "confirm.reply":
                 if d["confirm_id"] != getattr(self, "cmd_id", None):
                     self.resolve(d["confirm_id"], d["approved"] is True)
+            case "task.stop_request":
+                await self._request_typed_stop(d)
             case "computer.input.nack":
                 scope = "escape" if d.get("scope") == "escape" else "input"
                 active_live = self.live or getattr(self, "_qwen_text_agent", None)
@@ -3525,6 +3632,8 @@ class Session:
             trace("frames")
         try:
             await self.publish_tasks()
+            if "task.typed_stop" in self.capabilities:
+                await self._offer_typed_stop(t.id)
             await self.label("Thinking")
             async with asyncio.timeout(self.cfg.max_seconds):
                 await self.fresh(allow_held=True)
@@ -3747,6 +3856,8 @@ class Session:
                 if mapped:
                     b.executor.instant_mapping = b.executor.pointer_mapping(frame)
                 await self.publish_tasks()
+                if "task.typed_stop" in self.capabilities:
+                    await self._offer_typed_stop(t.id)
                 await b.raw(lines, frame=frame if mapped else None)
                 failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
                 if (

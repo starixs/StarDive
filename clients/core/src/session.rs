@@ -53,6 +53,8 @@ pub struct ClientConfig {
     /// Advertise `"seed.direct"`. The host sets it with the macOS rule
     /// (`!usesRaixis || hostedStarDive`): off for routes not validated as direct.
     pub advertise_seed_direct: bool,
+    /// Enabled only by a host that handles server-issued task.stop_target events.
+    pub advertise_typed_stop: bool,
     /// Advertise `"ui.surface.v1"` (ephemeral island micro-surfaces) in `session.create`.
     pub advertise_ui_surface: bool,
     /// Advertise `"ui.pinned.v1"` (top-right pinned desktop widgets) in `session.create`.
@@ -75,6 +77,13 @@ pub struct ClientConfig {
 }
 
 impl ClientConfig {
+    fn typed_stop_enabled(&self) -> bool {
+        self.advertise_typed_stop
+            && self.mode == Mode::Background
+            && self.platform.as_deref() == Some("windows")
+            && self.owner_token.as_deref().is_some_and(|s| !s.is_empty())
+    }
+
     pub fn new(client_name: &str) -> Self {
         ClientConfig {
             client_name: client_name.to_string(),
@@ -86,6 +95,7 @@ impl ClientConfig {
             advertise_live: false,
             advertise_jev: false,
             advertise_seed_direct: false,
+            advertise_typed_stop: false,
             advertise_ui_surface: false,
             advertise_ui_pinned: false,
             pointer_visual: false,
@@ -1038,6 +1048,9 @@ impl<T: Transport> Client<T> {
                 }
             }
         }
+        if self.cfg.typed_stop_enabled() {
+            capabilities.push("task.typed_stop".into());
+        }
         if self.cfg.advertise_ui_surface {
             capabilities.push("ui.surface.v1".into());
             if self.cfg.advertise_ui_pinned {
@@ -1117,6 +1130,20 @@ impl<T: Transport> Client<T> {
             return Ok(c);
         }
         Err(format!("{NOT_OURS} (no session.created from the brain)"))
+    }
+
+    /// A conditional request never interrupts input or closes the transport.
+    /// Only the brain can match the activation and report the resulting state.
+    pub fn request_typed_stop(&mut self, target: TaskStopTarget) -> Result<(), String> {
+        if !self.cfg.typed_stop_enabled() || self.session.is_none() || self.stopped() {
+            return Err("typed stop is unavailable".into());
+        }
+        self.send(
+            ev::TASK_STOP_REQUEST,
+            &TaskStopRequest {
+                stop_ref: target.stop_ref,
+            },
+        )
     }
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
@@ -2029,6 +2056,7 @@ impl<T: Transport> Client<T> {
             }
             BrainEvent::LiveTranscript(_)
             | BrainEvent::TaskUpdated(_)
+            | BrainEvent::TaskStopTarget(_)
             | BrainEvent::SafetyStarted(_)
             | BrainEvent::SafetyFinished(_)
             | BrainEvent::ClockReport(_)

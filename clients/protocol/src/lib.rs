@@ -26,6 +26,7 @@ pub mod ev {
     pub const TASK_ACTIVATE: &str = "task.activate";
     pub const TASK_DISMISS: &str = "task.dismiss";
     pub const TASK_FINISH: &str = "task.finish";
+    pub const TASK_STOP_REQUEST: &str = "task.stop_request";
     pub const CONFIRM_REPLY: &str = "confirm.reply";
     pub const CLIENT_STATE: &str = "client.state";
     pub const FRAME_META: &str = "media.frame.meta";
@@ -51,6 +52,7 @@ pub mod ev {
     pub const INK_DRAW: &str = "ink.draw";
     pub const SAY: &str = "say";
     pub const TASK_UPDATED: &str = "task.updated";
+    pub const TASK_STOP_TARGET: &str = "task.stop_target";
     pub const CLOCK_REPORT: &str = "clock.report";
     pub const ERROR: &str = "error";
     pub const LIVE_STATE: &str = "live.state";
@@ -62,7 +64,7 @@ pub mod ev {
     pub const UI_SURFACE_CLOSE: &str = "ui.surface.close";
 }
 
-pub const CLIENT_TO_BRAIN: [&str; 19] = [
+pub const CLIENT_TO_BRAIN: [&str; 20] = [
     ev::SESSION_CREATE,
     ev::INPUT_TEXT_APPEND,
     ev::INPUT_AUDIO_END,
@@ -71,6 +73,7 @@ pub const CLIENT_TO_BRAIN: [&str; 19] = [
     ev::TASK_ACTIVATE,
     ev::TASK_DISMISS,
     ev::TASK_FINISH,
+    ev::TASK_STOP_REQUEST,
     ev::CONFIRM_REPLY,
     ev::CLIENT_STATE,
     ev::FRAME_META,
@@ -83,7 +86,7 @@ pub const CLIENT_TO_BRAIN: [&str; 19] = [
     ev::DRAW_EVENT,
     ev::UI_ACTION,
 ];
-pub const BRAIN_TO_CLIENT: [&str; 18] = [
+pub const BRAIN_TO_CLIENT: [&str; 19] = [
     ev::SESSION_CREATED,
     ev::LABEL_UPDATED,
     ev::COMMANDS,
@@ -93,6 +96,7 @@ pub const BRAIN_TO_CLIENT: [&str; 18] = [
     ev::INK_DRAW,
     ev::SAY,
     ev::TASK_UPDATED,
+    ev::TASK_STOP_TARGET,
     ev::CLOCK_REPORT,
     ev::ERROR,
     ev::LIVE_STATE,
@@ -771,6 +775,50 @@ pub struct ClockReport {
     pub fb: Option<f64>,
 }
 
+/// Opaque identity of one activation. Never put its wire value in diagnostics.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(try_from = "String")]
+pub struct TaskStopRef(String);
+
+impl TryFrom<String> for TaskStopRef {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if value.len() != 32 || !value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+            return Err("invalid typed stop reference");
+        }
+        Ok(Self(value))
+    }
+}
+
+impl std::fmt::Debug for TaskStopRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TaskStopRef(..)")
+    }
+}
+
+fn stop_task_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    let id = i64::deserialize(d)?;
+    if id <= 0 {
+        return Err(serde::de::Error::custom("expected a positive task id"));
+    }
+    Ok(Some(id as u64))
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TaskStopTarget {
+    pub stop_ref: TaskStopRef,
+    #[serde(default, deserialize_with = "stop_task_id", skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TaskStopRequest {
+    pub stop_ref: TaskStopRef,
+}
+
 /// A decoded brain event. Events this skeleton does not act on stay `Other`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BrainEvent {
@@ -786,6 +834,7 @@ pub enum BrainEvent {
     AxQuery(AxQuery),
     FrameRequest(FrameRequest),
     TaskUpdated(TaskUpdated),
+    TaskStopTarget(TaskStopTarget),
     ClockReport(ClockReport),
     LiveState(brain::LiveState),
     LiveTranscript(brain::LiveTranscript),
@@ -869,6 +918,9 @@ impl BrainEvent {
                 BrainEvent::FrameRequest(request)
             }
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
+            ev::TASK_STOP_TARGET => {
+                BrainEvent::TaskStopTarget(data(&env).map_err(|_| "invalid task.stop_target payload")?)
+            }
             ev::CLOCK_REPORT => BrainEvent::ClockReport(data(&env)?),
             ev::LIVE_STATE => BrainEvent::LiveState(data(&env)?),
             ev::LIVE_TRANSCRIPT => BrainEvent::LiveTranscript(data(&env)?),

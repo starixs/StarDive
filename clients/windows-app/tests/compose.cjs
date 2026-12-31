@@ -9,8 +9,17 @@ function island(prefs,reply,official=true,media={}){
     value:"",firstElementChild:{},lastElementChild:{},focus(){},closest(){return {dataset:{}};},
     dataset:{},setAttribute(){},classList:{add(){},remove(){}}
   });
+  const stops=[],liveTexts=[],confirmTexts=[];
+  const prompt=getElementById("prompt");
+  prompt.classList.toggle=()=>{};
+  getElementById("mic").classList.toggle=()=>{};
+  prompt.addEventListener=(kind,fn)=>{prompt["on"+kind]=fn;};
+  prompt.setCustomValidity=()=>{};
   const tauri={
     core:{invoke(name,payload){
+      if(name==="confirm_text_reply")return new Promise(resolve=>confirmTexts.push({id:payload.confirmId,text:payload.text,resolve}));
+      if(name==="typed_stop"){stops.push([payload.ticket,payload.text]);return Promise.resolve();}
+      if(name==="live_text"){liveTexts.push(payload.text);return Promise.resolve();}
       if(name==="official_build")return {then(fn){fn(official);}};
       if(name==="journal_ui")return Promise.resolve(true);
       if(name==="island_focus"){focusCalls.push(payload.focusable);return Promise.resolve();}
@@ -22,15 +31,145 @@ function island(prefs,reply,official=true,media={}){
     }},
     event:{listen(name,fn){events[name]=fn;}}
   };
+  // Visibility is an event of the test document, alongside any supplied media APIs.
+  const document={getElementById,addEventListener(name,fn){
+    if(name==="visibilitychange")events[name]=hidden=>{this.hidden=hidden;fn();};
+  }};
+  media={document,...media};
   vm.runInNewContext(src,{
     crypto:require("node:crypto"),requestAnimationFrame(){},setTimeout(){},clearTimeout(){},
     window:{__TAURI__:tauri},document:{getElementById},addEventListener(name,fn){events[name]=fn;},...media,
     localStorage:{getItem:key=>key===(official?"prefs":"prefs-oss")?JSON.stringify(prefs):null,setItem(){}}
   });
-  return {events,ids,tasks,focusCalls,panels};
+  return {events,ids,tasks,focusCalls,panels,stops,liveTexts,confirmTexts};
 }
 const p={drive:true,mode:"drive",scope:"screen",label:"显示器 1",target:"screen-1",provider:"raixis"};
 const enter={key:"Enter",isTrusted:true};
+const put=(s,text)=>{
+  const i=s.ids.prompt;
+  i.maxLength=2000;
+  for(const [n,key] of [...text].entries()){
+    i.selectionStart=n?i.value.length:0;
+    i.selectionEnd=i.value.length;
+    i.onkeydown({isTrusted:true,key:key==="\t"?"Tab":key});
+    let denied=false;
+    i.onbeforeinput({isTrusted:true,data:key,inputType:"insertText",preventDefault(){denied=true;}});
+    if(!denied){
+      i.value=i.value.slice(0,i.selectionStart)+key;
+      i.oninput({isTrusted:true});
+    }
+  }
+};
+// Only a fresh keyboard edit can target the native background task. No
+// content from a draft, question, retry or recording is submitted here.
+{
+  function start(mode="background"){
+    const s=island({...p,mode});
+    s.ids.keyboard.onclick();
+    s.ids.prompt.value="original draft";
+    s.ids.prompt.onkeydown(enter);
+    const issue=(ticket,journalId=s.tasks[0].journalId)=>s.events["typed-stop-target"]?.({payload:{journalId,ticket}});
+    return {...s,issue};
+  }
+  const press=s=>s.ids.keyboard.onclick({isTrusted:true});
+  for(const word of ["stop","STOP"," \tStOp\t "]){
+    const s=start();
+    s.issue("old","not this task");press(s);
+    assert.equal(s.ids.prompt.hidden,true);
+    s.issue("1");
+    assert.equal(s.ids.keyboard.disabled,false);
+    s.ids.keyboard.onclick({isTrusted:false});
+    assert.equal(s.ids.prompt.hidden,true);
+    press(s);
+    assert.equal(s.ids.prompt.hidden,false);
+    assert.equal(s.ids.prompt.value,"");
+    put(s,word);
+    for(const condition of [{isComposing:true},{keyCode:229},{repeat:true},{isTrusted:false}]){
+      s.ids.prompt.onkeydown({...enter,...condition});
+      assert.equal(s.stops.length,0);
+    }
+    s.ids.prompt.onkeydown(enter);
+    s.ids.prompt.onkeydown(enter);
+    assert.deepEqual(s.stops,[["1",word]]);
+    assert.equal(s.ids.prompt.hidden,true);
+    assert.equal(s.ids.prompt.value,"original draft");
+    assert.equal(s.tasks.length,1);
+    assert.ok(!s.panels.includes("stop"));
+  }
+  for(const kind of ["paste","drop","insertFromPaste","insertFromDrop","insertReplacementText","insertCompositionText","insertText"]){
+    const test=start();
+    test.issue("8");press(test);
+    const box=test.ids.prompt;
+    let blocked=false;
+    const raw={isTrusted:true,data:"stop\n",inputType:kind,preventDefault(){blocked=true;}};
+    if(kind==="paste"||kind==="drop")box["on"+kind](raw);
+    else box.onbeforeinput(raw);
+    assert.equal(blocked,true);
+    // Even if a browser changes value without beforeinput, never accept
+    // the resulting normalized/truncated string as a keyboard edit.
+    box.value="stop";box.oninput(raw);box.onkeydown(enter);
+    assert.deepEqual(test.stops,[]);
+    assert.equal(test.tasks.length,1);
+  }
+  for(const away of ["pagehide","visibility","compositionstart"]){
+    const test=start();
+    test.issue("away");press(test);put(test,"stop");
+    const box=test.ids.prompt;
+    if(away==="pagehide")test.events.pagehide({persisted:true});
+    if(away==="visibility"){
+      test.events.visibilitychange?.(true);
+      test.events.visibilitychange?.(false);
+    }
+    if(away==="compositionstart")box.oncompositionstart();
+    box.onkeydown(enter);
+    assert.deepEqual(test.stops,[],away);
+    assert.equal(test.tasks.length,1);
+    if(away!=="compositionstart"){
+      assert.equal(box.value,"original draft");
+      assert.equal(box.hidden,true);
+      press(test);
+    }
+    put(test,"stop");box.onkeydown(enter);
+    assert.deepEqual(test.stops,[["away","stop"]]);
+  }
+  const clipped=start();
+  clipped.issue("7");press(clipped);
+  const i=clipped.ids.prompt;
+  i.maxLength=2000;i.selectionStart=i.selectionEnd=0;
+  i.onkeydown({isTrusted:true,key:"s"});
+  let blocked=false;
+  i.onbeforeinput({isTrusted:true,inputType:"insertText",data:"stop"+" ".repeat(1996)+"!",preventDefault(){blocked=true;}});
+  assert.equal(blocked,true);
+  i.value="stop"+" ".repeat(1996);i.oninput({isTrusted:true});i.onkeydown(enter);
+  assert.deepEqual(clipped.stops,[]);
+  const s=start();
+  s.issue("2");press(s);
+  for(const text of ["stop!",'"stop"',"stop the timer","停止","stop\n","\rstop","s top","ſtop","\u00a0stop"]){
+    put(s,text);s.ids.prompt.onkeydown(enter);
+  }
+  assert.deepEqual(s.stops,[]);
+  put(s,"stop");s.ids.prompt.onkeydown({key:"Escape"});
+  assert.equal(s.ids.prompt.value,"original draft");
+  s.ids.prompt.onkeydown(enter);
+  assert.equal(s.tasks.length,1);
+  assert.deepEqual(s.stops,[]);
+  press(s);put(s,"stop");s.issue(null);s.issue("3");
+  s.ids.prompt.onkeydown(enter);
+  assert.deepEqual(s.stops,[]);
+  assert.equal(s.tasks.length,1);
+  assert.equal(s.ids.prompt.value,"original draft");
+  const drive=start("drive");
+  drive.issue("4");press(drive);
+  assert.equal(drive.ids.prompt.hidden,true);
+  assert.deepEqual(drive.stops,[]);
+  const idle=island({...p,mode:"background"});
+  idle.ids.keyboard.onclick();
+  idle.ids.prompt.value="stop";
+  idle.ids.prompt.onkeydown(enter);
+  assert.equal(idle.tasks[0].text,"stop");
+  assert.deepEqual(idle.stops,[]);
+  console.log("PASS typed stop belongs to the current local background task only");
+}
 // Legacy single-app preferences auto-migrate to single-screen pointer scope.
 {
   const {ids,tasks}=island({mode:"drive",scope:"app",label:"Sample",target:"123,456",provider:"raixis"});
@@ -215,6 +354,47 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     assert.equal(ids.caption.lastElementChild.textContent,note.slice(4));
     assert.equal(tasks.length,1);
   }
+  // A confirmation reply can return after the keyboard has changed owners.
+  {
+    const observed={};
+    for(const scenario of ["next-stop","edit-again","late-ticket"]){
+      const s=island({...p,mode:"background"}),box=s.ids.prompt;
+      const open=()=>s.ids.keyboard.onclick({isTrusted:true});
+      open();box.value="ordinary draft";box.onkeydown(enter);
+      const {journalId}=s.tasks[0];
+      const offer=ticket=>s.events["typed-stop-target"]({payload:{journalId,ticket}});
+      const dismiss=()=>s.events.confirm_dismiss({payload:{confirmId:"A",approved:false}});
+      s.events.confirm_request({payload:{journalId,confirmId:"A",summary:"Continue?",voice:false,
+        remainingMs:30000,expiresAtMs:Date.now()+30000}});
+      if(scenario==="late-ticket")offer("late");
+      const text=scenario==="edit-again"?"perhaps":scenario==="late-ticket"?"stop":"cancel";
+      put(s,text);box.onkeydown(enter);
+      const [first]=s.confirmTexts;
+      assert.deepEqual([first.id,first.text],["A",text]);
+      if(scenario==="next-stop"){
+        dismiss();offer("new");open();put(s,"stop");
+        first.resolve("declined");await new Promise(setImmediate);
+        box.onkeydown(enter);
+        observed.nextStop=s.stops;
+      }else if(scenario==="edit-again"){
+        put(s,"changed");put(s,text);box.onkeydown(enter);
+        first.resolve("unrecognized");await new Promise(setImmediate);
+        observed.retyped=box.value;
+        s.confirmTexts[1].resolve("unrecognized");await new Promise(setImmediate);
+        assert.equal(box.value,"");
+      }else{
+        first.resolve("declined");await new Promise(setImmediate);
+        dismiss();open();
+        observed.staleHidden=box.hidden;
+      }
+      if(scenario!=="next-stop")assert.deepEqual(s.stops,[]);
+      assert.deepEqual(s.liveTexts,[]);
+      assert.equal(s.tasks.length,1);
+      assert.ok(!s.panels.includes("stop"));
+    }
+    assert.deepEqual(observed,{nextStop:[["new","stop"]],retyped:"perhaps",staleHidden:true});
+  }
+
   // Resolve microphone acquisition explicitly. A cancelled request may still
   // return a live track after the next recording has started.
   const pending=[], started=[];
@@ -554,6 +734,40 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     events.progress({payload:{event:"step",verb:"click"}});
     assert.equal(ids.caption.firstElementChild.textContent,"正在执行");
     assert.equal(ids.caption.lastElementChild.textContent,"点击");
+    // The ordinary keyboard was already open when a local live task started.
+    for(const kind of ["draft","fresh","ordinary","switched","pasted","gap","idle","changed","unpaired"]){
+      const s=island({...p,mode:"background",speech:"raixis-live"},undefined,true,{
+        AudioContext:liveVmCtx.AudioContext,navigator:liveVmCtx.navigator,btoa,
+      });
+      s.ids.mic.onclick({isTrusted:true});
+      await new Promise(resolve=>setImmediate(resolve));
+      const {stream,journalId}=s.tasks[0];
+      s.events.live({payload:{stream,kind:"state",on:true}});
+      s.ids.keyboard.onclick({isTrusted:true});
+      const box=s.ids.prompt;
+      if(["draft","gap","idle","changed","unpaired"].includes(kind))box.value="stop";
+      s.events.live({payload:{stream,kind:"status",label:"Working"}});
+      const issue=ticket=>s.events["typed-stop-target"]({payload:{journalId,ticket}});
+      if(kind!=="unpaired")issue("first");
+      if(["gap","idle","changed"].includes(kind)){
+        issue(null);
+        s.events.live({payload:{stream,kind:"status",label:"Listening"}});
+        if(kind!=="idle")s.events.live({payload:{stream,kind:"status",label:"Working"}});
+        if(kind==="changed")put(s,"stop the timer");
+      }
+      if(kind==="pasted")box.value="stop";
+      if(["ordinary","fresh","switched"].includes(kind)){
+        put(s,kind==="ordinary"?"stop the timer":"StOp");
+      }
+      if(kind==="switched")issue("next");
+      box.onkeydown(enter);
+      assert.deepEqual(s.stops,kind==="fresh"?[["first","StOp"]]:[]);
+      const expected=["ordinary","changed"].includes(kind)?["stop the timer"]:
+        ["idle","unpaired"].includes(kind)?["stop"]:[];
+      assert.deepEqual(s.liveTexts,expected,kind);
+      if(["draft","gap","pasted"].includes(kind))assert.equal(box.value,"stop");
+      assert.equal(s.tasks.length,1);
+    }
   }
   // Native WASAPI path: mute calls native_mic_stop without panel("stop"), unmute re-starts native mic & gate.
   {

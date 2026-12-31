@@ -23,7 +23,7 @@
   },
   "x-modes": ["drive", "background"],
   "x-default-mode": "drive",
-  "x-capabilities": ["ax.query", "ax.controls", "ax.controls.confirm", "ax.directory", "ax.directory.local", "ax.directory.window", "frame.inspect", "frame.inspect.region", "frame.inspect.id", "vision.tile_grid", "live", "voice.out", "draw", "draw.visible", "ink.norm1000", "seed.direct", "seed.jev", "input.open_app", "input.local_confirm", "audio.fallback_id", "ui.surface.v1", "ui.pinned.v1"],
+  "x-capabilities": ["ax.query", "ax.controls", "ax.controls.confirm", "ax.directory", "ax.directory.local", "ax.directory.window", "frame.inspect", "frame.inspect.region", "frame.inspect.id", "vision.tile_grid", "live", "voice.out", "draw", "draw.visible", "ink.norm1000", "seed.direct", "seed.jev", "input.open_app", "input.local_confirm", "audio.fallback_id", "ui.surface.v1", "ui.pinned.v1", "task.typed_stop"],
   "x-client-errors": ["stale_target", "stale_context", "readonly_mode", "read_only_display", "mode_unavailable", "local_ax_guard_confirm", "local_ax_guard_cancelled", "local_ax_guard_timeout", "no_frame_mapping", "no_target_app", "off_target_window", "off_target_app", "off_target_element", "target_not_front", "target_changed", "opened_app_not_at_target", "element_disabled", "ax_focus_failed", "focus_unverified", "selection_unverified", "replacement_unverified", "insertion_unverified", "press_unverified", "effect_unknown", "post_permission_denied", "event_creation_failed", "bad_command", "background_focus", "open_not_found", "open_needs_location", "open_invalid_url", "open_scheme_refused", "open_failed", "open_timeout", "ambiguous_app", "unsupported_app", "copy_failed", "user_modifier_held", "screen_unavailable", "open_unavailable", "strategy_frame_advanced", "draw_limit", "draw_secure_field", "draw_paused", "drawing_unavailable", "secure_target", "background_shortcut_refused", "background_shortcut_failed"],
   "x-observed-via": ["ax-press", "ax-focus", "ax-insert", "ax-read", "ax-select-all", "ax-value", "ax-confirm", "clipboard", "pid-events", "hid-events", "none", "noop", "overlay", "workspace"],
   "x-draw": {
@@ -72,10 +72,10 @@
       "properties": {
         "type": {"enum": [
           "session.create", "input.text.append", "input.audio.end", "computer.command.results", "computer.input.nack",
-          "task.activate", "task.dismiss", "task.finish", "confirm.reply", "client.state", "media.frame.meta",
+          "task.activate", "task.dismiss", "task.finish", "task.stop_request", "confirm.reply", "client.state", "media.frame.meta",
           "live.start", "live.stop", "ax.result", "memory.set", "answer.insert", "draw.event", "routines.set", "ui.action",
           "session.created", "computer.label.updated", "computer.commands", "computer.safety.started",
-          "computer.safety.finished", "confirm.request", "ink.draw", "say", "task.updated", "clock.report", "error",
+          "computer.safety.finished", "confirm.request", "ink.draw", "say", "task.updated", "task.stop_target", "clock.report", "error",
           "live.state", "live.transcript", "live.activity", "ax.query", "frame.request", "ui.surface", "ui.surface.close"
         ]},
         "id": {"type": "string", "minLength": 1, "maxLength": 128},
@@ -89,6 +89,7 @@
         {"if": {"properties": {"type": {"const": "input.audio.end"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/InputAudioEnd"}}}},
         {"if": {"properties": {"type": {"const": "computer.command.results"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/CommandResults"}}}},
         {"if": {"properties": {"type": {"const": "computer.input.nack"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/InputNack"}}}},
+        {"if": {"properties": {"type": {"const": "task.stop_request"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/TaskStopRequest"}}}},
         {"if": {"properties": {"type": {"enum": ["task.activate", "task.dismiss", "task.finish"]}}}, "then": {"properties": {"data": {"$ref": "#/$defs/TaskAction"}}}},
         {"if": {"properties": {"type": {"const": "confirm.reply"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/ConfirmReply"}}}},
         {"if": {"properties": {"type": {"const": "client.state"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/ClientState"}}}},
@@ -109,6 +110,7 @@
         {"if": {"properties": {"type": {"const": "ink.draw"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/InkDraw"}}}},
         {"if": {"properties": {"type": {"const": "say"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/Say"}}}},
         {"if": {"properties": {"type": {"const": "task.updated"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/TaskUpdated"}}}},
+        {"if": {"properties": {"type": {"const": "task.stop_target"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/TaskStopTarget"}}}},
         {"if": {"properties": {"type": {"const": "clock.report"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/ClockReport"}}}},
         {"if": {"properties": {"type": {"const": "error"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/Error"}}}},
         {"if": {"properties": {"type": {"const": "live.state"}}}, "then": {"$ref": "#/$defs/BrainEnvelope", "properties": {"data": {"$ref": "#/$defs/LiveState"}}}},
@@ -332,6 +334,25 @@
         "released": {"type": "array", "items": {"type": "string"}}
       },
       "examples": [{"scope": "escape", "cmd_ids": ["0003"], "released": []}]
+    },
+    "TaskStopTarget": {
+      "x-events": ["task.stop_target"], "x-direction": "brain-to-client", "x-swift": "TaskStopTarget",
+      "description": "One active local Background task on a connection that offered task.typed_stop. A live turn can omit task_id.",
+      "type": "object", "additionalProperties": false, "required": ["stop_ref"],
+      "properties": {
+        "stop_ref": {"type": "string", "minLength": 32, "maxLength": 32, "pattern": "^[0-9a-f]{32}$"},
+        "task_id": {"type": "integer", "minimum": 1, "maximum": 9223372036854775807}
+      },
+      "examples": [{"stop_ref": "0123456789abcdef0123456789abcdef", "task_id": 7}, {"stop_ref": "abcdef0123456789abcdef0123456789"}]
+    },
+    "TaskStopRequest": {
+      "x-events": ["task.stop_request"], "x-direction": "client-to-brain", "x-swift": "TaskStopRequest",
+      "description": "Stop only the activation named in the current local session. An unknown or retired reference has no effect.",
+      "type": "object", "additionalProperties": false, "required": ["stop_ref"],
+      "properties": {
+        "stop_ref": {"type": "string", "minLength": 32, "maxLength": 32, "pattern": "^[0-9a-f]{32}$"}
+      },
+      "examples": [{"stop_ref": "0123456789abcdef0123456789abcdef"}]
     },
     "TaskAction": {
       "x-events": ["task.activate", "task.dismiss", "task.finish"], "x-direction": "client-to-brain",

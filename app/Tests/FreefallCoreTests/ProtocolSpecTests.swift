@@ -29,6 +29,7 @@ import Testing
         "CommandResults": { _ = try JSONDecoder().decode(CommandResults.self, from: $0) },
         "CommandResult": { _ = try JSONDecoder().decode(CommandResult.self, from: $0) },
         "InputNack": { _ = try JSONDecoder().decode(InputNack.self, from: $0) },
+        "TaskStopRequest": { _ = try JSONDecoder().decode(TaskStopRequest.self, from: $0) },
         "ConfirmReply": { _ = try JSONDecoder().decode(ConfirmReply.self, from: $0) },
         "DrawEvent": { _ = try JSONDecoder().decode(DrawEvent.self, from: $0) },
         "InputTextAppend": { _ = try JSONDecoder().decode(InputTextAppend.self, from: $0) },
@@ -47,6 +48,7 @@ import Testing
         "InkDraw": { _ = try JSONDecoder().decode(InkDraw.self, from: $0) },
         "SayEvent": { _ = try JSONDecoder().decode(SayEvent.self, from: $0) },
         "TaskUpdated": { _ = try JSONDecoder().decode(TaskUpdated.self, from: $0) },
+        "TaskStopTarget": { _ = try JSONDecoder().decode(TaskStopTarget.self, from: $0) },
         "ClockReport": { _ = try JSONDecoder().decode(ClockReport.self, from: $0) },
         "ErrorEvent": { _ = try JSONDecoder().decode(ErrorEvent.self, from: $0) },
         "LiveState": { _ = try JSONDecoder().decode(LiveState.self, from: $0) },
@@ -116,6 +118,8 @@ import Testing
         #expect(try keys(el).isSubset(of: known("AXElement")))
         #expect(try keys(CommandResult(cmdID: "c", ok: true, at: 1, error: "x", observed: .object(["via": .string("noop")]))).isSubset(of: known("CommandResult")))
         #expect(try keys(InputNack(scope: .escape, cmdIDs: [], released: [])).isSubset(of: known("InputNack")))
+        let request = TaskStopRequest(stop_ref: String(repeating: "a", count: 32))
+        #expect(try keys(request) == known("TaskStopRequest"))
         #expect(try keys(InputTextAppend(text: "click", liveProvider: LiveProviders.qwenDirect)).isSubset(of: known("InputTextAppend")))
         #expect(try keys(LiveStop()).isSubset(of: known("LiveStop")))
         #expect(try keys(LiveStop(keepTask: true)).isSubset(of: known("LiveStop")))

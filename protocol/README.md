@@ -30,6 +30,19 @@ For `task.activate`, `task.dismiss` and `task.finish`, send the `task_id` from
 The brain treats malformed or out-of-range IDs as unknown tasks and leaves
 the current task unchanged.
 
+A paired local Background client can offer the optional `task.typed_stop`
+capability. The brain sends `task.stop_target` only for an active user task
+or a supported live turn. Its `stop_ref` belongs to one activation on that
+connection. A stored task also has a numeric `task_id`. Do not persist
+the reference or reuse it after a task or connection change.
+
+When the user types the standalone word `stop` in that task's stop field,
+send only `task.stop_request` with the matching `stop_ref`. The brain
+checks the active job again before cancelling it. A stale request has no
+effect. A client without a matching target must not substitute an unscoped
+input interruption or send the word as a new task. This does not change
+physical takeover, the Stop button, replay, or ordinary idle input.
+
 On macOS, a single-screen Background or Drive task asking to open a folder may
 attach an optional `open_folder` row reference to a double-click line.
 The reference carries a table ID and row number. The client checks the

@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::{BRAIN_TO_CLIENT, CLIENT_TO_BRAIN, Envelope, Mode, NackScope, ev};
+pub use crate::{TaskStopRequest, TaskStopTarget};
 
 // ------------------------------------------------------------------ client -> brain
 
@@ -425,6 +426,7 @@ pub enum ClientEvent {
     TaskActivate(TaskAction),
     TaskDismiss(TaskAction),
     TaskFinish(TaskAction),
+    TaskStopRequest(TaskStopRequest),
     ConfirmReply(ConfirmReply),
     ClientState(ClientState),
     FrameMeta(FrameMeta),
@@ -520,6 +522,9 @@ impl ClientEvent {
             ev::TASK_ACTIVATE => ClientEvent::TaskActivate(d(kind, data)?),
             ev::TASK_DISMISS => ClientEvent::TaskDismiss(d(kind, data)?),
             ev::TASK_FINISH => ClientEvent::TaskFinish(d(kind, data)?),
+            ev::TASK_STOP_REQUEST => {
+                ClientEvent::TaskStopRequest(d(kind, data).map_err(|_| "invalid task.stop_request payload")?)
+            }
             ev::CONFIRM_REPLY => ClientEvent::ConfirmReply(d(kind, data)?),
             ev::CLIENT_STATE => ClientEvent::ClientState(d(kind, data)?),
             ev::FRAME_META => {
@@ -554,6 +559,7 @@ impl ClientEvent {
             ClientEvent::TaskActivate(_) => ev::TASK_ACTIVATE,
             ClientEvent::TaskDismiss(_) => ev::TASK_DISMISS,
             ClientEvent::TaskFinish(_) => ev::TASK_FINISH,
+            ClientEvent::TaskStopRequest(_) => ev::TASK_STOP_REQUEST,
             ClientEvent::ConfirmReply(_) => ev::CONFIRM_REPLY,
             ClientEvent::ClientState(_) => ev::CLIENT_STATE,
             ClientEvent::FrameMeta(_) => ev::FRAME_META,

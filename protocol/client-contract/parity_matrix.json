@@ -341,6 +341,28 @@
       }
     },
     {
+      "id": "CAP-UX-06",
+      "area": "ux",
+      "rule": "R-PROD-14",
+      "summary": "Typed stop addresses a specific local Background activation. Another numbered task’s queued or terminal update keeps the current offer. A new activation invalidates a queued stop even if the numeric task ID is reused.",
+      "brain": {
+        "code": ["src/freefall/server/session.py", "src/freefall/live/qwen_direct.py"],
+        "tests": ["tests/test_typed_stop.py", "tests/test_typed_stop_live.py"]
+      },
+      "macos": {
+        "status": "pending",
+        "code": ["app/Sources/FreefallClient/ClientSession.swift", "app/Sources/FreefallApp/IslandSession.swift"],
+        "tests": ["app/Tests/FreefallAppTests/IslandSessionTests.swift"],
+        "reason": "The Mac stop field requires a numbered task. It cannot yet bind an unnumbered live turn to its own activation.",
+        "tracking": "StarDive PR #888 — unnumbered live turn support on macOS"
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["clients/windows-app/src-tauri/src/session_host.rs", "clients/windows-app/ui/app.js"],
+        "tests": ["clients/windows-app/tests/compose.cjs", "clients/protocol/tests/spec.rs", "clients/windows-app/src-tauri/src/session_host.rs"]
+      }
+    },
+    {
       "id": "CAP-UX-04",
       "area": "ux",
       "rule": "R-PROD-19",

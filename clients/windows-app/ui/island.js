@@ -720,9 +720,11 @@ function createIslandView({snapshot,edit,send,submit,changeMode,pause,stopTask,c
     const showStarters=idle&&!card&&eligible(p,state);
     if(showStarters)syncStarterLabels(p.mode);
     if(starters.hidden===showStarters){starters.hidden=!showStarters;size();}
-    keyboard.hidden=!!recording||(!!runningTask&&!approval)||connecting||phase==="draft";
-    keyboard.disabled=!approval&&((busy&&!connected)||Boolean(live?.working||live?.planning));
-    keyboard.title=editing?tr("返回聆听状态（Esc）","Return to listening (Esc)"):tr("打字","Type instead");
+    const stopOnly=!approval&&state.canTypeStop&&runningTask;
+    keyboard.hidden=!!recording||(!approval&&!stopOnly&&runningTask)||connecting||phase==="draft";
+    keyboard.disabled=!approval&&!stopOnly&&((busy&&!connected)||Boolean(live?.working||live?.planning));
+    keyboard.title=editing?tr("返回聆听状态（Esc）","Return to listening (Esc)"):
+      stopOnly?tr("输入 stop 停止本次任务","Type stop to stop this task"):tr("打字","Type instead");
     keyboard.setAttribute("aria-label",keyboard.title);
     keyboard.innerHTML=svg("M2 5h20v14H2zM5 9h.2m3 0h.2m3 0h.2m3 0h.2m3 0h.2M5 12h.2m3 0h.2m3 0h.2m3 0h.2m3 0h.2M8 15h8");
     more.hidden=!!runningTask||!!recording||connecting;
@@ -764,7 +766,7 @@ function createIslandView({snapshot,edit,send,submit,changeMode,pause,stopTask,c
       mic.title=recording?tr("说完直接执行","Finish speaking and run"):tr("说一句话","Talk");
       mic.setAttribute("aria-label",mic.title);
     }
-    go.disabled=!prompt.value.trim();
+    go.disabled=state.typedStopReady==null?!prompt.value.trim():!state.typedStopReady;
 
     // Canonical macOS AgentIsland.swift headline & subtitle state machine.
     // Never renders legacy captions or brand names ("星图锐识") over the pill.
