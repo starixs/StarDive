@@ -69,6 +69,16 @@ impl TilePixelRect {
         x >= self.x0 && x < self.x1 && y >= self.y0 && y < self.y1
     }
 
+    #[inline]
+    const fn intersects(&self, x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
+        self.x0 < self.x1 && self.y0 < self.y1 && self.x0 < x1 && self.x1 > x0 && self.y0 < y1 && self.y1 > y0
+    }
+
+    #[inline]
+    const fn covers(&self, x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
+        self.x0 <= x0 && self.x1 >= x1 && self.y0 <= y0 && self.y1 >= y1
+    }
+
     pub fn from_xywh(rect: [i32; 4], width: u32, height: u32) -> Option<Self> {
         let w = width as i32;
         let h = height as i32;
@@ -195,6 +205,50 @@ fn pixel_masked(x: i32, y: i32, redacted: &[TilePixelRect], allowed: Option<&[Ti
     redacted.iter().any(|r| r.contains(x, y))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TileMaskState {
+    AllMasked,
+    Unmasked,
+    Partial,
+}
+
+#[inline]
+fn classify_tile_mask(
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    redacted: &[TilePixelRect],
+    allowed: Option<&[TilePixelRect]>,
+) -> TileMaskState {
+    if redacted.iter().any(|r| r.covers(x0, y0, x1, y1)) {
+        return TileMaskState::AllMasked;
+    }
+    if let Some(allow) = allowed {
+        if !allow.iter().any(|r| r.intersects(x0, y0, x1, y1)) {
+            return TileMaskState::AllMasked;
+        }
+        if !allow.iter().any(|r| r.covers(x0, y0, x1, y1)) {
+            return TileMaskState::Partial;
+        }
+    }
+    if redacted.iter().any(|r| r.intersects(x0, y0, x1, y1)) {
+        return TileMaskState::Partial;
+    }
+    TileMaskState::Unmasked
+}
+
+#[inline]
+fn sum_bgra_row(row: &[u8]) -> (u64, u64, u64) {
+    let (mut sb, mut sg, mut sr) = (0u32, 0u32, 0u32);
+    for p in row.chunks_exact(4) {
+        sb += p[0] as u32;
+        sg += p[1] as u32;
+        sr += p[2] as u32;
+    }
+    (sb as u64, sg as u64, sr as u64)
+}
+
 /// Compute `32x32` privacy-masked RGB/luma tile grid and fine-grained per-pixel diff
 /// directly over a tightly packed top-down BGRA buffer (`width * height * 4` bytes).
 #[allow(clippy::too_many_arguments)]
@@ -266,11 +320,82 @@ pub fn compute_cpu_tile_diff(
             let mut min_py = usize::MAX;
             let mut max_py = 0usize;
 
-            if !has_masks {
-                if let Some(prev) = prev_pixels {
+            let tile_mask = if !has_masks {
+                TileMaskState::Unmasked
+            } else {
+                classify_tile_mask(x0 as i32, y0 as i32, x1 as i32, y1 as i32, redacted, allowed)
+            };
+
+            match tile_mask {
+                TileMaskState::AllMasked => {}
+                TileMaskState::Unmasked => {
+                    if let Some(prev) = prev_pixels {
+                        for py in y0..y1 {
+                            let start = py * stride + x0 * 4;
+                            let end = py * stride + x1 * 4;
+                            let cur_row = &bgra[start..end];
+                            let prev_row = &prev[start..end];
+                            if cur_row == prev_row {
+                                let (rb, rg, rr) = sum_bgra_row(cur_row);
+                                sb += rb;
+                                sg += rg;
+                                sr += rr;
+                                continue;
+                            }
+                            let (mut rb, mut rg, mut rr) = (0u32, 0u32, 0u32);
+                            let mut row_fine = false;
+                            for (dx, (cp, pp)) in cur_row.chunks_exact(4).zip(prev_row.chunks_exact(4)).enumerate() {
+                                let (cb, cg, cr) = (cp[0], cp[1], cp[2]);
+                                rb += cb as u32;
+                                rg += cg as u32;
+                                rr += cr as u32;
+                                let d = cr.abs_diff(pp[2]).max(cg.abs_diff(pp[1])).max(cb.abs_diff(pp[0]));
+                                if d > peak_delta {
+                                    peak_delta = d;
+                                }
+                                if d >= FINE_PIXEL_DELTA_THRESHOLD {
+                                    let px = x0 + dx;
+                                    fine_pixels += 1;
+                                    row_fine = true;
+                                    if px < min_px {
+                                        min_px = px;
+                                    }
+                                    if px > max_px {
+                                        max_px = px;
+                                    }
+                                }
+                            }
+                            sb += rb as u64;
+                            sg += rg as u64;
+                            sr += rr as u64;
+                            if row_fine {
+                                if py < min_py {
+                                    min_py = py;
+                                }
+                                if py > max_py {
+                                    max_py = py;
+                                }
+                            }
+                        }
+                    } else {
+                        for py in y0..y1 {
+                            let start = py * stride + x0 * 4;
+                            let end = py * stride + x1 * 4;
+                            let (rb, rg, rr) = sum_bgra_row(&bgra[start..end]);
+                            sb += rb;
+                            sg += rg;
+                            sr += rr;
+                        }
+                    }
+                }
+                TileMaskState::Partial => {
                     for py in y0..y1 {
                         let row = py * stride;
+                        let py_i = py as i32;
                         for px in x0..x1 {
+                            if pixel_masked(px as i32, py_i, redacted, allowed) {
+                                continue;
+                            }
                             let o = row + px * 4;
                             let cb = bgra[o];
                             let cg = bgra[o + 1];
@@ -279,78 +404,28 @@ pub fn compute_cpu_tile_diff(
                             sg += cg as u64;
                             sr += cr as u64;
 
-                            let db = cb.abs_diff(prev[o]);
-                            let dg = cg.abs_diff(prev[o + 1]);
-                            let dr = cr.abs_diff(prev[o + 2]);
-                            let d = dr.max(dg).max(db);
-                            if d > peak_delta {
-                                peak_delta = d;
-                            }
-                            if d >= FINE_PIXEL_DELTA_THRESHOLD {
-                                fine_pixels += 1;
-                                if px < min_px {
-                                    min_px = px;
+                            if let Some(prev) = prev_pixels {
+                                let d = cr
+                                    .abs_diff(prev[o + 2])
+                                    .max(cg.abs_diff(prev[o + 1]))
+                                    .max(cb.abs_diff(prev[o]));
+                                if d > peak_delta {
+                                    peak_delta = d;
                                 }
-                                if px > max_px {
-                                    max_px = px;
-                                }
-                                if py < min_py {
-                                    min_py = py;
-                                }
-                                if py > max_py {
-                                    max_py = py;
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    for py in y0..y1 {
-                        let row = py * stride;
-                        for px in x0..x1 {
-                            let o = row + px * 4;
-                            sb += bgra[o] as u64;
-                            sg += bgra[o + 1] as u64;
-                            sr += bgra[o + 2] as u64;
-                        }
-                    }
-                }
-            } else {
-                for py in y0..y1 {
-                    let row = py * stride;
-                    let py_i = py as i32;
-                    for px in x0..x1 {
-                        if pixel_masked(px as i32, py_i, redacted, allowed) {
-                            continue;
-                        }
-                        let o = row + px * 4;
-                        let cb = bgra[o];
-                        let cg = bgra[o + 1];
-                        let cr = bgra[o + 2];
-                        sb += cb as u64;
-                        sg += cg as u64;
-                        sr += cr as u64;
-
-                        if let Some(prev) = prev_pixels {
-                            let db = cb.abs_diff(prev[o]);
-                            let dg = cg.abs_diff(prev[o + 1]);
-                            let dr = cr.abs_diff(prev[o + 2]);
-                            let d = dr.max(dg).max(db);
-                            if d > peak_delta {
-                                peak_delta = d;
-                            }
-                            if d >= FINE_PIXEL_DELTA_THRESHOLD {
-                                fine_pixels += 1;
-                                if px < min_px {
-                                    min_px = px;
-                                }
-                                if px > max_px {
-                                    max_px = px;
-                                }
-                                if py < min_py {
-                                    min_py = py;
-                                }
-                                if py > max_py {
-                                    max_py = py;
+                                if d >= FINE_PIXEL_DELTA_THRESHOLD {
+                                    fine_pixels += 1;
+                                    if px < min_px {
+                                        min_px = px;
+                                    }
+                                    if px > max_px {
+                                        max_px = px;
+                                    }
+                                    if py < min_py {
+                                        min_py = py;
+                                    }
+                                    if py > max_py {
+                                        max_py = py;
+                                    }
                                 }
                             }
                         }
@@ -462,10 +537,11 @@ pub fn compute_cpu_tile_diff(
 #[derive(Default)]
 pub struct CpuTileDiffer {
     baseline_dims: Option<(u32, u32)>,
-    baseline_bgra: Option<Vec<u8>>,
+    baseline_bgra: Vec<u8>,
     baseline_rgb: Option<Vec<u8>>,
     baseline_luma: Option<Vec<u8>>,
-    pending_bgra: Option<(u32, u32, Vec<u8>)>,
+    pending_dims: Option<(u32, u32)>,
+    pending_bgra: Vec<u8>,
     pending_summary: Option<TileDiffSummary>,
 }
 
@@ -484,15 +560,21 @@ impl CpuTileDiffer {
         allowed: Option<&[TilePixelRect]>,
     ) -> TileDiffSummary {
         let same_dims = self.baseline_dims == Some((width, height));
-        let prev_bgra = if same_dims { self.baseline_bgra.as_deref() } else { None };
+        let prev_bgra = if same_dims && !self.baseline_bgra.is_empty() {
+            Some(self.baseline_bgra.as_slice())
+        } else {
+            None
+        };
         let prev_rgb = if same_dims { self.baseline_rgb.as_deref() } else { None };
         let prev_luma = if same_dims { self.baseline_luma.as_deref() } else { None };
         let summary = compute_cpu_tile_diff(bgra, width, height, redacted, allowed, prev_bgra, prev_rgb, prev_luma);
         if summary.changed || self.baseline_rgb.is_none() {
-            self.pending_bgra = Some((width, height, bgra.to_vec()));
+            self.pending_bgra.clear();
+            self.pending_bgra.extend_from_slice(bgra);
+            self.pending_dims = Some((width, height));
             self.pending_summary = Some(summary.clone());
         } else {
-            self.pending_bgra = None;
+            self.pending_dims = None;
             self.pending_summary = None;
         }
         summary
@@ -501,10 +583,11 @@ impl CpuTileDiffer {
     /// Seed baseline from an externally computed summary (e.g. seamless GPU -> CPU fallback).
     pub fn seed_baseline(&mut self, width: u32, height: u32, bgra: Vec<u8>, rgb: Vec<u8>, luma: Vec<u8>) {
         self.baseline_dims = Some((width, height));
-        self.baseline_bgra = Some(bgra);
+        self.baseline_bgra = bgra;
         self.baseline_rgb = Some(rgb);
         self.baseline_luma = Some(luma);
-        self.pending_bgra = None;
+        self.pending_dims = None;
+        self.pending_bgra = Vec::new();
         self.pending_summary = None;
     }
 
@@ -514,18 +597,19 @@ impl CpuTileDiffer {
             self.baseline_rgb = Some(summary.rgb);
             self.baseline_luma = Some(summary.luma);
         }
-        if let Some((w, h, bgra)) = self.pending_bgra.take() {
+        if let Some((w, h)) = self.pending_dims.take() {
             self.baseline_dims = Some((w, h));
-            self.baseline_bgra = Some(bgra);
+            std::mem::swap(&mut self.baseline_bgra, &mut self.pending_bgra);
         }
     }
 
     pub fn reset(&mut self) {
         self.baseline_dims = None;
-        self.baseline_bgra = None;
+        self.baseline_bgra = Vec::new();
         self.baseline_rgb = None;
         self.baseline_luma = None;
-        self.pending_bgra = None;
+        self.pending_dims = None;
+        self.pending_bgra = Vec::new();
         self.pending_summary = None;
     }
 }
@@ -1397,5 +1481,69 @@ mod tests {
             }
         }
         assert!(!roi_patch_mutated(&red, &caret, w, h, 64, 64, 32));
+    }
+
+    #[test]
+    fn classify_tile_mask_and_double_buffered_cpu_differ_match_exact_semantics() {
+        let redact = [TilePixelRect::new(10, 10, 30, 30), TilePixelRect::new(50, 0, 80, 40)];
+        let allow = [TilePixelRect::new(0, 0, 45, 50), TilePixelRect::new(45, 0, 90, 50)];
+        // Every tile classification must agree with per-pixel pixel_masked semantics.
+        for ty in (0..60).step_by(7) {
+            for tx in (0..100).step_by(9) {
+                let (x0, y0, x1, y1) = (tx, ty, tx + 9, ty + 7);
+                let state = classify_tile_mask(x0, y0, x1, y1, &redact, Some(&allow));
+                let mut any_masked = false;
+                let mut any_unmasked = false;
+                for py in y0..y1 {
+                    for px in x0..x1 {
+                        if pixel_masked(px, py, &redact, Some(&allow)) {
+                            any_masked = true;
+                        } else {
+                            any_unmasked = true;
+                        }
+                    }
+                }
+                match state {
+                    TileMaskState::AllMasked => assert!(!any_unmasked),
+                    TileMaskState::Unmasked => assert!(!any_masked),
+                    TileMaskState::Partial => {} // Conservative fallback to exact per-pixel check.
+                }
+            }
+        }
+
+        // CpuTileDiffer double-buffering reuses backing allocations across evaluate/commit cycles.
+        let (w, h) = (128u32, 96u32);
+        let f1 = vec![40u8; (w * h * 4) as usize];
+        let mut f2 = f1.clone();
+        for b in &mut f2[..128 * 20 * 4] {
+            *b = 200;
+        }
+        let mut f3 = f2.clone();
+        for b in &mut f3[128 * 40 * 4..128 * 60 * 4] {
+            *b = 120;
+        }
+        let mut differ = CpuTileDiffer::new();
+        assert!(differ.evaluate(&f1, w, h, &[], None).changed);
+        differ.commit();
+        assert!(!differ.evaluate(&f1, w, h, &[], None).changed);
+        assert!(differ.evaluate(&f2, w, h, &[], None).changed);
+        let cap_before = (differ.baseline_bgra.capacity(), differ.pending_bgra.capacity());
+        let ptrs_before = (differ.baseline_bgra.as_ptr(), differ.pending_bgra.as_ptr());
+        differ.commit();
+        assert!(differ.evaluate(&f3, w, h, &[], None).changed);
+        assert_eq!(
+            (differ.baseline_bgra.capacity(), differ.pending_bgra.capacity()),
+            (cap_before.1, cap_before.0)
+        );
+        assert_eq!(
+            (differ.baseline_bgra.as_ptr(), differ.pending_bgra.as_ptr()),
+            (ptrs_before.1, ptrs_before.0)
+        );
+        // Empty/inverted rects must never report intersection, and reset() must release buffer memory.
+        assert!(!TilePixelRect::new(50, 50, 50, 50).intersects(0, 0, 100, 100));
+        assert!(!TilePixelRect::new(60, 50, 40, 60).intersects(0, 0, 100, 100));
+        differ.reset();
+        assert_eq!(differ.baseline_bgra.capacity(), 0);
+        assert_eq!(differ.pending_bgra.capacity(), 0);
     }
 }
