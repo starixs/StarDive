@@ -118,7 +118,7 @@
       "id": "CAP-OPEN-01",
       "area": "primitives",
       "rule": "R-OPEN-01",
-      "summary": "Symmetric multi-ID app, system default browser query, URL (http/https/mailto with Windows drive-path exemption and task-scoped last-opened browser routing), and localized folder open resolution from live OS metadata (Identity strictly outranks Localized, ties fail closed without guessing or falling through, Windows native open gated to Mode::Drive, zero hardcoded third-party brand aliases) with sanitized diagnostics. Live app open is standalone and requires fresh target evidence before follow-up input. No automatic retry on unknown effect.",
+      "summary": "Symmetric multi-ID app (including macOS InfoPlist.strings and Windows MSIX AppxManifest.xml/mrm_pri2 multi-locale PRI display names + official AppExecutionAlias/App Paths alias stems), system default browser query, URL (http/https/mailto with Windows drive-path exemption and task-scoped last-opened browser routing), and localized folder open resolution from live OS metadata (Identity strictly outranks Localized, ties fail closed without guessing or falling through, Windows native open gated to Mode::Drive, zero hardcoded third-party brand aliases) with sanitized diagnostics. Live app open is standalone and requires fresh target evidence before follow-up input. No automatic retry on unknown effect.",
       "brain": {
         "code": ["src/freefall/live/agent.py", "src/freefall/live/qwen_direct.py"],
         "tests": ["tests/test_stardive_open_app.py"]
