@@ -7,6 +7,11 @@ import json
 
 from freefall.live.resolve import match_ax
 
+if __package__:
+    from .benchmark_controls import target_status
+else:
+    from benchmark_controls import target_status
+
 
 def ctrl(name: str, x: int, y: int, role: str = "AXButton", **extra) -> dict:
     return dict(role=role, title=name, x=x, y=y, w=80, h=24, **extra)
@@ -117,8 +122,9 @@ def run() -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.parse_args()
-    print(json.dumps(run(), ensure_ascii=False, indent=2))
-    return 0
+    data = run()
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+    return target_status(cases(), data["results"])
 
 
 if __name__ == "__main__":

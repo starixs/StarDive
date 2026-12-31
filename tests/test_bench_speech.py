@@ -199,7 +199,7 @@ def test_cli_does_not_copy_transcripts(tmp_path, capsys, english):
     pred = tmp_path / "example.jsonl"
     manifest.write_text(json.dumps(english))
     pred.write_text(json.dumps(dict(english, text="private fixture words")))
-    assert bench.main(["--manifest", str(manifest), "--results", str(pred)]) == 0
+    assert bench.main(["--manifest", str(manifest), "--results", str(pred)]) == 1
     assert "private fixture words" not in capsys.readouterr().out
     pred.write_text((json.dumps(english) + "\n") * 2)
     with pytest.raises(SystemExit):
@@ -232,7 +232,7 @@ def test_local_startup_failure_preserves_saved_results(where, english, monkeypat
     result = tmp_path / "saved.jsonl"
     manifest.write_text(json.dumps(english))
     result.write_text(json.dumps(english))
-    assert bench.main(["--manifest", str(manifest), "--results", str(result), "--local", "sensevoice:small"]) == 1
+    assert bench.main(["--manifest", str(manifest), "--results", str(result), "--local", "sensevoice:small"]) == 2
     captured = capsys.readouterr()
     assert "private model directory" not in captured.out + captured.err
     groups = json.loads(captured.out)["backends"]
@@ -245,9 +245,9 @@ def test_endpoint_controls_run_without_a_voice_factory(monkeypatch, capsys):
 
     monkeypatch.delattr(voice, "make_voice_vad", raising=False)
     monkeypatch.setattr(bench.local_speech, "LocalTranscription", lambda *_: pytest.fail("model"))
-    assert bench.main(["--compare-endpoints"]) == 0
+    assert bench.main(["--compare-endpoints"]) == 2
     raw = capsys.readouterr().out
-    assert bench.main(["--compare-endpoints"]) == 0
+    assert bench.main(["--compare-endpoints"]) == 2
     assert raw == capsys.readouterr().out
     report = json.loads(raw)
     assert report["schema"] == "speech-endpoints-v1" and report["controls"]
@@ -304,7 +304,7 @@ def test_comparison_replays_local_audio_and_distinguishes_a_missing_end(monkeypa
     ref = dict(wav_record(tmp_path, 24_000), language="zh-CN", expected_utterances=2, text="private")
     manifest = tmp_path / "manifest.jsonl"
     manifest.write_text(json.dumps(ref))
-    assert bench.main(["--compare-endpoints", "--manifest", str(manifest)]) == 0
+    assert bench.main(["--compare-endpoints", "--manifest", str(manifest)]) == 1
     raw = capsys.readouterr().out
     assert "private" not in raw and ref["wav"] not in raw
     report = json.loads(raw)
@@ -383,3 +383,54 @@ def test_comparison_uses_real_voice_file_packets_and_preserves_legacy_rounding(h
     assert trial["voice"]["ends_ms"] == asyncio.run(actual_ends(factory(hz, "zh")))
     assert len(trial["voice"]["ends_ms"]) == 1
     assert legacy["ends_ms"] == [990.748, 2101.587]  # preserve the old report
+
+
+@pytest.mark.parametrize("report_only", [False, True])
+@pytest.mark.parametrize("missing", ["empty", "partial", "no_voice", "wrong_id"])
+def test_custom_endpoint_comparison_requires_all_chunks(tmp_path, monkeypatch, report_only, missing):
+    ref = wav_record(tmp_path, 24000)
+    manifest = tmp_path / "refs.jsonl"
+    manifest.write_text(json.dumps(ref), encoding="utf-8")
+    trial = {"voice": {"count_ok": True, "cut_off": False}}
+    chunks = dict.fromkeys(("20", "30", "40"), trial)
+    result = {"controls": False, "voice_policy": "available", "cases": {"test": {"chunks": chunks}}}
+    monkeypatch.setattr(bench, "compare_endpoints", lambda _: result)
+    args = ["--compare-endpoints", "--manifest", str(manifest)]
+    if report_only:
+        args.append("--report-only")
+    assert bench.main(args) == 0
+    if missing == "empty":
+        chunks.clear()
+    elif missing == "partial":
+        del chunks["30"]
+    elif missing == "wrong_id":
+        result["cases"] = {"unplanned": {"chunks": chunks}}
+    else:
+        chunks["20"] = {"voice": None}
+    assert bench.main(args) == 2
+
+
+@pytest.mark.parametrize("report_only", [False, True])
+def test_single_endpoint_requires_exactly_one_row_for_each_recording(tmp_path, monkeypatch, report_only):
+    ref = wav_record(tmp_path, 24000)
+    manifest = tmp_path / "refs.jsonl"
+    manifest.write_text(json.dumps(ref), encoding="utf-8")
+    row = {"id": "test", "ends_ms": [1500], "cut_off": False}
+    args = ["--endpoint", "20", "--manifest", str(manifest)]
+    if report_only:
+        args.append("--report-only")
+    found = [row]
+    monkeypatch.setattr(bench, "endpoints", lambda *args: found)
+    assert bench.main(args) == 0
+    for rows in ([], [row, row], [dict(row, id="other")], [{"id": "test"}]):
+        found[:] = rows
+        assert bench.main(args) == 2
+
+
+def test_single_endpoint_keeps_a_record_of_silence(tmp_path, monkeypatch):
+    ref = dict(wav_record(tmp_path, 24000), silence=True, expected_utterances=0)
+    manifest = tmp_path / "refs.jsonl"
+    manifest.write_text(json.dumps(ref), encoding="utf-8")
+    record = {"id": "test", "ends_ms": [], "cut_off": None}
+    monkeypatch.setattr(bench, "endpoints", lambda *args: [record])
+    assert bench.main(["--endpoint", "20", "--manifest", str(manifest)]) == 0

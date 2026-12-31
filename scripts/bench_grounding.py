@@ -495,8 +495,18 @@ def compare(before, after):
     return result
 
 
+def _acceptable(status, change, source, view):
+    if status == "passed":
+        return True
+    # A raw AX matcher cannot ask a question or use missing labels.
+    # Abstention is safe only on these intentionally underdetermined inputs.
+    if status != "abstained" or view != "elements":
+        return False
+    return change in {"trim", "unlabeled"} or (source == "match_ax" and change == "ambiguous")
+
+
 def main(argv=None):
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--export", type=Path)
     mode.add_argument("--predictions", type=Path)
@@ -506,6 +516,7 @@ def main(argv=None):
     p.add_argument("--mirror", action="store_true", help="put the intended control above the distractor")
     p.add_argument("--ambiguous", action="store_true", help="two identically labeled targets require clarification")
     p.add_argument("--popover", action="store_true", help="swap AX order in a same-name popover --snapshot")
+    p.add_argument("--report-only", action="store_true", help="Measure without enforcing the score (not for CI)")
     args = p.parse_args(argv)
     if args.live_find and not args.snapshot:
         p.error("--live-find requires --snapshot")
@@ -520,14 +531,33 @@ def main(argv=None):
             snapshots = [
                 json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_keys) for path in args.compare
             ]
-            print(json.dumps(compare(*snapshots), indent=2))
+            result = compare(*snapshots)
+            print(json.dumps(result, indent=2))
+            orders = ORDERS if result.get("popover") else ORIENTATIONS
+            return int(
+                not args.report_only
+                and any(
+                    not _acceptable(row[d]["after"]["status"], row.get("change"), result["source"], "elements")
+                    for row in result["trials"]
+                    for d in orders
+                )
+            )
         elif args.snapshot:
             print(json.dumps(snapshot(args.ambiguous, args.live_find, popover=args.popover), indent=2))
         elif args.export:
             export(args.export, args.mirror, args.ambiguous)
         else:
             predictions = load(args.predictions, args.mirror, args.ambiguous) if args.predictions else None
-            print(json.dumps(report(predictions, args.mirror, args.ambiguous), indent=2))
+            result = report(predictions, args.mirror, args.ambiguous)
+            print(json.dumps(result, indent=2))
+            if not result["trials"] or any(row["status"] == "missing" for row in result["trials"]):
+                return 2
+            return int(
+                not args.report_only
+                and any(
+                    not _acceptable(r["status"], r["change"], result["source"], r["view"]) for r in result["trials"]
+                )
+            )
     except RequestMismatch:
         if args.compare:
             p.error("snapshot input mismatch: regenerate both snapshots with the same script")

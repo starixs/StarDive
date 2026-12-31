@@ -65,8 +65,14 @@ def run() -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.parse_args()
-    print(json.dumps(run(), ensure_ascii=False, indent=2))
-    return 0
+    data = run()
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+    if not data["results"] or not data["guards"]:
+        return 2
+    return int(
+        any(r["line"] != r["expected"] for r in data["results"])
+        or any(r["outcome"] != "rejected" for r in data["guards"])
+    )
 
 
 if __name__ == "__main__":
