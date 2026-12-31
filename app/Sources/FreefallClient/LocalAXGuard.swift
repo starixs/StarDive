@@ -386,7 +386,11 @@ public final class LocalAXGuard {
         if snap.role == "AXSearchField" { return true }
         let isInput = AXNode.textRoles.contains(snap.role) || snap.role == "AXComboBox"
         guard isInput else { return false }
-        let lower = snap.nameText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lower = [snap.title, snap.label, snap.help]
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
         guard !lower.isEmpty else { return false }
         return searchOrAddressHints.contains { hint in
             if hint.allSatisfy(\.isASCII) {
@@ -417,10 +421,15 @@ public final class LocalAXGuard {
     public static func isChatOrMailComposer(_ snap: AXTargetSnapshot) -> Bool {
         let isInput = AXNode.textRoles.contains(snap.role) || snap.role == "AXComboBox"
         guard isInput, !isSearchOrAddressField(snap) else { return false }
-        let lower = snap.nameText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !lower.isEmpty else { return false }
+        let lowerName = snap.nameText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         // Exclude ordinary document/code filenames (e.g. "邮件模板.md", "chat_notes.txt").
-        if documentFileExtensions.contains(where: { lower.hasSuffix($0) }) { return false }
+        if !lowerName.isEmpty, documentFileExtensions.contains(where: { lowerName.hasSuffix($0) }) { return false }
+        let lower = [snap.title, snap.label, snap.help]
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard !lower.isEmpty else { return false }
         return chatOrMailComposerHints.contains { hint in
             if hint.allSatisfy(\.isASCII) {
                 let pattern = "\\b" + NSRegularExpression.escapedPattern(for: hint) + "\\b"
@@ -1007,12 +1016,18 @@ public final class LocalAXGuard {
         guard pid > 0 else { return .empty }
         let attrs = node.attributes([
             kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
-            kAXHelpAttribute, kAXIdentifierAttribute,
+            "AXPlaceholderValue", kAXHelpAttribute, kAXIdentifierAttribute,
         ], beforeRead: { prepare(node, until: deadline) })
         let role = attrs.string(kAXRoleAttribute) ?? ""
         let title = attrs.string(kAXTitleAttribute) ?? ""
         var label = attrs.string(kAXDescriptionAttribute) ?? ""
-        let help = attrs.string(kAXHelpAttribute) ?? ""
+        let placeholder = attrs.string("AXPlaceholderValue") ?? ""
+        var help = attrs.string(kAXHelpAttribute) ?? ""
+        if label.isEmpty, !placeholder.isEmpty {
+            label = placeholder
+        } else if !placeholder.isEmpty, placeholder != label, !help.contains(placeholder) {
+            help = help.isEmpty ? placeholder : "\(help) \(placeholder)"
+        }
         let identifier = attrs.string(kAXIdentifierAttribute) ?? ""
         // Fail closed when the 50 ms budget expires mid-read and yields an empty snapshot.
         if DispatchTime.now().uptimeNanoseconds >= deadline,

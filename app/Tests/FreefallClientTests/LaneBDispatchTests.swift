@@ -46,11 +46,12 @@ import Testing
     }
 
     private func send(_ line: String, to s: ClientSession, sensitive: Bool = false,
-                      epoch: Int? = 0, batchReadonly: Bool = false, seq: Int = 1) async throws -> ExecOutcome {
+                      epoch: Int? = 0, batchReadonly: Bool = false, seq: Int = 1,
+                      cmdID: String = "review") async throws -> ExecOutcome {
         var result: ExecOutcome?
         s.events.commandDone = { _, out in result = out }
         var item: [String: JSONValue] = [
-            "line": .string(line), "mode": .string(s.config.mode.rawValue), "cmd_id": "review",
+            "line": .string(line), "mode": .string(s.config.mode.rawValue), "cmd_id": .string(cmdID),
             "frame_seq": .number(Double(seq)), "sensitive_intent": .bool(sensitive)
         ]
         if let epoch { item["epoch"] = .number(Double(epoch)) }
@@ -418,6 +419,85 @@ import Testing
         let raceOut = try await send("click 640 400", to: raceSession)
         #expect(raceOut.error == "stale_target")
         #expect(racePoster.sent == [.mouseMove])
+    }
+
+    @Test("Gate 3 allows a re-observed non-risky click on continuous animation while keeping drags, sensitive, risky, and changed targets strict")
+    func gate3ContinuousAnimationReobservationAllowsIdenticalNonRiskyClick() async throws {
+        let poster = RecordingPoster()
+        let s = session(poster)
+        var currentSnap = AXTargetSnapshot(role: "AXButton", title: "播放")
+        s.readClickOutcome = { _ in .resolved(currentSnap) }
+        let area = display
+        let frame2 = FrameLumaGrid(cols: FrameGate.cols, rows: FrameGate.rows, width: 1280, height: 800,
+                                   samples: grid(640).samples.map { $0 == 240 ? 100 : $0 })
+        let frame3 = FrameLumaGrid(cols: FrameGate.cols, rows: FrameGate.rows, width: 1280, height: 800,
+                                   samples: grid(640).samples.map { $0 == 240 ? 180 : $0 })
+        let frame4 = FrameLumaGrid(cols: FrameGate.cols, rows: FrameGate.rows, width: 1280, height: 800,
+                                   samples: grid(640).samples.map { $0 == 240 ? 60 : $0 })
+
+        // Frame 2 mutates pixels under (640, 400) before Click #1 (against seq=1): MUST veto first hit!
+        s.history.record(seq: 2, ts: s.clock.now(), changedRect: [620, 380, 40, 40], grid: frame2, display: area)
+        s.frames[2] = s.frames[1]
+        let first = try await send("click 640 400", to: s, seq: 1, cmdID: "c1")
+        #expect(!first.ok && first.error == "stale_target" && first.via == "none")
+        #expect(s.finalReviewGate.stats.vetoedGate3SurfaceMutation == 1)
+
+        // Replaying the SAME seq=1 without observing a newer frame MUST still veto!
+        let sameSeqReplay = try await send("click 640 400", to: s, seq: 1, cmdID: "c2")
+        #expect(!sameSeqReplay.ok && sameSeqReplay.error == "stale_target")
+
+        // Frame 3 mutates again during inference for Click #2 (against strictly newer seq=2) on identical "播放" button:
+        // Gate 3 recognizes continuous animation on the exact same non-risky control and allows the click!
+        s.history.record(seq: 3, ts: s.clock.now(), changedRect: [620, 380, 40, 40], grid: frame3, display: area)
+        s.frames[3] = s.frames[1]
+        let second = try await send("click 640 400", to: s, seq: 2, cmdID: "c3")
+        #expect(second.ok)
+
+        // Security invariants stay strictly fail-closed on animated targets:
+        // 1) Risky button ("删除") never qualifies for animated Gate 3 bypass.
+        currentSnap = AXTargetSnapshot(role: "AXButton", title: "删除")
+        s.history.record(seq: 4, ts: s.clock.now(), changedRect: [620, 380, 40, 40], grid: frame4, display: area)
+        s.frames[4] = s.frames[1]
+        let risky1 = try await send("click 640 400", to: s, seq: 2, cmdID: "c4")
+        #expect(!risky1.ok && risky1.error == "stale_target")
+        let risky2 = try await send("click 640 400", to: s, seq: 3, cmdID: "c5")
+        #expect(!risky2.ok && risky2.error == "stale_target")
+
+        // 2) Control swap between veto #1 ("播放") and click #2 ("取消") still vetoes!
+        currentSnap = AXTargetSnapshot(role: "AXButton", title: "播放")
+        let swap1 = try await send("click 640 400", to: s, seq: 2, cmdID: "c6")
+        #expect(!swap1.ok && swap1.error == "stale_target")
+        currentSnap = AXTargetSnapshot(role: "AXButton", title: "取消")
+        let swap2 = try await send("click 640 400", to: s, seq: 3, cmdID: "c7")
+        #expect(!swap2.ok && swap2.error == "stale_target")
+
+        // 3) Sensitive intent stays strictly fail-closed even on identical non-risky button!
+        currentSnap = AXTargetSnapshot(role: "AXButton", title: "播放")
+        let sens1 = try await send("click 640 400", to: s, seq: 2, cmdID: "c8")
+        #expect(!sens1.ok && sens1.error == "stale_target")
+        let sens2 = try await send("click 640 400", to: s, sensitive: true, seq: 3, cmdID: "c9")
+        #expect(!sens2.ok && sens2.error == "stale_target")
+
+        // 4) Generic container (`AXWebArea`) stays fail-closed!
+        currentSnap = AXTargetSnapshot(role: "AXWebArea", title: "Video Page")
+        let web1 = try await send("click 640 400", to: s, seq: 2, cmdID: "c10")
+        #expect(!web1.ok && web1.error == "stale_target")
+        let web2 = try await send("click 640 400", to: s, seq: 3, cmdID: "c11")
+        #expect(!web2.ok && web2.error == "stale_target")
+    }
+
+    @Test("Drive click hitting StarDive own floating window reports off_target_window with own_floating_window observed reason")
+    func ownFloatingWindowRefusalIncludesStructuralReason() async throws {
+        let poster = RecordingPoster()
+        let s = session(poster)
+        let mapped = try #require(s.frames[1]).toGlobal(640, 400)
+        s.executor.hitsOwnFloatingWindow = { pt in abs(pt.x - mapped.x) <= 20 && abs(pt.y - mapped.y) <= 20 }
+        let out = try await send("click 640 400", to: s, seq: 1, cmdID: "own1")
+        #expect(!out.ok)
+        #expect(out.error == "off_target_window")
+        #expect(out.via == "none")
+        #expect(out.observed["posted"] == "0")
+        #expect(out.observed["reason"] == "own_floating_window")
     }
 
     @Test func sensitiveReturnWithGenericDefaultAndCancelFocusRequiresReview() async throws {
