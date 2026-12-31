@@ -777,6 +777,7 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     };
     byId.islandMenu.hidden=true;
     let curLang="zh-Hans";
+    const trayCalls=[];
     const ctx={
       globalThis:null,window:null,
       Path2D:class{},
@@ -784,8 +785,8 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
       svg:p=>`<svg>${p}</svg>`,
       prefKey:()=>"prefs-oss",
       continuous:p=>p.provider==="raixis"&&p.speech==="raixis-live",
-      SHORTCUT_KEY_NAMES:{Z:"Z"},
-      invoke:()=>Promise.resolve(),
+      SHORTCUT_KEY_NAMES:{Z:"Z",X:"X",K:"K"},
+      invoke:(name,payload)=>{if(name==="sync_tray_state")trayCalls.push(payload.state);return Promise.resolve();},
       panel:()=>Promise.resolve(),
       listen:()=>Promise.resolve(()=>{}),
       matchMedia:()=>({matches:true}),
@@ -800,21 +801,68 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     vm.runInNewContext(i18nSrc,ctx);
     vm.runInNewContext(islandSrc,ctx);
     assert.equal(ctx.StarDiveI18n.translateText("开始说话","en"),"Press to talk");
+    let snapState={
+      p:{provider:"ollama",speech:"local",mode:"drive",voiceShortcut:"LeftShift+Z",taskShortcut:"LeftShift+X",uiLanguage:curLang},
+      live:null,editing:null,busy:false,cancelling:false,recording:null,approval:"",card:null,
+      pausedByIdleSilence:false,listeningPaused:false,liveConfirmationNote:false
+    };
     const view=ctx.createIslandView({
-      snapshot:()=>({
-        p:{provider:"ollama",speech:"local",mode:"drive",voiceShortcut:"LeftShift+Z",taskShortcut:"LeftShift+X",uiLanguage:curLang},
-        live:null,editing:null,busy:false,cancelling:false,recording:null,approval:"",card:null,
-        pausedByIdleSilence:false,listeningPaused:false,liveConfirmationNote:false
-      }),
+      snapshot:()=>({...snapState,p:{...snapState.p,uiLanguage:curLang}}),
       edit(){},send(){},submit(){},pause(){},stopTask(){},changeMode(){},close(){}
     });
     view.render();
-    assert.equal(strong.textContent,"左⇧Z 开始说话");
-    assert.doesNotMatch(strong.textContent,/按住说话/);
+    assert.equal(strong.textContent,"左Shift+Z 开始说话");
+    assert.equal(caption.title,"左Shift+Z 开始说话");
+    assert.doesNotMatch(strong.textContent,/按住说话|⇧/);
     curLang="en";
     view.render();
-    assert.equal(strong.textContent,"Press L⇧Z");
-    assert.doesNotMatch(strong.textContent,/Hold/i);
+    assert.equal(strong.textContent,"Press Left Shift+Z");
+    assert.equal(caption.title,"Press Left Shift+Z");
+    assert.doesNotMatch(strong.textContent,/Hold|⇧/i);
+
+    // Windows island unified captions, hover tooltips (#caption/#mic/#stop), and tray tooltips use 左Shift+Z / Left Shift+Z (never ⇧).
+    curLang="zh-Hans";
+    snapState={
+      p:{provider:"raixis",speech:"raixis-live",mode:"drive",voiceShortcut:"LeftShift+Z",taskShortcut:"LeftShift+X",uiLanguage:"zh-Hans"},
+      live:null,editing:null,busy:false,cancelling:false,recording:null,approval:"",card:null,
+      pausedByIdleSilence:false,listeningPaused:true,liveConfirmationNote:false
+    };
+    view.render();
+    assert.equal(small.textContent,"已静音省 Token · 左Shift+Z 或点麦恢复");
+    assert.equal(caption.title,"暂停聆听　已静音省 Token · 左Shift+Z 或点麦恢复");
+    assert.equal(byId.mic.title,"恢复收音，开启麦克风（也可按 左Shift+Z 恢复）");
+    assert.equal(byId.stop.title,"仅停止当前任务（左Shift+X），不影响静音状态（连按两次 Esc 可结束本轮）");
+    assert.doesNotMatch(caption.title+byId.mic.title+byId.stop.title,/⇧/);
+
+    snapState.pausedByIdleSilence=true;
+    view.render();
+    assert.equal(small.textContent,"静默超时已静音 · 左Shift+Z 或点麦恢复");
+    assert.equal(caption.title,"暂停聆听　静默超时已静音 · 左Shift+Z 或点麦恢复");
+
+    snapState.pausedByIdleSilence=false;
+    snapState.live={connected:true,muted:false,working:true,planning:false};
+    view.render();
+    assert.equal(byId.mic.title,"暂停收音（左Shift+Z），不影响正在执行的任务（点右侧停止按钮（左Shift+X）可终止任务）");
+    assert.equal(trayCalls.at(-1).tooltip,"StarDive · 正在聆听（左Shift+Z 静音）");
+
+    snapState.live={connected:true,muted:true,working:true,planning:false};
+    view.render();
+    assert.equal(byId.mic.title,"恢复收音（也可按 左Shift+Z），不影响正在执行的任务");
+    assert.equal(trayCalls.at(-1).tooltip,"StarDive · 正在执行（左Shift+X 停止）");
+
+    curLang="en";
+    snapState.live=null;
+    view.render();
+    assert.equal(small.textContent,"Muted · Left Shift+Z or click mic");
+    assert.equal(caption.title,"Listening paused　Muted · Left Shift+Z or click mic");
+    assert.equal(byId.mic.title,"Unmute microphone (or press Left Shift+Z)");
+    assert.equal(byId.stop.title,"Stop current task only (Left Shift+X) without changing mic mute (press Esc twice to end turn)");
+    assert.doesNotMatch(caption.title+byId.mic.title+byId.stop.title,/⇧/);
+
+    curLang="zh-Hans";
+    snapState.p={...snapState.p,voiceShortcut:"Ctrl+LeftShift+K"};
+    view.render();
+    assert.equal(small.textContent,"已静音省 Token · Ctrl + 左Shift + K 或点麦恢复");
   }
   console.log("PASS tap-to-toggle voiceShortcut ready copy and 2000-char live_text + problemState");
 
@@ -982,4 +1030,71 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     assert.equal(enabled.tasks[0].externalControl,true);
   }
   console.log("PASS external MCP control preference normalization");
+
+  // Silent self-quit (app_quit: true) skips markDone, completed, state(false), raixisBalanceRefresh, and error/reply UI.
+  {
+    const events={}, ids={}, tasks=[], activities=[], storageWrites=[], markDones=[], completes=[], renders=[];
+    const getElementById=id=>id==="settings"?null:(ids[id]??={
+      value:"",firstElementChild:{},lastElementChild:{},focus(){},closest(){return {dataset:{}};},
+      dataset:{},setAttribute(){},classList:{add(){},remove(){}}
+    });
+    let resolveTask;
+    const tauri={
+      core:{invoke(name,payload){
+        if(name==="official_build")return {then(fn){fn(true);}};
+        if(name==="journal_ui")return Promise.resolve(true);
+        if(name==="island_focus")return Promise.resolve();
+        if(name==="island_activity"){activities.push(payload.active);return Promise.resolve();}
+        if(name==="panel")return Promise.resolve();
+        if(name==="request"){
+          tasks.push(payload.req);
+          return new Promise(r=>{resolveTask=r;});
+        }
+      }},
+      event:{listen(name,fn){events[name]=fn;}}
+    };
+    const ctx={
+      crypto:require("node:crypto"),requestAnimationFrame(){},setTimeout(){},clearTimeout(){},
+      window:{__TAURI__:tauri},document:{getElementById},addEventListener(name,fn){events[name]=fn;},
+      localStorage:{
+        getItem:key=>key==="prefs"?JSON.stringify(p):null,
+        setItem(key,val){storageWrites.push([key,val]);}
+      },
+      islandView(){
+        return {
+          render(){renders.push("render");},
+          status(){},
+          volume(){},
+          wake(){},
+          markDone(){markDones.push(true);},
+          completed(){completes.push(true);}
+        };
+      }
+    };
+    ctx.window.islandView=ctx.islandView;
+    vm.runInNewContext(src,ctx);
+    ids.keyboard.onclick();
+    ids.prompt.value="确定";
+    ids.prompt.onkeydown(enter);
+    assert.equal(tasks.length,1);
+    const writesBefore=storageWrites.length;
+    const activitiesBefore=activities.length;
+    const rendersBefore=renders.length;
+    resolveTask({text:"",needs_input:false,completed:false,app_quit:true});
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(markDones.length,0,"app_quit must not trigger Done checkmark");
+    assert.equal(completes.length,0,"app_quit must not increment starter completed count");
+    assert.equal(
+      storageWrites.slice(writesBefore).some(([k])=>k==="raixisBalanceRefresh"),
+      false,
+      "app_quit must not trigger raixisBalanceRefresh"
+    );
+    assert.equal(
+      activities.slice(activitiesBefore).some(a=>a===false),
+      false,
+      "app_quit must not reset island_activity to idle"
+    );
+    assert.equal(renders.length,rendersBefore,"app_quit must not re-render island");
+  }
+  console.log("PASS silent app_quit suppresses markDone, completed, state(false), and raixisBalanceRefresh");
 })().catch(error=>{console.error(error);process.exitCode=1});

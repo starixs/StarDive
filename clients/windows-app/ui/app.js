@@ -3728,7 +3728,7 @@ function island(){
     lastLiveStream=id;lastLiveGen=gen;
     startLog("session_start");
     const current=()=>gen===generation&&live===call;
-    let submitted=false;
+    let submitted=false,silentQuitting=false;
     let reply="",receivedFinalAnswer=false,liveTerminalError=null;
     const mut_native = { active: false, hasRealStream: false, unlisten: null, stopping: null };
     let micProfile;
@@ -3800,7 +3800,7 @@ function island(){
       $("keyboard").disabled=(busy&&!connected)||Boolean(call.working||call.planning);
       $("mic").classList.toggle("listening",connected&&!muted&&!call.pendingAudio);
     }
-    function stopMicCapture(){
+    function stopMicCapture(silent=false){
       stopAudioWatchdog();
       sustainedVoiceFrames=0;
       mut_native.unlisten?.();mut_native.unlisten=null;
@@ -3809,7 +3809,7 @@ function island(){
         mut_native.active=false;
         // Pause and resume share a stream id. A late close must not stop the new capture.
         mut_native.stopping=Promise.resolve(invoke("native_mic_stop",{stream:id})).then(()=>true,()=>{
-          if(current())panel("stop");
+          if(!silent&&current())panel("stop");
           return false;
         });
       }
@@ -3820,7 +3820,7 @@ function island(){
       }
       signal?.close();signal=null;
       // A cancelled permission request can finish after another call starts.
-      if(live===call)voiceSignal("idle");
+      if(!silent&&live===call)voiceSignal("idle");
     }
     async function attachMicCapture(){
       if(mut_native.stopping){
@@ -4012,25 +4012,26 @@ function island(){
       });
     }
     const call={id,close,gateway,toggleMute,syncPlayback,rescheduleIdlePause:()=>scheduleIdlePause(true),muted:false,pausedByIdleSilence:false};
-    function close(finished=false){
+    function close(finished=false,silent=false){
       try{
         clearIdlePauseTimer();
         connected=false;muted=false;
         if(activeLiveReceive===receive)activeLiveReceive=null;
-        stopMicCapture();
+        stopMicCapture(silent);
         if(live!==call)return;
         call.closing=true;call.connected=false;call.working=false;call.planning=false;call.hearing=false;call.muted=false;call.pausedByIdleSilence=false;call.pendingAudio=null;
-        if(!finished||corner?.kind!=="reply"||!corner.options?.length)clearChoices();
+        if(!silent&&(!finished||corner?.kind!=="reply"||!corner.options?.length))clearChoices();
         stopSpeech();reply="";flush();
         if(ctx&&ctx.state!=="closed")ctx.close();
-        $("mic").classList.remove("listening");
+        if(!silent)$("mic").classList.remove("listening");
       }finally{
         if(live===call){
           call.closing=true;call.connected=false;call.working=false;call.planning=false;call.hearing=false;call.muted=false;call.pausedByIdleSilence=false;call.pendingAudio=null;
-          if(!submitted||finished){live=null;state(false);}
+          if(silent){live=null;}
+          else if(!submitted||finished){live=null;state(false);}
           else{$("mic").disabled=true;}
         }
-        syncTaskTokenLimitBusy();
+        if(!silent)syncTaskTokenLimitBusy();
       }
     }
     function finishGatewayTurn(turnState){
@@ -4243,7 +4244,9 @@ function island(){
       submitted=true;
       const end=await request("live",{...p,micProfile,stream:id,journalId});
       lastLiveStream="";
-      if(current()){
+      if(end?.app_quit){
+        silentQuitting=true;
+      }else if(current()){
         if(end?.stopped){
           listeningPaused=true;
           view?.render();
@@ -4294,8 +4297,8 @@ function island(){
       }
     }
     finally{
-      close(true);
-      if(submitted)localStorage.setItem("raixisBalanceRefresh",String(Date.now()));
+      close(true,silentQuitting);
+      if(submitted&&!silentQuitting)localStorage.setItem("raixisBalanceRefresh",String(Date.now()));
     }
   }
   addEventListener("storage",e=>{
@@ -4416,7 +4419,7 @@ function island(){
     liveConfirmationNote=false;
     stopSpeech();input.blur?.();
     state(true);edit(false);say("正在理解","","thinking");panel("clear");
-    let submitted=false;
+    let submitted=false,silentQuitting=false;
     taskProgressAnswer="";taskProgressRevision=0;taskTerminalError=null;lastTaskJournalId="";lastLiveStream="";
     try{
       startLog("submitted",originDraftId||draftId);draftId="";
@@ -4426,6 +4429,10 @@ function island(){
       submitted=true;
       const answer=await request("task",taskReq);
       lastTaskJournalId="";
+      if(answer?.app_quit){
+        silentQuitting=true;
+        return true;
+      }
       if(gen!==generation)return true;
       lastFailedTask="";
       if(answer?.stopped){
@@ -4489,8 +4496,10 @@ function island(){
     }
     finally{
       cancellingTask=false;
-      state(false);
-      if(submitted&&p.provider==="raixis")localStorage.setItem("raixisBalanceRefresh",String(Date.now()));
+      if(!silentQuitting){
+        state(false);
+        if(submitted&&p.provider==="raixis")localStorage.setItem("raixisBalanceRefresh",String(Date.now()));
+      }
     }
   }
   async function send(event){

@@ -466,24 +466,77 @@ pub fn media_verdict() -> MediaGuardVerdict {
     }
 }
 
+/// Bounded retry window for transient `GetForegroundWindow() == NULL` / focus-handoff
+/// gaps during input dispatch (aligned with `capture.rs`'s 15 ms foreground-null retry).
+pub(super) const DISPATCH_TRANSIENT_FOCUS_RETRY_WINDOW: Duration = Duration::from_millis(15);
+pub(super) const DISPATCH_TRANSIENT_FOCUS_POLL_STEP: Duration = Duration::from_millis(5);
+
+pub(super) fn retry_transient_dispatch<FCheck, FStopped, FNow, FSleep>(
+    budget: Duration,
+    step: Duration,
+    mut check: FCheck,
+    mut stopped: FStopped,
+    mut now: FNow,
+    mut sleep: FSleep,
+) -> Result<(), DispatchBlock>
+where
+    FCheck: FnMut() -> Result<(), DispatchBlock>,
+    FStopped: FnMut() -> bool,
+    FNow: FnMut() -> Instant,
+    FSleep: FnMut(Duration),
+{
+    match check() {
+        Err(DispatchBlock::TransientUnknown) if !budget.is_zero() => {}
+        other => return other,
+    }
+    let deadline = now() + budget;
+    loop {
+        if stopped() {
+            return Err(DispatchBlock::TransientUnknown);
+        }
+        let remaining = deadline.saturating_duration_since(now());
+        if remaining.is_zero() {
+            return Err(DispatchBlock::TransientUnknown);
+        }
+        let wait = if step.is_zero() { remaining } else { remaining.min(step) };
+        sleep(wait);
+        if stopped() {
+            return Err(DispatchBlock::TransientUnknown);
+        }
+        match check() {
+            Err(DispatchBlock::TransientUnknown) => continue,
+            other => return other,
+        }
+    }
+}
+
 /// Execution-boundary guard for native input / UIA actions: fail-closed with
 /// single-step `"post_permission_denied"` on `Elevated` and `"focus_unverified"`
 /// on `Unknown` (never kills live voice), immediate stop on `Desktop` or `Monitor`.
 pub fn require_dispatch() -> Result<(), String> {
     let guard = CURRENT.lock().map_err(|_| Reason::Monitor.message())?.clone();
-    match guard {
-        Some(guard) => guard.dispatch_ok().map_err(|block| match block {
-            DispatchBlock::Stopped(reason) => reason.message().to_owned(),
-            DispatchBlock::ElevatedForeground => "post_permission_denied".to_owned(),
-            DispatchBlock::TransientUnknown => "focus_unverified".to_owned(),
-        }),
+    let single_check = || match guard.as_ref() {
+        Some(guard) => guard.dispatch_ok(),
         None => match probe() {
             Ok(()) => Ok(()),
-            Err(Reason::Elevated) => Err("post_permission_denied".to_owned()),
-            Err(Reason::Unknown) => Err("focus_unverified".to_owned()),
-            Err(reason) => Err(reason.message().to_owned()),
+            Err(Reason::Elevated) => Err(DispatchBlock::ElevatedForeground),
+            Err(Reason::Unknown) => Err(DispatchBlock::TransientUnknown),
+            Err(reason) => Err(DispatchBlock::Stopped(reason)),
         },
-    }
+    };
+    retry_transient_dispatch(
+        DISPATCH_TRANSIENT_FOCUS_RETRY_WINDOW,
+        DISPATCH_TRANSIENT_FOCUS_POLL_STEP,
+        single_check,
+        super::interrupt::token_stopped,
+        Instant::now,
+        std::thread::sleep,
+    )
+    .map_err(|block| match block {
+        DispatchBlock::Stopped(reason) => reason.message().to_owned(),
+        DispatchBlock::ElevatedForeground => "post_permission_denied".to_owned(),
+        DispatchBlock::TransientUnknown => "focus_unverified".to_owned(),
+    })
 }
 
 pub fn require() -> Result<(), String> {
@@ -631,5 +684,183 @@ mod tests {
             rx.try_recv().is_err(),
             "elevated foreground must never latch permanent session kill"
         );
+    }
+
+    #[test]
+    fn transient_unknown_dispatch_recovers_within_15ms_budget() {
+        use std::cell::Cell;
+
+        let base = Instant::now();
+        let clock = Cell::new(base);
+        let mut sleeps = Vec::new();
+        let mut calls = 0usize;
+        let res = retry_transient_dispatch(
+            DISPATCH_TRANSIENT_FOCUS_RETRY_WINDOW,
+            DISPATCH_TRANSIENT_FOCUS_POLL_STEP,
+            || {
+                calls += 1;
+                if clock.get().saturating_duration_since(base) >= Duration::from_millis(10) {
+                    Ok(())
+                } else {
+                    Err(DispatchBlock::TransientUnknown)
+                }
+            },
+            || false,
+            || clock.get(),
+            |d| {
+                sleeps.push(d);
+                clock.set(clock.get() + d);
+            },
+        );
+        assert_eq!(res, Ok(()));
+        assert_eq!(calls, 3);
+        assert_eq!(sleeps, vec![Duration::from_millis(5), Duration::from_millis(5)]);
+    }
+
+    #[test]
+    fn transient_unknown_dispatch_fails_closed_after_15ms_budget() {
+        use std::cell::Cell;
+
+        let base = Instant::now();
+        let clock = Cell::new(base);
+        let mut sleeps = Vec::new();
+        let mut calls = 0usize;
+        let res = retry_transient_dispatch(
+            DISPATCH_TRANSIENT_FOCUS_RETRY_WINDOW,
+            DISPATCH_TRANSIENT_FOCUS_POLL_STEP,
+            || {
+                calls += 1;
+                Err(DispatchBlock::TransientUnknown)
+            },
+            || false,
+            || clock.get(),
+            |d| {
+                sleeps.push(d);
+                clock.set(clock.get() + d);
+            },
+        );
+        assert_eq!(res, Err(DispatchBlock::TransientUnknown));
+        assert_eq!(calls, 4);
+        assert_eq!(
+            sleeps,
+            vec![
+                Duration::from_millis(5),
+                Duration::from_millis(5),
+                Duration::from_millis(5),
+            ]
+        );
+    }
+
+    #[test]
+    fn elevated_and_stopped_dispatch_never_retry_or_sleep() {
+        for block in [
+            DispatchBlock::ElevatedForeground,
+            DispatchBlock::Stopped(Reason::Desktop),
+            DispatchBlock::Stopped(Reason::Monitor),
+        ] {
+            let mut sleeps = 0usize;
+            let mut calls = 0usize;
+            let res = retry_transient_dispatch(
+                DISPATCH_TRANSIENT_FOCUS_RETRY_WINDOW,
+                DISPATCH_TRANSIENT_FOCUS_POLL_STEP,
+                || {
+                    calls += 1;
+                    Err(block)
+                },
+                || false,
+                Instant::now,
+                |_| sleeps += 1,
+            );
+            assert_eq!(res, Err(block));
+            assert_eq!(calls, 1);
+            assert_eq!(sleeps, 0);
+        }
+    }
+
+    #[test]
+    fn transient_unknown_escalating_to_elevated_or_desktop_aborts_immediately() {
+        use std::cell::Cell;
+
+        for escalated in [
+            DispatchBlock::ElevatedForeground,
+            DispatchBlock::Stopped(Reason::Desktop),
+        ] {
+            let base = Instant::now();
+            let clock = Cell::new(base);
+            let mut sleeps = 0usize;
+            let mut calls = 0usize;
+            let res = retry_transient_dispatch(
+                DISPATCH_TRANSIENT_FOCUS_RETRY_WINDOW,
+                DISPATCH_TRANSIENT_FOCUS_POLL_STEP,
+                || {
+                    calls += 1;
+                    if calls == 1 {
+                        Err(DispatchBlock::TransientUnknown)
+                    } else {
+                        Err(escalated)
+                    }
+                },
+                || false,
+                || clock.get(),
+                |d| {
+                    sleeps += 1;
+                    clock.set(clock.get() + d);
+                },
+            );
+            assert_eq!(res, Err(escalated));
+            assert_eq!(calls, 2);
+            assert_eq!(sleeps, 1);
+        }
+    }
+
+    #[test]
+    fn transient_unknown_retry_stops_immediately_when_token_stopped() {
+        use std::cell::Cell;
+
+        let base = Instant::now();
+        let clock = Cell::new(base);
+        let mut sleeps = 0usize;
+        let res = retry_transient_dispatch(
+            DISPATCH_TRANSIENT_FOCUS_RETRY_WINDOW,
+            DISPATCH_TRANSIENT_FOCUS_POLL_STEP,
+            || Err(DispatchBlock::TransientUnknown),
+            || true,
+            || clock.get(),
+            |d| {
+                sleeps += 1;
+                clock.set(clock.get() + d);
+            },
+        );
+        assert_eq!(res, Err(DispatchBlock::TransientUnknown));
+        assert_eq!(sleeps, 0);
+    }
+
+    #[test]
+    fn transient_unknown_retry_caps_sleeps_under_coarse_windows_timer() {
+        use std::cell::Cell;
+
+        // Default Windows timer granularity (~15.6 ms) can turn a 5 ms sleep into ~16 ms.
+        // Wall-clock deadline bounding guarantees only one sleep + one final recheck occurs.
+        let base = Instant::now();
+        let clock = Cell::new(base);
+        let mut sleeps = 0usize;
+        let mut calls = 0usize;
+        let res = retry_transient_dispatch(
+            DISPATCH_TRANSIENT_FOCUS_RETRY_WINDOW,
+            DISPATCH_TRANSIENT_FOCUS_POLL_STEP,
+            || {
+                calls += 1;
+                Err(DispatchBlock::TransientUnknown)
+            },
+            || false,
+            || clock.get(),
+            |_| {
+                sleeps += 1;
+                clock.set(clock.get() + Duration::from_millis(16));
+            },
+        );
+        assert_eq!(res, Err(DispatchBlock::TransientUnknown));
+        assert_eq!(sleeps, 1);
+        assert_eq!(calls, 2);
     }
 }

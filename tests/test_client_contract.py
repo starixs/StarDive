@@ -1678,3 +1678,101 @@ def test_cap_vision_01_aligned_cruise_contract_and_tile_grid_fixture():
     doc = (ROOT / "docs/design/client-contract.md").read_text(encoding="utf-8")
     for token in ("R-TIME-11", "CAP-VISION-01", "tile_grid_parity.json", "passthrough_jpeg"):
         assert token in doc, f"docs/design/client-contract.md missing {token}"
+
+
+def test_cap_quit_01_self_quit_contract_and_parity():
+    """CAP-QUIT-01 / R-QUIT-01: validate self_quit_cases.json, wire schema, owner gate, and dual-OS parity."""
+    from freefall.server.app_quit import APP_QUIT_REASON_USER, CAP_APP_QUIT, can_quit_self
+    from jsonschema import Draft202012Validator
+
+    fixture = _load_json("self_quit_cases.json")
+    assert fixture.get("schema") == 1
+    assert isinstance(fixture.get("description"), str) and len(fixture["description"]) >= 20
+
+    app_quit_schema = {
+        "$defs": SPEC["$defs"],
+        "$ref": "#/$defs/AppQuit",
+    }
+    validator = Draft202012Validator(app_quit_schema)
+
+    seen_ids: set[str] = set()
+    for case in fixture["wire_cases"]:
+        cid = case["id"]
+        assert cid not in seen_ids, f"duplicate self_quit_cases id {cid}"
+        seen_ids.add(cid)
+        assert case["rule"] == "R-QUIT-01"
+        errs = list(validator.iter_errors(case["data"]))
+        assert (not errs) is case["expect_valid"], f"{cid}: schema errors={errs}"
+
+    for case in fixture["capability_cases"]:
+        cid = case["id"]
+        assert cid not in seen_ids, f"duplicate self_quit_cases id {cid}"
+        seen_ids.add(cid)
+        assert case["rule"] == "R-QUIT-01"
+        tok = "   " if case.get("blank_owner_token") else ("tok" if case["has_owner_token"] else None)
+        caps = {CAP_APP_QUIT} if (case["allows_app_quit"] and tok and tok.strip()) else set()
+        sess = SimpleNamespace(
+            _closed=False,
+            local=False,
+            ws=object(),
+            owner=bool(tok and tok.strip()),
+            owner_proof=tok,
+            capabilities=caps,
+        )
+        assert can_quit_self(sess) is case["expect_advertised"], cid
+
+    # Direct fail-closed check: even if a spoofed session claims owner=True and app.quit,
+    # a missing, empty, or whitespace-only owner_proof must never pass can_quit_self.
+    for bad_proof in (None, "", "   ", "\t\n"):
+        spoofed = SimpleNamespace(
+            _closed=False,
+            local=False,
+            ws=object(),
+            owner=True,
+            owner_proof=bad_proof,
+            capabilities={CAP_APP_QUIT},
+        )
+        assert can_quit_self(spoofed) is False, f"spoofed blank proof {bad_proof!r} must fail closed"
+
+    gate_cases = fixture["client_gate_cases"]
+    assert len(gate_cases) >= 8
+    for case in gate_cases:
+        cid = case["id"]
+        assert cid not in seen_ids, f"duplicate self_quit_cases id {cid}"
+        seen_ids.add(cid)
+        assert case["rule"] == "R-QUIT-01"
+        assert isinstance(case["expect_accept"], bool)
+        assert case["expect_nack_sent"] is False
+        assert not list(validator.iter_errors(case["data"])), cid
+
+    assert APP_QUIT_REASON_USER == "user_request"
+    assert CAP_APP_QUIT in SPEC.get("x-capabilities", {})
+
+    # parity_matrix.json must register CAP-QUIT-01 as implemented on both macOS and Windows (0 pending).
+    matrix = _load_json("parity_matrix.json")
+    caps_by_id = {cap["id"]: cap for cap in matrix["capabilities"]}
+    assert "CAP-QUIT-01" in caps_by_id, "parity_matrix.json missing CAP-QUIT-01"
+    cap = caps_by_id["CAP-QUIT-01"]
+    assert cap["rule"] == "R-QUIT-01"
+    assert cap["macos"]["status"] == "implemented"
+    assert cap["windows"]["status"] == "implemented"
+    for win_code in ("clients/windows-app/src-tauri/src/answer.rs", "clients/windows-app/ui/app.js"):
+        assert win_code in cap["windows"]["code"], f"CAP-QUIT-01 windows.code missing {win_code}"
+    for win_test in ("clients/windows-app/tests/compose.cjs", "clients/windows-app/tests/gateway_live.cjs"):
+        assert win_test in cap["windows"]["tests"], f"CAP-QUIT-01 windows.tests missing {win_test}"
+
+    # client-contract.md & check_contract_guard.py must document and protect R-QUIT-01 / app_quit.py.
+    doc = (ROOT / "docs/design/client-contract.md").read_text(encoding="utf-8")
+    for token in (
+        "R-QUIT-01",
+        "CAP-QUIT-01",
+        "self_quit_cases.json",
+        "app.quit",
+        "600 ms",
+        "450 ms",
+        "reset_gate()",
+        "is_self_quit_intent",
+    ):
+        assert token in doc, f"docs/design/client-contract.md missing {token}"
+    guard_src = (ROOT / "scripts/ci/check_contract_guard.py").read_text(encoding="utf-8")
+    assert '"src/freefall/server/app_quit.py"' in guard_src

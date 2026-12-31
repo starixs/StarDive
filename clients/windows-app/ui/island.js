@@ -426,8 +426,8 @@ function createIslandView({snapshot,edit,send,submit,changeMode,pause,stopTask,c
   function compactKey(spec){
     if(!spec)return "";
     const en=isEn();
-    const parts=spec.split("+").map(part=>part==="LeftShift"?(en?"L⇧":"左⇧"):(SHORTCUT_KEY_NAMES[part]||part));
-    return spec.startsWith("LeftShift+")&&parts.length===2?parts.join(""):parts.join(" + ");
+    const parts=spec.split("+").map(part=>part==="LeftShift"?(en?"Left Shift":"左Shift"):(SHORTCUT_KEY_NAMES[part]||part));
+    return spec.startsWith("LeftShift+")&&parts.length===2?parts.join("+"):parts.join(" + ");
   }
   function syncStarterLabels(mode="drive"){
     const labelSpan=starters.querySelector("span");
