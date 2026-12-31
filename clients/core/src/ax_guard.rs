@@ -1459,13 +1459,7 @@ mod tests {
             };
             assert!(match_risk_keyword(&snap, false).is_some(), "{label}");
         }
-        for label in [
-            "安裝應用程式",
-            "載入",
-            "查看資源回收筒",
-            "清除搜尋",
-            "清除快取",
-        ] {
+        for label in ["安裝應用程式", "載入", "查看資源回收筒", "清除搜尋", "清除快取"] {
             let snap = AxTargetSnapshot {
                 role: "Button".into(),
                 title: label.into(),
