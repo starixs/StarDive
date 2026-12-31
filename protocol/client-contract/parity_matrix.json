@@ -99,6 +99,38 @@
       }
     },
     {
+      "id": "CAP-PRIM-04",
+      "area": "primitives",
+      "rule": "R-PLAN-12",
+      "summary": "OS input synthesis fidelity (real hardware keycodes/scancodes via CGKeyCode on macOS and MapVirtualKeyExW/MapVirtualKeyW MAPVK_VK_TO_VSC + Set-1 fallback wScan on Windows while preserving KEYEVENTF_UNICODE UTF-16 wScan) and secret/PII-free platform-appropriate diagnostics (structured drive_keys/open_diag on Windows; sanitized diagnostic status logs on macOS).",
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallClient/EventPoster.swift", "app/Sources/FreefallClient/KeyboardLayout.swift"],
+        "tests": ["app/Tests/FreefallClientTests/ClientTests.swift"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["clients/windows/src/keys.rs", "clients/windows/src/win/input.rs"],
+        "tests": ["clients/windows/src/keys.rs", "clients/core/tests/client_contract.rs"]
+      }
+    },
+    {
+      "id": "CAP-OPEN-01",
+      "area": "primitives",
+      "rule": "R-OPEN-01",
+      "summary": "Symmetric multi-ID app, system default browser query, URL (http/https/mailto with Windows drive-path exemption and task-scoped last-opened browser routing), and localized folder open resolution from live OS metadata (Identity strictly outranks Localized, ties fail closed without guessing or falling through, Windows native open gated to Mode::Drive, zero hardcoded third-party brand aliases) with sanitized diagnostics.",
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallCore/OpenTarget.swift", "app/Sources/FreefallClient/ApplicationNames.swift", "app/Sources/FreefallClient/Executor.swift"],
+        "tests": ["app/Tests/FreefallClientTests/ClientContractClientTests.swift"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["clients/windows/src/catalog.rs", "clients/windows/src/win/catalog.rs", "clients/windows/src/win/launch.rs", "clients/windows/src/win/input.rs", "clients/core/src/backend.rs", "clients/core/src/session.rs"],
+        "tests": ["clients/windows/src/catalog.rs", "clients/windows/src/win/input.rs", "clients/core/tests/client_contract.rs"]
+      }
+    },
+    {
       "id": "CAP-SAFE-01",
       "area": "safety",
       "rule": "R-G1-01",
@@ -184,7 +216,7 @@
       "id": "CAP-SEC-01",
       "area": "security",
       "rule": "R-HOLD-08",
-      "summary": "Capture-time 0 ms pixel black-out masking for known-bounds focused/visible password fields (up to 6 visible PIDs) and 0 ms full-frame hold (2.0 s wire debounce) for missing bounds, uncertain focus, or uncheckable web views across full-screen and ROI/inspect capture.",
+      "summary": "Capture-time 0 ms pixel black-out masking for known-bounds focused/visible password fields (up to 6 visible PIDs, bounded single-flight 100 ms/80 ms focus probe, 1500-node/300 ms background scan, and 250 ms local-sample refresh without 30 FPS focus contention) and 0 ms full-frame hold (2.0 s wire debounce) for missing bounds, uncertain focus, or uncheckable web views across full-screen and ROI/inspect capture.",
       "macos": {
         "status": "implemented",
         "code": ["app/Sources/FreefallClient/SecureFieldMask.swift", "app/Sources/FreefallClient/Capture.swift", "app/Sources/FreefallClient/ClientSession.swift"],
@@ -370,6 +402,57 @@
         "status": "implemented",
         "code": ["clients/windows-app/src-tauri/src/session_host.rs", "src/freefall/server/windows_memory.py"],
         "tests": ["tests/test_brain_contract_deplatform.py", "tests/test_memory_protocol_convergence.py"]
+      }
+    },
+    {
+      "id": "CAP-UX-06",
+      "area": "ux",
+      "rule": "R-PROD-20",
+      "summary": "No unilateral animated custom pointer/cursor action-execution VFX (glass cursor, wake ribbon, click ripple) on either platform; static safety-preview/point indicators on macOS and #drawingOn screen annotations remain preserved.",
+      "macos": {
+        "status": "implemented",
+        "code": [
+          "app/Sources/FreefallClient/UI/Overlay.swift",
+          "app/Sources/FreefallClient/UI/BuddyModel.swift",
+          "app/Sources/FreefallApp/SettingsView.swift"
+        ],
+        "tests": [
+          "app/Tests/FreefallClientTests/PointerDispatchTests.swift",
+          "app/Tests/FreefallClientTests/DrawClientTests.swift"
+        ]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": [
+          "clients/windows-app/src-tauri/src/session_host.rs",
+          "clients/windows-app/ui/app.js",
+          "clients/windows-app/ui/index.html"
+        ],
+        "tests": [
+          "clients/windows-app/tests/settings.cjs",
+          "tests/test_windows_parity_frontend_ux.py",
+          "tests/test_client_contract.py"
+        ]
+      }
+    },
+    {
+      "id": "CAP-VISION-01",
+      "area": "protocol",
+      "rule": "R-TIME-11",
+      "summary": "StarDive 32x32-aligned cruise frame sizing (768-token budget matching tests/fixtures/tile_grid_parity.json for Brain passthrough_jpeg zero-reencode), nearest-integer full-screen frame.inspect rounding, Gate 3 cross-scale tile-aligned surface matching, and non-StarDive/STARDIVE_MAX_EDGE proportional preservation.",
+      "brain": {
+        "code": ["src/freefall/stardive/vision.py"],
+        "tests": ["tests/test_fastbrain_codec_ipc_fastpath.py", "tests/test_client_contract.py"]
+      },
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallCore/Mapping.swift", "app/Sources/FreefallClient/Capture.swift", "app/Sources/FreefallClient/ClientSession.swift"],
+        "tests": ["app/Tests/FreefallCoreTests/MappingAndPlanTests.swift", "app/Tests/FreefallClientTests/StarDiveSamplingTests.swift"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["clients/core/src/tile_diff.rs", "clients/windows/src/frame.rs", "clients/windows/src/win/capture.rs", "clients/windows-app/src-tauri/src/session_host.rs"],
+        "tests": ["clients/core/src/tile_diff.rs", "clients/core/tests/client_contract.rs", "clients/windows/src/frame.rs", "clients/windows/src/win/capture.rs", "clients/windows-app/src-tauri/src/session_host.rs"]
       }
     }
   ]
