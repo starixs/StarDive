@@ -9698,23 +9698,108 @@ class QwenDirectLiveAgent:
                 self._last_hires_status = "blocked"
                 self.stats["hires_miss"] += 1
                 return None, prev_frame
+            pending_meta = getattr(self.s, "_pending_meta_frames", None)
+            if isinstance(pending_meta, dict) and any(
+                isinstance(seq, int) and seq > prev_frame.seq for seq in pending_meta
+            ):
+                staged_wait = asyncio.create_task(
+                    self.s.ring.wait_for(
+                        lambda f: (
+                            f.seq > prev_frame.seq and not f.meta.get("discarded") and self.s.frame_hold(f) is None
+                        ),
+                        0.05,
+                    )
+                )
+                staged_cancel = asyncio.create_task(self._cancel_event.wait())
+                try:
+                    s_done, s_pending = await asyncio.wait(
+                        {staged_wait, staged_cancel},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for task in s_pending:
+                        task.cancel()
+                        with suppress(asyncio.CancelledError):
+                            await task
+                    if staged_cancel in s_done or self._cancel_event.is_set() or self._closed:
+                        self._last_hires_status = "cancelled"
+                        return None, prev_frame
+                finally:
+                    if not staged_wait.done():
+                        staged_wait.cancel()
+                    if not staged_cancel.done():
+                        staged_cancel.cancel()
+                if authority is not None and self._turn_block_reason(authority):
+                    self._last_hires_status = "blocked"
+                    return None, prev_frame
+                if self.s._frame_generation != generation or self.s.frame_hold(roi_frame) is not None:
+                    self._last_hires_status = "blocked"
+                    self.stats["hires_miss"] += 1
+                    return None, prev_frame
             latest = self.s.ring.newest()
-            anchor = prev_frame
             if (
                 latest is not None
                 and latest.seq > prev_frame.seq
+                and not latest.meta.get("discarded")
+                and not latest.meta.get("meta_received")
                 and self.s.frame_hold(latest) is None
-                and same_surface_geometry(latest, roi_frame)
-                and (not prev_frame.meta.get("meta_received") or bool(latest.meta.get("meta_received")))
+                and hasattr(self.s, "wait_for_frame_meta")
             ):
-                anchor = latest
+                meta_task = asyncio.create_task(self.s.wait_for_frame_meta(latest))
+                meta_cancel = asyncio.create_task(self._cancel_event.wait())
+                try:
+                    meta_done, meta_pending = await asyncio.wait(
+                        {meta_task, meta_cancel},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for task in meta_pending:
+                        task.cancel()
+                        with suppress(asyncio.CancelledError):
+                            await task
+                    if meta_cancel in meta_done or self._cancel_event.is_set() or self._closed:
+                        self._last_hires_status = "cancelled"
+                        return None, prev_frame
+                finally:
+                    if not meta_task.done():
+                        meta_task.cancel()
+                    if not meta_cancel.done():
+                        meta_cancel.cancel()
+                if authority is not None and self._turn_block_reason(authority):
+                    self._last_hires_status = "blocked"
+                    return None, prev_frame
+                if self.s._frame_generation != generation or self.s.frame_hold(roi_frame) is not None:
+                    self._last_hires_status = "blocked"
+                    self.stats["hires_miss"] += 1
+                    return None, prev_frame
+            require_meta = bool(prev_frame.meta.get("meta_received"))
+            recent_full = list(reversed(self.s.ring.latest(8)))
+            upgraded_anchor = next(
+                (
+                    cand
+                    for cand in recent_full
+                    if cand.seq > prev_frame.seq
+                    and not cand.meta.get("discarded")
+                    and self.s.frame_hold(cand) is None
+                    and same_surface_geometry(cand, roi_frame)
+                    and (not require_meta or bool(cand.meta.get("meta_received")))
+                ),
+                None,
+            )
+            anchor = prev_frame
+            if upgraded_anchor is not None:
+                anchor = upgraded_anchor
             elif not same_surface_geometry(prev_frame, roi_frame):
-                if (
-                    latest is not None
-                    and self.s.frame_hold(latest) is None
-                    and same_surface_geometry(latest, roi_frame)
-                ):
-                    anchor = latest
+                fallback_anchor = next(
+                    (
+                        cand
+                        for cand in recent_full
+                        if not cand.meta.get("discarded")
+                        and self.s.frame_hold(cand) is None
+                        and same_surface_geometry(cand, roi_frame)
+                    ),
+                    None,
+                )
+                if fallback_anchor is not None:
+                    anchor = fallback_anchor
                 else:
                     self._last_hires_status = "other"
                     self.stats["hires_miss"] += 1
@@ -10124,6 +10209,7 @@ class QwenDirectLiveAgent:
             try:
                 began_ai = self._begin_ai_pointer_move(parsed.verb, parsed.args, raw_frame)
                 dispatch_t = self.s.clock.now()
+                pre_dispatch_seq = self.s.ring.seq
                 try:
                     await self.s.live_act([line], step=step)
                 finally:
@@ -10199,11 +10285,66 @@ class QwenDirectLiveAgent:
                     if (not step.sent or step.not_executed) and step.error in ("stale_target", "stale_context"):
                         if raw_frame.meta.get("discarded"):
                             return "frame_held", "cancelled"
+                        if self._cancel_event.is_set() or self._closed:
+                            return "cancelled", "cancelled"
+                        if authority is not None and (reason := self._turn_block_reason(authority)):
+                            return reason, "authority_blocked"
+
+                        async def _wait_replan_frame(min_seq: int, timeout_s: float) -> Frame | None:
+                            if timeout_s <= 0:
+                                return next(
+                                    (
+                                        f
+                                        for f in reversed(self.s.ring.latest(8))
+                                        if f.seq > min_seq
+                                        and not f.meta.get("discarded")
+                                        and self.s.frame_hold(f) is None
+                                    ),
+                                    None,
+                                )
+                            replan_wait = asyncio.create_task(
+                                self.s.ring.wait_for(
+                                    lambda f: (
+                                        f.seq > min_seq and not f.meta.get("discarded") and self.s.frame_hold(f) is None
+                                    ),
+                                    timeout_s,
+                                )
+                            )
+                            replan_cancel = asyncio.create_task(self._cancel_event.wait())
+                            try:
+                                r_done, r_pending = await asyncio.wait(
+                                    {replan_wait, replan_cancel},
+                                    return_when=asyncio.FIRST_COMPLETED,
+                                )
+                                for task in r_pending:
+                                    task.cancel()
+                                    with suppress(asyncio.CancelledError):
+                                        await task
+                                if replan_cancel in r_done or self._cancel_event.is_set() or self._closed:
+                                    return None
+                                return replan_wait.result()
+                            finally:
+                                if not replan_wait.done():
+                                    replan_wait.cancel()
+                                if not replan_cancel.done():
+                                    replan_cancel.cancel()
+
                         # Only replan a proven zero-delivery refusal, and only on a newer valid frame.
-                        fresh = await self.s.ring.wait_for(
-                            lambda f: f.seq > raw_frame.seq and self.s.frame_hold(f) is None,
-                            min(self.heartbeat_s, 1.2),
-                        )
+                        # When the client itself refused the command, give its post-refusal boundary
+                        # frame a brief window to land instead of immediately reusing an older
+                        # pre-dispatch frame that arrived while the model was thinking.
+                        total_wait_s = min(self.heartbeat_s, 1.2)
+                        wait_t0 = time.monotonic()
+                        fresh: Frame | None = None
+                        if step.sent and step.not_executed and pre_dispatch_seq > raw_frame.seq:
+                            fresh = await _wait_replan_frame(pre_dispatch_seq, min(total_wait_s, 0.25))
+                        if fresh is None and not (self._cancel_event.is_set() or self._closed):
+                            remaining_s = max(0.0, total_wait_s - (time.monotonic() - wait_t0))
+                            fresh = await _wait_replan_frame(raw_frame.seq, remaining_s)
+                        if self._cancel_event.is_set() or self._closed:
+                            return "cancelled", "cancelled"
+                        if authority is not None and (reason := self._turn_block_reason(authority)):
+                            return reason, "authority_blocked"
                         if fresh is None:
                             return step.error, "failed"
                         self._replay_lock.clear_unconfirmed()

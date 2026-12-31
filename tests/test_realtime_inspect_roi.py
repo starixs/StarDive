@@ -1878,6 +1878,339 @@ def test_request_roi_frame_refreshes_anchor_and_sticky_roi_survives_transient_st
     assert "继续驻留" in ad.texts[3]
 
 
+def test_stale_target_replan_waits_for_post_refusal_frame_and_skips_discarded():
+    """On a client zero-delivery stale_target refusal, _dispatch_dsl must give the client's
+    post-refusal replan frame a brief window to land instead of short-circuiting on an older
+    pre-dispatch frame, must never accept discarded frames, and must abort promptly on cancel.
+    """
+    import time
+    from freefall.server.session import Session
+
+    class _RefuseWS:
+        def __init__(self, holder: list[Session | None], *, push_replan_delay: float | None = 0.02) -> None:
+            self._holder = holder
+            self._push_replan_delay = push_replan_delay
+            self.sent_cmds = 0
+
+        async def send(self, raw) -> None:
+            msg = json.loads(raw) if isinstance(raw, str) else {}
+            if msg.get("type") != "computer.commands":
+                return
+            self.sent_cmds += 1
+            s = self._holder[0]
+            assert s is not None
+            for item in msg["data"]["cmds"]:
+                await s.receive(
+                    json.dumps(
+                        {
+                            "type": "computer.command.results",
+                            "data": {
+                                "results": [
+                                    {
+                                        "cmd_id": item["cmd_id"],
+                                        "ok": False,
+                                        "error": "stale_target",
+                                        "observed": {"via": "none", "posted": "0"},
+                                    }
+                                ]
+                            },
+                        }
+                    )
+                )
+            if self._push_replan_delay is not None:
+
+                async def _emit_replan() -> None:
+                    await asyncio.sleep(self._push_replan_delay)
+                    nseq = s.ring.seq + 1
+                    ts = s.clock.now()
+                    s.media(HEADER.pack(1, ts, nseq) + _jpeg_bytes(_noisy_rgb(1024, 640, seed=71), quality=85))
+                    await s.receive(
+                        json.dumps(
+                            {
+                                "type": "media.frame.meta",
+                                "id": f"m_{nseq}",
+                                "session": s.id,
+                                "ts": ts,
+                                "data": {"seq": nseq, "width": 1024, "height": 640, "display": 1, "scale": 2},
+                            }
+                        )
+                    )
+
+                asyncio.get_running_loop().create_task(_emit_replan())
+
+    async def _push_full(s: Session, seq: int, seed: int, *, discarded: bool = False) -> Frame:
+        ts = s.clock.now()
+        s.media(HEADER.pack(1, ts, seq) + _jpeg_bytes(_noisy_rgb(1024, 640, seed=seed), quality=85))
+        await s.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": f"m_{seq}",
+                    "session": s.id,
+                    "ts": ts,
+                    "data": {"seq": seq, "width": 1024, "height": 640, "display": 1, "scale": 2},
+                }
+            )
+        )
+        f = s.ring.newest()
+        assert f is not None and f.seq == seq
+        if discarded:
+            f.meta["discarded"] = True
+        return f
+
+    async def run() -> None:
+        # 1. Pre-dispatch intermediate frame seq=2 must NOT short-circuit before post-refusal seq=3 lands.
+        holder: list[Session | None] = [None]
+        ws = _RefuseWS(holder, push_replan_delay=0.02)
+        s = Session(Config(stt="none", live_silence_ms=650), ws)
+        holder[0] = s
+        s.mode = "drive"
+        s.modes.add("drive")
+        s.owner = True
+        s.capabilities.add("seed.direct")
+        s.displays = {1: {"id": 1, "width_pt": 1512, "height_pt": 982, "scale": 2, "origin": [0, 0]}}
+        agent = QwenDirectLiveAgent(s, adapter=_NoopAdapter(), heartbeat_s=0.5, enable_roi_guard=False)
+        s.live = agent
+        raw_frame = await _push_full(s, 1, seed=60)
+        await _push_full(s, 2, seed=61)  # arrived while model was thinking, before command dispatch
+        cmd = ActionCommand("click", {"x": 500, "y": 500}, raw="click 500 500")
+        rcpt, ctrl = await agent._dispatch_dsl(cmd, raw_frame, time.monotonic(), generation=0)
+        assert ws.sent_cmds == 1
+        assert (rcpt, ctrl) == ("stale_target", "observe")
+        assert s.ring.newest() is not None and s.ring.newest().seq == 3
+
+        # 2. A discarded newer frame must never satisfy the replan wait (fail closed).
+        holder2: list[Session | None] = [None]
+        ws2 = _RefuseWS(holder2, push_replan_delay=None)
+        s2 = Session(Config(stt="none", live_silence_ms=650), ws2)
+        holder2[0] = s2
+        s2.mode = "drive"
+        s2.modes.add("drive")
+        s2.owner = True
+        s2.capabilities.add("seed.direct")
+        s2.displays = {1: {"id": 1, "width_pt": 1512, "height_pt": 982, "scale": 2, "origin": [0, 0]}}
+        agent2 = QwenDirectLiveAgent(s2, adapter=_NoopAdapter(), heartbeat_s=0.06, enable_roi_guard=False)
+        s2.live = agent2
+        raw_frame2 = await _push_full(s2, 10, seed=62)
+        await _push_full(s2, 11, seed=63, discarded=True)
+        rcpt2, ctrl2 = await agent2._dispatch_dsl(cmd, raw_frame2, time.monotonic(), generation=0)
+        assert ws2.sent_cmds == 1
+        assert (rcpt2, ctrl2) == ("stale_target", "failed")
+
+        # 3. Cancel during the replan wait aborts immediately instead of blocking for heartbeat_s.
+        holder3: list[Session | None] = [None]
+        ws3 = _RefuseWS(holder3, push_replan_delay=None)
+        s3 = Session(Config(stt="none", live_silence_ms=650), ws3)
+        holder3[0] = s3
+        s3.mode = "drive"
+        s3.modes.add("drive")
+        s3.owner = True
+        s3.capabilities.add("seed.direct")
+        s3.displays = {1: {"id": 1, "width_pt": 1512, "height_pt": 982, "scale": 2, "origin": [0, 0]}}
+        agent3 = QwenDirectLiveAgent(s3, adapter=_NoopAdapter(), heartbeat_s=1.2, enable_roi_guard=False)
+        s3.live = agent3
+        raw_frame3 = await _push_full(s3, 20, seed=64)
+
+        async def _cancel_soon() -> None:
+            await asyncio.sleep(0.02)
+            agent3._cancel_event.set()
+
+        asyncio.get_running_loop().create_task(_cancel_soon())
+        t0 = time.monotonic()
+        rcpt3, ctrl3 = await agent3._dispatch_dsl(cmd, raw_frame3, time.monotonic(), generation=0)
+        elapsed = time.monotonic() - t0
+        assert ctrl3 == "cancelled"
+        assert rcpt3 == "cancelled"
+        assert elapsed < 0.25
+
+    asyncio.run(run())
+
+
+def test_request_roi_frame_waits_for_anchor_meta_and_skips_discarded_anchor():
+    """_request_roi_frame must wait briefly for a newer full-surface frame's media.frame.meta
+    before keeping a stale prev_frame anchor, and must skip discarded newest frames in favor
+    of the latest valid same-geometry full-surface anchor.
+    """
+    from freefall.server.session import Session
+
+    class _DelayedAnchorMetaWS:
+        def __init__(self, holder: list[Session | None], mode: str) -> None:
+            self._holder = holder
+            self._mode = mode
+
+        async def send(self, raw) -> None:
+            msg = json.loads(raw) if isinstance(raw, str) else {}
+            if msg.get("type") != "frame.request":
+                return
+            s = self._holder[0]
+            assert s is not None
+            reg = [float(v) for v in msg["data"]["region"]]
+            inspect_id = msg["data"].get("inspect_id")
+
+            async def _deliver() -> None:
+                if self._mode == "delayed_meta":
+                    # Binary full-surface seq=2 lands BEFORE ROI seq=3, while seq=2's
+                    # JSON meta arrives 15ms AFTER ROI seq=3 completes.
+                    full_seq = max(s.ring.seq, s.roi_ring.seq) + 1
+                    ts_full = s.clock.now() + 0.002
+                    s.media(HEADER.pack(1, ts_full, full_seq) + _jpeg_bytes(_noisy_rgb(1024, 640, seed=81), quality=85))
+                    roi_seq = full_seq + 1
+                    ts_roi = s.clock.now() + 0.004
+                    s.media(
+                        HEADER.pack(1, ts_roi, roi_seq)
+                        + _jpeg_bytes(_noisy_rgb(992, 640, seed=82), quality=90, subsampling=0)
+                    )
+                    await s.receive(
+                        json.dumps(
+                            {
+                                "type": "media.frame.meta",
+                                "id": f"m_{roi_seq}",
+                                "session": s.id,
+                                "ts": ts_roi,
+                                "data": {
+                                    "seq": roi_seq,
+                                    "width": 992,
+                                    "height": 640,
+                                    "display": 1,
+                                    "scale": 2,
+                                    "crop_region": reg,
+                                    **({"inspect_id": inspect_id} if inspect_id is not None else {}),
+                                },
+                            }
+                        )
+                    )
+                    await asyncio.sleep(0.015)
+                    await s.receive(
+                        json.dumps(
+                            {
+                                "type": "media.frame.meta",
+                                "id": f"m_{full_seq}",
+                                "session": s.id,
+                                "ts": ts_full,
+                                "data": {"seq": full_seq, "width": 1024, "height": 640, "display": 1, "scale": 2},
+                            }
+                        )
+                    )
+                else:
+                    # Valid seq=11 arrives, then seq=12 arrives and is discarded, then ROI seq=13 arrives.
+                    s11 = max(s.ring.seq, s.roi_ring.seq) + 1
+                    ts11 = s.clock.now() + 0.002
+                    s.media(HEADER.pack(1, ts11, s11) + _jpeg_bytes(_noisy_rgb(1024, 640, seed=83), quality=85))
+                    await s.receive(
+                        json.dumps(
+                            {
+                                "type": "media.frame.meta",
+                                "id": f"m_{s11}",
+                                "session": s.id,
+                                "ts": ts11,
+                                "data": {"seq": s11, "width": 1024, "height": 640, "display": 1, "scale": 2},
+                            }
+                        )
+                    )
+                    s12 = s11 + 1
+                    ts12 = s.clock.now() + 0.003
+                    s.media(HEADER.pack(1, ts12, s12) + _jpeg_bytes(_noisy_rgb(1024, 640, seed=84), quality=85))
+                    await s.receive(
+                        json.dumps(
+                            {
+                                "type": "media.frame.meta",
+                                "id": f"m_{s12}",
+                                "session": s.id,
+                                "ts": ts12,
+                                "data": {"seq": s12, "width": 1024, "height": 640, "display": 1, "scale": 2},
+                            }
+                        )
+                    )
+                    newest_f = s.ring.newest()
+                    assert newest_f is not None and newest_f.seq == s12
+                    newest_f.meta["discarded"] = True
+
+                    s13 = s12 + 1
+                    ts13 = s.clock.now() + 0.004
+                    s.media(
+                        HEADER.pack(1, ts13, s13)
+                        + _jpeg_bytes(_noisy_rgb(992, 640, seed=85), quality=90, subsampling=0)
+                    )
+                    await s.receive(
+                        json.dumps(
+                            {
+                                "type": "media.frame.meta",
+                                "id": f"m_{s13}",
+                                "session": s.id,
+                                "ts": ts13,
+                                "data": {
+                                    "seq": s13,
+                                    "width": 992,
+                                    "height": 640,
+                                    "display": 1,
+                                    "scale": 2,
+                                    "crop_region": reg,
+                                    **({"inspect_id": inspect_id} if inspect_id is not None else {}),
+                                },
+                            }
+                        )
+                    )
+
+            asyncio.get_running_loop().create_task(_deliver())
+
+    async def run() -> None:
+        # Case 1: delayed media.frame.meta on newer full-surface frame still upgrades anchor to seq=2.
+        holder1: list[Session | None] = [None]
+        s1 = Session(Config(stt="none", live_silence_ms=650), _DelayedAnchorMetaWS(holder1, "delayed_meta"))
+        holder1[0] = s1
+        s1.mode = "drive"
+        s1.capabilities.update({"frame.inspect", "frame.inspect.region", "frame.inspect.id"})
+        s1.displays = {1: {"id": 1, "width_pt": 1512, "height_pt": 982, "scale": 2, "origin": [0, 0]}}
+        agent1 = QwenDirectLiveAgent(s1, adapter=_NoopAdapter(), enable_roi_guard=False)
+        s1.live = agent1
+        s1.media(HEADER.pack(1, 0.1, 1) + _jpeg_bytes(_noisy_rgb(1024, 640, seed=80), quality=85))
+        await s1.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_1",
+                    "session": s1.id,
+                    "ts": 0.1,
+                    "data": {"seq": 1, "width": 1024, "height": 640, "display": 1, "scale": 2},
+                }
+            )
+        )
+        prev1 = s1.ring.newest()
+        assert prev1 is not None
+        roi1, anchor1 = await agent1._request_roi_frame(prev1, (200, 200, 340, 340))
+        assert roi1 is not None and roi1.seq == 3
+        assert anchor1.seq == 2
+
+        # Case 2: discarded newest seq=12 is skipped and anchor upgrades to valid seq=11.
+        holder2: list[Session | None] = [None]
+        s2 = Session(Config(stt="none", live_silence_ms=650), _DelayedAnchorMetaWS(holder2, "discarded_newest"))
+        holder2[0] = s2
+        s2.mode = "drive"
+        s2.capabilities.update({"frame.inspect", "frame.inspect.region", "frame.inspect.id"})
+        s2.displays = {1: {"id": 1, "width_pt": 1512, "height_pt": 982, "scale": 2, "origin": [0, 0]}}
+        agent2 = QwenDirectLiveAgent(s2, adapter=_NoopAdapter(), enable_roi_guard=False)
+        s2.live = agent2
+        s2.media(HEADER.pack(1, 0.1, 10) + _jpeg_bytes(_noisy_rgb(1024, 640, seed=86), quality=85))
+        await s2.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_10",
+                    "session": s2.id,
+                    "ts": 0.1,
+                    "data": {"seq": 10, "width": 1024, "height": 640, "display": 1, "scale": 2},
+                }
+            )
+        )
+        prev2 = s2.ring.newest()
+        assert prev2 is not None
+        roi2, anchor2 = await agent2._request_roi_frame(prev2, (200, 200, 340, 340))
+        assert roi2 is not None and roi2.seq == 13
+        assert anchor2.seq == 11
+
+    asyncio.run(run())
+
+
 def test_same_zone_clicks_return_to_global_overview_and_reconfirm_cleanly(monkeypatch):
     """Two legitimate clicks on the same button zone (e.g. pressing backspace twice) follow
     the global-first cycle (cruise pre-click ROI -> click #1 -> global overview -> pre-click ROI
