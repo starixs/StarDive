@@ -846,6 +846,9 @@ final class AppState: ObservableObject {
         didSet { flushPendingTaskTokenLimitApply() }
     }
     private var answerOwnedQuestion = false
+    // A change in wording does not start a new question while a reply is pending.
+    private(set) var questionOwnerRevision: UInt64 = 0
+    var showingAnswerQuestion: Bool { answerOwnedQuestion && answer != nil && !answerIsProblem }
     @Published var turnProgress: TurnProgress = .idle {
         didSet {
             if turnProgress != .question { answerOwnedQuestion = false }
@@ -4367,6 +4370,7 @@ final class AppState: ObservableObject {
         questionOptions = cleanedOptions
         if question {
             progress(.question)
+            if !answerOwnedQuestion { questionOwnerRevision = answerRevision }
             answerOwnedQuestion = true
         } else if wasAnswerQuestion && turnProgress == .question {
             answerOwnedQuestion = false

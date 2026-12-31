@@ -367,6 +367,93 @@ const {chromium}=require("playwright");
     await send("confirm_dismiss",{confirmId:"live-c1",expired:false,approved:true});
     assert.equal(await island.innerText("#caption strong"),"正在聆听");
     assert.doesNotMatch(await island.innerText("#caption"),/确认已结束|失效/);
+    // An explicit follow-up takes precedence over a temporary card. Keep its timer running.
+    {
+      const sample=require("../../../protocol/client-contract/surface_question_cases.json").cases[0];
+      const {timer,question}=sample;
+      await send("ui_surface",timer);
+      await voice({kind:"transcript",role:"agent",final:true,text:"已设置倒计时。"});
+      const initial=await display("surface");
+      await voice(question);
+      const first=await display("reply");
+      assert.equal(first.question,true);
+      assert.deepEqual(first.options,question.options);
+      await send("ui_surface",{surface_id:"days",op:"patch_data",data:{name:"第二组"}});
+      await advance(300);
+      assert.equal(await island.evaluate(()=>card.id),first.id);
+      await send("answer_action",{id:first.id,action:"dismiss"});
+      const restored=await display(sample.after_dismiss);
+      assert.equal(restored.entry.surface.data.name,"第二组");
+      assert.equal(restored.entry.countdowns.timer.deadline,initial.entry.countdowns.timer.deadline);
+      await voice({kind:"turn",state:"asked"});
+      assert.equal(await island.evaluate(()=>card.id),restored.id);
+      await voice(question); // A new final answer may repeat the previous wording.
+      const second=await display("reply");
+      assert.notEqual(second.id,first.id);
+      const count=()=>island.evaluate(()=>calls.filter(c=>c.name==="live_text").length);
+      const before=await count();
+      await send("answer_action",{id:first.id,action:"choose",data:0});
+      assert.equal(await count(),before);
+      await send("answer_action",{id:second.id,action:"choose",data:1});
+      await send("answer_action",{id:second.id,action:"choose",data:1});
+      assert.equal(await count(),before+1);
+      assert.equal(await island.evaluate(()=>calls.findLast(c=>c.name==="live_text").args.text),"周日");
+      await send("ui_surface",{surface_id:"days",op:"patch_data",data:{name:"迟到更新"}});
+      assert.equal(await island.evaluate(()=>card),sample.after_answer_and_patch);
+      // A later question cannot restore the previous turn's answered card.
+      await voice({...question,text:"哪一组？",options:["甲组","乙组"]});
+      const next=await display("reply");
+      await send("answer_action",{id:next.id,action:"dismiss"});
+      await send("ui_surface",{surface_id:"days",op:"patch_data",data:{name:"旧场次"}});
+      assert.equal(await island.evaluate(()=>card),null);
+      // A surface can arrive after the first task has entered its waiting state.
+      await voice({kind:"task",state:"active",taskId:39});
+      await voice(question);
+      const prior=await display("reply");
+      await voice({kind:"task",state:"done",taskId:39,needs_input:true});
+      await send("ui_surface",timer);
+      assert.equal(await island.evaluate(()=>card.id),prior.id);
+      await voice({kind:"task",state:"active",taskId:40});
+      await send("answer_action",{id:prior.id,action:"choose",data:0});
+      assert.equal(await count(),before+1);
+      assert.equal(await island.evaluate(()=>card),null);
+      // Stop retires the question before a delayed action or task acknowledgement.
+      await send("ui_surface",timer);
+      await voice(question);
+      const stopped=await display("reply");
+      await send("task-stop");
+      await send("answer_action",{id:stopped.id,action:"choose",data:1});
+      await voice({kind:"task",state:"stopped"});
+      await send("ui_surface",{surface_id:"days",op:"patch_data",data:{name:"已停止"}});
+      assert.equal(await count(),before+1);
+      assert.equal(await island.evaluate(()=>card),null);
+      // A matching stop may arrive after done or use the equivalent string ID.
+      await voice({kind:"task",state:"active",taskId:50});
+      await send("ui_surface",timer);
+      await voice(question);
+      const waiting=await display("reply");
+      await voice({kind:"task",state:"done",taskId:50,needs_input:true});
+      await voice({kind:"task",state:"stopped",taskId:"050"});
+      assert.equal(await island.evaluate(()=>card.id),waiting.id);
+      await voice({kind:"task",state:"stopped",taskId:"50"});
+      await send("answer_action",{id:waiting.id,action:"choose",data:0});
+      assert.equal(await count(),before+1);
+      assert.equal(await island.evaluate(()=>card),null);
+      await send("ui_surface_close",{surface_id:"days"});
+      await voice({kind:"task",state:"active",taskId:41});
+      await send("ui_surface",timer);
+      await voice(question);
+      const old=await display("reply");
+      await voice({kind:"task",state:"active",taskId:"41"});
+      assert.equal(await island.evaluate(()=>card.id),old.id);
+      await voice({kind:"task",state:"active",taskId:42});
+      await send("ui_surface",{surface_id:"days",op:"patch_data",data:{name:"旧任务"}});
+      await send("answer_action",{id:old.id,action:"choose",data:0});
+      assert.equal(await count(),before+1);
+      assert.equal(await island.evaluate(()=>card),null);
+      await send("ui_surface_close",{surface_id:"days"});
+      await voice({kind:"task",state:"done",taskId:42});
+    }
     // Ordinary disambiguation options remain clickable in CornerAnswer.
     await voice({kind:"transcript",role:"agent",text:"要继续吗？",final:true,question:true,options:["继续","取消"]});
     await voice({kind:"turn",state:"asked"});

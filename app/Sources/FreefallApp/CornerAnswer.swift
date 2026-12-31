@@ -30,7 +30,7 @@ struct CornerAnswer: View {
                 VStack(alignment: .leading, spacing: 8) {
                     header
                     Rectangle().fill(P.hairline).frame(height: 1)
-                    if phase == .reply, let surface = state.surfaceStore.ephemeralSurface {
+                    if phase == .reply, let surface = session.cornerSurface {
                         ScrollView {
                             SurfaceView(entry: surface, store: state.surfaceStore)
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -41,7 +41,7 @@ struct CornerAnswer: View {
                     } else {
                         reading
                     }
-                    if phase == .reply && state.surfaceStore.ephemeralSurface == nil && !state.questionOptions.isEmpty {
+                    if phase == .reply && session.cornerSurface == nil && !state.questionOptions.isEmpty {
                         questionOptionRow
                     }
                     if phase == .problem {
@@ -71,12 +71,12 @@ struct CornerAnswer: View {
                     .foregroundStyle(P.danger)
             } else {
                 SeedWordmark(size: 13)
-                if phase == .approval || state.turnProgress == .question {
+                if phase == .approval || (state.turnProgress == .question && session.cornerSurface == nil) {
                     Text(tr("等你回答", "Waiting for your answer")).font(T.caption).foregroundStyle(P.ink2)
                 }
             }
             Spacer(minLength: 0)
-            if phase == .reply && state.surfaceStore.ephemeralSurface == nil {
+            if phase == .reply && session.cornerSurface == nil {
                 if let note = state.answerNote ?? state.liveConfirmationNote {
                     Text(note).font(T.caption).foregroundStyle(P.ink2).lineLimit(1)
                 }
@@ -94,7 +94,10 @@ struct CornerAnswer: View {
                 .help(copiedReply ? tr("已复制", "Copied") : tr("复制", "Copy"))
             }
             if phase != .approval {
-                Button { session.closeCorner() } label: {
+                Button { [revision = session.corner?.revision, instance = session.cornerSurface?.instanceID] in
+                    guard revision == session.corner?.revision, instance == session.cornerSurface?.instanceID else { return }
+                    session.closeCorner()
+                } label: {
                     Image(systemName: "xmark").font(.system(size: 14, weight: .medium))
                 }
                 .buttonStyle(SeedIconButton(size: 28))
@@ -147,7 +150,8 @@ struct CornerAnswer: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(state.questionOptions, id: \.self) { option in
-                    Button {
+                    Button { [revision = session.corner?.revision] in
+                        guard let revision, session.canChooseQuestion(revision) else { return }
                         state.chooseQuestionOption(option)
                     } label: {
                         Text(option)

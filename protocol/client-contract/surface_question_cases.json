@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "cases": [
+    {
+      "id": "countdown_follow_up",
+      "timer": {
+        "surface_id": "days", "op": "upsert", "placement": "island", "lifecycle": "ephemeral",
+        "fallback_text": "场次", "data": {"name": "第一组"},
+        "components": [
+          {"id": "root", "type": "Row", "children": ["name", "timer"]},
+          {"id": "name", "type": "Text", "text": {"@path": "/name"}},
+          {"id": "timer", "type": "Countdown", "duration_ms": 30000, "sound_on_end": false}
+        ]
+      },
+      "question": {
+        "kind": "transcript", "role": "agent", "text": "查看哪天？", "final": true,
+        "question": true, "options": ["周六", "周日"]
+      },
+      "after_dismiss": "surface",
+      "after_answer_and_patch": null
+    }
+  ]
+}

@@ -3290,6 +3290,21 @@ function island(){
   }
   let pausedByIdleSilence=false,listeningPaused=false,liveConfirmationNote=false;
   let answerRevision=0,lastOutput=null,dismissedOutput=null;
+  // A reply can hide the card without stopping its timer. A patch to that same
+  // entry must not bring it back after the user already answered.
+  const questionSurfaces=new WeakMap();
+  function keepSurfaceBehindQuestion(entry,revision){
+    // Only an unanswered question may transfer its card to a replacement.
+    const owner=questionSurfaces.get(entry);
+    if(owner===undefined||(corner?.question&&owner===lastOutput?.revision))
+      questionSurfaces.set(entry,revision);
+    if(live&&live.replyRevision===revision)live.surfaceQuestionRevision=revision;
+  }
+  function retireSurfaceQuestion(){
+    if(!activeConfirmId&&corner?.kind==="reply"&&corner.question&&
+       live?.surfaceQuestionRevision!=null&&lastOutput?.revision===live.surfaceQuestionRevision)
+      dismissOutput();
+  }
   const bumpAnswerRevision=()=>++answerRevision;
   function stripLegacyConfirmation(text,question=false,options=[]){
     const opts=Array.isArray(options)?options.map(v=>String(v||"").trim()).filter(Boolean):[];
@@ -3404,15 +3419,15 @@ function island(){
   function showOutput(kind,text,question=false,note="",revision=answerRevision,explicitOptions=null,problemMeta=null){
     if((!cornerEnabled&&cornerChecked)||!text||activeConfirmId)return false;
     if(kind==="problem")clearChoices();
-    if(corner?.kind==="surface"&&kind==="reply"){
-      if(!editing&&!live)ready();
-      return true;
-    }
     const rawOpts=explicitOptions!==null?explicitOptions:(kind==="reply"&&choicesActive?choiceHandler.options:[]);
     const stripped=stripLegacyConfirmation(text,question||rawOpts.length>0,rawOpts);
     if(!stripped.text)return false;
     const options=kind==="reply"?stripped.options:[];
     question=question||options.length>0;
+    if(corner?.kind==="surface"&&kind==="reply"&&!question){
+      if(!editing&&!live)ready();
+      return true;
+    }
     const routing=kind==="problem"?resolveProblemRouting(problemMeta):null;
     const problemKind=routing?.problemKind;
     const settingsPane=routing?.settingsPane;
@@ -3425,6 +3440,7 @@ function island(){
     // updates text in-place without destroying scroll position or text selection.
     const sameStream=Boolean(corner&&kind==="reply"&&corner.kind==="reply"&&lastOutput?.revision===revision);
     dismissedOutput=null;
+    if(question&&islandSurfaceStore?.ephemeral)keepSurfaceBehindQuestion(islandSurfaceStore.ephemeral,revision);
     lastOutput={revision,text:stripped.text,kind};
     const cardId=sameStream?corner.id:crypto.randomUUID();
     const seq=sameStream?(corner.seq||0)+1:1;
@@ -3435,10 +3451,12 @@ function island(){
     }
     return true;
   }
-  function dismissOutput(){
+  function dismissOutput(restoreSurface=false){
     if(!corner||corner.kind==="approval")return;
     dismissedOutput={revision:lastOutput?.revision??answerRevision,kind:corner.kind,text:corner.text};
     if(corner.kind==="surface")islandSurfaceStore.dismiss(corner.entry.surface.surfaceId);
+    else if(restoreSurface&&corner.question&&islandSurfaceStore?.ephemeral&&
+            questionSurfaces.get(islandSurfaceStore.ephemeral)===lastOutput?.revision)renderIslandSurface(true);
     else{present(null);clearChoices();}
   }
   async function declineActiveConfirm(id=activeConfirmId){
@@ -3466,7 +3484,7 @@ function island(){
       return;
     }
     if(activeConfirmId)return;
-    if(m.action==="dismiss")dismissOutput();
+    if(m.action==="dismiss")return dismissOutput(true);
     if(m.action==="settings"&&corner.kind==="problem")panel(corner.settingsPane||"settings");
     if(m.action==="privacy-settings"&&corner.kind==="problem"){dismissOutput();panel("privacy-settings");}
     if(m.action==="account-settings"&&corner.kind==="problem"){dismissOutput();panel("account-settings");}
@@ -3510,7 +3528,7 @@ function island(){
   listen("answer_escape",()=>{
     view?.hideMenu();
     if(activeConfirmId)declineActiveConfirm(activeConfirmId);
-    else dismissOutput();
+    else dismissOutput(true);
   });
   addEventListener("keydown",e=>{
     if(e.key==="Escape"&&!e.repeat&&activeConfirmId){
@@ -3611,10 +3629,16 @@ function island(){
     },
     onChange(){renderIslandSurface();},
   }):null;
-  function renderIslandSurface(){
+  function renderIslandSurface(reveal=false){
     if(!surfaceSlot||!islandSurfaceStore)return;
     // Keep the surface in its store while the confirmation owns the island.
     if(activeConfirmId&&surfaceSlot.hidden)return;
+    const pending=!activeConfirmId&&(cornerEnabled||!cornerChecked)&&islandSurfaceStore.ephemeral;
+    if(pending){
+      if(reveal)questionSurfaces.delete(pending);
+      else if(corner?.question)keepSurfaceBehindQuestion(pending,lastOutput?.revision);
+      if(questionSurfaces.has(pending))return;
+    }
     const entry=activeConfirmId?null:islandSurfaceStore.ephemeral;
     surfaceTimerUpdates.length=0;
     surfaceSlot.replaceChildren();
@@ -4106,6 +4130,12 @@ function island(){
         }
         else view?.render();
       }else if(m.kind==="task"&&connected){
+        // A final reply can still own the question after done clears taskId.
+        const owner=live.replyTaskId??live.taskId;
+        if(m.state==="active"&&m.taskId!=null&&owner!=null&&String(m.taskId)!==String(owner))
+          retireSurfaceQuestion();
+        if((m.state==="stopped"||m.state==="failed")&&
+           (m.taskId==null||(owner!=null&&String(m.taskId)===String(owner))))retireSurfaceQuestion();
         if(!["active","done","stopped","failed"].includes(m.state))return;
         const active=m.state==="active";
         if(!active&&m.taskId!=null&&m.taskId!==live.taskId)return;
@@ -4173,6 +4203,7 @@ function island(){
         stopSpeech();reply="";
         scheduleIdlePause(true);
         flush();
+        retireSurfaceQuestion();
         view?.render();
       }else if(m.kind==="user_turn"){
         liveTerminalError=null;
@@ -4205,6 +4236,7 @@ function island(){
         const isQ=Boolean(m.question);
         const stripped=stripLegacyConfirmation(m.text,isQ,m.options);
         if(!stripped.text)return;
+        live.replyTaskId=live.taskId;
         live.lastAnswer=stripped.text;
         live.lastQuestion=isQ;
         if(!live.replyRevision||live.replyDone){live.replyRevision=bumpAnswerRevision();live.replyDone=false;}
@@ -4245,6 +4277,7 @@ function island(){
       lastLiveStream="";
       if(current()){
         if(end?.stopped){
+          retireSurfaceQuestion();
           listeningPaused=true;
           view?.render();
         }else if(end?.muted){
@@ -4665,6 +4698,7 @@ function island(){
   });
   listen("task-stop",()=>{
     if(live?.connected){
+      retireSurfaceQuestion();
       live.working=false;
       live.planning=false;
       $("keyboard").disabled=false;
