@@ -158,6 +158,9 @@ pub fn answer_publish(app: AppHandle, window: WebviewWindow, mut card: Option<Va
     {
         return Err("拒绝请求".into());
     }
+    if crate::is_shutting_down() {
+        return Ok(());
+    }
     let answer = app.get_webview_window("answer").ok_or("missing answer")?;
     let state = app.state::<Answer>();
     let hide = card.is_none();
@@ -207,6 +210,9 @@ pub fn answer_current(app: AppHandle, window: WebviewWindow) -> Result<Option<Va
     if window.label() != "answer" {
         return Err("拒绝请求".into());
     }
+    if crate::is_shutting_down() {
+        return Ok(None);
+    }
     let state = app.state::<Answer>();
     Ok(state.0.lock().map_err(|_| "answer unavailable")?.clone())
 }
@@ -222,6 +228,9 @@ pub fn answer_event(
     crate::log_bridge_note("INFO", "answer_event_enter", Some(&action), None, None);
     if window.label() != "answer" {
         return Err("拒绝请求".into());
+    }
+    if crate::is_shutting_down() {
+        return Ok(());
     }
     let state = app.state::<Answer>();
     let mut current = state.0.lock().map_err(|_| "answer unavailable")?;
