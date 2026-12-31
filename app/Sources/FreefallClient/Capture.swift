@@ -585,6 +585,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         let (observer, s): (NSObjectProtocol?, SCStream?) = stopLock.withLock {
             _stopped = true
             _pendingToken &+= 1
+            _snapshotFailureStreak = 0
             let o = _drawObserver
             _drawObserver = nil
             let st = _stream
@@ -659,7 +660,10 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     /// then the watchdog must not take the dead stream's silence for a quiet
     /// screen and send pictures of its old display.
     func streamStopped(_ error: Error) {
-        stopLock.withLock { _pendingToken &+= 1 }
+        stopLock.withLock {
+            _pendingToken &+= 1
+            _snapshotFailureStreak = 0
+        }
         stopWatchdog()
         queue.async { [self] in
             filterGeneration &+= 1
@@ -695,13 +699,27 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     var watchdog: DispatchSourceTimer?
     /// The stream's current content filter, for `snapshot`.
     var snapshotFilter: SCContentFilter?
+    static let snapshotFailureRestartThreshold = 3
+    private var _snapshotFailureStreak = 0
+    var snapshotFailureStreak: Int {
+        get { stopLock.withLock { _snapshotFailureStreak } }
+        set { stopLock.withLock { _snapshotFailureStreak = newValue } }
+    }
+
     /// One fresh picture with the stream's own filter and `cfg`, or nil.
     /// Replaceable in tests.
     lazy var snapshot: (SCStreamConfiguration, @escaping (CVPixelBuffer?) -> Void) -> Void = { [weak self] cfg, done in
-        guard let self, !self.stopped, let filter = self.snapshotFilter, self.options.preflight() else { return done(nil) }
+        guard let self, !self.stopped, let filter = self.snapshotFilter else { return done(nil) }
+        guard self.options.preflight() else {
+            self.captureLogger.log(.capture, level: .error, "screenshot capture skipped: Screen Recording preflight false")
+            self.streamStopped(ScreenCaptureInterruption.permission)
+            return done(nil)
+        }
         SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: cfg) { [weak self] sb, error in
             if let error {
                 self?.handleSnapshotError(error)
+            } else if sb?.imageBuffer != nil {
+                self?.snapshotFailureStreak = 0
             }
             done(sb?.imageBuffer)
         }
@@ -712,6 +730,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     func handleSnapshotError(_ error: Error) {
         let ns = error as NSError
         if let interruption = ScreenCaptureInterruption.reason(for: error) {
+            snapshotFailureStreak = 0
             captureLogger.log(.capture, level: .error,
                               "screenshot capture interrupted kind=\(interruption.sharingCode) domain=\(ns.domain) code=\(ns.code)")
             onLog?("screenshot interrupted: \(interruption.sharingCode) (\(ns.domain) \(ns.code))")
@@ -719,9 +738,24 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 streamStopped(error)
             }
         } else {
+            let streak: Int = stopLock.withLock {
+                guard !_stopped else { return 0 }
+                _snapshotFailureStreak += 1
+                if _snapshotFailureStreak >= Self.snapshotFailureRestartThreshold {
+                    let reached = _snapshotFailureStreak
+                    _snapshotFailureStreak = 0
+                    return reached
+                }
+                return _snapshotFailureStreak
+            }
             captureLogger.log(.capture, level: .error,
-                              "screenshot capture failed domain=\(ns.domain) code=\(ns.code)")
+                              "screenshot capture failed domain=\(ns.domain) code=\(ns.code) streak=\(streak)")
             onLog?("screenshot failed: \(ns.domain) (\(ns.code))")
+            if streak >= Self.snapshotFailureRestartThreshold && !stopped {
+                captureLogger.log(.capture, level: .warning,
+                                  "screenshot failure streak reached \(streak); restarting capture stream domain=\(ns.domain) code=\(ns.code)")
+                streamStopped(error)
+            }
         }
     }
 
@@ -1121,6 +1155,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                     return
                 }
                 guard !self.stopped, self.filterGeneration == generation else { return }
+                self.snapshotFailureStreak = 0
                 // An older stream callback may arrive while a snapshot is in flight.
                 // Unknown timing can veto a late snapshot but cannot prove freshness.
                 switch kind {
@@ -1290,9 +1325,11 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         // Idle means unchanged from the stream, which may differ from a snapshot.
         if let status, status != .complete, !(status == .idle && awaitingCruise) {
             if status != .idle { return }
+            snapshotFailureStreak = 0
             heartbeatIfDue(pb, area: area, captured: captured)
             return
         }
+        snapshotFailureStreak = 0
         if !fromSnapshot && status != .idle { completeGeneration &+= 1 }
         framesSeen += 1
         let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)

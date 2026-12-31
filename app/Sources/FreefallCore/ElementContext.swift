@@ -52,6 +52,41 @@ public enum ElementContext {
         return String(n.prefix(nameLimit))
     }
 
+    /// Extract a field label from an `AXTitleUIElement` target (AppKit's standard
+    /// link from labeled form fields such as `收件人：` / `主题：` to their static
+    /// label). Reads `value` strictly when `role == "AXStaticText"` so editable
+    /// inputs and password fields are never read.
+    public static func titleFromLabelElement(
+        role: String,
+        subrole: String,
+        title: String,
+        label: String,
+        value: String?
+    ) -> String {
+        guard !isSecure(role: role, subrole: subrole) else { return "" }
+        let staticValue = role == "AXStaticText" ? (value ?? "") : ""
+        let raw = [title, label, staticValue].first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? ""
+        let collapsed = raw.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return String(collapsed.prefix(nameLimit))
+    }
+
+    /// Allowlisted semantic form-field `AXIdentifier` tokens used only when an
+    /// input exposes no `AXTitle` / `AXDescription` / `AXPlaceholderValue` /
+    /// `AXHelp` / `AXTitleUIElement`. Never forwards arbitrary opaque or user IDs.
+    public static func semanticFieldIdentifier(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 48 else { return "" }
+        let lowered = trimmed.lowercased()
+        let allowed = [
+            "tofield", "to_field", "to-field", "toaddressfield", "recipientfield", "recipient_field", "recipientsfield",
+            "ccfield", "cc_field", "cc-field", "bccfield", "bcc_field", "bcc-field",
+            "subjectfield", "subject_field", "subject-field", "emailsubject",
+            "messagebody", "message_body", "composebody", "compose_body", "emailbody", "email_body",
+            "searchfield", "search_field", "search-field",
+        ]
+        return allowed.contains(lowered) ? trimmed : ""
+    }
+
     /// The name an unnamed element inherits for its children: its own title
     /// or description, else the one it inherited. Windows pass theirs on
     /// to nobody: a document title ("Blog post draft") says nothing about
