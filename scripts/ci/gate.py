@@ -105,6 +105,25 @@ def tracked_text_files(skip: tuple[str, ...] = SKIP_DIRS) -> list[Path]:
     return files
 
 
+def _public_contact_line(rel: Path, lines: list[str]) -> int | None:
+    """Only the existing public contact in each published site footer, once per page."""
+    if rel.as_posix() not in (
+        "website/index.html",
+        "website/download/index.html",
+        "website/opensource/index.html",
+        "website/product/index.html",
+    ):
+        return None
+    address = "contact" + "@" + "starixs.com"
+    contact = f'          <div class="footer-contact">{address}</div>'
+    try:
+        start = lines.index('  <footer class="site-footer">')
+        end = lines.index("  </footer>", start + 1)
+        return lines.index(contact, start + 1, end) + 1
+    except ValueError:
+        return None
+
+
 def leaks() -> list[str]:
     problems = []
     for p in tracked_text_files():
@@ -113,9 +132,13 @@ def leaks() -> list[str]:
         except UnicodeDecodeError:
             continue  # binary
         rel = p.relative_to(ROOT)
-        for i, line in enumerate(text.splitlines(), start=1):
+        lines = text.splitlines()
+        contact_line = _public_contact_line(rel, lines)
+        for i, line in enumerate(lines, start=1):
             if MACHINE_PATH.search(line):
                 problems.append(f"{rel}:{i}: machine path: {line.strip()[:160]}")
+            if i == contact_line:
+                continue
             for m in _iter_emails(line):
                 if not EMAIL_OK.search(m.group(0)):
                     problems.append(f"{rel}:{i}: email: {line.strip()[:160]}")

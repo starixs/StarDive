@@ -146,8 +146,7 @@ def test_dsl_to_stardive_line_uses_session_platform_not_host_sys_platform(monkey
     monkeypatch.setattr(real_sys, "platform", "darwin")
     monkeypatch.setattr(act_keys, "sys", types.SimpleNamespace(platform="darwin"))
     assert (
-        dsl_to_stardive_line(ActionCommand("key", {"combo": "delete"}), 1280, 800, platform="windows")
-        == "press delete"
+        dsl_to_stardive_line(ActionCommand("key", {"combo": "delete"}), 1280, 800, platform="windows") == "press delete"
     )
     assert (
         dsl_to_stardive_line(ActionCommand("key", {"combo": "shift+delete"}), 1280, 800, platform="windows")
