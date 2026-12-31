@@ -17,6 +17,14 @@ def test_parsers_and_aliases():
         native._parse_command_exe(r'"C:\Program Files\SampleBrowser\sbrowser.exe" --single-argument %1')
         == r"C:\Program Files\SampleBrowser\sbrowser.exe"
     )
+    for path in (
+        r"C:\Tools.exe\Browser\browser.exe",
+        r"C:\Tools.ExE-preview\Browser Beta\browser.exe",
+        r"D:\工具\browser.exe.preview\Browser.EXE",
+    ):
+        assert native._parse_command_exe(f"{path} --open %1") == path
+        assert native._parse_command_exe(path) == path
+    assert native._parse_command_exe(r"C:\Browser\browser.exe.bak --open other.exe") is None
     assert native._parse_command_exe(r"\\remote\share\evil.exe %1") is None
     assert native._same_app_image(r"C:\Apps\SampleChat\SampleChat.exe", r"C:\Apps\SampleChat\app\SampleChat.exe")
     assert not native._same_app_image(r"C:\Apps\SampleChat\SampleChat.exe", r"C:\Other\SampleChat.exe")

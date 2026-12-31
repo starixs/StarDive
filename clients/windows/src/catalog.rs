@@ -17,22 +17,18 @@ use std::collections::HashMap;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-#[cfg(feature = "client-core")]
-use crate::winlist::exe_matches;
+fn strip_exe(name: &str) -> &str {
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if ext.eq_ignore_ascii_case("exe") => stem,
+        _ => name,
+    }
+}
 
-#[cfg(not(feature = "client-core"))]
-fn exe_matches(image_path: &str, name: &str) -> bool {
+/// Compare just the final component, with an optional case-insensitive .exe suffix.
+pub fn exe_matches(image_path: &str, name: &str) -> bool {
     let file = image_path.rsplit(['\\', '/']).next().unwrap_or(image_path);
-    let stem = file
-        .strip_suffix(".exe")
-        .or_else(|| file.strip_suffix(".EXE"))
-        .unwrap_or(file);
-    let want = name.rsplit(['\\', '/']).next().unwrap_or(name);
-    let want = want
-        .strip_suffix(".exe")
-        .or_else(|| want.strip_suffix(".EXE"))
-        .unwrap_or(want);
-    !want.is_empty() && stem.eq_ignore_ascii_case(want)
+    let want = strip_exe(name.rsplit(['\\', '/']).next().unwrap_or(name));
+    !want.is_empty() && strip_exe(file).eq_ignore_ascii_case(want)
 }
 
 struct SingleFlightState<T> {
@@ -713,10 +709,7 @@ pub fn normalize_exe_name(raw: &str) -> String {
 /// Extract the lowercase executable stem from a Windows path, if any.
 pub fn exe_stem(path: &str) -> Option<String> {
     let file = path.rsplit(['\\', '/']).next()?.trim();
-    let stem = file
-        .strip_suffix(".exe")
-        .or_else(|| file.strip_suffix(".EXE"))
-        .unwrap_or(file);
+    let stem = strip_exe(file);
     (!stem.is_empty()).then(|| stem.to_ascii_lowercase())
 }
 
@@ -742,8 +735,17 @@ pub fn parse_command_exe(command: &str) -> Option<String> {
         rest.split('"').next()?.trim()
     } else {
         let lower = s.to_ascii_lowercase();
-        let idx = lower.find(".exe")?;
-        let end = idx + 4;
+        // Ignore ".exe" inside a directory component. A malformed suffix
+        // in the filename must not let an argument become part of the path.
+        let end = lower
+            .match_indices(".exe")
+            .map(|(idx, suffix)| idx + suffix.len())
+            .find(|&end| {
+                !s[end..]
+                    .bytes()
+                    .take_while(|b| !b.is_ascii_whitespace())
+                    .any(|b| b == b'\\')
+            })?;
         if let Some(next) = s.as_bytes().get(end)
             && !next.is_ascii_whitespace()
         {
@@ -1854,6 +1856,40 @@ mod tests {
             exe_path: r"C:\Program Files\SampleBrowser\sbrowser.exe".into(),
             exe_stem: "sbrowser".into(),
         }
+    }
+
+    #[test]
+    fn mixed_case_exe_suffix_matches_without_relaxing_the_stem() {
+        let image = r"C:\Apps\示例.App.ExE";
+        assert_eq!(exe_stem(image).as_deref(), Some("示例.app"));
+        for query in ["示例.app", "示例.APP.eXe", r"D:\Tools\示例.app.EXE"] {
+            assert!(exe_matches(image, query));
+            assert_eq!(
+                classify_process(query, image, None, &VersionNames::default(), None, &[]),
+                Some(MatchTier::Identity)
+            );
+        }
+        assert!(!exe_matches(image, "示例"));
+        assert!(!exe_matches(image, "示例.app.exe.bak"));
+        assert!(!exe_matches(image, ".eXe"));
+    }
+
+    #[test]
+    fn command_exe_only_stops_at_an_executable_boundary() {
+        for exe in [
+            r"C:\Tools.exe\Browser\browser.exe",
+            r"C:\Tools.ExE-preview\Browser Beta\browser.exe",
+            r"D:\工具\browser.exe.preview\Browser.EXE",
+        ] {
+            assert_eq!(parse_command_exe(&format!("{exe} --open %1")).as_deref(), Some(exe));
+            assert_eq!(parse_command_exe(exe).as_deref(), Some(exe));
+        }
+        assert_eq!(parse_command_exe(r"C:\Browser\browser.exe.bak %1"), None);
+        assert_eq!(parse_command_exe(r"C:\Browser\browser.exe.bak --open other.exe"), None);
+        assert_eq!(
+            parse_command_exe(r"C:\Browser\browser.exe --open other.exe").as_deref(),
+            Some(r"C:\Browser\browser.exe")
+        );
     }
 
     #[test]

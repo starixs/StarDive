@@ -2,6 +2,7 @@
 
 import ctypes as c
 import os
+import re
 import subprocess as sp
 import threading
 import time
@@ -201,10 +202,11 @@ def _parse_command_exe(command):
         end = s.find('"', 1)
         path = s[1:end].strip() if end > 1 else ""
     else:
-        idx = s.lower().find(".exe")
-        if idx < 0:
+        # Skip suffixes inside directory components, as in the Rust catalog.
+        match = re.search(r"\.exe(?![^\s\\]*\\)", s, re.IGNORECASE | re.ASCII)
+        if match is None:
             return None
-        end = idx + 4
+        end = match.end()
         if end < len(s) and not s[end].isspace():
             return None
         path = s[:end].strip()
