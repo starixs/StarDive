@@ -745,7 +745,7 @@ def test_click_loop_monotonic_l0_to_l1_to_l2_never_ping_pongs_to_fullscreen(monk
                 "click 500 500\n",  # Step 0 (L0 fullscreen) -> pre_click_roi or L0->L1
                 "click 500 500\n",  # Step 1 (L1 ROI) -> dispatched_no_visual_change -> MUST drill L1 -> L2!
                 "click 500 500\n",  # Step 2 (L2 ROI) -> dispatched_no_visual_change -> MUST stay in L2, NOT L0!
-                "done ok\n",        # Step 3 (still L2 ROI)
+                "done ok\n",  # Step 3 (still L2 ROI)
             ],
             vad_trigger_audio_bytes=3200,
         )
@@ -864,9 +864,13 @@ def test_round1_regressions_typed_continuations_secrets_roi_fallback_and_dialogu
     async def run():
         # 1. P1-1: Open-ended `ask` (no options) -> typed answer preserves context + `references_previous_answer`
         client1 = _client(monkeypatch)
-        peer1a = _NativeVadPeer(vad_replies=[], manual_replies=["ask 会议时间定在几点？\n"], vad_trigger_audio_bytes=3200)
+        peer1a = _NativeVadPeer(
+            vad_replies=[], manual_replies=["ask 会议时间定在几点？\n"], vad_trigger_audio_bytes=3200
+        )
         peer1b = _NativeVadPeer(vad_replies=[], manual_replies=["done 已安排下午三点\n"], vad_trigger_audio_bytes=3200)
-        peer1c = _NativeVadPeer(vad_replies=[], manual_replies=["done 会议时长为30分钟\n"], vad_trigger_audio_bytes=3200)
+        peer1c = _NativeVadPeer(
+            vad_replies=[], manual_replies=["done 会议时长为30分钟\n"], vad_trigger_audio_bytes=3200
+        )
         async with _native_live(monkeypatch, [peer1a, peer1b, peer1c], client=client1) as (agent, _, _mic, _dial):
             assert agent.submit_text("在日历新建会议") is True
             await _until(lambda: agent.turn is not None and agent.turn.done())
@@ -982,14 +986,19 @@ def test_round1_regressions_typed_continuations_secrets_roi_fallback_and_dialogu
 
         client4 = _client(monkeypatch)
         peer4a = _NativeVadPeer(vad_replies=[], manual_replies=["done 已发送\n"], vad_trigger_audio_bytes=3200)
-        peer4b = _NativeVadPeer(vad_replies=[], manual_replies=["ask 发给谁？ | 张三 | 李四\n"], vad_trigger_audio_bytes=3200)
+        peer4b = _NativeVadPeer(
+            vad_replies=[], manual_replies=["ask 发给谁？ | 张三 | 李四\n"], vad_trigger_audio_bytes=3200
+        )
         peer4c = _NativeVadPeer(vad_replies=[], manual_replies=["done 270\n"], vad_trigger_audio_bytes=3200)
         peer4d = _NativeVadPeer(vad_replies=[], manual_replies=["done 北京晴\n"], vad_trigger_audio_bytes=3200)
         peer4e = _NativeVadPeer(vad_replies=[], manual_replies=["ask 几点开始？\n"], vad_trigger_audio_bytes=3200)
         peer4f = _NativeVadPeer(vad_replies=[], manual_replies=["done 已完成\n"], vad_trigger_audio_bytes=3200)
-        async with _native_live(
-            monkeypatch, [peer4a, peer4b, peer4c, peer4d, peer4e, peer4f], client=client4
-        ) as (agent, _, _mic, _dial):
+        async with _native_live(monkeypatch, [peer4a, peer4b, peer4c, peer4d, peer4e, peer4f], client=client4) as (
+            agent,
+            _,
+            _mic,
+            _dial,
+        ):
             retire_flags_at_stream: list[bool] = []
             orig_stream_turn = agent.adapter.stream_turn
 
@@ -1055,6 +1064,85 @@ def test_round1_regressions_typed_continuations_secrets_roi_fallback_and_dialogu
             assert agent.submit_text("打开记事本") is True
             await _until(lambda: agent.stats["turns"] >= 6 and agent.turn.done())
             assert retire_flags_at_stream[-1] is True
+            assert agent.context.voice_floor is not None
+
+    asyncio.run(run())
+
+
+def test_self_quit_and_spoken_fallback_confirm_isolation_parity(monkeypatch):
+    """Verify #1025 + #1042 interaction boundaries:
+    1) `_sanitize_internal_voice_goal` never pins self-quit utterances;
+    2) `spoken_fallback=True` uses spoken confirm rules (`confirm_text_input=False`) so valid spoken
+       approvals preserve task context and rejected casual replies on `quit_self` isolate;
+    3) self-quit fast-lane / confirmation clears `_awaiting_ask_reply` and `_paused_voice_ask_goal`.
+    """
+    from freefall.live.qwen_direct import _PendingConfirm, _sanitize_internal_voice_goal
+    from freefall.stardive.dsl import ActionCommand
+
+    assert _sanitize_internal_voice_goal("退出你自己") == ""
+    assert _sanitize_internal_voice_goal("退出 StarDive") == ""
+    assert _sanitize_internal_voice_goal("用计算器算15乘18") == "用计算器算15乘18"
+
+    async def run():
+        client = _client(monkeypatch)
+        peer1 = _NativeVadPeer(vad_replies=[], manual_replies=["done 已删掉\n"], vad_trigger_audio_bytes=3200)
+        peer2 = _NativeVadPeer(vad_replies=[], manual_replies=["done 已打开\n"], vad_trigger_audio_bytes=3200)
+        async with _native_live(monkeypatch, [peer1, peer2], client=client) as (agent, _, _mic, _dial):
+            agent.s.capabilities.add("app.quit")
+            agent.s.owner = True
+            agent.s.owner_proof = "owner-proof-test"
+            # 1) Self-quit fast-lane clears `_awaiting_ask_reply` and `_paused_voice_ask_goal`.
+            agent._awaiting_ask_reply = True
+            agent._paused_voice_ask_goal = "帮我算 15 乘 18"
+            agent.context.queue_goal("帮我算 15 乘 18", "asked", source="voice")
+            await agent.run_text_once("退出 StarDive")
+            assert agent._awaiting_ask_reply is False
+            assert agent._paused_voice_ask_goal == ""
+            assert agent._pending_confirm is not None and agent._pending_confirm.cmd.verb == "quit_self"
+
+            # 2) Spoken-fallback approval (`删掉吧`) on non-quit Gate 4 confirm keeps active task context!
+            agent._pending_confirm = _PendingConfirm(
+                token="cfm_del_1",
+                summary="删除文件",
+                cmd=ActionCommand(verb="click", args={"x": 500, "y": 500}, raw="click 500 500"),
+                line="click 320 200",
+                mode="drive",
+                sensitive_intent=True,
+                goal_text="删除临时文件",
+            )
+            agent.context._step_counter = 2
+            agent.context.voice_floor = None
+            agent.context.queue_goal("删除临时文件", "active", source="text")
+            agent.context.retire_previous_items = False
+            assert agent.submit_text("删掉吧", spoken_fallback=True) is True
+            await _until(lambda: agent.turn is not None and agent.turn.done())
+            assert agent.context.voice_floor is None
+
+            # 3) Spoken-fallback casual `"好的"` while `quit_self` is pending is NOT a valid self-quit approval,
+            #    so it must isolate as a new unrelated turn instead of skipping isolation!
+            agent._pending_confirm = _PendingConfirm(
+                token="cfm_quit_1",
+                summary="退出 StarDive",
+                cmd=ActionCommand(verb="quit_self", args={}, raw="quit_self"),
+                line="quit_self",
+                mode="drive",
+                sensitive_intent=False,
+                goal_text="退出 StarDive",
+            )
+            agent.context._step_counter = 4
+            agent.context.voice_floor = None
+            agent.context.queue_goal("打开计算器", "active", source="text")
+            retire_seen: list[bool] = []
+            orig_stream = agent.adapter.stream_turn
+
+            def _spy(*args, **kwargs):
+                retire_seen.append(bool(agent.context.retire_previous_items))
+                return orig_stream(*args, **kwargs)
+
+            monkeypatch.setattr(agent.adapter, "stream_turn", _spy)
+            assert agent.submit_text("好的", spoken_fallback=True) is True
+            await _until(lambda: agent.stats["turns"] >= 2 and agent.turn.done())
+            assert retire_seen and retire_seen[-1] is True
             assert agent.context.voice_floor is not None
 
     asyncio.run(run())

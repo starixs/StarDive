@@ -404,6 +404,7 @@ def _sanitize_internal_voice_goal(raw: str) -> str:
     if (
         is_checkpoint_resume_phrase(text)
         or _is_confirm_cancel_phrase(text)
+        or is_self_quit_intent(text)
         or bool(len(text) <= 32 and _CONFIRM_APPROVE_RE.fullmatch(text))
     ):
         return ""
@@ -822,9 +823,7 @@ def dsl_to_stardive_line(
     has_crop_region = crop_region is not None and crop_region[2] > 0 and crop_region[3] > 0
     has_crop_box = crop_box is not None and crop_box[2] > crop_box[0] and crop_box[3] > crop_box[1]
     box_src_w, box_src_h = (
-        crop_src_dim
-        if (crop_src_dim is not None and crop_src_dim[0] > 0 and crop_src_dim[1] > 0)
-        else (width, height)
+        crop_src_dim if (crop_src_dim is not None and crop_src_dim[0] > 0 and crop_src_dim[1] > 0) else (width, height)
     )
 
     def _global_frac_x(x_norm: float) -> float:
@@ -2525,6 +2524,8 @@ class QwenDirectLiveAgent:
         )
         self._checkpoint_paused = True
         self._pending_ask_options.clear()
+        self._awaiting_ask_reply = False
+        self._paused_voice_ask_goal = ""
         self._unconfirmed = ""
         self._discard_queued_turns("superseded")
         if self.duplex:
@@ -4264,6 +4265,8 @@ class QwenDirectLiveAgent:
             if prestreamed_audio:
                 await self._retire_prestreamed_audio("local_fast_lane")
             self._pending_ask_options.clear()
+            self._awaiting_ask_reply = False
+            self._paused_voice_ask_goal = ""
             await self.s.label("Working")
             rcpt, ctrl = await self._request_self_quit_confirmation(text_input=text_input, goal_text=cleaned)
             if ctrl == "failed":
@@ -5317,7 +5320,11 @@ class QwenDirectLiveAgent:
             pending_confirm_for_turn = None
         stale_confirm_cutoff = (
             pending_confirm_for_turn.created_at
-            + (_SELF_QUIT_CONFIRM_SETTLE_S if _pending_confirm_verb(pending_confirm_for_turn) == "quit_self" and audio_pcm else 0.0)
+            + (
+                _SELF_QUIT_CONFIRM_SETTLE_S
+                if _pending_confirm_verb(pending_confirm_for_turn) == "quit_self" and audio_pcm
+                else 0.0
+            )
             if pending_confirm_for_turn is not None
             else None
         )
@@ -5348,7 +5355,11 @@ class QwenDirectLiveAgent:
         self_quit_explicitly_resolved = False
         confirm_text_input = text_input and not spoken_fallback
         if audio_pcm or text_input:
-            if pending_confirm_for_turn is not None and _pending_confirm_verb(pending_confirm_for_turn) == "quit_self" and audio_pcm:
+            if (
+                pending_confirm_for_turn is not None
+                and _pending_confirm_verb(pending_confirm_for_turn) == "quit_self"
+                and audio_pcm
+            ):
                 self._active_self_quit_confirm_authority = turn_authority
                 self._in_flight_self_quit_confirm = pending_confirm_for_turn
             self._pending_confirm = None
@@ -5463,7 +5474,7 @@ class QwenDirectLiveAgent:
                 confirm_reply_match = bool(
                     pending_confirm_for_turn is not None
                     and (
-                        _is_confirm_approve_phrase(user_note, pending_confirm_for_turn, text_input=True)
+                        _is_confirm_approve_phrase(user_note, pending_confirm_for_turn, text_input=confirm_text_input)
                         or _is_confirm_cancel_phrase(user_note)
                     )
                 )
@@ -5486,11 +5497,7 @@ class QwenDirectLiveAgent:
                         is_checkpoint_resume_phrase(user_note)
                         and (
                             paused_active
-                            or (
-                                has_active_goal
-                                and goal is not None
-                                and (floor is None or goal.step_id > floor)
-                            )
+                            or (has_active_goal and goal is not None and (floor is None or goal.step_id > floor))
                         )
                     )
                     or _matches_pending_option(user_note, self._pending_ask_options)
@@ -5640,6 +5647,8 @@ class QwenDirectLiveAgent:
                         with suppress(Exception):
                             await self.adapter.discard_native_output(set(native_vad_turn.output_ids))
                 self._pending_ask_options.clear()
+                self._awaiting_ask_reply = False
+                self._paused_voice_ask_goal = ""
                 rcpt, ctrl = await self._request_self_quit_confirmation(text_input=False, goal_text=native_quit_text)
                 if ctrl == "failed":
                     self.stats["last_error"] = rcpt
@@ -5757,7 +5766,9 @@ class QwenDirectLiveAgent:
             and _pending_confirm_verb(pending_confirm_for_turn) == "quit_self"
             and not declining
             and bool(confirm_approve_reply)
-            and _is_confirm_approve_phrase(confirm_approve_reply, pending_confirm_for_turn, text_input=confirm_text_input)
+            and _is_confirm_approve_phrase(
+                confirm_approve_reply, pending_confirm_for_turn, text_input=confirm_text_input
+            )
         )
         self_quit_emitted = False
         if declining or approving_self_quit_direct:
@@ -6059,6 +6070,8 @@ class QwenDirectLiveAgent:
                     self._checkpoint_paused = False
                     self._takeover_paused = False
                     self._pending_ask_options.clear()
+                    self._awaiting_ask_reply = False
+                    self._paused_voice_ask_goal = ""
                     pending_confirm_for_turn = None
                     self_quit_explicitly_resolved = True
                     self._clear_in_flight_self_quit()
@@ -6128,7 +6141,11 @@ class QwenDirectLiveAgent:
                                 active_native_turn.cancel_event.set()
                                 active_native_turn.stop_tx()
                             active_native_turn = None
-                        elif self.duplex and self.duplex.active and (self.duplex.active.sent or self.duplex.active.preview):
+                        elif (
+                            self.duplex
+                            and self.duplex.active
+                            and (self.duplex.active.sent or self.duplex.active.preview)
+                        ):
                             await self.duplex.clear_active_audio()
                         elif prestreamed_audio and isinstance(self.adapter, QwenRealtimeAdapter):
                             with suppress(Exception):
@@ -7611,7 +7628,8 @@ class QwenDirectLiveAgent:
                                 await self._confirm_latched_windows_open()
                             was_audio_only_confirm = audio_only_confirm_step and pending_confirm_for_turn is not None
                             was_self_quit_audio_confirm = bool(
-                                was_audio_only_confirm and _pending_confirm_verb(pending_confirm_for_turn) == "quit_self"
+                                was_audio_only_confirm
+                                and _pending_confirm_verb(pending_confirm_for_turn) == "quit_self"
                             )
                             if (
                                 was_self_quit_audio_confirm
@@ -8325,10 +8343,9 @@ class QwenDirectLiveAgent:
                                     drill_region = compute_funnel_drill_region_norm(
                                         phys_w, phys_h, click_pt, step_crop_region
                                     )
-                                    if (
-                                        drill_region[2] < math.floor(step_crop_region[2])
-                                        or drill_region[3] < math.floor(step_crop_region[3])
-                                    ):
+                                    if drill_region[2] < math.floor(step_crop_region[2]) or drill_region[
+                                        3
+                                    ] < math.floor(step_crop_region[3]):
                                         viewport_stack.append(_freeze_crop_region(step_crop_region))
                                         next_tier = "inspect"
                                         next_inspect_src = "click_loop"
@@ -8731,9 +8748,7 @@ class QwenDirectLiveAgent:
                             or (text_input and text_continues_task)
                         )
                         active_vg = (
-                            self.adapter._active_voice_goal
-                            if isinstance(self.adapter, QwenRealtimeAdapter)
-                            else ""
+                            self.adapter._active_voice_goal if isinstance(self.adapter, QwenRealtimeAdapter) else ""
                         )
                         pinned_vg = (
                             self.adapter._pinned_voice_transcript
@@ -9881,7 +9896,13 @@ class QwenDirectLiveAgent:
                     self._paused_voice_ask_goal = ""
                     self.adapter.retire_active_goal()
                 elif not self.context.active_primary_goal_text:
-                    if revoked_mid_turn or sensitive_intent or pure_audio_confirm_turn or had_pending_confirm:
+                    if (
+                        revoked_mid_turn
+                        or sensitive_intent
+                        or pure_audio_confirm_turn
+                        or had_pending_confirm
+                        or _pending_confirm_verb(self._pending_confirm) == "quit_self"
+                    ):
                         self._paused_voice_ask_goal = ""
                         self.adapter._active_voice_goal = ""
                         self.adapter._pinned_voice_transcript = ""
