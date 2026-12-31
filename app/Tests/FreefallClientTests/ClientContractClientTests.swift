@@ -583,6 +583,12 @@ struct ClientContractClientTests {
             let input: String
             let expect_subpath: String?
         }
+        struct BrowserQueryCase: Decodable {
+            let id: String
+            let rule: String
+            let query: String
+            let expect_is_default_browser: Bool
+        }
         struct CatalogApp: Decodable {
             let id: String
             let display_name: String
@@ -602,6 +608,7 @@ struct ClientContractClientTests {
         let schema: Int
         let url_cases: [URLCase]
         let folder_cases: [FolderCase]
+        let default_browser_queries: [BrowserQueryCase]
         let app_cases: [AppCase]
     }
 
@@ -648,7 +655,8 @@ struct ClientContractClientTests {
         let fixture = try Self.load("open_resolution.json", as: OpenResolutionFile.self)
         #expect(fixture.schema == 1)
         #expect(fixture.url_cases.count >= 8)
-        #expect(fixture.folder_cases.count >= 5)
+        #expect(fixture.folder_cases.count >= 10)
+        #expect(fixture.default_browser_queries.count >= 7)
         #expect(fixture.app_cases.count >= 7)
 
         // 1. URL validation cases against OpenTarget.linkURL
@@ -705,6 +713,51 @@ struct ClientContractClientTests {
                 #expect(resolved == nil, "\(c.id): expected nil for rejected folder \(c.input)")
             }
         }
+        // Symmetric videos / 视频 alias resolves to macOS Movies directory.
+        for alias in ["videos", "视频", " 视频 "] {
+            #expect(
+                OpenTarget.resolve(alias, home: syntheticHome, isFolder: { knownDirs.contains($0) }, list: { _ in [] })
+                    == .folder(path: "\(syntheticHome)/Movies"),
+                "expected \(alias) -> Movies on macOS"
+            )
+        }
+
+        // 2b. System default-browser queries (CAP-OPEN-01) via OpenTarget + Executor.open
+        let browserApp = URL(fileURLWithPath: "/Applications/SampleBrowser.app")
+        for c in fixture.default_browser_queries {
+            #expect(
+                OpenTarget.isDefaultBrowserQuery(c.query) == c.expect_is_default_browser,
+                "\(c.id): default browser classification mismatch for \(c.query)"
+            )
+            if c.expect_is_default_browser {
+                #expect(
+                    OpenTarget.resolveDefaultBrowser(c.query, defaultHandler: { _ in browserApp })
+                        == .app(path: browserApp.path),
+                    "\(c.id): expected default browser app target"
+                )
+                #expect(
+                    OpenTarget.resolveDefaultBrowser(c.query, defaultHandler: { _ in nil }) == nil,
+                    "\(c.id): missing default browser must fail closed as nil"
+                )
+            }
+        }
+        let executor = Executor(mode: .drive, poster: RecordingPoster())
+        var openedTargets: [OpenTarget] = []
+        executor.defaultHandler = { _ in browserApp }
+        executor.resolveOpen = { _ in nil }
+        executor.performOpen = { target, _ in
+            openedTargets.append(target)
+            return nil
+        }
+        executor.taskOpens = Executor.TaskOpens()
+        let okRes = executor.open("浏览器")
+        #expect(okRes.ok, "Executor.open(\"浏览器\") must open the system default browser")
+        #expect(openedTargets == [.app(path: browserApp.path)])
+        #expect(executor.taskOpens?.lastApp == browserApp)
+
+        executor.defaultHandler = { _ in nil }
+        let missRes = executor.open(" Default Browser ")
+        #expect(!missRes.ok && missRes.error == "open_not_found")
 
         // 3. App multi-ID matching cases against ApplicationNames.installed (real Bundle metadata in temp dirs)
         let fm = FileManager.default

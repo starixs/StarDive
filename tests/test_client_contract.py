@@ -1541,7 +1541,7 @@ def test_open_resolution_fixture_and_cap_open_and_prim04_contract_coverage():
 
     # 2. Folder resolution cases schema check.
     folder_cases = fixture["folder_cases"]
-    assert len(folder_cases) >= 5
+    assert len(folder_cases) >= 10
     for case in folder_cases:
         cid = case["id"]
         assert cid not in seen_ids, f"duplicate open_resolution id {cid}"
@@ -1549,6 +1549,21 @@ def test_open_resolution_fixture_and_cap_open_and_prim04_contract_coverage():
         assert isinstance(case["rule"], str) and case["rule"].startswith("R-OPEN-")
         assert isinstance(case["input"], str) and case["input"]
         assert case["expect_subpath"] is None or isinstance(case["expect_subpath"], str), cid
+
+    # 2b. System default-browser queries schema check (CAP-OPEN-01 symmetric across macOS & Windows).
+    browser_queries = fixture["default_browser_queries"]
+    assert len(browser_queries) >= 7
+    positive_browser_queries = set()
+    for case in browser_queries:
+        cid = case["id"]
+        assert cid not in seen_ids, f"duplicate open_resolution id {cid}"
+        seen_ids.add(cid)
+        assert isinstance(case["rule"], str) and case["rule"].startswith("R-OPEN-")
+        assert isinstance(case["query"], str) and case["query"].strip()
+        assert isinstance(case["expect_is_default_browser"], bool), cid
+        if case["expect_is_default_browser"]:
+            positive_browser_queries.add(case["query"].strip().lower())
+    assert positive_browser_queries == {"浏览器", "browser", "默认浏览器", "系统默认浏览器", "default browser"}
 
     # 3. App multi-ID matching cases schema check.
     app_cases = fixture["app_cases"]

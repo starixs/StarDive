@@ -579,6 +579,10 @@ pub struct Client<T: Transport> {
     /// Session-clock timestamp when uninterrupted `CAPTURE_FRAME_HELD` began (0 ms pixel suppression,
     /// 2.0 s wire report debounce matching macOS `Capture.swift:holdReportAfter`).
     frames_held_pending_since: Option<f64>,
+    /// Active task ID tracked from `task.updated` (1:1 with macOS `ClientSession.activeTaskID`)
+    /// so backend task-scoped state (e.g. last opened browser for follow-up URLs) resets strictly
+    /// at task boundaries rather than on recoverable mid-task `let_go()` calls.
+    active_task_id: Option<String>,
     /// Set on single physical Esc keydown so the host can fail-close any active confirmation card.
     escape_pressed: bool,
     /// Session-clock timestamp of the most recent `halt()` boundary.
@@ -658,6 +662,7 @@ impl<T: Transport> Client<T> {
             last_inspect_was_roi: false,
             frames_held: None,
             frames_held_pending_since: None,
+            active_task_id: None,
             escape_pressed: false,
             last_halt_at: None,
             brain_discard_audio: false,
@@ -1044,7 +1049,15 @@ impl<T: Transport> Client<T> {
         self.wake = None;
         self.finished.clear();
         self.clear_pending_inspect();
+        self.sync_active_task(None);
         self.sync_agent_busy(false);
+    }
+
+    fn sync_active_task(&mut self, next: Option<String>) {
+        if self.active_task_id != next {
+            self.active_task_id = next;
+            self.b.input.set_task_id(self.active_task_id.as_deref());
+        }
     }
 
     fn clear_pending_inspect(&mut self) {
@@ -1367,6 +1380,7 @@ impl<T: Transport> Client<T> {
             self.seed_live = false;
             self.hosted_qwen_text = false;
             self.clear_pending_inspect();
+            self.sync_active_task(None);
         }
         let payload = brain::LiveStop {
             keep_task: keep_task.then_some(true),
@@ -1415,6 +1429,7 @@ impl<T: Transport> Client<T> {
         }
         self.interrupted = true;
         self.clear_transient_observations();
+        self.sync_active_task(None);
         self.halt(NackScope::UserInput)
     }
 
@@ -2109,14 +2124,26 @@ impl<T: Transport> Client<T> {
                     self.wake = None;
                     self.clear_pending_inspect();
                     self.release_input();
+                    self.sync_active_task(None);
                     self.sync_agent_busy(false);
                     if let Some(overlay) = self.b.overlay.as_mut() {
                         overlay.clear();
                     }
                 }
             }
+            BrainEvent::TaskUpdated(t) => {
+                let tid = match &t.task_id {
+                    serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+                    serde_json::Value::Number(n) => Some(n.to_string()),
+                    _ => None,
+                };
+                if t.state == "active" {
+                    self.sync_active_task(tid);
+                } else if tid.is_some() && self.active_task_id == tid {
+                    self.sync_active_task(None);
+                }
+            }
             BrainEvent::LiveTranscript(_)
-            | BrainEvent::TaskUpdated(_)
             | BrainEvent::SafetyStarted(_)
             | BrainEvent::SafetyFinished(_)
             | BrainEvent::ClockReport(_)

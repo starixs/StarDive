@@ -75,11 +75,43 @@ public enum OpenTarget: Equatable, Sendable {
         return international && check.encodedHost?.lowercased() == encoded.lowercased()
     }
 
+    /// System-level default-browser queries (CAP-OPEN-01 / R-OPEN-01), matched
+    /// case-insensitively after trimming whitespace across macOS and Windows.
+    public static let defaultBrowserQueries: Set<String> = [
+        "浏览器", "browser", "默认浏览器", "系统默认浏览器", "default browser",
+    ]
+
+    public static func isDefaultBrowserQuery(_ name: String) -> Bool {
+        defaultBrowserQueries.contains(name.trimmingCharacters(in: .whitespaces).lowercased())
+    }
+
+    public static func resolveDefaultBrowser(
+        _ name: String,
+        defaultHandler: (URL) -> URL?
+    ) -> OpenTarget? {
+        guard isDefaultBrowserQuery(name) else { return nil }
+        for probe in ["https://example.com", "http://example.com"] {
+            if let probeURL = URL(string: probe),
+               let appURL = defaultHandler(probeURL),
+               appURL.isFileURL,
+               !appURL.path.isEmpty {
+                return .app(path: appURL.path)
+            }
+        }
+        return nil
+    }
+
     /// Spoken folder names -> path under the home folder ("" = home itself),
-    /// or an absolute path.
+    /// or an absolute path. Includes localized aliases symmetric with Windows (CAP-OPEN-01).
     public static let folders: [String: String] = [
-        "home": "", "home folder": "", "desktop": "Desktop", "documents": "Documents", "downloads": "Downloads",
-        "pictures": "Pictures", "music": "Music", "movies": "Movies", "public": "Public",
+        "home": "", "home folder": "", "主目录": "", "用户目录": "",
+        "desktop": "Desktop", "桌面": "Desktop",
+        "documents": "Documents", "文档": "Documents",
+        "downloads": "Downloads", "下载": "Downloads",
+        "pictures": "Pictures", "图片": "Pictures",
+        "music": "Music", "音乐": "Music",
+        "movies": "Movies", "videos": "Movies", "视频": "Movies",
+        "public": "Public", "公共": "Public",
         "applications": "/Applications",
     ]
 

@@ -49,8 +49,8 @@ pub(super) struct ActivateOutcome {
 }
 
 fn valid_name(s: &str) -> bool {
-    !s.trim().is_empty()
-        && s.trim() == s
+    let s = s.trim();
+    !s.is_empty()
         && s.len() <= 160
         && !s.starts_with(['-', '.'])
         && !s.contains(['\\', '/', ':', '"', '<', '>', '|', '?', '*'])
@@ -189,6 +189,7 @@ fn find_running_app(
 }
 
 fn find(name: &str) -> Result<App, String> {
+    let name = name.trim();
     let query_kind = app_catalog::classify_open_query_kind(name);
     let entries = catalog::apps_folder_cached();
     let browser = catalog::default_browser_cached();
@@ -997,10 +998,21 @@ mod tests {
 
     #[test]
     fn reject_paths_urls_switches_and_remote_targets() {
-        for n in ["", "file:///abc", "a/b", r"C:\App.exe", "a\nb", "--flag", "a|b"] {
+        for n in [
+            "",
+            "   ",
+            "file:///abc",
+            "a/b",
+            r"C:\App.exe",
+            "a\nb",
+            "--flag",
+            " --flag ",
+            "a|b",
+        ] {
             assert!(!valid_name(n));
         }
         assert!(valid_name("应用 A"));
+        assert!(valid_name(" Notepad "));
         assert!(local_exe(r"C:\Program Files\App\App.exe"));
         for p in [
             r"\\host\share\App.exe",

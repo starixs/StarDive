@@ -514,7 +514,7 @@ pub fn resolve_folder(name: &str, user_profile: &str, is_plain_dir: &dyn Fn(&str
     if trimmed.is_empty() || name.contains('\0') || name.chars().any(char::is_control) {
         return None;
     }
-    if name.split(['\\', '/']).any(|part| part == "..") {
+    if trimmed.split(['\\', '/']).any(|part| part == "..") {
         return None;
     }
     let profile = user_profile.trim().trim_end_matches(['\\', '/']);
@@ -692,10 +692,10 @@ pub struct VersionNames {
 /// `Identity` strictly beats `Localized`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MatchTier {
-    /// Executable filename/stem, package AUMID, or PE `ProductName`/`FileDescription`
-    /// (or the single system default browser from `http\UserChoice`).
+    /// Executable filename/stem, package AUMID, PE `ProductName`, or the single
+    /// system default browser from `http\UserChoice`.
     Identity,
-    /// Localized display name from `shell:AppsFolder`.
+    /// Localized display name from `shell:AppsFolder` or PE `FileDescription`.
     Localized,
 }
 
@@ -952,9 +952,10 @@ fn exact_eq(candidate: &str, query_norm: &str) -> bool {
 }
 
 /// Classify how a running process matches `query` (exact case-insensitive only):
-/// - `Some(MatchTier::Identity)` for executable filename/stem, AUMID, PE `ProductName`/
-///   `FileDescription`, or the system default browser (`http\UserChoice`).
-/// - `Some(MatchTier::Localized)` for an exact `shell:AppsFolder` localized display name.
+/// - `Some(MatchTier::Identity)` for executable filename/stem, AUMID, PE `ProductName`,
+///   or the system default browser (`http\UserChoice`).
+/// - `Some(MatchTier::Localized)` for PE `FileDescription` or an exact `shell:AppsFolder`
+///   localized display name.
 /// - `None` when not matched.
 pub fn classify_process(
     query: &str,
@@ -968,7 +969,7 @@ pub fn classify_process(
     if q.is_empty() {
         return None;
     }
-    // 1. Identity tier: process executable name/stem, package AUMID, PE version metadata,
+    // 1. Identity tier: process executable name/stem, package AUMID, PE ProductName,
     //    or system-level http\UserChoice default browser.
     if exe_matches(image_path, query) {
         return Some(MatchTier::Identity);
@@ -978,9 +979,7 @@ pub fn classify_process(
     {
         return Some(MatchTier::Identity);
     }
-    if version.product_name.as_deref().is_some_and(|p| exact_eq(p, &q))
-        || version.file_description.as_deref().is_some_and(|d| exact_eq(d, &q))
-    {
+    if version.product_name.as_deref().is_some_and(|p| exact_eq(p, &q)) {
         return Some(MatchTier::Identity);
     }
     if is_default_browser_query(query)
@@ -989,7 +988,10 @@ pub fn classify_process(
     {
         return Some(MatchTier::Identity);
     }
-    // 2. Localized tier: exact match on dynamic `shell:AppsFolder` localized display name.
+    // 2. Localized tier: PE FileDescription or exact match on dynamic `shell:AppsFolder` display name.
+    if version.file_description.as_deref().is_some_and(|d| exact_eq(d, &q)) {
+        return Some(MatchTier::Localized);
+    }
     for entry in catalog {
         if !exact_eq(&entry.display_name, &q) {
             continue;
@@ -1494,6 +1496,34 @@ mod tests {
         );
         assert_eq!(resolve_folder("~/../secret", profile, &is_plain_dir), None);
         assert_eq!(link_url(r"C:\SyntheticProfile\tester\Desktop"), Ok(None));
+
+        // 2b. System default-browser queries (CAP-OPEN-01 symmetric with macOS OpenTarget)
+        let synthetic_browser = DefaultBrowser {
+            prog_id: "SampleBrowserURL".into(),
+            exe_path: r"C:\Apps\SampleBrowser\browser.exe".into(),
+            exe_stem: "browser".into(),
+        };
+        for case in doc["default_browser_queries"]
+            .as_array()
+            .expect("default_browser_queries array")
+        {
+            let cid = case["id"].as_str().unwrap();
+            let query = case["query"].as_str().unwrap();
+            let expect = case["expect_is_default_browser"].as_bool().unwrap();
+            assert_eq!(is_default_browser_query(query), expect, "{cid}");
+            if expect {
+                assert_eq!(
+                    lookup_catalog(query, &[], Some(&synthetic_browser)),
+                    CatalogLookup::Found(ResolvedTarget::Desktop(synthetic_browser.exe_path.clone())),
+                    "{cid}: expected default browser target"
+                );
+                assert_eq!(
+                    lookup_catalog(query, &[], None),
+                    CatalogLookup::NotFound,
+                    "{cid}: missing default browser must fail closed"
+                );
+            }
+        }
 
         // 3. Multi-ID app matching cases
         for case in doc["app_cases"].as_array().expect("app_cases array") {
@@ -2016,7 +2046,7 @@ mod tests {
             ),
             None
         );
-        // PE FileDescription matches at Identity tier without needing AppsFolder.
+        // PE FileDescription matches at Localized tier (aligned with classify_process_multi & lookup_catalog).
         assert_eq!(
             classify_process(
                 "Windows 资源管理器",
@@ -2029,7 +2059,46 @@ mod tests {
                 None,
                 &[],
             ),
+            Some(MatchTier::Localized)
+        );
+        // PE ProductName matches at Identity tier.
+        assert_eq!(
+            classify_process(
+                "Microsoft Edge",
+                r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+                None,
+                &VersionNames {
+                    file_description: Some("Microsoft Edge".into()),
+                    product_name: Some("Microsoft Edge".into()),
+                },
+                None,
+                &[],
+            ),
             Some(MatchTier::Identity)
+        );
+        // Well-known folder aliases trim leading/trailing whitespace symmetrically with macOS,
+        // while raw filesystem paths preserve strict trailing-space rejection (`C:\Temp\bar `, `~/bar `).
+        let dirs = [r"C:\Users\alice", r"C:\Users\alice\Desktop", r"C:\Users\alice\Videos"];
+        let is_dir = |p: &str| dirs.iter().any(|d| d.eq_ignore_ascii_case(p));
+        assert_eq!(
+            resolve_folder("  桌面  ", r"C:\Users\alice", &is_dir).as_deref(),
+            Some(r"C:\Users\alice\Desktop")
+        );
+        assert_eq!(
+            resolve_folder(r"C:\Users\alice\Desktop", r"C:\Users\alice", &is_dir).as_deref(),
+            Some(r"C:\Users\alice\Desktop")
+        );
+        assert_eq!(
+            resolve_folder(r"C:\Users\alice\Desktop ", r"C:\Users\alice", &is_dir),
+            None
+        );
+        assert_eq!(
+            resolve_folder(" videos ", r"C:\Users\alice", &is_dir).as_deref(),
+            Some(r"C:\Users\alice\Videos")
+        );
+        assert_eq!(
+            resolve_folder(" 视频 ", r"C:\Users\alice", &is_dir).as_deref(),
+            Some(r"C:\Users\alice\Videos")
         );
     }
 

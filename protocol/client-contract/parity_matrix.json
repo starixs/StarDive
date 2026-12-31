@@ -118,7 +118,7 @@
       "id": "CAP-OPEN-01",
       "area": "primitives",
       "rule": "R-OPEN-01",
-      "summary": "Symmetric multi-ID app, URL (http/https/mailto with Windows drive-path exemption), and folder open resolution from live OS metadata (Identity strictly outranks Localized, ties fail closed without guessing or falling through: ambiguous_app on Windows and nil->open_not_found on macOS, running-process fallback, zero hardcoded third-party brand aliases) with sanitized diagnostics.",
+      "summary": "Symmetric multi-ID app, system default browser query, URL (http/https/mailto with Windows drive-path exemption and task-scoped last-opened browser routing), and localized folder open resolution from live OS metadata (Identity strictly outranks Localized, ties fail closed without guessing or falling through, Windows native open gated to Mode::Drive, zero hardcoded third-party brand aliases) with sanitized diagnostics.",
       "macos": {
         "status": "implemented",
         "code": ["app/Sources/FreefallCore/OpenTarget.swift", "app/Sources/FreefallClient/ApplicationNames.swift", "app/Sources/FreefallClient/Executor.swift"],
@@ -126,8 +126,8 @@
       },
       "windows": {
         "status": "implemented",
-        "code": ["clients/windows/src/catalog.rs", "clients/windows/src/win/catalog.rs", "clients/windows/src/win/launch.rs", "clients/core/src/session.rs"],
-        "tests": ["clients/windows/src/catalog.rs", "clients/core/tests/client_contract.rs"]
+        "code": ["clients/windows/src/catalog.rs", "clients/windows/src/win/catalog.rs", "clients/windows/src/win/launch.rs", "clients/windows/src/win/input.rs", "clients/core/src/backend.rs", "clients/core/src/session.rs"],
+        "tests": ["clients/windows/src/catalog.rs", "clients/windows/src/win/input.rs", "clients/core/tests/client_contract.rs"]
       }
     },
     {

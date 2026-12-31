@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use freefall_client_core::ax_guard::{self, AxReadOutcome, AxTargetSnapshot, LocalRiskDecision};
@@ -1758,8 +1759,17 @@ fn open_resolution_contract_fixture_and_sanitized_open_diagnostics() {
     assert!(folder_cases.len() >= 5);
     assert!(app_cases.len() >= 7);
 
+    let browser_queries = doc["default_browser_queries"]
+        .as_array()
+        .expect("default_browser_queries array");
+    assert!(browser_queries.len() >= 7);
     let mut seen_ids = BTreeSet::new();
-    for c in url_cases.iter().chain(folder_cases.iter()).chain(app_cases.iter()) {
+    for c in url_cases
+        .iter()
+        .chain(folder_cases.iter())
+        .chain(browser_queries.iter())
+        .chain(app_cases.iter())
+    {
         let cid = c["id"].as_str().expect("case id").to_string();
         assert!(seen_ids.insert(cid.clone()), "duplicate open_resolution id {cid}");
         assert!(
@@ -1791,11 +1801,16 @@ fn open_resolution_contract_fixture_and_sanitized_open_diagnostics() {
         }
     }
 
-    // 3. Exercise Client `open` receipts (app / url / draft / folder) and secret-free open_diag logs.
+    // 3. Exercise Client `open` receipts (app / url / draft / folder), task-ID scoping, and secret-free open_diag logs.
+    let task_id_events: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
     struct OpenContractInput {
         last_via: Option<&'static str>,
+        task_id_events: Arc<Mutex<Vec<Option<String>>>>,
     }
     impl freefall_client_core::backend::Input for OpenContractInput {
+        fn set_task_id(&mut self, task_id: Option<&str>) {
+            self.task_id_events.lock().unwrap().push(task_id.map(str::to_owned));
+        }
         fn name(&self) -> &'static str {
             "win32"
         }
@@ -1854,7 +1869,10 @@ fn open_resolution_contract_fixture_and_sanitized_open_diagnostics() {
 
     let (client_tx, mut peer) = mem_pair();
     let (mut backends, _) = fakes::backends();
-    backends.input = Box::new(OpenContractInput { last_via: None });
+    backends.input = Box::new(OpenContractInput {
+        last_via: None,
+        task_id_events: Arc::clone(&task_id_events),
+    });
     let token = "fedcba9876543210fedcba9876543210";
     let mut cfg = ClientConfig::new("stardive-windows/0.1");
     cfg.mode = Mode::Drive;
@@ -1988,4 +2006,36 @@ fn open_resolution_contract_fixture_and_sanitized_open_diagnostics() {
             "client.log leaked sensitive open query token {secret:?}; log=\n{joined_log}"
         );
     }
+
+    // 4. Verify `task.updated` drives `Input::set_task_id` strictly at task boundaries (1:1 with macOS).
+    send_brain_event(
+        &mut peer,
+        ev::TASK_UPDATED,
+        json!({ "task_id": "t-1", "state": "active", "title": "open browser" }),
+    );
+    client.pump(Duration::from_millis(100)).unwrap();
+    // Stale completion for a different task must not clear active task t-1.
+    send_brain_event(
+        &mut peer,
+        ev::TASK_UPDATED,
+        json!({ "task_id": "t-old", "state": "done", "title": "old" }),
+    );
+    client.pump(Duration::from_millis(100)).unwrap();
+    // Switching directly to t-2 and then finishing t-2 updates and clears task ID.
+    send_brain_event(
+        &mut peer,
+        ev::TASK_UPDATED,
+        json!({ "task_id": "t-2", "state": "active", "title": "next" }),
+    );
+    client.pump(Duration::from_millis(100)).unwrap();
+    send_brain_event(
+        &mut peer,
+        ev::TASK_UPDATED,
+        json!({ "task_id": "t-2", "state": "done", "title": "next" }),
+    );
+    client.pump(Duration::from_millis(100)).unwrap();
+    assert_eq!(
+        *task_id_events.lock().unwrap(),
+        vec![Some("t-1".to_string()), Some("t-2".to_string()), None]
+    );
 }

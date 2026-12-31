@@ -108,6 +108,80 @@
       "rule": "R-OPEN-03",
       "input": "../secret",
       "expect_subpath": null
+    },
+    {
+      "id": "OPEN-DIR-06/localized-desktop",
+      "rule": "R-OPEN-03",
+      "input": "桌面",
+      "expect_subpath": "Desktop"
+    },
+    {
+      "id": "OPEN-DIR-07/localized-downloads",
+      "rule": "R-OPEN-03",
+      "input": "下载",
+      "expect_subpath": "Downloads"
+    },
+    {
+      "id": "OPEN-DIR-08/localized-documents",
+      "rule": "R-OPEN-03",
+      "input": "文档",
+      "expect_subpath": "Documents"
+    },
+    {
+      "id": "OPEN-DIR-09/localized-home",
+      "rule": "R-OPEN-03",
+      "input": "主目录",
+      "expect_subpath": ""
+    },
+    {
+      "id": "OPEN-DIR-10/trimmed-well-known-desktop",
+      "rule": "R-OPEN-03",
+      "input": "  桌面  ",
+      "expect_subpath": "Desktop"
+    }
+  ],
+  "default_browser_queries": [
+    {
+      "id": "OPEN-BROWSER-01/zh-browser",
+      "rule": "R-OPEN-01",
+      "query": "浏览器",
+      "expect_is_default_browser": true
+    },
+    {
+      "id": "OPEN-BROWSER-02/en-browser",
+      "rule": "R-OPEN-01",
+      "query": "browser",
+      "expect_is_default_browser": true
+    },
+    {
+      "id": "OPEN-BROWSER-03/zh-default-browser",
+      "rule": "R-OPEN-01",
+      "query": "默认浏览器",
+      "expect_is_default_browser": true
+    },
+    {
+      "id": "OPEN-BROWSER-04/zh-system-default-browser",
+      "rule": "R-OPEN-01",
+      "query": "系统默认浏览器",
+      "expect_is_default_browser": true
+    },
+    {
+      "id": "OPEN-BROWSER-05/en-default-browser-trimmed-case",
+      "rule": "R-OPEN-01",
+      "query": " Default Browser ",
+      "expect_is_default_browser": true
+    },
+    {
+      "id": "OPEN-BROWSER-06/negative-ordinary-app",
+      "rule": "R-OPEN-01",
+      "query": "Safari",
+      "expect_is_default_browser": false
+    },
+    {
+      "id": "OPEN-BROWSER-07/negative-substring",
+      "rule": "R-OPEN-01",
+      "query": "my browser",
+      "expect_is_default_browser": false
     }
   ],
   "app_cases": [

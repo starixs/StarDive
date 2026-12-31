@@ -73,7 +73,10 @@ pub struct WinInput {
     /// windows never overwrite where a held modifier must be released.
     bg_key_targets: Vec<(String, TargetBinding, Option<isize>)>,
     activated: Option<super::launch::Activation>,
-    /// Verified local `.exe` path of the last desktop app opened in this session
+    /// Active task ID synced via `Input::set_task_id` (1:1 with macOS `ClientSession.activeTaskID`).
+    /// `last_opened_exe` is only populated while a task is active and resets strictly when `active_task_id` changes.
+    active_task_id: Option<String>,
+    /// Verified local `.exe` path of the last desktop app opened in the active task
     /// (for routing subsequent `http`/`https` URLs to a browser the task just opened, 1:1 with macOS).
     last_opened_exe: Option<String>,
     // Full-screen background typing stays bound to the last successful click.
@@ -1112,11 +1115,7 @@ impl Input for WinInput {
             self.last_opened_exe.as_deref(),
         )?;
         self.activated = outcome.activation;
-        match outcome.last_browser_update {
-            super::launch::LastBrowserUpdate::Keep => {}
-            super::launch::LastBrowserUpdate::Set(path) => self.last_opened_exe = Some(path),
-            super::launch::LastBrowserUpdate::Clear => self.last_opened_exe = None,
-        }
+        self.apply_last_browser_update(outcome.last_browser_update);
         self.posted_at = Some(Instant::now());
         self.posted_via = Some(match outcome.kind {
             super::launch::OpenKind::App => "workspace:app",
@@ -1129,6 +1128,14 @@ impl Input for WinInput {
 
     fn open_state(&self) -> &'static str {
         self.activated.as_ref().map_or("unknown", |a| a.state())
+    }
+
+    fn set_task_id(&mut self, task_id: Option<&str>) {
+        let next = task_id.map(str::to_owned);
+        if self.active_task_id != next {
+            self.active_task_id = next;
+            self.last_opened_exe = None;
+        }
     }
 
     fn screen_background(&self) -> bool {
@@ -1253,9 +1260,6 @@ impl Input for WinInput {
     }
 
     fn let_go(&mut self) -> Result<Vec<String>, String> {
-        // Scope `last_opened_exe` strictly to the current task: `session.rs` calls `let_go()`
-        // at every task end / interrupt / stop, while mid-task `release_all()` preserves it.
-        self.last_opened_exe = None;
         self.release_with(keys::let_go_records_with_scan)
     }
 
@@ -1279,6 +1283,21 @@ impl Input for WinInput {
 type Records = fn(&Held, keys::VirtualScreen, &dyn Fn(char) -> Option<i16>, &dyn Fn(u16) -> u16) -> Vec<keys::Record>;
 
 impl WinInput {
+    fn apply_last_browser_update(&mut self, update: super::launch::LastBrowserUpdate) {
+        match update {
+            super::launch::LastBrowserUpdate::Keep => {}
+            super::launch::LastBrowserUpdate::Set(path) => {
+                // Only an active task remembers its last opened app (1:1 with macOS `taskOpens?.lastApp`).
+                if self.active_task_id.is_some() {
+                    self.last_opened_exe = Some(path);
+                } else {
+                    self.last_opened_exe = None;
+                }
+            }
+            super::launch::LastBrowserUpdate::Clear => self.last_opened_exe = None,
+        }
+    }
+
     fn record_background_target(&mut self, pid: u32) {
         self.last_bg_target = probe::image_path(pid).and_then(|path| {
             let file = std::path::Path::new(&path).file_name()?.to_string_lossy().into_owned();
@@ -1422,19 +1441,21 @@ mod motion_tests {
     use super::*;
 
     #[test]
-    fn let_go_clears_task_scoped_last_opened_exe_while_release_all_preserves_it() {
+    fn task_scoped_last_opened_exe_survives_release_and_let_go_until_task_changes() {
         let mut input = WinInput {
+            active_task_id: Some("t1".into()),
             last_opened_exe: Some(r"C:\Program Files\SampleBrowser\sbrowser.exe".into()),
             ..WinInput::default()
         };
-        // Mid-task `release_all` (no held keys) keeps the current task's opened browser.
+        // Mid-task `release_all` and recoverable `let_go` preserve the current task's opened browser.
         assert_eq!(input.release_all(), Ok(Vec::new()));
+        assert_eq!(input.let_go(), Ok(Vec::new()));
         assert_eq!(
             input.last_opened_exe.as_deref(),
             Some(r"C:\Program Files\SampleBrowser\sbrowser.exe")
         );
-        // Task-end `let_go` clears `last_opened_exe` so a later task routes URLs to the system default browser.
-        assert_eq!(input.let_go(), Ok(Vec::new()));
+        // Task end / task switch via `set_task_id` clears `last_opened_exe` (1:1 with macOS `activeTaskID`).
+        input.set_task_id(None);
         assert_eq!(input.last_opened_exe, None);
     }
 
@@ -1791,5 +1812,42 @@ mod motion_tests {
         assert_eq!(result, Ok("hid-events"));
         let actual = physical_cursor().unwrap();
         assert_eq!((actual.x, actual.y), (point.x, point.y));
+    }
+
+    #[test]
+    fn last_opened_exe_is_scoped_to_active_task_and_survives_mid_task_let_go() {
+        use crate::win::launch::LastBrowserUpdate;
+
+        let mut input = WinInput::default();
+        // Direct command outside any active task must not retain `last_opened_exe`.
+        input.apply_last_browser_update(LastBrowserUpdate::Set(r"C:\Program Files\Browser\browser.exe".into()));
+        assert_eq!(input.last_opened_exe, None);
+
+        // Entering an active task allows remembering the opened browser.
+        input.set_task_id(Some("t1"));
+        input.apply_last_browser_update(LastBrowserUpdate::Set(r"C:\Program Files\Browser\browser.exe".into()));
+        assert_eq!(
+            input.last_opened_exe.as_deref(),
+            Some(r"C:\Program Files\Browser\browser.exe")
+        );
+
+        // Mid-task recoverable error / confirmation pause (`let_go`) must preserve `last_opened_exe`.
+        let _ = input.let_go();
+        assert_eq!(
+            input.last_opened_exe.as_deref(),
+            Some(r"C:\Program Files\Browser\browser.exe")
+        );
+
+        // Repeated identical `set_task_id("t1")` preserves state; switching task or ending clears it.
+        input.set_task_id(Some("t1"));
+        assert_eq!(
+            input.last_opened_exe.as_deref(),
+            Some(r"C:\Program Files\Browser\browser.exe")
+        );
+        input.set_task_id(Some("t2"));
+        assert_eq!(input.last_opened_exe, None);
+        input.apply_last_browser_update(LastBrowserUpdate::Set(r"C:\Program Files\Browser\browser.exe".into()));
+        input.set_task_id(None);
+        assert_eq!(input.last_opened_exe, None);
     }
 }
