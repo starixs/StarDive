@@ -5,7 +5,7 @@ direct local control action after a polite prefix (`请`, `请你`, `麻烦你`,
 `Please ` and the like). The synthetic table has a settings button, a search
 field and a help link, and the script calls the real `Request.parse` and
 `resolve` from `freefall.server.controls`. It opens no screen or network, uses
-no model, key or input device, and always exits 0.
+no model, key or input device, and exits nonzero on a failed or empty control.
 
 ```sh
 python scripts/bench_controls_politeness.py

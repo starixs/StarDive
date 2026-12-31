@@ -344,12 +344,16 @@ def test_noise_starts_nothing_and_the_session_still_answers(name, offline, whisp
         await c.speak(name)
         await c.wait(lambda e: e["type"] == "error")
         await c.settle()
-        assert c.of("error") == [{"code": "audio", "message": "No speech heard", "terminal": True, "category": "voice"}]
+        [error] = c.of("error")
         assert planner.calls == [] and c.lines == [] and c.of("task.updated") == []
         mark = len(c.events)
         whisper.text = RECORDED["en_open_type"]
         await c.speak("en_open_type")
         assert (await c.wait(finished, 10, mark))["data"]["state"] == "done"
+        # CAP-UX-02: terminal applies to the failed utterance, not the session.
+        assert error["code"] == "audio" and error["message"] == "No speech heard"
+        assert error["terminal"] is True and error["category"] == "voice"
+        assert "task_id" not in error
 
     wire(local("en"), body, monkeypatch)
     assert len(whisper.posts()) == (1 if name == "silence" else 2)

@@ -716,11 +716,13 @@ def test_login_via_browser_loopback_callback_validates_state_and_exchanges(monke
     monkeypatch.delenv("STARDIVE_RAIXIS_WEB_BASE", raising=False)
     monkeypatch.delenv("SEEDDIVE_RAIXIS_WEB_BASE", raising=False)
     captured: dict[str, object] = {}
+    callback_thread: threading.Thread | None = None
     exchange_calls: list[tuple[str, str]] = []
     account_calls: list[bool] = []
     store = FileCredentialStore(tmp_path / "raixis_session.json")
 
     def fake_browser_open(url: str) -> bool:
+        nonlocal callback_thread
         captured["auth_url"] = url
         parts = urlsplit(url)
         qs = parse_qs(parts.query)
@@ -752,7 +754,8 @@ def test_login_via_browser_loopback_callback_validates_state_and_exchanges(monke
             captured["status_ok"] = status_ok
             captured["body_ok"] = body_ok
 
-        threading.Thread(target=drive_callback, daemon=True).start()
+        callback_thread = threading.Thread(target=drive_callback, daemon=True)
+        callback_thread.start()
         return True
 
     def fake_exchange(code: str, verifier: str, **kwargs):
@@ -768,6 +771,11 @@ def test_login_via_browser_loopback_callback_validates_state_and_exchanges(monke
     monkeypatch.setattr(raixis_auth, "fetch_account", fake_fetch)
 
     result = login_via_browser(store=store, timeout_s=5.0)
+    # The handler can finish before the simulated browser has read and
+    # recorded the response. Join that reader before inspecting its data.
+    assert callback_thread is not None
+    callback_thread.join(timeout=5.0)
+    assert not callback_thread.is_alive()
     assert result["email"] == "user@example.com"
     assert captured["status_404"] == 404
     assert "leakme" not in str(captured["body_404"])

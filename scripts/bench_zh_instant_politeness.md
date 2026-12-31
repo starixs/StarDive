@@ -47,3 +47,6 @@ form (`请你撤回` in 微信, `请你下一页` in Keynote) fired `press cmd+z
 scroll command locally instead of going to the planner. The branch routes the
 guard check through `instant.strip_polite_prefix`, the same normalization
 `match` applies, while still passing the original text to `instant.match`.
+
+The command exits nonzero on empty controls, missed direct requests,
+guard failures, lost browser scoping or incorrect fast-lane behavior.

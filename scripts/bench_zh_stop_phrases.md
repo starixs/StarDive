@@ -12,7 +12,8 @@ python scripts/bench_zh_stop_phrases.py
 
 This calls the real `is_stop`, `is_abort_phrase` and
 `evaluate_semantic_closure` on text only. It opens no microphone or screen, uses
-no network, model, key or input device, and always exits 0. The JSON lists every
+no network, model, key or input device, and exits nonzero on a failed or empty
+control. The JSON lists every
 phrase with its three booleans and a summary with three pairs of counts:
 
 - `stops_recognized` / `stops_total`: 69 whole-utterance stop requests that

@@ -34,6 +34,7 @@ from ..adapters import ArkSeedAdapter, DeepSeekVLMAdapter, ModelSessionAdapter, 
 from ..audio import QwenRealtimeASR, _find_ffmpeg, pcm16_to_wav, synthesize_mandarin_pcm
 from ..vision import TileDiffDetector
 from .chrome_cdp_env import ChromeCDPEnv
+from .verdict import FAIL, INVALID, PASS
 
 GAME_2048_HTML = """<!doctype html>
 <html lang="zh-CN">
@@ -689,7 +690,7 @@ async def run_2048_benchmark(
 async def run_2048_cli(args) -> int:
     if args.max_keys < 0 or args.max_seconds < 0 or not math.isfinite(args.max_seconds):
         print("--max-keys and --max-seconds must be finite and nonnegative (0 = unlimited).")
-        return 1
+        return INVALID
     result = await run_2048_benchmark(
         provider=args.provider,
         max_seconds=float(args.max_seconds),
@@ -699,4 +700,8 @@ async def run_2048_cli(args) -> int:
         record_video=args.record_video,
         flywheel_dir=args.flywheel_dir,
     )
-    return 1 if not result or result["stop_reason"].startswith("error:") else 0
+    if not result or result["stop_reason"].startswith("error:"):
+        return INVALID
+    if type(result.get("won_2048")) is not bool:
+        return INVALID
+    return PASS if result["won_2048"] or getattr(args, "report_only", False) else FAIL

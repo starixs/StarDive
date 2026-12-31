@@ -12,8 +12,9 @@ python scripts/bench_zh_standalone_verbs.py
 ```
 
 This calls the real `standalone_request(..., scoped=True)` on text only. It
-opens no screen, uses no network, model, key or input device, and always exits
-0. The JSON lists every phrase with whether it was accepted, plus a summary
+opens no screen, uses no network, model, key or input device, and exits nonzero
+on a failed or empty control. The JSON lists every phrase with whether it was
+accepted, plus a summary
 with two pairs of counts:
 
 - `requests_accepted` / `requests_total`: 24 spoken requests that place an

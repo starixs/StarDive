@@ -9,7 +9,8 @@ python scripts/bench_zh_label_boundary.py
 ```
 
 This calls the real `LocalDecider.decide` on in-memory questions. It opens no
-screen, uses no network, model, key or input device, and always exits 0.
+screen, uses no network, model, key or input device, and exits nonzero on a
+failed or empty control.
 The JSON lists every case with the selected option and the expected one, and
 a summary with two exclusive outcomes:
 

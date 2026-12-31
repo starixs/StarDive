@@ -117,8 +117,18 @@ def run() -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.parse_args()
-    print(json.dumps(run(), ensure_ascii=False, indent=2))
-    return 0
+    data = run()
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+    lane = data["fast_lane"]
+    if not data["results"] or not data["guard_results"] or not lane["guarded"] or not lane["allowed"]:
+        return 2
+    return int(
+        any(r["outcome"] != "resolved" for r in data["results"])
+        or data["guards_rejected"] != data["guards"]
+        or not data["browser_scope_preserved"]
+        or lane["blocked"] != lane["guarded"]
+        or lane["allowed_emitted"] != lane["allowed"]
+    )
 
 
 if __name__ == "__main__":
