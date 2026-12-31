@@ -22,12 +22,14 @@ _CLICK = r"(?:点击?|點擊?|单击|單擊|双击|雙擊|右击|右擊|按下?|
 _EN_CLICK = r"(?:click|double[- ]?click|right[- ]?click|press)"
 _NEGATED_OR_HOWTO = re.compile(
     rf"(?:{_DONT}|怎么|怎麼|如何)(?:再)?(?:帮我|幫我|替我)?"
+    rf"(?:(?:把|让|讓)[^，,。；;！？!?\n]{{0,12}}?)?"
     rf"(?:{_CLICK}(?:一下)?(?:这个|這個|那个|那個)?\s*[“\"‘']?)?"
-    rf"(?:{_CLICK}|打开|打開|启动|啟動|切换|切換|输入|輸入|[写寫][进進入到]|填[写寫进進入到]|复制|複製|导出|匯出|導出|粘贴|貼上|滚动|滾動|捲動|拖[动動拽]|移动|移動|发送|發送|傳送|發給|发给|"
-    r"提交|保存|儲存|删除|刪除|删掉|刪掉|关闭|關閉|关掉|關掉|新建|操作|换成|換成|改成|改一下|选择?|選擇?)"
+    rf"(?:彻底|徹底|直接|完全)?"
+    rf"(?:{_CLICK}|打开|打開|启动|啟動|切换|切換|输入|輸入|写[进入到]|寫[进進入到]|填[写寫进進入到]|复制|複製|导出|匯出|導出|粘贴|貼上|滚动|滾動|捲動|拖[动動拽]|移动|移動|发送|發送|傳送|发给|發給|"
+    r"提交|保存|儲存|删除|刪除|删掉|刪掉|关闭|關閉|关掉|關掉|关了|關了|退出|退掉|退了|新建|操作|换成|換成|改成|改一下|选择?|選擇?)"
     r"|\b(?:don'?t|do\s+not|how\s+(?:to|do\s+i|can\s+i))\s+"
     rf"(?:{_EN_CLICK}\s+(?:the\s+)?[“\"‘']?)?"
-    rf"(?:{_EN_CLICK}|open|launch|switch|type|write|fill|paste|scroll|drag|move|send|submit|delete|close|select)\b",
+    rf"(?:{_EN_CLICK}|open|launch|switch|type|write|fill|paste|scroll|drag|move|send|submit|delete|close|quit|exit|shut\s*down|terminate|select)\b",
     re.I,
 )
 
@@ -64,6 +66,10 @@ _WRITE_INTENT = re.compile(
     rf"send|submit|delete|close|select)\b(?!\s+{_EN_UI_OR_ERR}\b))",
     re.I,
 )
+_QUIT_WRITE_INTENT = re.compile(
+    rf"(?:退出|退掉)(?!{_UI_OR_ERR})|\b(?:quit|exit|shut\s*down|terminate)\b(?!\s+{_EN_UI_OR_ERR}\b)",
+    re.I,
+)
 
 # A standalone comment on how something looks or sounds is not permission to act.
 # Keep the subject narrow. In 那就用看起来比较亮的, 那 starts an instruction.
@@ -73,7 +79,7 @@ _OBSERVATION = re.compile(
     r"(?:图片|圖片|截图|截圖|画面|畫面|屏幕|螢幕|页面|頁面|窗口|視窗|文字|字体|字體|标题|標題|内容|內容|数字|數字|数据|數據|資料|价格|價格|报价|報價|"
     r"表格|列表|按钮|按鈕|图标|圖標|颜色|顏色|配色|背景|声音|聲音|音频|音頻|音乐|音樂|视频|視頻|影片|选项|選項|[图圖字歌])?)[，, ]*)?"
     r"(?:看着|看著|[看听聽](?:起来|起來|上去))"
-    r"(?:有(?:一)?点儿?|有點|有些|比较|比較|挺|不?太|很)[\u4e00-\u9fff]{1,2}[了的啊呀哦呢吧。！？…!?.\s]*"
+    r"(?:有(?:一)?[点點]儿?|有些|比较|比較|挺|不?太|很)[\u4e00-\u9fff]{1,2}[了的啊呀哦呢吧。！？…!?.\s]*"
 )
 
 # Anchor summaries to the visible scene. A generic request to summarize a document may need navigation.
@@ -84,14 +90,12 @@ _READONLY_INTENT = re.compile(
     rf"(?:总结|總結|概括|描述).{{0,8}}{_SCENE}|"
     r"(?:告诉我|告訴我).{0,6}看.{0,5}(?:什么|什麼|啥).{0,8}(?:总结|總結|概括)|"
     r"\bwhat\s+(?:can|do)\s+you\s+see\s+on\s+(?:my|the|this)\s+screen\b|"
-    r"提词|提詞|提个词|提個詞|怎么回[复答]|怎麼回[覆答]|怎么回(?:他|她|这句|这条|消息)|怎麼回(?:他|她|這句|這條|消息)|"
-    r"(?:帮我想|幫我想)(?:怎么说|怎麼說|怎么回|怎麼回|个回复|個回覆|句话|句話)|"
-    r"解释|解釋|解读|解讀|说明一下|說明一下|什么意思|什麼意思|啥意思|"
-    r"为什么(?:会|你的?(?!.*(?:搜|查|找|打开|去浏览器))|.{0,6}(?:报错|失败|无效|没反应|不能|显示|弹))|為什麼(?:會|你的?(?!.*(?:搜|查|找|打開|去瀏覽器))|.{0,6}(?:報錯|失敗|無效|沒反應|不能|顯示|彈))|"
-    r"(?:怎么|怎麼|如何)(?:做|操作|弄|用|设置|設置|设定|設定|配置|关|關|关闭|關閉|开|開|打开|打開|改|修改|删|刪|删除|刪除|导出|匯出|導出|提交|保存|儲存|点|點|点击|點擊|按|输入|輸入|使用)|"
+    r"提词|提詞|提个词|提個詞|怎么回[复答]|怎麼回[覆答]|怎么回(?:他|她|这句|这条|消息)|怎麼回(?:他|她|這句|這條|消息)|帮我想(?:怎么说|怎么回|个回复|句话)|幫我想(?:怎麼說|怎麼回|個回覆|句話)|"
+    r"解释|解釋|解读|解讀|说明一下|說明一下|什么意思|什麼意思|啥意思|为什么(?:会|你的?(?!.*(?:搜|查|找|打开|去浏览器))|.{0,6}(?:报错|失败|无效|没反应|不能|显示|弹))|為什麼(?:會|你的?(?!.*(?:搜|查|找|打開|去瀏覽器))|.{0,6}(?:報錯|失敗|無效|沒反應|不能|顯示|彈))|"
+    r"(?:怎么|怎麼|如何)(?:(?:把|让|讓)[^，,。；;！？!?\n]{0,12}?)?(?:彻底|徹底|直接|完全)?(?:做|操作|弄|用|设置|設置|设定|設定|配置|关|關|关闭|關閉|关掉|關掉|退|退出|退掉|开|開|打开|打開|改|修改|删|刪|删除|刪除|导出|匯出|導出|提交|保存|儲存|点|點|点击|點擊|按|输入|輸入|使用)|"
     r"(?:教我|告诉我|告訴我)(?:怎么|怎麼|如何)|"
     r"指出|指一下|指出来|指出來|标出来|標出來|标一下|標一下|圈出来|圈出來|圈一下|"
-    r"(?<!弹)(?<!彈)(?<!对话|對話|输入|輸入|搜索|确认|確認|文本|密码|密碼|选择|選擇|提示|下拉)框出|框一下|"
+    r"(?<!弹)(?<!彈)(?<!对话|對話|输入|輸入|搜索|搜尋|确认|確認|文本|密码|密碼|选择|選擇|提示|下拉)框出|框一下|"
     r"(?:位置|按钮|按鈕|图标|圖標|菜单|選單|选项|選項|输入框|輸入框)在哪(?:里|裡|儿|兒)?|"
     r"\b(?:translat(?:e|ion)|telepromp(?:t|ter)|what\s+should\s+i\s+say|how\s+should\s+i\s+reply|"
     r"explain|what\s+does|why\s+(?:is|does|did)|how\s+(?:to|do\s+i|can\s+i)|"
@@ -111,9 +115,86 @@ def is_readonly_intent(text: str | None) -> bool:
     remaining, excluded = _NEGATED_OR_HOWTO.subn(" ", cleaned)
     if _WRITE_INTENT.search(remaining):
         return False
+    if (
+        excluded
+        and not _NO_TOUCH.search(cleaned)
+        and not _READONLY_INTENT.search(cleaned)
+        and _QUIT_WRITE_INTENT.search(remaining)
+    ):
+        return False
     return bool(
         excluded or _NO_TOUCH.search(cleaned) or _OBSERVATION.fullmatch(cleaned) or _READONLY_INTENT.search(cleaned)
     )
+
+
+_SELF_QUIT_QUESTION_END = re.compile(r"(?:[?？]|(?:吗|么|嘛)[。！!.\s]*)$")
+_SELF_QUIT_EXCLUDED = re.compile(
+    r"(?:登录|登陆|账号|账户|全屏|模式|然后|接着|之后|以后|并且|以及|再|先|"
+    r"\b(?:sign\s*out|log\s*out|logout|signout|account|full\s*screen|and|then|after|before|while)\b)",
+    re.I,
+)
+_SELF_QUIT_LEAD = re.compile(
+    r"^(?:(?:请你|请您|麻烦你|麻烦您|你帮我|您帮我|帮我|替我|请|麻烦|现在|直接|立刻|马上)[，,\s]*|"
+    r"(?:please|hey|ok|okay|can\s+you|could\s+you|now)[,\s]+)+",
+    re.I,
+)
+_SELF_QUIT_VOCATIVE = re.compile(r"^star ?dive(?=[，,\s]|[\u4e00-\u9fff])[，,\s]*", re.I)
+_SELF_QUIT_TRAIL = re.compile(
+    r"(?:(?:一下|了吧|吧|啊|呀|呗)|(?:\s+(?:please|now)))+$",
+    re.I,
+)
+_SELF_QUIT_ZH = re.compile(
+    r"^(?:"
+    r"(?:star ?dive[，,\s]*)?(?:(?:把|让)?(?:你)?自己(?:彻底|直接|完全)?(?:退出|关掉|关闭|退掉|退了|关了)|(?:彻底|直接|完全)?(?:退出|关掉|关闭|退掉)(?:你)?自己|你(?:彻底|直接|完全)?退出|退出你)|"
+    r"(?:把|让)\s*star ?dive(?:\s*(?:应用|软件|客户端|程序|app))?\s*(?:彻底|直接|完全)?(?:退出|关掉|关闭|退掉|退了|关了)|"
+    r"(?:彻底|直接|完全)?(?:退出|关掉|关闭|退掉)\s*star ?dive(?:\s*(?:应用|软件|客户端|程序|app))?\s*了?|"
+    r"star ?dive[，,\s]*(?:彻底|直接|完全)?(?:退出|关掉|关闭|退掉)(?:(?:你)?自己)?\s*了?"
+    r")$",
+    re.I,
+)
+_SELF_QUIT_EN = re.compile(
+    r"^(?:"
+    r"(?:quit|exit|close|shut\s*down|terminate)\s+(?:the\s+)?(?:star ?dive(?:\s+app)?|yourself)|"
+    r"star ?dive[,\s]+(?:quit|exit|close|shut\s*down|terminate)(?:\s+yourself)?"
+    r")$",
+    re.I,
+)
+_SELF_QUIT_VOCATIVE_ACTION = re.compile(
+    r"^(?:(?:彻底|直接|完全)?(?:退出|关掉|关闭|退掉)(?:(?:你)?自己)?\s*了?|"
+    r"(?:quit|exit|close|shut\s*down|terminate)(?:\s+yourself)?)$",
+    re.I,
+)
+
+
+def is_self_quit_intent(text: str | None) -> bool:
+    """Match unambiguous single-step requests asking StarDive to quit itself.
+
+    Rejects ambiguous bare phrases ("退出"/"退出吧"), other apps ("退出微信"),
+    account sign-out ("退出登录"/"退出 StarDive 账号"), questions, multi-step
+    commands, and negated/how-to read-only phrases.
+    """
+    cleaned = clean_transcript(text or "").strip()
+    if not cleaned or "\n" in cleaned or len(cleaned) > 64:
+        return False
+    if _SELF_QUIT_QUESTION_END.search(cleaned):
+        return False
+    if is_readonly_intent(cleaned):
+        return False
+    if _SELF_QUIT_EXCLUDED.search(cleaned):
+        return False
+    s = cleaned.replace("’", "'").strip(" .!。！,，")
+    s = _SELF_QUIT_LEAD.sub("", s).strip(" .!。！,，")
+    s = _SELF_QUIT_TRAIL.sub("", s).strip(" .!。！,，")
+    if not s:
+        return False
+    if _SELF_QUIT_ZH.fullmatch(s) or _SELF_QUIT_EN.fullmatch(s):
+        return True
+    if m_voc := _SELF_QUIT_VOCATIVE.match(s):
+        rest = _SELF_QUIT_LEAD.sub("", s[m_voc.end() :]).strip(" .!。！,，")
+        rest = _SELF_QUIT_TRAIL.sub("", rest).strip(" .!。！,，")
+        if rest and _SELF_QUIT_VOCATIVE_ACTION.fullmatch(rest):
+            return True
+    return False
 
 
 # These references authorize fetching context, never an action or a confirmation.

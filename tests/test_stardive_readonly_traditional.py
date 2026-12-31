@@ -42,7 +42,16 @@ READ_ONLY_PAIRS = [
     ("这个日期怎么填入？", "這個日期怎麼填入？"),
     ("如何填入日期？", "如何填入日期？"),
     ("请翻译这段描写人物的文字", "請翻譯這段描寫人物的文字"),
+    ("看起来有一点暗", "看起來有一點暗"),
 ]
+SEARCH_BOX_ERROR_PAIRS = [("搜索框出现了错误", "搜尋框出現了錯誤")]
+
+
+@pytest.mark.parametrize("simplified,traditional", SEARCH_BOX_ERROR_PAIRS)
+def test_search_box_error_is_not_readonly_intent(simplified: str, traditional: str):
+    assert is_readonly_intent(simplified) is False
+    assert is_readonly_intent(traditional) is False
+
 
 WRITE_PAIRS = [
     ("把译文写进输入框", "把譯文寫進輸入框"),

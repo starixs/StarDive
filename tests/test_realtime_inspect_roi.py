@@ -476,9 +476,11 @@ def test_qwen_direct_direct_mode_enforces_cap_and_focused_roi_remaps_to_fullscre
     assert "局部高清聚焦视图" in adapter.texts[1]
     assert "cursor=(" not in adapter.texts[1]
 
-    # Downstream client received full-screen pixel coords for global (671, 629) on 2048x1152!
-    expected_px_x = round(671 * 2048 / 1000.0)
-    expected_px_y = round(629 * 1152 / 1000.0)
+    # Downstream client received single-quantized full-screen pixel coords directly from crop-local (503, 496)
+    # on 2048x1152 (avoiding intermediate integer 0-1000 double quantization)!
+    bx1, by1, bx2, by2 = roi_frame.crop_box
+    expected_px_x = round(bx1 + (503 / 1000.0) * (bx2 - bx1))
+    expected_px_y = round(by1 + (496 / 1000.0) * (by2 - by1))
     assert ws.executed_lines == [f"click {expected_px_x} {expected_px_y}"]
     # Action history and archived turn reply both record canonical global coords, never crop-local `503 496`.
     assert any("click 671 629" in act for act in agent.context._live_actions)
@@ -1259,13 +1261,13 @@ def test_roi_step_suppresses_conflicting_fullscreen_hints_and_global_review(monk
         s.modes.add("drive")
         s.capabilities.update({"frame.inspect", "frame.inspect.region"})
         s.displays = {1: {"id": 1, "width_pt": 512, "height_pt": 320, "scale": 2, "origin": [0, 0]}}
-        # Step 1: click -> no change (hits=1) -> auto-triggers native ROI on step 2.
-        # Step 2 (roi=1): click same spot -> remaps to (666,566) (hits=2) -> step 3 exits ROI to full screen.
-        # Step 3 (full screen): click (666,566) again -> hits=3 (sets zone.prompted=False!) AND auto-triggers ROI on step 4!
-        # Step 4 (roi=1): progress.next_hint() fires global-coord prompt -> must be stripped on the ROI step!
+        # Step 1: click -> no change (hits=1) -> auto-triggers native L1 ROI on step 2.
+        # Step 2 (L1 roi=1): click same spot -> remaps to (666,566) (hits=2) -> monotonically drills to L2 ROI on step 3.
+        # Step 3 (L2 roi=1): click same spot -> remaps to (666,566) (hits=3, sets zone.prompted=False!) -> stays in L2 ROI on step 4.
+        # Step 4 (L2 roi=1): progress.next_hint() fires global-coord prompt -> must be stripped on the ROI step!
         adapter = _RecordingRealtimeAdapter(
             monkeypatch,
-            ["click 666 566\n", "click 500 500\n", "click 666 566\n", "done 已核对\n"],
+            ["click 666 566\n", "click 500 500\n", "click 500 500\n", "done 已核对\n"],
         )
         agent = QwenDirectLiveAgent(
             s,
@@ -1292,12 +1294,13 @@ def test_roi_step_suppresses_conflicting_fullscreen_hints_and_global_review(monk
         await agent._run_utterance(None, "点击按钮", text_input=True)
         await agent.close()
         assert agent.stats["hires_miss"] == 0
-        assert ["region" in req for req in ws.requests] == [True, False, True]
+        assert ["region" in req for req in ws.requests] == [True, True, True]
+        assert ws.requests[1]["region"][2] < ws.requests[0]["region"][2]
         return adapter
 
     ad = asyncio.run(run())
     assert len(ad.frames) == 4
-    assert ad.frames[2].crop_region is None
+    assert ad.frames[2].crop_region is not None
     # Step 2 (auto-focus ROI after no-visual-change click) MUST NOT tell model to switch to full-screen!
     assert ad.frames[1].crop_region is not None
     assert "切换到全屏高清大图" not in ad.texts[1]
