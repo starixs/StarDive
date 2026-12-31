@@ -371,6 +371,24 @@
         "code": ["clients/windows-app/src-tauri/src/session_host.rs", "src/freefall/server/windows_memory.py"],
         "tests": ["tests/test_brain_contract_deplatform.py", "tests/test_memory_protocol_convergence.py"]
       }
+    },
+    {
+      "id": "CAP-UX-08",
+      "area": "ux",
+      "rule": "R-PROD-06",
+      "summary": "Manually stage an intact user request from the current connection in an idle, empty editor. Accept done or stopped without a follow-up. Never submit or use the clipboard.",
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallApp/AppState.swift", "app/Sources/FreefallApp/HistoryView.swift", "app/Sources/FreefallApp/HistoryFacts.swift"],
+        "tests": ["app/Tests/FreefallAppTests/HistoryViewTests.swift"]
+      },
+      "windows": {
+        "status": "pending",
+        "code": ["clients/windows-app/src-tauri/src/session_host.rs", "clients/windows-app/ui/app.js", "clients/windows-app/ui/island.js"],
+        "tests": [],
+        "reason": "Windows can edit the current reply but has no current-connection user-request binding between History and the idle Island editor. Saved titles alone cannot establish origin.",
+        "tracking": "https://github.com/starixs/StarDive/pull/953"
+      }
     }
   ]
 }

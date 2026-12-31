@@ -3,6 +3,23 @@ import FreefallClient
 import FreefallCore
 
 enum HistoryText {
+    /// Only reuse an intact, short, single-line title. A masked or shortened
+    /// value is not an editable copy of the original request.
+    static func draftTitle(_ title: String) -> String? {
+        guard title.utf8.count <= 4 * MemoryStore.maxEntryChars else { return nil }
+        let text = title.trimmingCharacters(in: .whitespaces)
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: " ,.!?，。！？、"))
+        guard !text.isEmpty, text.count < MemoryStore.maxEntryChars,
+              text.unicodeScalars.allSatisfy(allowed.contains),
+              text.caseInsensitiveCompare("stop") != .orderedSame,
+              text.filter(\.isNumber).count < 4,
+              text.range(of: #"(?i)redacted|已脱敏|已隱藏|已隐藏|已省略|密碼|驗證碼|金鑰|\.{3}|[a-z0-9]{24}|\b(?:otp|pin|bearer|passphrase)\b"#,
+                         options: .regularExpression) == nil,
+              clean(text) == text, MemoryStore.allowsDraftText(text), !DrawParser.asksForSecret(text)
+        else { return nil }
+        return text
+    }
+
     static func clean(_ value: String) -> String {
         BrainLaunch.redact(value, secrets: []).replacingOccurrences(
             of: #"(?i)(密码|密钥|验证码|口令|password|passcode|api[_ -]?key|token|secret)\s*[:：=是]?\s*\S+"#,

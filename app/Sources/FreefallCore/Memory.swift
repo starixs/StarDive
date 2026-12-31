@@ -209,6 +209,11 @@ public final class MemoryStore {
         return String(t.prefix(maxEntryChars))
     }
 
+    /// Check the same private-text rules without storing, shortening or returning any text.
+    package static func allowsDraftText(_ text: String) -> Bool {
+        clean(text) == text
+    }
+
     static func looksSecret(_ w: String) -> Bool {
         let core = w.trimmingCharacters(in: .punctuationCharacters)
         let lower = core.lowercased()

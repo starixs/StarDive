@@ -155,6 +155,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.show("settings")
         }
         state.showHistory = { [weak self] in self?.show("history") }
+        state.openHistoryDraft = { [weak self] in self?.island.send(.edit) }
         state.showGuide = { [weak self] in self?.show("guide") }
         state.showFeedback = { [weak self] context in
             guard let self else { return }

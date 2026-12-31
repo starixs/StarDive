@@ -293,6 +293,19 @@ struct HistoryView: View {
                             }
                         }
                     }
+                    if let ticket = state.historyDraftTicket(for: task) {
+                        Button {
+                            guard Self.detailTask(from: state.tasks, matching: query, selection: selection) == task else { return }
+                            state.editHistoryDraft(task, ticket: ticket)
+                        } label: {
+                            Label(tr("将指令放入草稿", "Edit request as draft"), systemImage: "square.and.pencil")
+                        }
+                        .buttonStyle(SeedSecondaryButton())
+                        .disabled(!state.canOpenHistoryDraft)
+                        .accessibilityLabel(tr("将指令放入草稿", "Edit request as draft"))
+                        .accessibilityHint(state.historyDraftHelp)
+                        .help(state.historyDraftHelp)
+                    }
                     if waiting {
                         SeedCard(padding: 12, fill: P.warning, border: P.hold.opacity(0.32)) {
                             PreferenceHint(tr("请核对右上角的问题，直接说出你的决定。", "Review the question in the top right and say your decision aloud."), color: P.hold)

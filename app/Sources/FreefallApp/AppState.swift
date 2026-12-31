@@ -799,6 +799,7 @@ final class AppState: ObservableObject {
     }
     @Published var tasks: [TaskRecord] = [] {
         didSet {
+            if tasks.isEmpty { historyDrafts.removeAll() }
             if awaitingLiveStart && current != nil { cancelLiveStart() }
             refreshIdleSilenceTimer()
             flushPendingTaskTokenLimitApply()
@@ -1322,6 +1323,15 @@ final class AppState: ObservableObject {
     @Published var settingsPane: SettingsView.Pane? = .general
     var showSettings: (SettingsView.Pane) -> Void = { _ in }
     var showHistory: () -> Void = {}
+    var openHistoryDraft: (() -> Void)?
+    // History on disk has no origin. Never infer authorship from a saved title.
+    private struct HistoryDraft {
+        let run: String
+        let title: String
+        let state: String
+        let ticket = UUID()
+    }
+    private var historyDrafts: [String: HistoryDraft] = [:]
     var showGuide: () -> Void = {}
     var showFeedback: (UserFeedback.Context) -> Void = { _ in }
     @Published var feedbackContext = UserFeedback.Context(source: .menuBar)
@@ -1401,6 +1411,59 @@ final class AppState: ObservableObject {
             return tr("请说「同意」或点键盘输入回复", "Say \"yes\" or type a reply")
         }
         return tr("请输入「同意」确认，或「取消」拒绝", "Type \"yes\" to approve or \"cancel\" to decline")
+    }
+
+    private func updateHistoryRecord(_ t: TaskUpdated) {
+        var history = t
+        history.title = HistoryText.clean(t.title)
+        history.notes = t.notes?.map(HistoryText.clean)
+        TaskBook.update(history, session: brainSession, mode: mode.rawValue, in: &tasks)
+
+        let run = TaskBook.run(session: brainSession, task: t.task_id)
+        let rows = tasks.filter { $0.run == run }
+        let ids = Set(tasks.map(\.id))
+        historyDrafts = historyDrafts.filter { ids.contains($0.key) && $0.value.run != run }
+        for row in rows { historyDrafts[row.id] = nil }
+        guard rows.count == 1, let row = rows.first, !row.id.isEmpty, !t.task_id.isEmpty,
+              tasks.filter({ $0.id == row.id }).count == 1,
+              brainSession != nil, t.startedByUser, t.routine == nil, !firstLook, demo != .running,
+              t.state == "done" || t.state == "stopped", t.needs_input != true,
+              history.title == t.title, HistoryText.draftTitle(t.title) != nil else { return }
+        historyDrafts[row.id] = HistoryDraft(run: run, title: row.title, state: row.state)
+    }
+
+    func historyDraftTicket(for task: TaskRecord) -> UUID? {
+        guard let session = brainSession, !session.isEmpty, let source = historyDrafts[task.id],
+              source.run.hasPrefix(session + "/"), task.run == source.run, task.title == source.title,
+              task.state == source.state, task.needsInput != true else { return nil }
+        let matches = tasks.filter { $0.id == task.id || $0.run == source.run }
+        guard matches.count == 1, matches.first == task else { return nil }
+        return source.ticket
+    }
+
+    var canOpenHistoryDraft: Bool {
+        onboarded && !firstLook && demo != .running && !needsDisclosure
+            && (!usesRaixis || (raixisStatus.isSignedIn && !raixisSigningOut))
+            && status == .connected && !canStop && !hasActiveTask && questionOptions.isEmpty
+            && turnProgress != .question && !reviewingReplay && !recordingOrSaving
+            && draft.isEmpty && !isIslandTyping && openHistoryDraft != nil
+    }
+
+    var historyDraftHelp: String {
+        if !draft.isEmpty || isIslandTyping {
+            return tr("请先处理正在编辑的草稿。", "Finish editing the current draft first.")
+        }
+        if !canOpenHistoryDraft { return tr("请在任务结束、输入框空闲后再试。", "Wait for the task to end and the editor to be available.") }
+        return tr("仅填入空白指令框，检查后再发送。", "Fills an empty command box. Review before sending.")
+    }
+
+    @discardableResult
+    func editHistoryDraft(_ displayed: TaskRecord, ticket: UUID) -> Bool {
+        guard canOpenHistoryDraft, canRestoreDraft, historyDraftTicket(for: displayed) == ticket,
+              let text = HistoryText.draftTitle(displayed.title), let openHistoryDraft else { return false }
+        draft = text
+        openHistoryDraft()
+        return true
     }
 
     func useReplyAsDraft() {
@@ -1640,6 +1703,7 @@ final class AppState: ObservableObject {
     }
     var session: ClientSession? {
         didSet {
+            if oldValue !== session { historyDrafts.removeAll() }
             if let prev = oldValue, prev !== session {
                 lastSessionMediaStats = DiagnosticReport.MediaStats(
                     sentFrames: prev.connection.sentFrames,
@@ -1721,7 +1785,10 @@ final class AppState: ObservableObject {
     var confirmStarted: [String: Date] = [:]
     /// The brain session task and command ids belong to (set on connect).
     var brainSession: String? {
-        didSet { flushPendingTaskTokenLimitApply() }
+        didSet {
+            if oldValue != brainSession { historyDrafts.removeAll() }
+            flushPendingTaskTokenLimitApply()
+        }
     }
 
     private static var isRunningUnderTests: Bool {
@@ -4538,10 +4605,7 @@ final class AppState: ObservableObject {
         } else if t.state == "queued" && current == nil {
             progress(.waiting)
         }
-        var history = t
-        history.title = HistoryText.clean(t.title)
-        history.notes = t.notes?.map(HistoryText.clean)
-        TaskBook.update(history, session: brainSession, mode: mode.rawValue, in: &tasks)
+        updateHistoryRecord(t)
         // Task ids restart with each brain session; this set is cleared on connect.
         if MemoryPolicy.remembers(t, memoryOn: companion.memoryEnabled, firstRun: firstLook || demo == .running),
            rememberedTaskIDs.insert(t.task_id).inserted {
