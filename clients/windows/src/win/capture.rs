@@ -1486,10 +1486,7 @@ impl Capture for WinCapture {
             super::desktop_guard::CaptureVerdict::Hold => return Ok(SampleResult::Idle { captured_at: None }),
             super::desktop_guard::CaptureVerdict::Stop(reason) => return Err(reason.message().to_owned()),
         }
-        let redacted_global = match self.secure_mask.rects_for_capture(plan.region, None, 0) {
-            super::review::SecureMaskVerdict::Mask(r) => r,
-            super::review::SecureMaskVerdict::Hold => return Ok(SampleResult::Idle { captured_at: None }),
-        };
+        let redacted_global = self.secure_mask.rects_for_sample(plan.region, None);
         let now = Instant::now();
         let Some(m) = self.monitors.get(display.wrapping_sub(1) as usize).copied() else {
             return Err("capture: unknown display".into());
@@ -1772,12 +1769,16 @@ impl WinCapture {
         idle_confirm: bool,
     ) -> Result<(Frame, FrameCaptureTime, Option<PendingRecheck>), String> {
         let dpi = self.display_dpi(display);
-        let redacted_global = match self.secure_mask.rects_for_capture(plan.region, None, 45) {
-            super::review::SecureMaskVerdict::Mask(r) => r,
-            super::review::SecureMaskVerdict::Hold => {
-                return Err(freefall_client_core::backend::CAPTURE_FRAME_HELD.into());
-            }
-        };
+        let redacted_global =
+            match self
+                .secure_mask
+                .rects_for_capture(plan.region, None, super::review::CAPTURE_MASK_FOCUS_WAIT_MS)
+            {
+                super::review::SecureMaskVerdict::Mask(r) => r,
+                super::review::SecureMaskVerdict::Hold => {
+                    return Err(freefall_client_core::backend::CAPTURE_FRAME_HELD.into());
+                }
+            };
         if let Some(norm_region) = inspect_region {
             let (mut img, captured_at, received_fresh, pending) =
                 self.monitor_roi_image(display, plan.region, grab_started)?;

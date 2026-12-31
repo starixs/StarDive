@@ -441,6 +441,7 @@ def _load_platform_param_sources() -> dict[str, str]:
         "swift_event_plan": "app/Sources/FreefallCore/EventPlan.swift",
         "swift_client_session": "app/Sources/FreefallClient/ClientSession.swift",
         "swift_capture": "app/Sources/FreefallClient/Capture.swift",
+        "swift_secure_mask": "app/Sources/FreefallClient/SecureFieldMask.swift",
         "swift_executor": "app/Sources/FreefallClient/Executor.swift",
         "swift_ax_guard": "app/Sources/FreefallClient/LocalAXGuard.swift",
         "swift_app_state": "app/Sources/FreefallApp/AppState.swift",
@@ -478,6 +479,7 @@ def _assert_platform_params_live_bound(params: dict, sources: dict[str, str]) ->
     swift_event_plan = sources["swift_event_plan"]
     swift_client_session = sources["swift_client_session"]
     swift_capture = sources["swift_capture"]
+    swift_secure_mask = sources["swift_secure_mask"]
     swift_executor = sources["swift_executor"]
     swift_ax_guard = sources["swift_ax_guard"]
     swift_app_state = sources["swift_app_state"]
@@ -559,6 +561,24 @@ def _assert_platform_params_live_bound(params: dict, sources: dict[str, str]) ->
 
     assert inv["secure_hold_pixel_delay_ms"] == 0
     assert "SecureFieldMask.shared.verdict" in swift_capture and "pub(super) fn safe_area" in win_review
+    assert f"static let focusWait = {inv['secure_mask_focus_wait_ms'] / 1000.0}" in swift_secure_mask
+    assert f"CAPTURE_MASK_FOCUS_WAIT_MS: u64 = {inv['secure_mask_focus_wait_ms']};" in win_review
+    assert (
+        f"static let messagingTimeout: Float = {inv['secure_mask_messaging_timeout_ms'] / 1000.0}" in swift_secure_mask
+    )
+    assert f"CAPTURE_MASK_UIA_TIMEOUT_MS: u32 = {inv['secure_mask_messaging_timeout_ms']};" in win_review
+    assert f"maxNodes: Int = {inv['secure_mask_scan_max_nodes']}" in swift_secure_mask
+    assert f"CAPTURE_MASK_SCAN_MAX_NODES: usize = {inv['secure_mask_scan_max_nodes']};" in win_review
+    assert f"deadline: Double = {inv['secure_mask_scan_deadline_ms'] / 1000.0}" in swift_secure_mask
+    assert (
+        f"CAPTURE_MASK_SCAN_DEADLINE: Duration = Duration::from_millis({inv['secure_mask_scan_deadline_ms']});"
+        in win_review
+    )
+    assert f"var pacer = FramePacer(minInterval: {inv['secure_mask_sample_min_interval_ms'] / 1000.0})" in swift_capture
+    assert (
+        f"CAPTURE_MASK_SAMPLE_MIN_INTERVAL: Duration = Duration::from_millis({inv['secure_mask_sample_min_interval_ms']});"
+        in win_review
+    )
     assert inv["ax_query_budget_max_ms"] == max(
         adapt["ax_query_budget_ms"]["macos"]["sensitive"],
         adapt["ax_query_budget_ms"]["windows"]["sensitive"],

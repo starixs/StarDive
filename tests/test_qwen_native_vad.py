@@ -1832,3 +1832,64 @@ def test_close_during_open_native_vad_retires_newly_opened_socket(monkeypatch):
             assert peer.closed >= 1
 
     asyncio.run(run())
+
+
+def test_frame_held_reject_cooldown_suppresses_repeated_spam_and_recovers_promptly(monkeypatch):
+    """Sustained frames_held must notify once per cooldown window while keeping AudioGate closed for fast recovery."""
+
+    async def run():
+        now = [100.0]
+        peer = _NativeVadPeer(
+            vad_replies=[{"transcript": "点击这里", "reply": "click 500 500\ndone ok\n"}],
+            vad_trigger_audio_bytes=3200,
+        )
+        async with _native_live(monkeypatch, [peer]) as (agent, client, mic, _dial):
+            agent.native_vad.clock = lambda: now[0]
+            await client.session.receive(json.dumps({"type": "client.state", "data": {"frames_held": "password"}}))
+
+            # Continuous 800 ms speech during the same frames_held generation:
+            # AudioGate re-opens every ~100 ms after close_utterance(), yet user must only see 1 pause notice.
+            for _ in range(40):
+                now[0] += 0.02
+                await mic.feed(1, VOICE)
+                await asyncio.sleep(0.002)
+            await _until(lambda: len(client.answers) >= 1)
+            await asyncio.sleep(0.03)
+            assert len(client.answers) == 1
+            assert "屏幕共享已暂停" in client.answers[0]
+            assert not any(e["type"] == "input_audio_buffer.append" for e in peer.sent)
+            # Local gate MUST stay closed (close_utterance preserved) so recovery has zero 6 s blind window.
+            assert agent.native_vad.gate.state == "closed"
+
+            # Recover screen sharing only 0.2 s later (far shorter than 6 s NATIVE_VAD_GATE_SILENCE_MS):
+            # next spoken command must immediately open, upload, and execute.
+            now[0] += 0.2
+            await client.session.receive(json.dumps({"type": "client.state", "data": {}}))
+            client.frame(2)
+            await mic.feed(12, VOICE)
+            await _until(lambda: agent.turn is not None and agent.turn.done() and not agent._busy)
+            assert client.commands == ["click 320 200"]
+
+            # Entering a NEW hold generation 0.5 s later (< 5 s cooldown) must notify immediately once again.
+            now[0] += 0.5
+            await client.session.receive(json.dumps({"type": "client.state", "data": {"frames_held": "password"}}))
+            answers_before = len(client.answers)
+            for _ in range(15):
+                now[0] += 0.02
+                await mic.feed(1, VOICE)
+                await asyncio.sleep(0.002)
+            await _until(lambda: len(client.answers) == answers_before + 1)
+            await asyncio.sleep(0.03)
+            assert len(client.answers) == answers_before + 1
+
+            # Staying in the SAME hold past cooldown (>= 5 s) gently notifies once more, then stays quiet.
+            now[0] += 5.1
+            for _ in range(15):
+                now[0] += 0.02
+                await mic.feed(1, VOICE)
+                await asyncio.sleep(0.002)
+            await _until(lambda: len(client.answers) == answers_before + 2)
+            await asyncio.sleep(0.03)
+            assert len(client.answers) == answers_before + 2
+
+    asyncio.run(run())

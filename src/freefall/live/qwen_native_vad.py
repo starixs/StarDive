@@ -66,6 +66,7 @@ FRAME_SYNC_MIN_INTERVAL_S = 1.0
 FLUSH_TRAILING_SILENCE_BYTES = CHUNK_BYTES * 45  # 900 ms @ 16 kHz PCM16
 _GATE_ERROR_EMIT_COOLDOWN_S = 5.0
 _ERROR_REPLY_COOLDOWN_S = 10.0
+_BLOCKED_REJECT_COOLDOWN_S = 5.0
 _SHORT_SPEAKER_FINALIZE_SILENCE_MS = 650
 _BARGE_IN_WAIT_TIMEOUT_S = 1.5
 _NATIVE_SPEECH_EVENT_KINDS = frozenset({"begin", "open", "audio", "close", "flush", "speaker"})
@@ -269,6 +270,8 @@ class QwenNativeVadDuplex:
         self.cleanup: set[asyncio.Task[Any]] = set()
         self._last_gate_error_at = -_GATE_ERROR_EMIT_COOLDOWN_S
         self._last_nonfatal_error_reply_at = float("-inf")
+        self.blocked_reject_cooldown_s = _BLOCKED_REJECT_COOLDOWN_S
+        self._last_blocked_reject: tuple[str, int, float] | None = None
         self._gate_lock = threading.Lock()
         self._gate_epoch = 0
         self._gate_executor: ThreadPoolExecutor | None = None
@@ -722,8 +725,22 @@ class QwenNativeVadDuplex:
             with suppress(asyncio.QueueFull):
                 c.delta_queue.put_nowait(None)
 
+    def _should_emit_blocked_reject(self, reason: str) -> bool:
+        """Deduplicate repeated blocked-turn notices within the same hold generation."""
+        clock = getattr(self, "clock", time.monotonic)
+        now = float(clock())
+        session = getattr(getattr(self, "agent", None), "s", None)
+        gen = int(getattr(session, "_frame_generation", 0) or 0)
+        cooldown = float(getattr(self, "blocked_reject_cooldown_s", _BLOCKED_REJECT_COOLDOWN_S))
+        last = getattr(self, "_last_blocked_reject", None)
+        if last is not None and last[0] == reason and last[1] == gen and now - last[2] < cooldown:
+            return False
+        self._last_blocked_reject = (reason, gen, now)
+        return True
+
     def reset(self, *, takeover: bool = False, preserve_goal: bool = True) -> None:
         self._cancel_idle()
+        self._last_blocked_reject = None
         self.reset_gate()
         self.reset_candidate("reset", preserve_goal=preserve_goal)
         if self.active is not None:
@@ -1035,7 +1052,7 @@ class QwenNativeVadDuplex:
         if reason := c.blocked or a._authority_block_reason(c.authority):
             c.blocked = reason
             await self._discard(c, reason)
-            if not c.barge_in and reason != "cancelled":
+            if not c.barge_in and reason != "cancelled" and self._should_emit_blocked_reject(reason):
                 await a._reject_blocked(reason)
             return
         if not c.audio_only_confirm and a.s.ring.newest() is None and a._latest_frame is None:
@@ -1048,6 +1065,7 @@ class QwenNativeVadDuplex:
         if not c.authorized():
             return
         c.upload_started = True
+        self._last_blocked_reject = None
         self._cancel_idle()
         self._ws_serial += 1
 
@@ -1581,6 +1599,7 @@ class QwenNativeVadDuplex:
                     and not getattr(getattr(a, "s", None), "stopping", False)
                     and not (hasattr(a, "_cancel_event") and a._cancel_event.is_set())
                     and hasattr(a, "_reject_blocked")
+                    and self._should_emit_blocked_reject("frame_held")
                 ):
                     await a._reject_blocked("frame_held")
                 return True
