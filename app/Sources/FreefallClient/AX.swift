@@ -265,6 +265,23 @@ public struct AXNode: CustomStringConvertible {
         return children.map(\.node)
     }
 
+    static func sanitizedDiagnosticToken(_ raw: String) -> String {
+        guard !raw.isEmpty, raw.count <= 32, raw.allSatisfy({
+            $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" || $0 == ".")
+        }) else {
+            return raw.isEmpty ? "-" : "other"
+        }
+        return raw
+    }
+
+    static func sanitizedAXActionNames(_ actions: [String]) -> String {
+        let standard = actions.filter {
+            $0.hasPrefix("AX") && $0.count <= 24 && $0.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) })
+        }
+        if standard.isEmpty { return actions.isEmpty ? "-" : "nonstd:\(actions.count)" }
+        return standard.prefix(4).joined(separator: ",")
+    }
+
     /// Bounded leaf refinement when `AXUIElementCopyElementAtPosition` answers
     /// with a coarse container (`AXApplication`/`AXWindow`/`AXGroup`), returns nil,
     /// or returns an off-point element on an inactive app: delegates to
@@ -276,44 +293,78 @@ public struct AXNode: CustomStringConvertible {
         at point: CGPoint,
         initial: AXNode?,
         budgetSeconds: Double = 0.05,
-        topWindowBounds: (pid_t, CGPoint) -> CGRect? = Apps.topWindowBounds(for:at:)
+        topWindowBounds: (pid_t, CGPoint) -> CGRect? = Apps.topWindowBounds(for:at:),
+        onDiagnostic: ((String) -> Void)? = nil
     ) -> AXNode? {
         let budgetNanos = UInt64(max(0.005, budgetSeconds) * 1_000_000_000)
         let deadline = DispatchTime.now().uptimeNanoseconds &+ budgetNanos
         let ownerPID = self.pid
-        func refineFrom(_ start: AXNode) -> AXNode? {
-            LocalAXGuard.refineHit(
+        var visited = 0
+        var lastRole = "-"
+        var bestArea = CGFloat.greatestFiniteMagnitude
+        var bestRole = "-"
+        var winCount = -1
+        var winErr: Int32 = 0
+        var winMatch = "-"
+        var winDelta = "-"
+        var windowChildCount = -1
+        var filteredChildCount = -1
+        var childLimitHit = 0
+        func refineFrom(_ start: AXNode, source: String) -> AXNode? {
+            let out = LocalAXGuard.refineHit(
                 start,
                 at: point,
                 timeLeft: { DispatchTime.now().uptimeNanoseconds < deadline },
                 limit: 160,
                 maxDepth: 10,
                 inspect: { node in
+                    visited += 1
                     guard node.pid == ownerPID else { return nil }
                     let attrs = node.attributes(
                         [kAXRoleAttribute, kAXPositionAttribute, kAXSizeAttribute],
                         beforeRead: { LocalAXGuard.prepare(node, until: deadline) }
                     )
-                    return (attrs.string(kAXRoleAttribute) ?? "", attrs.frame)
+                    let r = attrs.string(kAXRoleAttribute) ?? ""
+                    let f = attrs.frame
+                    if !r.isEmpty {
+                        lastRole = Self.sanitizedDiagnosticToken(r)
+                        if r != "AXApplication", let f, f.contains(point) {
+                            let area = f.width * f.height
+                            if area <= bestArea {
+                                bestArea = area
+                                bestRole = lastRole
+                            }
+                        }
+                    }
+                    return (r, f)
                 },
                 children: { node, role, count in
                     guard LocalAXGuard.prepare(node, until: deadline) else { return [] }
-                    var raw: CFArray?
-                    let key = role == "AXApplication" ? kAXWindowsAttribute : kAXChildrenAttribute
-                    guard AXUIElementCopyAttributeValues(
-                        node.element,
-                        key as CFString,
-                        0,
-                        count,
-                        &raw
-                    ) == .success,
-                    let elements = raw as? [AXUIElement] else {
-                        return []
-                    }
-                    let kids = elements.map(AXNode.init)
                     if role == "AXApplication" {
+                        var wins: [AXNode] = []
+                        var rawVal: CFTypeRef?
+                        let wErr = AXUIElementCopyAttributeValue(node.element, kAXWindowsAttribute as CFString, &rawVal)
+                        winErr = wErr.rawValue
+                        if wErr == .success, let arr = rawVal as? [AXUIElement] {
+                            wins = arr.prefix(64).map(AXNode.init)
+                        }
+                        if wins.isEmpty {
+                            for attrName in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
+                                guard LocalAXGuard.prepare(node, until: deadline) else { break }
+                                if let w = node.node(attrName), !wins.contains(where: { CFEqual($0.element, w.element) }) {
+                                    wins.append(w)
+                                }
+                            }
+                            if wins.isEmpty, LocalAXGuard.prepare(node, until: deadline), let focused = node.focused {
+                                if LocalAXGuard.prepare(focused, until: deadline),
+                                   let w = focused.node(kAXWindowAttribute) ?? (focused.role == "AXWindow" ? focused : nil) {
+                                    wins.append(w)
+                                }
+                            }
+                        }
+                        winCount = wins.count
                         let topBounds = topWindowBounds(ownerPID, point)
-                        for win in kids {
+                        for win in wins {
                             guard LocalAXGuard.prepare(win, until: deadline), win.pid == ownerPID else { return [] }
                             let wAttrs = win.attributes(
                                 [kAXPositionAttribute, kAXSizeAttribute, kAXMinimizedAttribute],
@@ -321,12 +372,43 @@ public struct AXNode: CustomStringConvertible {
                             )
                             guard (wAttrs.values[kAXMinimizedAttribute] as? Bool) != true else { continue }
                             if let wFrame = wAttrs.frame, wFrame.contains(point) {
-                                return Self.windowFrameMatchesTopWindow(wFrame, topWindowBounds: topBounds) ? [win] : []
+                                let matched = Self.windowFrameMatchesTopWindow(wFrame, topWindowBounds: topBounds)
+                                winMatch = matched ? "1" : "0"
+                                if let top = topBounds {
+                                    winDelta = "\(Int((wFrame.minX - top.minX).rounded())),\(Int((wFrame.minY - top.minY).rounded())),\(Int((wFrame.width - top.width).rounded())),\(Int((wFrame.height - top.height).rounded()))"
+                                } else {
+                                    winDelta = "notop"
+                                }
+                                return matched ? [win] : []
                             }
                         }
+                        winMatch = "none"
                         return []
                     }
+                    var raw: CFArray?
+                    let cErr = AXUIElementCopyAttributeValues(
+                        node.element,
+                        kAXChildrenAttribute as CFString,
+                        0,
+                        count,
+                        &raw
+                    )
+                    let elements: [AXUIElement]
+                    if cErr == .success, let arr = raw as? [AXUIElement] {
+                        elements = arr
+                    } else if cErr == .attributeUnsupported || cErr == .illegalArgument || cErr == .notImplemented || cErr == .noValue,
+                              LocalAXGuard.prepare(node, until: deadline),
+                              let arr = node.attr(kAXChildrenAttribute) as? [AXUIElement] {
+                        elements = Array(arr.prefix(count))
+                    } else {
+                        return []
+                    }
+                    if elements.count >= count {
+                        childLimitHit = 1
+                    }
+                    let kids = elements.map(AXNode.init)
                     if role == "AXWindow" {
+                        windowChildCount = kids.count
                         var inspected: [(node: AXNode, role: String, subrole: String, frame: CGRect?, isModal: Bool)] = []
                         inspected.reserveCapacity(kids.count)
                         for child in kids {
@@ -340,39 +422,62 @@ public struct AXNode: CustomStringConvertible {
                             let cModal = (cAttrs.values[kAXModalAttribute] as? Bool) == true
                             inspected.append((child, cRole, cSubrole, cAttrs.frame, cModal))
                         }
-                        return Self.filterWindowChildren(inspected, at: point)
+                        let kept = Self.filterWindowChildren(inspected, at: point)
+                        filteredChildCount = kept.count
+                        return kept
                     }
                     return kids
                 }
             )
+            if out == nil {
+                let expired = DispatchTime.now().uptimeNanoseconds >= deadline ? 1 : 0
+                onDiagnostic?(
+                    "refine_nil src=\(source) vis=\(visited) exp=\(expired) clim=\(childLimitHit) best=\(bestRole) last=\(lastRole) werr=\(winErr) wcnt=\(winCount) wmat=\(winMatch) wd=\(winDelta) wc=\(windowChildCount)/\(filteredChildCount)"
+                )
+            }
+            return out
         }
         let resolved: AXNode?
         if let initial {
-            guard LocalAXGuard.prepare(initial, until: deadline), initial.pid == ownerPID else { return nil }
+            guard LocalAXGuard.prepare(initial, until: deadline), initial.pid == ownerPID else {
+                onDiagnostic?("init_prep_or_pid")
+                return nil
+            }
             let initialAttrs = initial.attributes(
                 [kAXRoleAttribute, kAXPositionAttribute, kAXSizeAttribute],
                 beforeRead: { LocalAXGuard.prepare(initial, until: deadline) }
             )
             let initialRole = initialAttrs.string(kAXRoleAttribute) ?? ""
             if initialRole.isEmpty {
+                onDiagnostic?("init_role_empty")
                 return nil
             }
+            let safeInit = Self.sanitizedDiagnosticToken(initialRole)
             if !Self.coarseContainerRoles.contains(initialRole) {
                 if initialAttrs.frame?.contains(point) != false {
                     AXUIElementSetMessagingTimeout(initial.element, Float(max(0.05, budgetSeconds)))
                     return initial
                 }
-                guard LocalAXGuard.prepare(self, until: deadline) else { return nil }
-                resolved = refineFrom(self)
+                guard LocalAXGuard.prepare(self, until: deadline) else {
+                    onDiagnostic?("deadline_before_app_offpt init=\(safeInit)")
+                    return nil
+                }
+                resolved = refineFrom(self, source: "app_offpt:\(safeInit)")
             } else if initialRole != "AXApplication", initialAttrs.frame?.contains(point) == false {
-                guard LocalAXGuard.prepare(self, until: deadline) else { return nil }
-                resolved = refineFrom(self)
+                guard LocalAXGuard.prepare(self, until: deadline) else {
+                    onDiagnostic?("deadline_before_app_coarse_offpt init=\(safeInit)")
+                    return nil
+                }
+                resolved = refineFrom(self, source: "app_coarse_offpt:\(safeInit)")
             } else {
-                resolved = refineFrom(initial)
+                resolved = refineFrom(initial, source: "init:\(safeInit)")
             }
         } else {
-            guard LocalAXGuard.prepare(self, until: deadline) else { return nil }
-            resolved = refineFrom(self)
+            guard LocalAXGuard.prepare(self, until: deadline) else {
+                onDiagnostic?("deadline_before_app_nil")
+                return nil
+            }
+            resolved = refineFrom(self, source: "app_nil")
         }
         if let resolved {
             AXUIElementSetMessagingTimeout(resolved.element, Float(max(0.05, budgetSeconds)))
@@ -469,32 +574,106 @@ public enum Apps {
 
     public static var frontmost: NSRunningApplication? { NSWorkspace.shared.frontmostApplication }
 
-    /// The app that owns the on-screen window under a global point
-    /// (including sheets, popovers, modals and menus up to popup-menu level).
-    public static func pidAt(_ p: CGPoint, excluding: Set<pid_t> = []) -> pid_t? {
-        guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+    struct WindowHitInfo {
+        let pid: pid_t
+        let layer: Int
+        let alpha: Double
+        let bounds: CGRect
+    }
+
+    static func resolveClickReceivingPID(
+        excluding: Set<pid_t>,
+        maxLayer: Int = Int(CGWindowLevelForKey(.popUpMenuWindow)),
+        windowAt: (Int) -> Int,
+        windowInfo: (Int) -> WindowHitInfo?,
+        fallbackCG: () -> pid_t?
+    ) -> pid_t? {
+        var below = 0
+        var seen: Set<Int> = []
+        for _ in 0..<8 {
+            let wn = windowAt(below)
+            guard wn > 0, seen.insert(wn).inserted else { break }
+            guard let info = windowInfo(wn) else { break }
+            if info.layer < 0 {
+                return nil
+            }
+            if info.layer > maxLayer || info.alpha <= 0 || excluding.contains(info.pid) {
+                below = wn
+                continue
+            }
+            return info.pid
+        }
+        return seen.isEmpty ? fallbackCG() : nil
+    }
+
+    private static func liveWindowHitInfo(_ number: Int) -> WindowHitInfo? {
+        guard number > 0, let id = CGWindowID(exactly: number),
+              let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]],
+              let row = info.first(where: { ($0[kCGWindowNumber as String] as? Int) == number }),
+              let pid = (row[kCGWindowOwnerPID as String] as? pid_t)
+                  ?? (row[kCGWindowOwnerPID as String] as? Int).map(pid_t.init),
+              let layer = row[kCGWindowLayer as String] as? Int,
+              let b = row[kCGWindowBounds as String] as? [String: CGFloat] else {
             return nil
         }
-        let maxLayer = Int(CGWindowLevelForKey(.popUpMenuWindow))
-        for w in info {
-            guard let layer = w[kCGWindowLayer as String] as? Int, layer >= 0, layer <= maxLayer,
-                ((w[kCGWindowAlpha as String] as? Double) ?? 1.0) > 0,
-                let pid = w[kCGWindowOwnerPID as String] as? pid_t, !excluding.contains(pid),
-                let b = w[kCGWindowBounds as String] as? [String: CGFloat]
-            else { continue }
-            let r = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
-            if r.width >= 1, r.height >= 1, r.contains(p) { return pid }
-        }
-        return nil
+        let alpha = (row[kCGWindowAlpha as String] as? Double) ?? 1.0
+        let rect = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
+        return WindowHitInfo(pid: pid, layer: layer, alpha: alpha, bounds: rect)
+    }
+
+    /// The app that owns the topmost click-receiving on-screen window under a
+    /// global Quartz point (including sheets, popovers, modals and menus up to
+    /// popup-menu level). Queries WindowServer hit-testing first so full-screen
+    /// click-through system overlays (Notification Center / Dock) are skipped,
+    /// falling back to `CGWindowListCopyWindowInfo` when headless.
+    public static func pidAt(_ p: CGPoint, excluding: Set<pid_t> = []) -> pid_t? {
+        let appKitPoint = Displays.toAppKit(p)
+        return resolveClickReceivingPID(
+            excluding: excluding,
+            windowAt: { below in NSWindow.windowNumber(at: appKitPoint, belowWindowWithWindowNumber: below) },
+            windowInfo: liveWindowHitInfo,
+            fallbackCG: {
+                guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+                    return nil
+                }
+                let maxLayer = Int(CGWindowLevelForKey(.popUpMenuWindow))
+                for w in info {
+                    guard let layer = w[kCGWindowLayer as String] as? Int, layer >= 0, layer <= maxLayer,
+                        ((w[kCGWindowAlpha as String] as? Double) ?? 1.0) > 0,
+                        let pid = w[kCGWindowOwnerPID as String] as? pid_t, !excluding.contains(pid),
+                        let b = w[kCGWindowBounds as String] as? [String: CGFloat]
+                    else { continue }
+                    let r = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
+                    if r.width >= 1, r.height >= 1, r.contains(p) { return pid }
+                }
+                return nil
+            }
+        )
     }
 
     /// The bounds of the topmost on-screen WindowServer window owned by `pid`
     /// covering `p` (up to `popUpMenuWindow` layer, including menus and popovers).
     public static func topWindowBounds(for targetPID: pid_t, at p: CGPoint) -> CGRect? {
+        let appKitPoint = Displays.toAppKit(p)
+        let maxLayer = Int(CGWindowLevelForKey(.popUpMenuWindow))
+        var below = 0
+        var seen: Set<Int> = []
+        for _ in 0..<8 {
+            let wn = NSWindow.windowNumber(at: appKitPoint, belowWindowWithWindowNumber: below)
+            guard wn > 0, seen.insert(wn).inserted, let info = liveWindowHitInfo(wn) else { break }
+            if info.layer < 0 { break }
+            if info.layer > maxLayer || info.alpha <= 0 {
+                below = wn
+                continue
+            }
+            if info.pid == targetPID, info.bounds.width >= 1, info.bounds.height >= 1, info.bounds.contains(p) {
+                return info.bounds
+            }
+            break
+        }
         guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return nil
         }
-        let maxLayer = Int(CGWindowLevelForKey(.popUpMenuWindow))
         for w in info {
             guard let layer = w[kCGWindowLayer as String] as? Int, layer >= 0, layer <= maxLayer,
                 ((w[kCGWindowAlpha as String] as? Double) ?? 1.0) > 0,

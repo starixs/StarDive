@@ -911,4 +911,83 @@ struct DriveAXFirstTests {
         #expect(logContent.contains("via="))
         #expect(!logContent.contains("top-secret-phrase"))
     }
+
+    @Test("AX fallback diagnostics stay strictly content-free and record exact fallback reason")
+    func axFallbackDiagnosticsAreContentFreeAndRecordReason() {
+        #expect(AXNode.sanitizedDiagnosticToken("AXButton") == "AXButton")
+        #expect(AXNode.sanitizedDiagnosticToken("My Secret Title") == "other")
+        #expect(AXNode.sanitizedDiagnosticToken("计算器") == "other")
+        #expect(AXNode.sanitizedDiagnosticToken("") == "-")
+        #expect(AXNode.sanitizedAXActionNames(["AXPress", "Custom Secret Action", "AXShowMenu"]) == "AXPress,AXShowMenu")
+        #expect(AXNode.sanitizedAXActionNames(["Name:Custom Label"]) == "nonstd:1")
+        #expect(AXNode.sanitizedAXActionNames([]) == "-")
+
+        let poster = RecordingPoster()
+        let exec = Executor(mode: .drive, poster: poster)
+        let pid: pid_t = 4242
+        let target = ProcessIdentity(pid: pid, startSec: 100, startUsec: 0)
+        exec.screenClickProcess = { _ in target }
+        exec.targetAlive = { $0 == target }
+        exec.frontmostPID = { pid }
+        var logs: [String] = []
+        exec.onAXFallback = { logs.append($0) }
+        exec.pixelHit = { _, _ in
+            Executor.PixelHit(pid: pid, frame: CGRect(x: 0, y: 0, width: 100, height: 100),
+                              enabled: false, press: { .success }, diagnostic: "chain=AXButton[en=0,in=1,acts=AXPress]")
+        }
+        let m = Mapping(shotW: 1000, shotH: 1000, display: Self.display)
+        let out = exec.execute(.click(x: 50, y: 50, button: .left, count: 1), mapping: m, commandID: "c_000000000077")
+        #expect(out.ok && out.via == "hid-events")
+        #expect(logs.count == 1)
+        #expect(logs[0].contains("ax_fb cmd=c_000000000077 disabled"))
+        #expect(logs[0].contains("chain=AXButton"))
+    }
+
+    @Test("Apps.resolveClickReceivingPID prefers WindowServer hit-testing, skips excluded/high-layer windows, and blocks layer<0 fallback")
+    func resolveClickReceivingPIDHandlesOverlaysAndDesktop() {
+        let rect = CGRect(x: 0, y: 0, width: 500, height: 500)
+        // 1. Steps past ownPID (100) and above-popup layer (1000) to hit real app (200)
+        let pid1 = Apps.resolveClickReceivingPID(
+            excluding: [100],
+            maxLayer: 101,
+            windowAt: { below in
+                switch below {
+                case 0: return 10
+                case 10: return 20
+                case 20: return 30
+                default: return 0
+                }
+            },
+            windowInfo: { wn in
+                switch wn {
+                case 10: return Apps.WindowHitInfo(pid: 999, layer: 1000, alpha: 1.0, bounds: rect)
+                case 20: return Apps.WindowHitInfo(pid: 100, layer: 25, alpha: 1.0, bounds: rect)
+                case 30: return Apps.WindowHitInfo(pid: 200, layer: 0, alpha: 1.0, bounds: rect)
+                default: return nil
+                }
+            },
+            fallbackCG: { 777 }
+        )
+        #expect(pid1 == 200)
+
+        // 2. Hitting layer < 0 (Desktop/Wallpaper) stops and does NOT fall back to CGWindowList click-through overlay
+        let pid2 = Apps.resolveClickReceivingPID(
+            excluding: [100],
+            maxLayer: 101,
+            windowAt: { $0 == 0 ? 40 : 0 },
+            windowInfo: { _ in Apps.WindowHitInfo(pid: 644, layer: -2147483624, alpha: 1.0, bounds: rect) },
+            fallbackCG: { 732 }
+        )
+        #expect(pid2 == nil)
+
+        // 3. Headless windowAt(0) == 0 falls back cleanly to CGWindowList
+        let pid3 = Apps.resolveClickReceivingPID(
+            excluding: [100],
+            maxLayer: 101,
+            windowAt: { _ in 0 },
+            windowInfo: { _ in nil },
+            fallbackCG: { 300 }
+        )
+        #expect(pid3 == 300)
+    }
 }

@@ -1520,6 +1520,9 @@ public final class Executor {
         var sameTarget: ((PixelHit) -> Bool)? = nil
         var raiseWindow: (() -> Void)? = nil
         var elementRef: AXUIElement? = nil
+        /// Strictly content-free structural summary (AX roles & standard AX action names only)
+        /// used solely for local `client.log` fallback diagnosis.
+        var diagnostic: String? = nil
     }
 
     /// Pure resolution for `pixelHit`: presses a pressable control at the exact
@@ -1577,6 +1580,24 @@ public final class Executor {
     var pixelHit: (pid_t, CGPoint) -> PixelHit? = Executor.livePixelHit {
         didSet { hasCustomPixelHit = true }
     }
+    var logger: ClientLogStore = .shared
+    /// Test hook for strictly content-free structural AX fallback diagnostics.
+    var onAXFallback: ((String) -> Void)?
+
+    private func recordAXFallback(commandID: String?, detail: String) {
+        let safeID: String
+        if let raw = commandID, !raw.isEmpty, raw.count <= 32,
+           raw.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }) {
+            safeID = raw
+        } else {
+            safeID = "-"
+        }
+        let line = "ax_fb cmd=\(safeID) \(detail)"
+        onAXFallback?(line)
+        if poster is CGEventPoster {
+            logger.log(.input, line)
+        }
+    }
 
     private static func makeRaiseWindow(_ node: AXNode) -> (() -> Void)? {
         guard let win = node.node(kAXWindowAttribute) else { return nil }
@@ -1588,39 +1609,146 @@ public final class Executor {
     }
 
     private static func livePixelHit(pid: pid_t, point: CGPoint) -> PixelHit? {
+        livePixelHit(pid: pid, point: point, onDiagnostic: nil)
+    }
+
+    /// Single-slot bounded runner for `AXUIElementCreateSystemWide()` hit-test fallback
+    /// when app-scoped `AXUIElementCopyElementAtPosition` returns `kAXErrorNoValue`
+    /// (`-25212`). Enforces a 40 ms deadline without mutating `systemWide`'s global timeout.
+    private final class BoundedSystemWideHit: @unchecked Sendable {
+        private let queue = DispatchQueue(label: "com.starixs.StarDive.ax-pixel-syswide", qos: .userInitiated)
+        private let lock = NSLock()
+        private var busy = false
+
+        func probe(at point: CGPoint, budgetNanos: UInt64 = 40_000_000) -> (node: AXNode?, error: AXError, timedOut: Bool) {
+            lock.lock()
+            if busy {
+                lock.unlock()
+                return (nil, .cannotComplete, true)
+            }
+            busy = true
+            lock.unlock()
+
+            final class Box: @unchecked Sendable {
+                var node: AXNode?
+                var err: AXError = .cannotComplete
+            }
+            let box = Box()
+            let done = DispatchSemaphore(value: 0)
+            let deadline = DispatchTime.now().uptimeNanoseconds &+ budgetNanos
+            queue.async { [self] in
+                var raw: AXUIElement?
+                let err = AXUIElementCopyElementAtPosition(
+                    AXNode.systemWide.element,
+                    Float(point.x),
+                    Float(point.y),
+                    &raw
+                )
+                lock.lock()
+                box.err = err
+                if err == .success, let el = raw { box.node = AXNode(el) }
+                busy = false
+                lock.unlock()
+                done.signal()
+            }
+            guard done.wait(timeout: DispatchTime(uptimeNanoseconds: deadline)) == .success else {
+                return (nil, .cannotComplete, true)
+            }
+            lock.lock()
+            defer { lock.unlock() }
+            return (box.node, box.err, false)
+        }
+    }
+
+    private static let systemWideHitProbe = BoundedSystemWideHit()
+
+    private static func livePixelHit(
+        pid: pid_t,
+        point: CGPoint,
+        onDiagnostic: ((String) -> Void)?
+    ) -> PixelHit? {
         let app = AXNode.application(pid: pid)
         AXUIElementSetMessagingTimeout(app.element, 0.1)
         let initialStart = DispatchTime.now().uptimeNanoseconds
-        let initial = app.element(at: point)
+        var rawInitial: AXUIElement?
+        let initErr = AXUIElementCopyElementAtPosition(app.element, Float(point.x), Float(point.y), &rawInitial)
+        var initial: AXNode? = (initErr == .success && rawInitial != nil) ? AXNode(rawInitial!) : nil
         let initialElapsed = DispatchTime.now().uptimeNanoseconds &- initialStart
         if initial == nil, initialElapsed >= 80_000_000 {
             // Avoid double-stalling a hung process that already exhausted the 100 ms hit-test IPC timeout.
+            onDiagnostic?("init_timeout err=\(initErr.rawValue) ms=\(initialElapsed / 1_000_000)")
             return nil
         }
-        if let initial, initial.pid != pid {
-            return PixelHit(pid: initial.pid, frame: nil, enabled: false, press: nil)
+        var sysDiag = ""
+        if initial == nil {
+            let sys = systemWideHitProbe.probe(at: point)
+            if let sysNode = sys.node {
+                let sysPID = sysNode.pid
+                if sysPID == pid {
+                    AXUIElementSetMessagingTimeout(sysNode.element, 0.1)
+                    initial = sysNode
+                    sysDiag = " sys=hit"
+                } else if sysPID > 0 {
+                    // Fail closed: another process owns the topmost AX element at `point`;
+                    // never walk `pid`'s windows behind it.
+                    onDiagnostic?("init_err=\(initErr.rawValue) sys=pid_diff")
+                    return PixelHit(pid: sysPID, frame: nil, enabled: false, press: nil, diagnostic: "sys_pid_diff")
+                } else {
+                    sysDiag = " sys=pid_zero"
+                }
+            } else {
+                sysDiag = sys.timedOut ? " sys=timeout" : " sys_err=\(sys.error.rawValue)"
+            }
         }
-        guard let hit = app.refinedHit(at: point, initial: initial) else { return nil }
+        if let initial, initial.pid != pid {
+            onDiagnostic?("init_pid_mismatch\(sysDiag)")
+            return PixelHit(pid: initial.pid, frame: nil, enabled: false, press: nil, diagnostic: "init_pid_mismatch\(sysDiag)")
+        }
+        var refineDiag: String?
+        guard let hit = app.refinedHit(at: point, initial: initial, onDiagnostic: { refineDiag = $0 }) else {
+            onDiagnostic?("init_err=\(initErr.rawValue)\(sysDiag) \(refineDiag ?? "refine_nil")")
+            return nil
+        }
         let owner = hit.pid
-        guard owner == pid else { return PixelHit(pid: owner, frame: nil, enabled: false, press: nil) }
+        guard owner == pid else {
+            onDiagnostic?("hit_pid_mismatch")
+            return PixelHit(pid: owner, frame: nil, enabled: false, press: nil, diagnostic: "hit_pid_mismatch")
+        }
         AXUIElementSetMessagingTimeout(hit.element, 0.1)
         let attrs = hit.attributes([
             kAXRoleAttribute, kAXSubroleAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXEnabledAttribute,
         ])
-        guard let role = attrs.string(kAXRoleAttribute) else { return nil }
-        let hitSecure = AXSearch.isSecure(role: role, subrole: attrs.string(kAXSubroleAttribute) ?? "")
+        guard let role = attrs.string(kAXRoleAttribute) else {
+            onDiagnostic?("hit_role_nil init_err=\(initErr.rawValue)")
+            return nil
+        }
+        let hitSubrole = attrs.string(kAXSubroleAttribute) ?? ""
+        let hitSecure = AXSearch.isSecure(role: role, subrole: hitSubrole)
         if AXNode.textRoles.contains(role), !hitSecure, let window = hit.node(kAXWindowAttribute) {
+            onDiagnostic?("text_role role=\(AXNode.sanitizedDiagnosticToken(role))")
             return PixelHit(pid: owner, frame: attrs.frame, enabled: attrs.enabled, insert: { executor, text in
                 guard !executor.cancelled, hit.pid == owner, !hit.isSecure, hit.enabled,
                       hit.frame?.contains(point) == true, let current = hit.node(kAXWindowAttribute),
                       CFEqual(current.element, window.element),
                       let atPoint = app.element(at: point), CFEqual(atPoint.element, hit.element) else { return nil }
                 return executor.axType(text, app: app, planned: [], expected: hit, bound: true)
-            }, press: nil, elementRef: hit.element)
+            }, press: nil, elementRef: hit.element, diagnostic: "text_role:\(AXNode.sanitizedDiagnosticToken(role))")
         }
+        let hitActions = hit.actions
         let hitCanPress = (AXNode.pressRoles.contains(role) || role == "AXGroup")
-            && hit.actions.contains(kAXPressAction)
+            && hitActions.contains(kAXPressAction)
         let hitIsWebDOM = role == "AXGroup" && hit.attr("AXDOMClassList") != nil
+        func hopSummary(role: String, subrole: String, frame: CGRect?, enabled: Bool, actions: [String], dom: Bool, pidMatch: Bool) -> String {
+            let sr = subrole.isEmpty ? "" : "/\(AXNode.sanitizedDiagnosticToken(subrole))"
+            let inFlag = frame.map { $0.contains(point) ? "1" : "0" } ?? "-"
+            let acts = AXNode.sanitizedAXActionNames(actions)
+            let pFlag = pidMatch ? "" : ",pid=0"
+            let dFlag = dom ? ",dom=1" : ""
+            return "\(AXNode.sanitizedDiagnosticToken(role))\(sr)[en=\(enabled ? 1 : 0),in=\(inFlag),acts=\(acts)\(dFlag)\(pFlag)]"
+        }
+        var chainDiag: [String] = [
+            hopSummary(role: role, subrole: hitSubrole, frame: attrs.frame, enabled: attrs.enabled, actions: hitActions, dom: hitIsWebDOM, pidMatch: true)
+        ]
         var chain: [AXClickCandidate] = [
             AXClickCandidate(
                 pid: owner,
@@ -1644,11 +1772,19 @@ public final class Executor {
                 let pAttrs = n.attributes([
                     kAXRoleAttribute, kAXSubroleAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXEnabledAttribute,
                 ])
-                guard let pRole = pAttrs.string(kAXRoleAttribute) else { break }
-                let pSecure = AXSearch.isSecure(role: pRole, subrole: pAttrs.string(kAXSubroleAttribute) ?? "")
+                guard let pRole = pAttrs.string(kAXRoleAttribute) else {
+                    chainDiag.append("parent_role_nil")
+                    break
+                }
+                let pSubrole = pAttrs.string(kAXSubroleAttribute) ?? ""
+                let pSecure = AXSearch.isSecure(role: pRole, subrole: pSubrole)
+                let pActions = n.actions
                 let pCanPress = (AXNode.pressRoles.contains(pRole) || pRole == "AXGroup")
-                    && n.actions.contains(kAXPressAction)
+                    && pActions.contains(kAXPressAction)
                 let pIsWebDOM = pRole == "AXGroup" && n.attr("AXDOMClassList") != nil
+                chainDiag.append(
+                    hopSummary(role: pRole, subrole: pSubrole, frame: pAttrs.frame, enabled: pAttrs.enabled, actions: pActions, dom: pIsWebDOM, pidMatch: n.pid == pid)
+                )
                 chain.append(AXClickCandidate(
                     pid: n.pid,
                     role: pRole,
@@ -1671,7 +1807,13 @@ public final class Executor {
                 parent = n.parent
             }
         }
-        return Executor.resolvePixelHitChain(pid: pid, point: point, chain: chain)
+        let summary = "init_err=\(initErr.rawValue)\(sysDiag) chain=\(chainDiag.joined(separator: ">"))"
+        guard var resolved = Executor.resolvePixelHitChain(pid: pid, point: point, chain: chain) else {
+            onDiagnostic?("chain_nil \(summary)")
+            return nil
+        }
+        resolved.diagnostic = summary
+        return resolved
     }
 
     private static func pixelHitsMatch(_ before: PixelHit, _ after: PixelHit) -> Bool {
@@ -1684,15 +1826,35 @@ public final class Executor {
         return before.pid == after.pid && before.frame == after.frame
     }
 
+    private func resolveDrivePixelHit(pid: pid_t, cursor: CGPoint, onDiagnostic: ((String) -> Void)?) -> PixelHit? {
+        if hasCustomPixelHit {
+            return pixelHit(pid, cursor)
+        }
+        return Self.livePixelHit(pid: pid, point: cursor, onDiagnostic: onDiagnostic)
+    }
+
     private func tryDriveAXClick(at cursor: CGPoint, planned: [OSEvent], commandID: String?) -> ExecOutcome? {
-        guard let target = clickProcess(at: cursor) else { return nil }
-        guard var hit = pixelHit(target.pid, cursor),
-              hit.pid == target.pid,
+        guard let target = clickProcess(at: cursor) else {
+            recordAXFallback(commandID: commandID, detail: "no_pid trusted=\(AXPermission.trusted ? 1 : 0)")
+            return nil
+        }
+        let isFront = frontmostPID() == target.pid ? 1 : 0
+        var liveDiag: String?
+        guard var hit = resolveDrivePixelHit(pid: target.pid, cursor: cursor, onDiagnostic: { liveDiag = $0 }) else {
+            recordAXFallback(commandID: commandID, detail: "front=\(isFront) \(liveDiag ?? "pixel_hit_nil")")
+            return nil
+        }
+        guard hit.pid == target.pid,
               hit.enabled,
               hit.frame?.contains(cursor) == true,
               hit.press != nil else {
             // R-ERR-05: foreground Drive coordinate clicks never refuse disabled,
             // non-pressable, or missing AX controls; fall back to physical mouse.
+            let reason = hit.pid != target.pid ? "pid_mismatch"
+                : !hit.enabled ? "disabled"
+                : hit.frame?.contains(cursor) != true ? "frame_miss(has=\(hit.frame != nil ? 1 : 0))"
+                : "no_press"
+            recordAXFallback(commandID: commandID, detail: "\(reason) \(hit.diagnostic ?? liveDiag ?? "-")")
             return nil
         }
         if let veto = activePreDispatchCheck?() {
@@ -1718,10 +1880,11 @@ public final class Executor {
                 return ExecOutcome(ok: false, error: "stale_target", via: "none", planned: planned, cursor: cursor)
             }
             if !activated {
-                guard let unactivated = pixelHit(target.pid, cursor),
+                guard let unactivated = resolveDrivePixelHit(pid: target.pid, cursor: cursor, onDiagnostic: nil),
                       Self.pixelHitsMatch(hit, unactivated) else {
                     return ExecOutcome(ok: false, error: "stale_target", via: "none", planned: planned, cursor: cursor)
                 }
+                recordAXFallback(commandID: commandID, detail: "activate_false \(hit.diagnostic ?? "-")")
                 return nil
             }
             hit.raiseWindow?()
@@ -1737,7 +1900,7 @@ public final class Executor {
                 || clickProcess(at: cursor) != target {
                 return ExecOutcome(ok: false, error: "stale_target", via: "none", planned: planned, cursor: cursor)
             }
-            guard let refreshed = pixelHit(target.pid, cursor),
+            guard let refreshed = resolveDrivePixelHit(pid: target.pid, cursor: cursor, onDiagnostic: nil),
                   refreshed.pid == target.pid,
                   refreshed.enabled,
                   refreshed.frame?.contains(cursor) == true,
@@ -1746,11 +1909,15 @@ public final class Executor {
                 return ExecOutcome(ok: false, error: "stale_target", via: "none", planned: planned, cursor: cursor)
             }
             if !becameFront {
+                recordAXFallback(commandID: commandID, detail: "not_front \(refreshed.diagnostic ?? "-")")
                 return nil
             }
             hit = refreshed
         }
-        guard let press = hit.press else { return nil }
+        guard let press = hit.press else {
+            recordAXFallback(commandID: commandID, detail: "no_press_after_front \(hit.diagnostic ?? "-")")
+            return nil
+        }
         if let veto = activePreDispatchCheck?() {
             return ExecOutcome(ok: false, error: veto, via: "none", planned: planned, cursor: cursor)
         }
@@ -1763,6 +1930,7 @@ public final class Executor {
         let t = clock.now()
         let result = press()
         if result == .actionUnsupported || result == .notImplemented {
+            recordAXFallback(commandID: commandID, detail: "press_err=\(result.rawValue) \(hit.diagnostic ?? "-")")
             return nil
         }
         if result != .success {
