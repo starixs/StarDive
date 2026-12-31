@@ -601,6 +601,52 @@ def test_mid_task_transient_ws_retry_and_checkpoint_fallback_vs_permanent_44xx(m
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("stop", [None, "escape", "voice", "escape_after_restart"])
+def test_restart_keeps_only_resumable_checkpoint_progress(monkeypatch, tmp_path, stop):
+    async def run():
+        peer = _Peer([_Turn("click 200 200"), _Turn(drop=ConnectionResetError())])
+        monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(return_value=peer))
+        db = tmp_path / "checkpoint.sqlite"
+
+        async def start_agent():
+            client = Client("success")
+            client.frame(1)
+            s = client.session
+            adapter = qwen_realtime.QwenRealtimeAdapter("offline", max_hot_ws_turns=4)
+            s.live = QwenDirectLiveAgent(s, adapter=adapter, db_path=db, scope_key="resume")
+            await s.live.start()
+            return s.live
+
+        agent = await start_agent()
+        try:
+            await agent._run_utterance(None, "跨表核对数据", text_input=True)
+            assert agent._checkpoint_paused
+            if stop == "escape_after_restart":
+                await agent.close()
+                agent = await start_agent()
+            if stop in ("escape", "escape_after_restart"):
+                await agent.s.receive(json.dumps({"type": "computer.input.nack", "data": {"scope": "escape"}}))
+            elif stop == "voice":
+                agent._interrupt_for_voice(stop=True)
+        finally:
+            await agent.close()
+
+        agent = await start_agent()
+        try:
+            assert agent.context.hydrated
+            packet = agent.context.build_recovery_packet()
+            if stop is None:
+                assert agent.context.active_primary_goal_text == "跨表核对数据"
+                assert "click 200 200 -> dispatched_check_new_frame" in packet
+            else:
+                assert not agent.context.active_primary_goal_text
+                assert "click 200 200" not in packet
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
 def test_input_takeover_pauses_goal_for_resume_while_escape_hard_cancels(monkeypatch):
     """Human input takeover suspends active goal for '继续' resume; double-Esc ('escape') hard-retires it."""
 

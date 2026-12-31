@@ -3333,6 +3333,8 @@ class ContextManager:
         self._primary_goal = replace(self._primary_goal, status=status, updated_at=time.time())
         if status == "cancelled":
             self._steering_notes.clear()
+            self._live_actions.clear()
+            self._failures.clear()
         self._durable_rev += 1
         if persist:
             self._persist_checkpoint()
