@@ -10,6 +10,8 @@ import idna
 from .tlds import TLDS
 
 SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
+# Single-letter Windows drive paths (e.g. `C:\Users\...` or `D:/Projects`) are local paths, not URL schemes.
+WINDOWS_DRIVE_PATH = re.compile(r"^[a-zA-Z]:[\\/]")
 # Never infer a web address from an absolute path or an application suffix.
 _DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", re.I | re.ASCII)
 REFUSED = "open_scheme_refused: use an HTTP or HTTPS link or a mailto draft"
@@ -23,6 +25,8 @@ def instant_link(name: str) -> str | None:
     top-level domain is real (IANA root zone): "budget.csv" or "Notes" stay
     names for the client to resolve as an app or folder.
     """
+    if WINDOWS_DRIVE_PATH.match(name):
+        return None
     host = re.split(r"[/#?]", name, maxsplit=1)[0]
     domain, _, port = host.partition(":")
     # Preserve bundle identifiers and common local names such as Notes.app.
@@ -54,6 +58,8 @@ def instant_link(name: str) -> str | None:
 def link_error(name: str) -> str | None:
     """Plain app and folder names are resolved by the client as before."""
     name = name.strip()
+    if WINDOWS_DRIVE_PATH.match(name):
+        return None
     if not SCHEME.match(name):
         return None
     if name.partition(":")[0].lower() not in {"http", "https", "mailto"}:

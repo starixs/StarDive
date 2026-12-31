@@ -31,6 +31,7 @@ from freefall.live.speaker_lock import SpeakerExecutionLock
 from freefall.redact import error_text, redact_provider_text
 from freefall.stardive.adapters.base import TurnTelemetry
 from freefall.stardive.adapters.qwen_realtime import (
+    GatewayRefusal,
     HostedError,
     QwenRealtimeAdapter,
     direct_error,
@@ -64,6 +65,8 @@ FRAME_SYNC_MIN_INTERVAL_S = 1.0
 # server VAD can finalize cleanly when mic input ends abruptly.
 FLUSH_TRAILING_SILENCE_BYTES = CHUNK_BYTES * 45  # 900 ms @ 16 kHz PCM16
 _GATE_ERROR_EMIT_COOLDOWN_S = 5.0
+_ERROR_REPLY_COOLDOWN_S = 10.0
+_BLOCKED_REJECT_COOLDOWN_S = 5.0
 _SHORT_SPEAKER_FINALIZE_SILENCE_MS = 650
 _BARGE_IN_WAIT_TIMEOUT_S = 1.5
 _NATIVE_SPEECH_EVENT_KINDS = frozenset({"begin", "open", "audio", "close", "flush", "speaker"})
@@ -87,6 +90,17 @@ def _safe_exc_summary(exc: BaseException) -> str:
         code = exc.rcvd.code if exc.rcvd else None
         return f"ws_code={code}"
     return redact_provider_text(error_text(exc, limit=256))[:200]
+
+
+def _is_retryable_warm_drop(exc: BaseException) -> bool:
+    """Return True for transient transport drops eligible for a single warm-socket retry."""
+    if isinstance(exc, (GatewayRefusal, HostedError)):
+        return False
+    if is_fatal_hosted_error(exc):
+        return False
+    if isinstance(exc, ConnectionClosed) and exc.rcvd and exc.rcvd.code == 4429:
+        return False
+    return isinstance(exc, (ConnectionClosed, ConnectionError, TimeoutError, OSError))
 
 
 @dataclass
@@ -255,6 +269,9 @@ class QwenNativeVadDuplex:
         self._idle_task: asyncio.Task[None] | None = None
         self.cleanup: set[asyncio.Task[Any]] = set()
         self._last_gate_error_at = -_GATE_ERROR_EMIT_COOLDOWN_S
+        self._last_nonfatal_error_reply_at = float("-inf")
+        self.blocked_reject_cooldown_s = _BLOCKED_REJECT_COOLDOWN_S
+        self._last_blocked_reject: tuple[str, int, float] | None = None
         self._gate_lock = threading.Lock()
         self._gate_epoch = 0
         self._gate_executor: ThreadPoolExecutor | None = None
@@ -708,8 +725,22 @@ class QwenNativeVadDuplex:
             with suppress(asyncio.QueueFull):
                 c.delta_queue.put_nowait(None)
 
+    def _should_emit_blocked_reject(self, reason: str) -> bool:
+        """Deduplicate repeated blocked-turn notices within the same hold generation."""
+        clock = getattr(self, "clock", time.monotonic)
+        now = float(clock())
+        session = getattr(getattr(self, "agent", None), "s", None)
+        gen = int(getattr(session, "_frame_generation", 0) or 0)
+        cooldown = float(getattr(self, "blocked_reject_cooldown_s", _BLOCKED_REJECT_COOLDOWN_S))
+        last = getattr(self, "_last_blocked_reject", None)
+        if last is not None and last[0] == reason and last[1] == gen and now - last[2] < cooldown:
+            return False
+        self._last_blocked_reject = (reason, gen, now)
+        return True
+
     def reset(self, *, takeover: bool = False, preserve_goal: bool = True) -> None:
         self._cancel_idle()
+        self._last_blocked_reject = None
         self.reset_gate()
         self.reset_candidate("reset", preserve_goal=preserve_goal)
         if self.active is not None:
@@ -1021,7 +1052,7 @@ class QwenNativeVadDuplex:
         if reason := c.blocked or a._authority_block_reason(c.authority):
             c.blocked = reason
             await self._discard(c, reason)
-            if not c.barge_in and reason != "cancelled":
+            if not c.barge_in and reason != "cancelled" and self._should_emit_blocked_reject(reason):
                 await a._reject_blocked(reason)
             return
         if not c.audio_only_confirm and a.s.ring.newest() is None and a._latest_frame is None:
@@ -1034,6 +1065,7 @@ class QwenNativeVadDuplex:
         if not c.authorized():
             return
         c.upload_started = True
+        self._last_blocked_reject = None
         self._cancel_idle()
         self._ws_serial += 1
 
@@ -1122,15 +1154,26 @@ class QwenNativeVadDuplex:
             if base_prompt != a.context.system_prompt:
                 a.context.system_prompt = base_prompt
 
+            prev_ws = getattr(adapter, "_ws", None)
             await adapter.open_native_vad(
                 a.context.system_prompt,
                 vad_type=self.vad_type,
                 enable_transcription=self.enable_transcription,
             )
+            reused_warm = prev_ws is not None and getattr(adapter, "_ws", None) is prev_ws
             if adapter._ws is not None:
                 self.connected = True
                 c.session_ws = adapter._ws
-            if c.cancel_event.is_set() or self._closed:
+            if self._closed:
+                if (
+                    c.session_ws is not None
+                    and getattr(adapter, "_ws", None) is c.session_ws
+                    and hasattr(adapter, "retire_socket")
+                ):
+                    with suppress(Exception):
+                        await adapter.retire_socket(abort=True, preserve_goal=False)
+                return
+            if c.cancel_event.is_set():
                 return
 
             paused_goal = bool((a._takeover_paused or a._checkpoint_paused) and a._has_resumable_goal())
@@ -1167,12 +1210,64 @@ class QwenNativeVadDuplex:
             fg_app = str(state_dict.get("frontmost_app") or "") if isinstance(state_dict, dict) else ""
             if hasattr(a.context, "set_recall_hint"):
                 a.context.set_recall_hint(query=a.context.active_primary_goal_text, frontmost_app=fg_app)
-            prep = await adapter.prepare_native_vad_turn(
-                a.context,
-                steering=c.steering,
-                preserve_paused_goal=paused_goal,
-                extra_text="\n".join(extra_parts),
-            )
+            extra_text = "\n".join(extra_parts)
+            try:
+                prep = await adapter.prepare_native_vad_turn(
+                    a.context,
+                    steering=c.steering,
+                    preserve_paused_goal=paused_goal,
+                    extra_text=extra_text,
+                )
+            except Exception as exc:
+                if (
+                    not reused_warm
+                    or c.first_audio_sent
+                    or c.cancel_event.is_set()
+                    or self._closed
+                    or not _is_retryable_warm_drop(exc)
+                ):
+                    raise
+                _log.info(
+                    "native_vad_warm_prepare_retry key=%s exc_type=%s err=%s",
+                    c.key,
+                    type(exc).__name__,
+                    _safe_exc_summary(exc),
+                )
+                if (
+                    c.session_ws is not None
+                    and getattr(adapter, "_ws", None) is c.session_ws
+                    and hasattr(adapter, "retire_socket")
+                ):
+                    with suppress(Exception):
+                        await adapter.retire_socket(abort=True, preserve_goal=True)
+                c.session_ws = None
+                if c.cancel_event.is_set() or self._closed:
+                    return
+                await adapter.open_native_vad(
+                    a.context.system_prompt,
+                    vad_type=self.vad_type,
+                    enable_transcription=self.enable_transcription,
+                )
+                if adapter._ws is not None:
+                    self.connected = True
+                    c.session_ws = adapter._ws
+                if self._closed:
+                    if (
+                        c.session_ws is not None
+                        and getattr(adapter, "_ws", None) is c.session_ws
+                        and hasattr(adapter, "retire_socket")
+                    ):
+                        with suppress(Exception):
+                            await adapter.retire_socket(abort=True, preserve_goal=False)
+                    return
+                if c.cancel_event.is_set():
+                    return
+                prep = await adapter.prepare_native_vad_turn(
+                    a.context,
+                    steering=c.steering,
+                    preserve_paused_goal=paused_goal,
+                    extra_text=extra_text,
+                )
 
             async def _arm_eof_watchdog() -> None:
                 nonlocal eof_watchdog
@@ -1379,6 +1474,9 @@ class QwenNativeVadDuplex:
                 self.arm_idle_disconnect()
                 return
 
+            if tel.raw_text and not tel.error and not tel.cancelled:
+                self._last_nonfatal_error_reply_at = float("-inf")
+
             if not c.enqueued and not c.cancel_event.is_set() and not self._closed:
                 if tel.raw_text or tel.error:
                     self._enqueue_for_execution(c)
@@ -1411,10 +1509,32 @@ class QwenNativeVadDuplex:
             if self.current is c:
                 self.current = None
             self._close_local_gate_for(c)
+            if (
+                c.session_ws is not None
+                and getattr(adapter, "_ws", None) is c.session_ws
+                and hasattr(adapter, "retire_socket")
+            ):
+                with suppress(Exception):
+                    await adapter.retire_socket(
+                        abort=True,
+                        preserve_goal=not is_fatal_hosted_error(exc)
+                        and not getattr(a, "_memory_revoked", False)
+                        and not self._closed,
+                    )
             if not c.enqueued and (tx_failed or not c.cancel_event.is_set()) and not self._closed:
                 a.stats["last_error"] = type(exc).__name__
                 message = hosted_error(exc) if a._hosted else direct_error(exc)
-                await a._emit_reply(message, text_input=False)
+                always_emit = (
+                    is_fatal_hosted_error(exc)
+                    or (not self.connected and isinstance(exc, HostedError))
+                    or (isinstance(exc, GatewayRefusal) and exc.status_code in (402, 429))
+                    or (isinstance(exc, ConnectionClosed) and exc.rcvd is not None and exc.rcvd.code == 4429)
+                )
+                now = self.clock()
+                if always_emit or (now - self._last_nonfatal_error_reply_at) >= _ERROR_REPLY_COOLDOWN_S:
+                    if not always_emit:
+                        self._last_nonfatal_error_reply_at = now
+                    await a._emit_reply(message, text_input=False)
                 self.report_dial_failure(exc)
         finally:
             c.response_ready.set()
@@ -1479,6 +1599,7 @@ class QwenNativeVadDuplex:
                     and not getattr(getattr(a, "s", None), "stopping", False)
                     and not (hasattr(a, "_cancel_event") and a._cancel_event.is_set())
                     and hasattr(a, "_reject_blocked")
+                    and self._should_emit_blocked_reject("frame_held")
                 ):
                     await a._reject_blocked("frame_held")
                 return True
