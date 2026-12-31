@@ -6,6 +6,19 @@ import Foundation
 /// from silently redirecting traffic to an unauthorized brain or API gateway.
 public enum EndpointIntegrity {
     public static let defaultsKey = "endpointIntegrityHMAC"
+    /// Independent one-time marker set once this installation has sealed endpoints with HMAC.
+    /// Prevents a local attacker from deleting the Keychain key and signature to re-enter
+    /// pre-HMAC legacy migration.
+    public static let sealedMarkerKey = "endpointIntegritySealed"
+
+    public static func writeSealedMarker(to url: URL) {
+        let fm = FileManager.default
+        let dir = url.deletingLastPathComponent()
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        if let _ = try? Data("v1\n".utf8).write(to: url, options: .atomic) {
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        }
+    }
 
     public static func canonicalData(
         brainURL: String,

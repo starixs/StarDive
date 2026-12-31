@@ -2555,6 +2555,8 @@ fn verify_endpoints(
     let res = endpoint_integrity::verify_or_migrate_startup(&home, &provider_base_urls, signature.as_deref());
     if res["tampered"].as_bool() == Some(true) {
         log_bridge_note("WARNING", "endpoint_integrity_tamper_reset", None, None, None);
+    } else if res["unavailable"].as_bool() == Some(true) {
+        log_bridge_note("WARNING", "endpoint_integrity_unavailable", None, None, None);
     }
     Ok(res)
 }

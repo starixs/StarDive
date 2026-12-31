@@ -82,6 +82,9 @@ public final class SecureFieldMask: @unchecked Sendable {
     /// Visible window owners on the shared display (front-to-back, bounded).
     /// When nil, defaults to `visibleWindowsOnDisplay` unless a test overrode `topWindowPID`.
     var visibleWindowPIDs: ((CGRect) -> [pid_t])?
+    /// Visible window IDs grouped by owner PID on the shared display.
+    /// Used to detect newly opened dialogs/sheets inside an already-open app on frame #1.
+    var visibleWindowIDsByPID: ((CGRect) -> [pid_t: Set<UInt32>])?
     /// A check of one web page (by `identity`) for password fields.
     var checkPage: (Int) -> PageCheck = { SecureFieldMask.checkRememberedPage($0) }
     /// Local log lines (the client log, never the brain).
@@ -117,8 +120,10 @@ public final class SecureFieldMask: @unchecked Sendable {
     /// The last scans keyed by process id so visible background windows keep
     /// their masked password fields when focus moves across apps.
     private var lastByPID: [pid_t: (at: Double, rects: [CGRect])] = [:]
+    private var lastWindowIDsByPID: [pid_t: Set<UInt32>] = [:]
     private var unseenFirstSeenByPID: [pid_t: Double] = [:]
     private var scanningPIDs = Set<pid_t>()
+    private var rescanRequestedPIDs = Set<pid_t>()
     private var pageChecks: [Int: (at: Double, result: PageCheck)] = [:]
     private var pageChecking = Set<Int>()
     private var trust: (at: Double, ok: Bool)?
@@ -139,6 +144,7 @@ public final class SecureFieldMask: @unchecked Sendable {
         case .noAccess: return .hold(.noAccess)
         }
         var targetPIDs: [pid_t] = []
+        var currentWindowIDs: [pid_t: Set<UInt32>] = [:]
         func appendUnique(_ candidate: pid_t) {
             if candidate > 0 && !targetPIDs.contains(candidate) && targetPIDs.count < Self.maxVisibleScanPIDs {
                 targetPIDs.append(candidate)
@@ -152,8 +158,18 @@ public final class SecureFieldMask: @unchecked Sendable {
                 }
                 if let visibleWindowPIDs {
                     for pid in visibleWindowPIDs(display) { appendUnique(pid) }
+                    if let visibleWindowIDsByPID {
+                        currentWindowIDs = visibleWindowIDsByPID(display)
+                    }
                 } else if !customTopWindowPID {
-                    for pid in Self.visibleWindowsOnDisplay(display) { appendUnique(pid) }
+                    if let visibleWindowIDsByPID {
+                        currentWindowIDs = visibleWindowIDsByPID(display)
+                        for pid in Self.visibleWindowsOnDisplay(display) { appendUnique(pid) }
+                    } else {
+                        let inv = Self.visibleWindowInventoryOnDisplay(display)
+                        currentWindowIDs = inv.windowIDsByPID
+                        for pid in inv.pids { appendUnique(pid) }
+                    }
                 }
                 if targetPIDs.isEmpty, let top = topWindowPID(display) {
                     appendUnique(top)
@@ -175,6 +191,24 @@ public final class SecureFieldMask: @unchecked Sendable {
         lock.lock()
         let t = now()
         lastByPID = lastByPID.filter { targetSet.contains($0.key) || t - $0.value.at < Self.visibleScanRetention }
+        lastWindowIDsByPID = lastWindowIDsByPID.filter { targetSet.contains($0.key) || lastByPID[$0.key] != nil }
+        for pid in targetPIDs {
+            if let ids = currentWindowIDs[pid] {
+                let previous = lastWindowIDsByPID[pid]
+                lastWindowIDsByPID[pid] = ids
+                if pid != ownPID, let previous, !ids.isSubset(of: previous) {
+                    // An already-open app opened a new window/dialog/sheet: keep any previously
+                    // masked rects while invalidating its clean cache so frame #1 waits/holds
+                    // for a fresh scan of the newly visible window.
+                    if let stale = lastByPID.removeValue(forKey: pid) {
+                        known += stale.rects
+                    }
+                    if scanningPIDs.contains(pid) {
+                        rescanRequestedPIDs.insert(pid)
+                    }
+                }
+            }
+        }
         unseenFirstSeenByPID = unseenFirstSeenByPID.filter { targetSet.contains($0.key) && lastByPID[$0.key] == nil }
         for pid in targetPIDs {
             if let cached = lastByPID[pid] {
@@ -202,16 +236,25 @@ public final class SecureFieldMask: @unchecked Sendable {
             if trackInitial { initialGroup?.enter() }
             let refresh: @Sendable () -> Void = { [self] in
                 defer { if trackInitial { initialGroup?.leave() } }
-                let found = scan(pid)
-                lock.lock()
-                lastByPID[pid] = (now(), found.rects)
-                unseenFirstSeenByPID.removeValue(forKey: pid)
-                scanningPIDs.remove(pid)
-                let first = found.capped && cappedLogged.insert(pid).inserted
-                lock.unlock()
-                if first {
-                    onLog?("password scan of pid \(pid) stopped at its limit (1500 elements or 0.3 s): "
-                        + "password fields past it are not hidden")
+                while true {
+                    let found = scan(pid)
+                    var shouldRetry = false
+                    var firstCapped = false
+                    lock.lock()
+                    if rescanRequestedPIDs.remove(pid) != nil {
+                        shouldRetry = true
+                    } else {
+                        lastByPID[pid] = (now(), found.rects)
+                        unseenFirstSeenByPID.removeValue(forKey: pid)
+                        scanningPIDs.remove(pid)
+                        firstCapped = found.capped && cappedLogged.insert(pid).inserted
+                    }
+                    lock.unlock()
+                    if firstCapped {
+                        onLog?("password scan of pid \(pid) stopped at its limit (1500 elements or 0.3 s): "
+                            + "password fields past it are not hidden")
+                    }
+                    if !shouldRetry { break }
                 }
             }
             // Public #1280: walking our own SwiftUI children from a worker can
@@ -479,16 +522,16 @@ public final class SecureFieldMask: @unchecked Sendable {
         }
     }
 
-    static func visibleWindowsOnDisplay(
+    static func visibleWindowInventoryOnDisplay(
         _ display: CGRect,
         maxCount: Int = maxVisibleScanPIDs,
         excludingPID: pid_t = getpid(),
         menuBars: [CGRect] = MenuBars.shared.current
-    ) -> [pid_t] {
+    ) -> (pids: [pid_t], windowIDsByPID: [pid_t: Set<UInt32>]) {
         guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
-            return []
+            return ([], [:])
         }
-        return visibleWindowsOnDisplay(
+        return visibleWindowInventoryOnDisplay(
             info,
             display: display,
             maxCount: maxCount,
@@ -498,20 +541,21 @@ public final class SecureFieldMask: @unchecked Sendable {
         )
     }
 
-    static func visibleWindowsOnDisplay(
+    static func visibleWindowInventoryOnDisplay(
         _ info: [[String: Any]],
         display: CGRect,
         maxCount: Int = maxVisibleScanPIDs,
         excludingPID: pid_t = getpid(),
         menuBars: [CGRect] = MenuBars.shared.current,
         path: (pid_t) -> String? = processPath
-    ) -> [pid_t] {
-        guard maxCount > 0 else { return [] }
+    ) -> (pids: [pid_t], windowIDsByPID: [pid_t: Set<UInt32>]) {
+        guard maxCount > 0 else { return ([], [:]) }
         let cursorLayer = Int(CGWindowLevelForKey(.cursorWindow))
         var out: [pid_t] = []
+        var windowIDsByPID: [pid_t: Set<UInt32>] = [:]
         for w in info {
             let owner = (w[kCGWindowOwnerPID as String] as? pid_t) ?? (w[kCGWindowOwnerPID as String] as? Int).map(pid_t.init)
-            guard let owner, owner > 0, owner != excludingPID, !out.contains(owner) else { continue }
+            guard let owner, owner > 0, owner != excludingPID else { continue }
             if isSystemNonFocusOwner(name: w[kCGWindowOwnerName as String] as? String, pid: owner, path: path) {
                 continue
             }
@@ -522,10 +566,50 @@ public final class SecureFieldMask: @unchecked Sendable {
             let rect = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
             guard rect.width >= 64, rect.height >= 64, rect.intersects(display) else { continue }
             guard !isMenuBarStatusItem(layer: layer, rect: rect, menuBars: menuBars) else { continue }
-            out.append(owner)
-            if out.count >= maxCount { break }
+            let alreadyTracked = out.contains(owner)
+            if !alreadyTracked {
+                if out.count >= maxCount { continue }
+                out.append(owner)
+            }
+            let wid = (w[kCGWindowNumber as String] as? UInt32)
+                ?? (w[kCGWindowNumber as String] as? Int).flatMap { $0 >= 0 ? UInt32($0) : nil }
+            if let wid {
+                windowIDsByPID[owner, default: []].insert(wid)
+            }
         }
-        return out
+        return (out, windowIDsByPID)
+    }
+
+    static func visibleWindowsOnDisplay(
+        _ display: CGRect,
+        maxCount: Int = maxVisibleScanPIDs,
+        excludingPID: pid_t = getpid(),
+        menuBars: [CGRect] = MenuBars.shared.current
+    ) -> [pid_t] {
+        visibleWindowInventoryOnDisplay(
+            display,
+            maxCount: maxCount,
+            excludingPID: excludingPID,
+            menuBars: menuBars
+        ).pids
+    }
+
+    static func visibleWindowsOnDisplay(
+        _ info: [[String: Any]],
+        display: CGRect,
+        maxCount: Int = maxVisibleScanPIDs,
+        excludingPID: pid_t = getpid(),
+        menuBars: [CGRect] = MenuBars.shared.current,
+        path: (pid_t) -> String? = processPath
+    ) -> [pid_t] {
+        visibleWindowInventoryOnDisplay(
+            info,
+            display: display,
+            maxCount: maxCount,
+            excludingPID: excludingPID,
+            menuBars: menuBars,
+            path: path
+        ).pids
     }
 
     static func topWindowOnDisplay(_ display: CGRect, excludingPID: pid_t = getpid()) -> pid_t? {

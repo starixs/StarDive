@@ -273,21 +273,27 @@ pub(crate) fn ensure_integrity_key(service_home: &Path) -> Result<EndpointIntegr
     })
 }
 
-fn read_seal_file(service_home: &Path, key: &[u8; 32]) -> Result<Option<BTreeMap<String, String>>, String> {
-    ensure_service_home_dir(service_home)?;
+enum SealReadError {
+    Unavailable(String),
+    Tampered,
+}
+
+fn read_seal_file(service_home: &Path, key: &[u8; 32]) -> Result<Option<BTreeMap<String, String>>, SealReadError> {
+    ensure_service_home_dir(service_home).map_err(SealReadError::Unavailable)?;
     let path = seal_path(service_home);
-    let (_lock, snapshot) = storage::lock(&path).map_err(|e| format!("无法读取端点完整性封签: {e}"))?;
+    let (_lock, snapshot) =
+        storage::lock(&path).map_err(|e| SealReadError::Unavailable(format!("无法读取端点完整性封签: {e}")))?;
     let Some(bytes) = snapshot else {
         return Ok(None);
     };
-    let parsed: Value = serde_json::from_slice(&bytes).map_err(|_| "端点完整性封签格式已损坏".to_string())?;
+    let parsed: Value = serde_json::from_slice(&bytes).map_err(|_| SealReadError::Tampered)?;
     if parsed.get("version").and_then(Value::as_u64) != Some(SEAL_SCHEMA_VERSION) {
-        return Err("端点完整性封签版本无效".into());
+        return Err(SealReadError::Tampered);
     }
     let endpoints = clean_provider_base_urls(&parsed["providerBaseUrls"]);
     let sig = parsed.get("hmac").and_then(Value::as_str);
     if !verify_with_key(sig, &endpoints, key) {
-        return Err("端点完整性封签校验失败".into());
+        return Err(SealReadError::Tampered);
     }
     Ok(Some(endpoints))
 }
@@ -324,9 +330,12 @@ pub(crate) fn verify_or_migrate_startup(service_home: &Path, raw_endpoints: &Val
     let key_res = match ensure_integrity_key(service_home) {
         Ok(res) => res,
         Err(_) => {
+            // Transient DPAPI / lock / directory failure: fail closed for this session ONLY
+            // without marking as tampered or wiping persisted providerBaseUrls.
             return json!({
                 "valid": false,
-                "tampered": true,
+                "tampered": false,
+                "unavailable": true,
                 "migrated": false,
                 "signature": "",
                 "providerBaseUrls": {},
@@ -336,13 +345,26 @@ pub(crate) fn verify_or_migrate_startup(service_home: &Path, raw_endpoints: &Val
 
     let disk_seal = match read_seal_file(service_home, key_res.key.as_bytes()) {
         Ok(seal) => seal,
-        Err(_) => {
+        Err(SealReadError::Unavailable(_)) => {
+            // Transient file-lock or storage failure: do NOT overwrite the disk seal or
+            // wipe persisted providerBaseUrls.
+            return json!({
+                "valid": false,
+                "tampered": false,
+                "unavailable": true,
+                "migrated": false,
+                "signature": "",
+                "providerBaseUrls": {},
+            });
+        }
+        Err(SealReadError::Tampered) => {
             let empty = BTreeMap::new();
             let clean_sig = seal_with_key(&empty, key_res.key.as_bytes());
             let _ = write_seal_file(service_home, &empty, &clean_sig);
             return json!({
                 "valid": false,
                 "tampered": true,
+                "unavailable": false,
                 "migrated": false,
                 "signature": clean_sig,
                 "providerBaseUrls": {},
@@ -474,7 +496,11 @@ pub(crate) fn verify_runtime_base_url(service_home: &Path, provider: &str, url: 
     }
     let key = read_existing_key_only(service_home)?
         .ok_or_else(|| "自定义接口地址未通过完整性校验，请在设置页重新保存接口地址。".to_string())?;
-    let sealed = read_seal_file(service_home, key.as_bytes())?
+    let sealed = read_seal_file(service_home, key.as_bytes())
+        .map_err(|err| match err {
+            SealReadError::Unavailable(msg) => msg,
+            SealReadError::Tampered => "端点完整性封签校验失败".to_string(),
+        })?
         .ok_or_else(|| "自定义接口地址封签缺失，请在设置页重新保存接口地址。".to_string())?;
     if sealed.get(provider).map(String::as_str) != Some(trimmed) {
         return Err("检测到自定义接口地址与已封签配置不一致，已拒绝连接；请在设置页重新保存。".into());
@@ -601,5 +627,21 @@ mod tests {
         assert_eq!(after_disk_tamper["providerBaseUrls"], json!({}));
 
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn transient_storage_failure_reports_unavailable_without_tamper_flag() {
+        let blocker = temp_home("transient-file-blocker");
+        fs::write(&blocker, b"not-a-directory").unwrap();
+        let res = verify_or_migrate_startup(
+            &blocker,
+            &json!({"openai": "https://proxy.example.org/v1"}),
+            Some(&"a".repeat(64)),
+        );
+        assert_eq!(res["valid"], false);
+        assert_eq!(res["tampered"], false);
+        assert_eq!(res["unavailable"], true);
+        assert_eq!(res["providerBaseUrls"], json!({}));
+        let _ = fs::remove_file(&blocker);
     }
 }

@@ -160,7 +160,7 @@ function effectiveModel(p){
   return "";
 }
 function effectiveBaseUrl(p){
-  if(official||p.provider==="raixis")return "";
+  if(official||endpointIntegrityUnavailable||p.provider==="raixis")return "";
   return (p.providerBaseUrls?.[p.provider]||"").trim();
 }
 function cleanStringMap(value){
@@ -178,6 +178,7 @@ const prefKey=()=>official?"prefs":"prefs-oss";
 const defaults = {mode:"drive",scope:"screen",target:"pointer",label:"开始共享时鼠标所在屏幕",
   confirmRisky:true,confirmTimeout:3,externalControl:false,pace:1,tolerance:"standard",pointer:true,drawingOn:true,read:false,speaker:"off",speech:"raixis-live",provider:"raixis",providerModels:{},providerBaseUrls:{},endpointIntegrityHMAC:"",uiLanguage:"system",dailyUpdates:false,overlayVisible:false,voiceShortcut:DEFAULT_VOICE_SHORTCUT,taskShortcut:DEFAULT_TASK_SHORTCUT,idlePauseMinutes:DEFAULT_IDLE_PAUSE_MINUTES,taskTokenLimit:DEFAULT_TASK_TOKEN_LIMIT,taskTokenLimitExplicit:false};
 let endpointTamperNotice=false;
+let endpointIntegrityUnavailable=false;
 let endpointSealError="";
 let endpointSealChain=Promise.resolve();
 let endpointSealRev=0;
@@ -185,31 +186,41 @@ function syncEndpointIntegrityNotice(){
   const el=$("endpointIntegrityNotice");
   if(!el)return;
   const msg=endpointSealError
-    ||(endpointTamperNotice?"检测到自定义接口地址配置异常，已安全重置为默认地址。如需使用自定义服务，请重新填写并保存。":"");
+    ||(endpointIntegrityUnavailable
+      ?"暂时无法校验自定义接口地址，本次暂用默认地址；已保存的配置未被清空，重试或重启后可恢复。"
+      :(endpointTamperNotice?"检测到自定义接口地址配置异常，已安全重置为默认地址。如需使用自定义服务，请重新填写并保存。":""));
   el.textContent=msg;
   el.hidden=!msg;
 }
 async function verifyStoredEndpoints(){
   endpointTamperNotice=false;
+  endpointIntegrityUnavailable=false;
   endpointSealError="";
   if(official)return;
   const raw=localStorage.getItem(prefKey());
   if(raw===null)return;
   const saved=storedPrefs(raw);
   const rawUrls=cleanStringMap(saved.providerBaseUrls);
+  const hasCustomUrls=Object.keys(rawUrls).length>0;
   const sig=typeof saved.endpointIntegrityHMAC==="string"?saved.endpointIntegrityHMAC.trim():"";
   try{
     const res=await invoke("verify_endpoints",{providerBaseUrls:rawUrls,signature:sig||null});
     if(!res||typeof res!=="object"){
       throw new Error("invalid verify_endpoints response");
     }
+    if(res.unavailable===true){
+      // Transient DPAPI / lock failure: fail closed in memory for this session ONLY
+      // without erasing the user's persisted custom endpoints or HMAC signature.
+      endpointIntegrityUnavailable=hasCustomUrls;
+      return;
+    }
     const next={...saved,providerBaseUrls:cleanStringMap(res.providerBaseUrls),endpointIntegrityHMAC:typeof res.signature==="string"?res.signature.trim():""};
     localStorage.setItem(prefKey(),JSON.stringify(next));
     if(res.tampered===true)endpointTamperNotice=true;
   }catch{
-    const next={...saved,providerBaseUrls:{},endpointIntegrityHMAC:""};
-    try{localStorage.setItem(prefKey(),JSON.stringify(next));}catch{}
-    endpointTamperNotice=true;
+    // Transient IPC / runtime error: keep persisted localStorage untouched and disable
+    // custom endpoints only for the current session (parity with macOS AppState).
+    endpointIntegrityUnavailable=hasCustomUrls;
   }
 }
 function sealEndpoints(p){
@@ -227,6 +238,7 @@ function sealEndpoints(p){
       if(rev===endpointSealRev){
         p.providerBaseUrls=cleanStringMap(res.providerBaseUrls??snapshot);
         p.endpointIntegrityHMAC=res.signature.trim();
+        endpointIntegrityUnavailable=false;
         endpointTamperNotice=false;
         endpointSealError="";
         save(p);
@@ -284,8 +296,13 @@ function prefs(raw) {
   p.voiceName=typeof p.voiceName==="string"?p.voiceName:"";
   p.voiceRate=Number.isFinite(p.voiceRate)?Math.max(.5,Math.min(1.5,p.voiceRate)):1;
   p.providerModels=cleanStringMap(p.providerModels);
-  p.providerBaseUrls=cleanStringMap(p.providerBaseUrls);
-  p.endpointIntegrityHMAC=typeof saved.endpointIntegrityHMAC==="string"?saved.endpointIntegrityHMAC.trim():"";
+  if(endpointIntegrityUnavailable&&!official){
+    p.providerBaseUrls={};
+    p.endpointIntegrityHMAC="";
+  }else{
+    p.providerBaseUrls=cleanStringMap(p.providerBaseUrls);
+    p.endpointIntegrityHMAC=typeof saved.endpointIntegrityHMAC==="string"?saved.endpointIntegrityHMAC.trim():"";
+  }
   if(typeof p.ollamaModel==="string"&&p.ollamaModel.trim()&&!p.providerModels.ollama){
     p.providerModels.ollama=p.ollamaModel.trim();
   }
@@ -315,6 +332,16 @@ function prefs(raw) {
 }
 function save({reviewPending,...p}) {
   if(reviewPending)p.confirmRisky=false; // Preserve the legacy value until the user reviews it.
+  if(!official&&endpointIntegrityUnavailable){
+    // While startup endpoint verification is temporarily unavailable, saving unrelated
+    // settings must not erase the preserved persisted providerBaseUrls / HMAC seal.
+    const prev=storedPrefs();
+    p={
+      ...p,
+      providerBaseUrls:cleanStringMap(prev.providerBaseUrls),
+      endpointIntegrityHMAC:typeof prev.endpointIntegrityHMAC==="string"?prev.endpointIntegrityHMAC.trim():"",
+    };
+  }
   localStorage.setItem(prefKey(),JSON.stringify(p));
 }
 const localVoices=()=>window.speechSynthesis?.getVoices().filter(v=>v.localService)??[];

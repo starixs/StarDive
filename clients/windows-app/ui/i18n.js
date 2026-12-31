@@ -585,7 +585,8 @@
     "麦克风已断开，请重新校准。": "Microphone disconnected. Please recalibrate.",
     "麦克风已变化，请重新开始。": "Microphone changed. Please start again.",
     "无法采集声音，请检查设备和麦克风权限。": "Could not capture audio. Check your mic and permissions.",
-    "保持环境原样，暂时不要说话。": "Keep the room quiet — do not speak yet."
+    "保持环境原样，暂时不要说话。": "Keep the room quiet — do not speak yet.",
+    "暂时无法校验自定义接口地址，本次暂用默认地址；已保存的配置未被清空，重试或重启后可恢复。": "Temporarily unable to verify custom endpoint settings. Using defaults for this session while keeping your saved configuration intact; retry or restart to restore it."
   };
 
   function resolveLang(pref) {

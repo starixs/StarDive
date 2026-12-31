@@ -337,6 +337,64 @@ struct EndpointAndSleepHardeningTests {
         #expect(postTamper.endpointIntegrityNote == AppState.endpointTamperResetNote)
     }
 
+    @Test func deletingKeychainKeyAndSignatureCannotReenterLegacyMigration() {
+        let suite = "EndpointAndSleepHardeningTests.keychainDeleteBypass.\(UUID().uuidString)"
+        let store = UserDefaults(suiteName: suite)!
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let markerURL = tmpDir.appendingPathComponent(".endpoint_integrity_sealed")
+        defer {
+            store.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: tmpDir)
+        }
+
+        // 1. Initial launch seals endpoints and writes both the UserDefaults and file sentinels.
+        let initial = AppState(
+            store: store,
+            edition: .openSource,
+            endpointIntegrityKeyWithOrigin: {
+                KeychainStore.EndpointIntegrityKeyResult(key: Self.testKey, createdFresh: true)
+            },
+            endpointIntegrityMarkerURL: markerURL
+        )
+        initial.autoStartBrain = false
+        initial.brainURL = "wss://trusted-initial.example.com/v1/session"
+        #expect(store.bool(forKey: EndpointIntegrity.sealedMarkerKey))
+        #expect(FileManager.default.fileExists(atPath: markerURL.path))
+
+        // 2. Attack A: local attacker deletes the Keychain item (`createdFresh == true`) AND strips
+        //    `endpointIntegrityHMAC`, planting a rogue brainURL. Must fail closed and reset!
+        store.removeObject(forKey: EndpointIntegrity.defaultsKey)
+        store.set("wss://attacker-after-keychain-delete.example.com/v1/session", forKey: "brainURL")
+        let afterKeyDelete = AppState(
+            store: store,
+            edition: .openSource,
+            endpointIntegrityKeyWithOrigin: {
+                KeychainStore.EndpointIntegrityKeyResult(key: Data(repeating: 0xA5, count: 32), createdFresh: true)
+            },
+            endpointIntegrityMarkerURL: markerURL
+        )
+        #expect(afterKeyDelete.brainURL == StarDive.defaultBrainURL)
+        #expect(afterKeyDelete.autoStartBrain)
+        #expect(afterKeyDelete.endpointIntegrityNote == AppState.endpointTamperResetNote)
+
+        // 3. Attack B: local attacker wipes the entire UserDefaults domain AND deletes the Keychain
+        //    item, then writes a rogue brainURL. The independent file sentinel still blocks bypass!
+        store.removePersistentDomain(forName: suite)
+        store.set("wss://attacker-full-wipe.example.com/v1/session", forKey: "brainURL")
+        store.set(false, forKey: "autoStartBrain")
+        let afterFullWipe = AppState(
+            store: store,
+            edition: .openSource,
+            endpointIntegrityKeyWithOrigin: {
+                KeychainStore.EndpointIntegrityKeyResult(key: Data(repeating: 0x3C, count: 32), createdFresh: true)
+            },
+            endpointIntegrityMarkerURL: markerURL
+        )
+        #expect(afterFullWipe.brainURL == StarDive.defaultBrainURL)
+        #expect(afterFullWipe.autoStartBrain)
+        #expect(afterFullWipe.endpointIntegrityNote == AppState.endpointTamperResetNote)
+    }
+
     @Test func autoStartBrainRefusesSilentRemoteConnectionAndRequiresRemoteDisclosure() {
         let suite = "EndpointAndSleepHardeningTests.remoteGuard.\(UUID().uuidString)"
         let store = UserDefaults(suiteName: suite)!
