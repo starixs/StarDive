@@ -97,7 +97,21 @@ async def live(monkeypatch, peers, lock=None, client=None, *, record_replay=Fals
 
 
 def test_idle_noise_speech_and_warm_tail(monkeypatch):
+    from freefall.stardive import lazy_transport
+
     async def run():
+        # Advance only the transport's idle wait. Moving the whole event loop
+        # forward 31 s also consumes the surrounding 40 s test deadline.
+        expires = asyncio.Event()
+        idle_delays = {}
+
+        async def wait_for_idle(delay):
+            idle_delays[asyncio.current_task()] = delay
+            await expires.wait()
+
+        transport_asyncio = SimpleNamespace(**vars(asyncio))
+        transport_asyncio.sleep = wait_for_idle
+        monkeypatch.setattr(lazy_transport, "asyncio", transport_asyncio)
         peer = _Peer([_Turn("click 500 500", "打开文件"), _Turn("ask 继续吗")])
         async with live(monkeypatch, [peer]) as (a, client, mic, dial):
             assert a.speaker_lock.state.status == "disabled"
@@ -111,6 +125,9 @@ def test_idle_noise_speech_and_warm_tail(monkeypatch):
             await mic.feed(4)
             await mic.feed(20, SILENCE)
             assert not dial.called and not peer.sent and not a.stats["turns"]
+            # The simulated minute of idle audio must not leave the first
+            # command targeting the screen from before that idle period.
+            client.frame(2)
             await mic.feed(8)
             await until(lambda: uploaded(peer))
             assert dial.call_count == 1 and not client.commands
@@ -118,18 +135,18 @@ def test_idle_noise_speech_and_warm_tail(monkeypatch):
             await mic.feed(30, SILENCE)
             await until(lambda: a.turn and a.turn.done())
             assert client.commands == ["click 320 200"]
+            assert client.session.ring.seq == 3  # receipt followed by a distinct screen update
             # The second (visual-only) step seeds exactly 40 ms of silence.
             assert sum(e["type"] == "input_audio_buffer.commit" for e in peer.sent) == 2
             assert uploaded(peer) == bytes(4800) + resample_pcm16(VOICE, 24000, 16000) * 30 + bytes(640 * 15 + 1280)
             session_upd = next(e["session"] for e in peer.sent if e["type"] == "session.update")
             assert "input_audio_transcription" not in session_upd
             assert client.answers == ["继续吗"]
-            loop = asyncio.get_running_loop()
-            clock = loop.time
-            await asyncio.sleep(0)
-            with monkeypatch.context() as patch:
-                patch.setattr(loop, "time", lambda: clock() + 31)
-                await until(lambda: peer.closed)
+            await until(lambda: a.duplex.transport._idle in idle_delays)
+            assert idle_delays[a.duplex.transport._idle] == 30
+            assert not peer.closed and a.adapter._ws is not None
+            expires.set()
+            await until(lambda: peer.closed)
             assert a.adapter._ws is None
 
     asyncio.run(run())

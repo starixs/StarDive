@@ -276,9 +276,10 @@ def test_mid_session_memory_upgrade_preserves_in_flight_writes_without_errors(tm
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("write_kind", ["turn", "note", "checkpoint", "goal"])
 @pytest.mark.parametrize("backlog", [0, 2])
-def test_ready_memory_disable_precedes_disk_turn_dispatch(tmp_path, monkeypatch, backlog):
-    """A ready disable can revoke the next frame even while earlier writes drain."""
+def test_ready_memory_disable_precedes_disk_write_dispatch(tmp_path, monkeypatch, backlog, write_kind):
+    """A ready disable must precede the next disk submission, even after earlier writes drain."""
     from freefall.stardive.vision import scale_frame
 
     monkeypatch.setenv("STARDIVE_MEMORY_KEY", "X" * 32)
@@ -317,9 +318,17 @@ def test_ready_memory_disable_precedes_disk_turn_dispatch(tmp_path, monkeypatch,
                 patch.setattr(loop, "run_in_executor", observe_submit)
                 for i in range(backlog):
                     context.queue_note(f"earlier {i}")
-                frame = scale_frame(_jpeg(320, 200), frame_ts=1.0, seq=1, tier="cruise")
-                record = context.start_turn(user_text="last turn", frame=frame)
-                context.queue_turn(record, "click 200 300", "click->ok")
+                if write_kind == "turn":
+                    frame = scale_frame(_jpeg(320, 200), frame_ts=1.0, seq=1, tier="cruise")
+                    record = context.start_turn(user_text="last turn", frame=frame)
+                    context.queue_turn(record, "click 200 300", "click->ok")
+                elif write_kind == "note":
+                    context.queue_note("last note")
+                elif write_kind == "checkpoint":
+                    context._queue_checkpoint()
+                else:
+                    context.queue_goal("last goal", "active")
+                assert context.writes.qsize() > backlog
                 if not backlog:
                     loop.call_soon(disable)
                 await asyncio.wait_for(context.writes.join(), timeout=5.0)
@@ -327,7 +336,12 @@ def test_ready_memory_disable_precedes_disk_turn_dispatch(tmp_path, monkeypatch,
             assert events == ["submit"] * backlog + ["disable"]
             assert context.generation > generation
             assert not context._pending
-            assert context.store.table_counts()["history_items"] == 0
+            counts = context.store.table_counts()
+            assert counts["history_items"] == counts["history_blobs"] == counts["tasks"] == 0
+            assert counts["files"] == (1 if backlog else 0)
+            if backlog:
+                notes = context.store.read_file(context._prefix + "vfs/notes.md")
+                assert notes and "earlier 0" in notes and "earlier 1" in notes and "last note" not in notes
             assert agent.stats["write_failures"] == 0
         finally:
             await agent.close()

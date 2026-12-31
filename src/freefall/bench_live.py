@@ -770,7 +770,16 @@ async def bench_live(args, cfg: Config) -> int:
         if not p.exists():
             print(f"missing {p}: build with `FREEFALL_CONFIG=debug app/scripts/bundle.sh`")
             return 2
-    clients = [c.strip() for c in getattr(args, "clients", "headless").split(",") if c.strip()]
+    clients = [c.strip() for c in getattr(args, "clients", "headless").split(",")]
+    modes = [m.strip() for m in args.modes.split(",")]
+    if (
+        args.runs < 1
+        or any(mode not in ("live", "planner") for mode in modes)
+        or len(set(modes)) != len(modes)
+        or len(set(clients)) != len(clients)
+    ):
+        print("bench live needs positive runs and distinct modes and clients.", file=sys.stderr)
+        return 2
     if unknown := [c for c in clients if c not in CLIENTS]:
         print(f"unknown client {unknown[0]!r} for --clients ({', '.join(CLIENTS)})")
         return 2
@@ -796,7 +805,6 @@ async def bench_live(args, cfg: Config) -> int:
     bench.planner_scripts = await bench.calibrate() if args.planner.startswith("fake:fixture") else []
     await bench.start_brain()
     results: list[RunResult] = []
-    modes = [m.strip() for m in args.modes.split(",") if m.strip()]
     tripped = None
     try:
         for i in range(1, args.runs + 1):
@@ -851,4 +859,6 @@ async def bench_live(args, cfg: Config) -> int:
     if tripped:
         print(f"\nFRAME GUARD TRIPPED: {tripped}. The bench stopped; nothing after that frame reached a model.")
         return 3
-    return 0 if all(r.ok for r in results) else 1
+    if len(results) != args.runs * len(modes) * len(clients):
+        return 2
+    return 0 if all(r.ok is True for r in results) else 1

@@ -9,6 +9,11 @@ import json
 from freefall.decide.base import Question
 from freefall.decide.local import LocalDecider, _choice_name, _CLARIFY
 
+if __package__:
+    from .benchmark_controls import target_status
+else:
+    from benchmark_controls import target_status
+
 
 def options(*labels: str, values: dict[str, str] | None = None) -> list[str]:
     out = []
@@ -127,8 +132,9 @@ def run() -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.parse_args()
-    print(json.dumps(run(), ensure_ascii=False, indent=2))
-    return 0
+    data = run()
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+    return target_status(cases(), data["results"])
 
 
 if __name__ == "__main__":

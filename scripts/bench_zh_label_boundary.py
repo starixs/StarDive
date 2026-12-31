@@ -9,6 +9,11 @@ import json
 from freefall.decide.local import LocalDecider
 from freefall.decide.base import Question
 
+if __package__:
+    from .benchmark_controls import target_status
+else:
+    from benchmark_controls import target_status
+
 
 def cases() -> list[dict]:
     out = []
@@ -82,8 +87,9 @@ def run() -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.parse_args()
-    print(json.dumps(run(), ensure_ascii=False, indent=2))
-    return 0
+    data = run()
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+    return target_status(cases(), data["results"])
 
 
 if __name__ == "__main__":

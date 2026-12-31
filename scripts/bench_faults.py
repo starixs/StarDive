@@ -49,6 +49,7 @@ def demo():
                     attempts=attempts,
                     deadline_ms=500,
                     expected="cancelled" if fault == "cancel" else "recovered" if recover else "exhausted",
+                    expected_effects=int(stage == "after_action" or (recover and fault != "cancel")),
                 )
 
 
@@ -180,7 +181,7 @@ def report(traces, controls=False):
             seen.add(key)
             row = replay(trace)
             if controls:
-                row["matched"] = row["outcome"] == trace["expected"]
+                row["matched"] = row["outcome"] == trace["expected"] and row["effects"] == trace["expected_effects"]
             rows.append(row)
         except (TypeError, KeyError, ValueError) as exc:
             raise ValueError(f"invalid trace {i}") from exc
@@ -217,6 +218,10 @@ def main(argv=None):
     except (ValueError, OSError):
         p.error("invalid fault replay input")
     print(json.dumps(data, indent=2))
+    if not args.replay:
+        planned = {f"{fault}-{stage}-{retry}" for fault in FAULTS for stage in STAGES for retry in (0, 1)}
+        if {r["id"] for r in data["trials"]} != planned:
+            return 2
     return int(any(not r.get("matched", not r["errors"]) for r in data["trials"]))
 
 

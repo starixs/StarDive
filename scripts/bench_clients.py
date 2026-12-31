@@ -220,6 +220,10 @@ def main(argv=None):
     except (KeyError, TypeError, ValueError, OSError):
         p.error("invalid fixture observations")
     print(json.dumps(data, indent=2))
+    # A supplied layer is a claim about the entire fixture plan, not just its best rows.
+    for layer in {record["layer"] for record in records}:
+        if any(row[layer] == "not_run" for row in data["trials"]):
+            return 2
     return int(
         any(
             r["plan_status"] != "passed" or any(r[k] not in {"not_run", "passed"} for k in data["layers"])

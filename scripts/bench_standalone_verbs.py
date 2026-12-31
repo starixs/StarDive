@@ -7,6 +7,11 @@ import json
 
 from freefall.live.hosted_tasks import standalone_request
 
+if __package__:
+    from .benchmark_controls import request_status
+else:
+    from benchmark_controls import request_status
+
 # Spoken requests that name an explicit target and should open a task when idle.
 REQUESTS = (
     # Existing click forms, kept as guards.
@@ -166,8 +171,9 @@ def run() -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.parse_args()
-    print(json.dumps(run(), ensure_ascii=False, indent=2))
-    return 0
+    data = run()
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+    return request_status(data, REQUESTS, FRAGMENTS)
 
 
 if __name__ == "__main__":

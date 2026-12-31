@@ -289,8 +289,14 @@ def test_spoken_decision_quit_phrases_scoped_strictly_to_quit_summary():
             "Send email: I quit?",
         ):
             assert spoken_decision.agrees_with(quit_only, non_quit_summary) is False, (quit_only, non_quit_summary)
-            assert spoken_decision.decide_confirmation(quit_only, non_quit_summary) is None, (quit_only, non_quit_summary)
-            assert spoken_decision.agrees_with_self_quit(quit_only, non_quit_summary) is False, (quit_only, non_quit_summary)
+            assert spoken_decision.decide_confirmation(quit_only, non_quit_summary) is None, (
+                quit_only,
+                non_quit_summary,
+            )
+            assert spoken_decision.agrees_with_self_quit(quit_only, non_quit_summary) is False, (
+                quit_only,
+                non_quit_summary,
+            )
             assert spoken_decision.decide_self_quit_confirmation(quit_only, non_quit_summary) is None, (
                 quit_only,
                 non_quit_summary,
@@ -1340,9 +1346,7 @@ def test_native_vad_self_quit_settle_guard_gate_reset_and_cancelled_turn_preserv
             )
             agent._cancel_event.clear()
             assert agent._pending_confirm is None
-            assert not any(
-                k == "live.transcript" and d.get("text") == "确定要退出 StarDive 吗？" for k, d in s.events
-            )
+            assert not any(k == "live.transcript" and d.get("text") == "确定要退出 StarDive 吗？" for k, d in s.events)
         finally:
             agent.native_vad = None
             await agent.close()
@@ -1549,9 +1553,7 @@ def test_round7_review_regressions_p1_and_p2():
             )
             ag2._cancel_event.clear()
             assert ag2._pending_confirm is None
-            assert not any(
-                k == "live.transcript" and d.get("text") == "确定要退出 StarDive 吗？" for k, d in s2.events
-            )
+            assert not any(k == "live.transcript" and d.get("text") == "确定要退出 StarDive 吗？" for k, d in s2.events)
         finally:
             ag2.native_vad = None
             await ag2.close()
@@ -1605,7 +1607,13 @@ def test_round7_review_regressions_p1_and_p2():
             class _SlowCancelWS:
                 def __init__(self):
                     self._msgs = [
-                        json.dumps({"type": "conversation.item.input_audio_transcription.completed", "item_id": "old_1", "transcript": "退出 StarDive"}),
+                        json.dumps(
+                            {
+                                "type": "conversation.item.input_audio_transcription.completed",
+                                "item_id": "old_1",
+                                "transcript": "退出 StarDive",
+                            }
+                        ),
                         json.dumps({"type": "response.text.delta", "delta": "confirm_allow\n"}),
                         json.dumps({"type": "response.done", "response": {"status": "completed", "usage": {}}}),
                     ]
