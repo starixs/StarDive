@@ -462,10 +462,11 @@ class QwenNativeVadDuplex:
                     barge_in=busy,
                     seq=seq,
                 )
-                if a._pending_confirm is not None:
+                pending_confirm = a._pending_confirm or getattr(a, "_in_flight_self_quit_confirm", None)
+                if pending_confirm is not None:
                     turn.audio_only_confirm = True
-                    turn.pending_confirm_summary = a._pending_confirm.summary
-                    turn.pending_confirm_verb = a._pending_confirm.cmd.verb
+                    turn.pending_confirm_summary = pending_confirm.summary
+                    turn.pending_confirm_verb = pending_confirm.cmd.verb
                 if self.audio_eval:
                     if metrics and "open" in metrics:
                         turn.metrics = metrics["open"]
@@ -1152,6 +1153,13 @@ class QwenNativeVadDuplex:
             if c.cancel_event.is_set() or self._closed:
                 return
 
+            if not c.audio_only_confirm:
+                pending_after_drain = a._pending_confirm or getattr(a, "_in_flight_self_quit_confirm", None)
+                if pending_after_drain is not None:
+                    c.audio_only_confirm = True
+                    c.pending_confirm_summary = pending_after_drain.summary
+                    c.pending_confirm_verb = pending_after_drain.cmd.verb
+
             base_prompt = a._effective_base_prompt()
             if base_prompt != a.context.system_prompt:
                 a.context.system_prompt = base_prompt
@@ -1634,7 +1642,13 @@ class QwenNativeVadDuplex:
             # transcript, the existing reader buffers until response completion.
             if c.session_task is not None and (
                 (not c.audio_only_confirm and a._pending_confirm is None)
-                or (c.audio_only_confirm and self.enable_transcription and c.pending_confirm_verb == "quit_self")
+                or (
+                    self.enable_transcription
+                    and (
+                        (c.audio_only_confirm and c.pending_confirm_verb == "quit_self")
+                        or a._is_self_quit_confirm_pending()
+                    )
+                )
             ):
                 await c.response_ready.wait()
                 if await _retire_if_discarded(notify=True):

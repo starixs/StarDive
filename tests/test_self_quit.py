@@ -1096,8 +1096,8 @@ def test_native_vad_self_quit_confirm_allow_requires_verified_transcript():
             assert agent._pending_confirm is None
             assert any(k == "live.transcript" and "取消" in d.get("text", "") for k, d in s.events)
 
-            # Genuine explicit affirmative transcripts ("确定", "是的", "嗯，确定") DO exit silently!
-            for ok_tx in ("确定", "是的", "嗯，确定"):
+            # Genuine explicit affirmative transcripts ("确定", "是的", "嗯，确定", "嗯，是的") DO exit silently!
+            for ok_tx in ("确定", "是的", "嗯，确定", "嗯，是的"):
                 await agent._request_self_quit_confirmation(text_input=False)
                 created = agent._pending_confirm.created_at
                 s.events.clear()
@@ -1409,5 +1409,315 @@ def test_native_vad_waits_for_late_transcript_on_self_quit_confirm():
                 run_task.cancel()
                 await asyncio.gather(run_task, return_exceptions=True)
             await agent.close()
+
+    asyncio.run(run())
+
+
+def test_round7_review_regressions_p1_and_p2():
+    async def run():
+        from websockets.exceptions import ConnectionClosedOK
+
+        from freefall.live.qwen_native_vad import NativeVoiceTurn, QwenNativeVadDuplex
+        from freefall.stardive.adapters.qwen_realtime import QwenRealtimeAdapter
+        from freefall.stardive.context import ColdMemoryStore, ContextManager
+
+        frame = Frame(_jpeg_bytes(), 320, 200, 1.0, meta={"display": 1, "meta_received": True})
+
+        # P1-1: Barge-in during an in-flight noise confirm turn inherits audio_only_confirm + pending_confirm_verb,
+        # never leaks screen frames, and awaits response_ready even when _pending_confirm was momentarily cleared.
+        s1 = _FakeSession(frame=frame)
+        ag1, _ = _make_agent(s1)
+        nvad1 = QwenNativeVadDuplex(ag1, SimpleNamespace(), None, enable_transcription=True)
+        ag1.native_vad = nvad1
+        try:
+            await ag1._request_self_quit_confirmation(text_input=False)
+            in_flight_pending = ag1._pending_confirm
+            assert in_flight_pending is not None
+            # Simulate Turn #1 mid-flight: _pending_confirm cleared, _in_flight_self_quit_confirm active.
+            ag1._pending_confirm = None
+            ag1._in_flight_self_quit_confirm = in_flight_pending
+            queued_turns: list[NativeVoiceTurn] = []
+            nvad1.put = lambda kind, val: queued_turns.append(val) if kind == "begin" else None
+            open_ev = SimpleNamespace(kind="open", utterance_id=9, speech_ts=time.monotonic(), silent_ms=0, pcm16=b"")
+            nvad1._handle_gate_events([open_ev], seq=2, ts=1.0)
+            assert len(queued_turns) == 1
+            barge_turn = queued_turns[0]
+            assert barge_turn.audio_only_confirm is True
+            assert barge_turn.pending_confirm_verb == "quit_self"
+            assert barge_turn.pending_confirm_summary == "退出 StarDive"
+            barge_turn.permit = SimpleNamespace(can_dispatch_action=lambda *_a, **_k: True)
+            assert nvad1._can_upload_turn(barge_turn, frame=frame) is False
+        finally:
+            ag1._in_flight_self_quit_confirm = None
+            ag1.native_vad = None
+            await ag1.close()
+
+        # P1-2: Explicit cancel_tools (even after restore_self_quit_confirm was set!) NEVER resurrects _pending_confirm.
+        s2 = _FakeSession(frame=frame)
+        ag2, _ = _make_agent(s2)
+        nvad2 = QwenNativeVadDuplex(ag2, SimpleNamespace(), None, enable_transcription=True)
+
+        async def _noop_abort(turn, reason="aborted"):
+            turn.cancel_event.set()
+            turn.stop_tx()
+            if turn.session_task is not None:
+                await asyncio.gather(turn.session_task, return_exceptions=True)
+
+        nvad2.abort_turn = _noop_abort
+        ag2.native_vad = nvad2
+        try:
+            await ag2._request_self_quit_confirmation(text_input=False)
+            created2 = ag2._pending_confirm.created_at
+            s2.events.clear()
+
+            def _cancel_tools_mid(_t):
+                ag2._interrupt_reason = "cancel_tools"
+                ag2._cancel_event.set()
+
+            t_ct = _make_native_turn(
+                ag2,
+                transcript="",
+                deltas=(),
+                audio_only_confirm=True,
+                pending_confirm_summary="退出 StarDive",
+                pending_confirm_verb="quit_self",
+                created_mono=created2 + 1.5,
+                on_before_deltas=_cancel_tools_mid,
+            )
+            ag2._cancel_event.clear()
+            await ag2._run_utterance(
+                b"\x01\x00" * 1600,
+                "",
+                local_transcript="",
+                text_input=False,
+                prestreamed_audio=True,
+                utterance_started_at=created2 + 1.5,
+                native_vad_turn=t_ct,
+            )
+            ag2._cancel_event.clear()
+            assert ag2._pending_confirm is None
+            assert not any(
+                k == "live.transcript" and d.get("text") == "确定要退出 StarDive 吗？" for k, d in s2.events
+            )
+        finally:
+            ag2.native_vad = None
+            await ag2.close()
+
+        # P1-3: read_native_vad_turn late-transcript loop retires dead WS on ConnectionClosed, wakes immediately on
+        # cancel_event, and blocks stale prior item_id even when max_hot_ws_turns is disabled (None).
+        class _ClosingLateWS:
+            def __init__(self):
+                self._msgs = [
+                    json.dumps({"type": "input_audio_buffer.committed", "item_id": "item_c1"}),
+                    json.dumps({"type": "response.text.delta", "delta": "confirm_allow\n"}),
+                    json.dumps({"type": "response.done", "response": {"status": "completed", "usage": {}}}),
+                ]
+                self.closed = False
+
+            async def recv(self):
+                if self._msgs:
+                    return self._msgs.pop(0)
+                raise ConnectionClosedOK(None, None)
+
+            async def send(self, _data):
+                pass
+
+            async def close(self):
+                self.closed = True
+
+        adapter_close = QwenRealtimeAdapter("offline")
+        adapter_close.max_hot_ws_turns = None
+        ws_close = _ClosingLateWS()
+        adapter_close._ws = ws_close
+        store3 = ColdMemoryStore(":memory:")
+        ctx3 = ContextManager("sys", store=store3)
+        try:
+            await adapter_close.read_native_vad_turn(
+                context=ctx3,
+                prep={
+                    "ws": ws_close,
+                    "deleting": set(),
+                    "sent_snapshot_key": "",
+                    "sent_live_key": None,
+                    "urgent_keys": frozenset(),
+                    "hydrated_recover": False,
+                    "steering": False,
+                },
+                wait_for_transcript_s=0.45,
+            )
+            assert adapter_close._ws is None, "dead WS after late ConnectionClosed must be retired"
+
+            # Cancel wakes immediately (< 0.15s, well below wait_for_transcript_s=2.0s) AND stale item_id from
+            # _ws_seen_item_ids is filtered even without max_hot_ws_turns windowing.
+            class _SlowCancelWS:
+                def __init__(self):
+                    self._msgs = [
+                        json.dumps({"type": "conversation.item.input_audio_transcription.completed", "item_id": "old_1", "transcript": "退出 StarDive"}),
+                        json.dumps({"type": "response.text.delta", "delta": "confirm_allow\n"}),
+                        json.dumps({"type": "response.done", "response": {"status": "completed", "usage": {}}}),
+                    ]
+
+                async def recv(self):
+                    if self._msgs:
+                        return self._msgs.pop(0)
+                    await asyncio.sleep(5)
+                    return ""
+
+                async def send(self, _data):
+                    pass
+
+                async def close(self):
+                    pass
+
+            adapter_cancel = QwenRealtimeAdapter("offline")
+            adapter_cancel.max_hot_ws_turns = None
+            adapter_cancel._ws_seen_item_ids.add("old_1")
+            ws_cancel = _SlowCancelWS()
+            adapter_cancel._ws = ws_cancel
+            cancel_ev = asyncio.Event()
+            tx_seen: list[str] = []
+
+            async def _trigger_cancel():
+                await asyncio.sleep(0.03)
+                cancel_ev.set()
+
+            c_task = asyncio.create_task(_trigger_cancel())
+            t0_cancel = time.monotonic()
+            await adapter_cancel.read_native_vad_turn(
+                context=ctx3,
+                prep={
+                    "ws": ws_cancel,
+                    "deleting": set(),
+                    "sent_snapshot_key": "",
+                    "sent_live_key": None,
+                    "urgent_keys": frozenset(),
+                    "hydrated_recover": False,
+                    "steering": False,
+                },
+                cancel_event=cancel_ev,
+                on_transcript_completed=lambda tx: tx_seen.append(tx),
+                wait_for_transcript_s=2.0,
+            )
+            elapsed_cancel = time.monotonic() - t0_cancel
+            await c_task
+            assert elapsed_cancel < 0.5, f"late-transcript loop failed to wake on cancel ({elapsed_cancel:.2f}s)"
+            assert tx_seen == [], "stale prior-turn item_id must be ignored even with max_hot_ws_turns=None"
+        finally:
+            store3.close()
+
+        # P2-1: Direct voice approval emits app.quit immediately without awaiting slow abort_turn;
+        # empty `answer` preserves pending confirm; unauthorized native turn is NOT intercepted;
+        # scope_changed blocks direct approval even if audio_only_confirm=False.
+        s4 = _FakeSession(frame=frame)
+        ag4, _ = _make_agent(s4)
+        nvad4 = QwenNativeVadDuplex(ag4, SimpleNamespace(), None, enable_transcription=True)
+        abort_gate = asyncio.Event()
+
+        async def _slow_abort(turn, reason="aborted"):
+            await abort_gate.wait()
+            turn.cancel_event.set()
+            turn.stop_tx()
+
+        nvad4.abort_turn = _slow_abort
+        ag4.native_vad = nvad4
+        try:
+            await ag4._request_self_quit_confirmation(text_input=False)
+            c4 = ag4._pending_confirm.created_at
+            s4.events.clear()
+            t_fast_quit = _make_native_turn(
+                ag4,
+                transcript="确定",
+                deltas=("confirm_allow\n",),
+                audio_only_confirm=True,
+                pending_confirm_summary="退出 StarDive",
+                pending_confirm_verb="quit_self",
+                created_mono=c4 + 1.5,
+            )
+            await asyncio.wait_for(
+                ag4._run_utterance(
+                    b"\x01\x00" * 1600,
+                    "",
+                    local_transcript="",
+                    text_input=False,
+                    prestreamed_audio=True,
+                    utterance_started_at=c4 + 1.5,
+                    native_vad_turn=t_fast_quit,
+                ),
+                timeout=0.5,
+            )
+            assert [d for k, d in s4.events if k == "app.quit"] == [{"reason": APP_QUIT_REASON_USER}]
+            abort_gate.set()
+            await asyncio.gather(*list(nvad4.cleanup), return_exceptions=True)
+
+            # Unauthorized native turn must NEVER trigger self-quit confirmation.
+            nvad4.abort_turn = _noop_abort
+            ag4._pending_confirm = None
+            s4.events.clear()
+            t_unauth = _make_native_turn(ag4, transcript="退出你自己", deltas=("done\n",))
+            t_unauth.raw_frame = frame
+            t_unauth.permit = SimpleNamespace(can_dispatch_action=lambda *_a, **_k: False)
+            await ag4._run_utterance(
+                b"\x01\x00" * 1600,
+                "",
+                local_transcript="",
+                text_input=False,
+                prestreamed_audio=True,
+                native_vad_turn=t_unauth,
+            )
+            assert ag4._pending_confirm is None
+            assert not any(k == "app.quit" for k, _ in s4.events)
+
+            # Empty `answer` on noise preserves pending confirm.
+            await ag4._request_self_quit_confirmation(text_input=False)
+            c4_ans = ag4._pending_confirm.created_at
+            s4.events.clear()
+            t_empty_ans = _make_native_turn(
+                ag4,
+                transcript="",
+                deltas=("answer\n",),
+                audio_only_confirm=True,
+                pending_confirm_summary="退出 StarDive",
+                pending_confirm_verb="quit_self",
+                created_mono=c4_ans + 1.5,
+            )
+            await ag4._run_utterance(
+                b"\x01\x00" * 1600,
+                "",
+                local_transcript="",
+                text_input=False,
+                prestreamed_audio=True,
+                utterance_started_at=c4_ans + 1.5,
+                native_vad_turn=t_empty_ans,
+            )
+            assert ag4._pending_confirm is not None
+            assert ag4._pending_confirm.created_at == c4_ans
+
+            # scope_changed blocks direct approval even when audio_only_confirm=False.
+            old_auth = ag4._capture_authority()
+            s4.mode = "guide"
+            s4.events.clear()
+            t_scope = _make_native_turn(
+                ag4,
+                transcript="确定",
+                deltas=("confirm_allow\n",),
+                audio_only_confirm=False,
+                created_mono=c4_ans + 2.0,
+            )
+            await ag4._run_utterance(
+                b"\x01\x00" * 1600,
+                "",
+                authority=old_auth,
+                local_transcript="",
+                text_input=False,
+                prestreamed_audio=True,
+                utterance_started_at=c4_ans + 2.0,
+                native_vad_turn=t_scope,
+            )
+            assert not any(k == "app.quit" for k, _ in s4.events)
+            assert ag4._pending_confirm is None
+        finally:
+            abort_gate.set()
+            ag4.native_vad = None
+            await ag4.close()
 
     asyncio.run(run())

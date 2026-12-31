@@ -651,7 +651,10 @@ def _is_self_quit_voice_confirm_phrase(text: str, pending: _PendingConfirm) -> b
         return True
     stripped = _SELF_QUIT_VOICE_LEAD_RE.sub("", cleaned).strip()
     if stripped and stripped != cleaned and not _is_confirm_cancel_phrase(stripped):
-        return _is_confirm_approve_phrase(stripped, pending, text_input=False)
+        return bool(
+            _SELF_QUIT_VOICE_YES_RE.fullmatch(stripped)
+            or _is_confirm_approve_phrase(stripped, pending, text_input=False)
+        )
     return False
 
 
@@ -1833,6 +1836,7 @@ class QwenDirectLiveAgent:
         self._pending_ask_options: list[str] = []
         self._voice_question = ""
         self._pending_confirm_state: _PendingConfirm | None = None
+        self._in_flight_self_quit_confirm: _PendingConfirm | None = None
         self._active_self_quit_confirm_authority: _TurnAuthority | None = None
         self._roi_reobserved_target: tuple[int, int] | None = None
         self._checkpoint_paused: bool = False
@@ -5154,6 +5158,7 @@ class QwenDirectLiveAgent:
         if audio_pcm or text_input:
             if pending_confirm_for_turn is not None and pending_confirm_for_turn.cmd.verb == "quit_self" and audio_pcm:
                 self._active_self_quit_confirm_authority = turn_authority
+                self._in_flight_self_quit_confirm = pending_confirm_for_turn
             self._pending_confirm = None
             self._opened = None
             self._opened_windows_wire = None
@@ -5378,7 +5383,11 @@ class QwenDirectLiveAgent:
         ):
             try:
                 auth_reason = self._authority_block_reason(turn_authority)
-                if self._self_quit_cancelled() or (auth_reason is not None and auth_reason != "frame_held"):
+                if (
+                    self._self_quit_cancelled()
+                    or not native_vad_turn.authorized()
+                    or (auth_reason is not None and auth_reason != "frame_held")
+                ):
                     if self.native_vad is not None:
                         await self.native_vad.abort_turn(native_vad_turn, "cancelled")
                     else:
@@ -5703,6 +5712,7 @@ class QwenDirectLiveAgent:
                 voice_goal = pending_confirm_for_turn.goal_text
             if pending_confirm_for_turn is not None and pending_confirm_for_turn.cmd.verb == "quit_self":
                 self_quit_explicitly_resolved = True
+                self._in_flight_self_quit_confirm = None
             pending_confirm_for_turn = None
             self._checkpoint_paused = False
             self._takeover_paused = False
@@ -5728,17 +5738,16 @@ class QwenDirectLiveAgent:
                     and active_native_turn is not None
                     and self._authority_block_reason(turn_authority) is None
                 ):
-                    if self.native_vad is not None:
-                        await self.native_vad.abort_turn(active_native_turn, "confirm_approved")
-                    else:
-                        active_native_turn.cancel_event.set()
-                        active_native_turn.stop_tx()
+                    turn_to_abort = active_native_turn
                     active_native_turn = None
+                    turn_to_abort.cancel_event.set()
+                    turn_to_abort.stop_tx()
                     self._checkpoint_paused = False
                     self._takeover_paused = False
                     self._pending_ask_options.clear()
                     pending_confirm_for_turn = None
                     self_quit_explicitly_resolved = True
+                    self._in_flight_self_quit_confirm = None
                     rcpt, ctrl = await self._execute_confirmed_self_quit()
                     turn_verbs.append("quit_self")
                     turn_steps += 1
@@ -5746,9 +5755,20 @@ class QwenDirectLiveAgent:
                         self_quit_emitted = True
                         voice_goal = ""
                         outcome = "done"
+                        if self.native_vad is not None:
+                            abort_task = asyncio.create_task(
+                                self.native_vad.abort_turn(turn_to_abort, "confirm_approved"),
+                                name="self-quit-abort-turn",
+                            )
+                            if hasattr(self.native_vad, "_track_cleanup"):
+                                self.native_vad._track_cleanup(abort_task)
                     elif ctrl == "cancelled":
+                        if self.native_vad is not None:
+                            await self.native_vad.abort_turn(turn_to_abort, "cancelled")
                         outcome = "cancelled"
                     else:
+                        if self.native_vad is not None:
+                            await self.native_vad.abort_turn(turn_to_abort, "confirm_failed")
                         self.stats["last_error"] = rcpt
                         turn_err = rcpt
                         await self._emit_reply(
@@ -5764,146 +5784,168 @@ class QwenDirectLiveAgent:
                 elif confirm_approve_reply and _is_confirm_approve_phrase(
                     confirm_approve_reply, pending_confirm_for_turn, text_input=confirm_text_input
                 ):
-                    if active_native_turn is not None:
-                        if self.native_vad is not None:
-                            await self.native_vad.abort_turn(active_native_turn, "confirm_approved")
-                        else:
-                            active_native_turn.cancel_event.set()
-                            active_native_turn.stop_tx()
-                        active_native_turn = None
-                    elif self.duplex and self.duplex.active and (self.duplex.active.sent or self.duplex.active.preview):
-                        await self.duplex.clear_active_audio()
-                    elif prestreamed_audio and isinstance(self.adapter, QwenRealtimeAdapter):
-                        with suppress(Exception):
-                            await self.adapter.clear_live_audio()
-                    self._checkpoint_paused = False
-                    self._takeover_paused = False
-                    self._pending_ask_options.clear()
-                    approved_item = pending_confirm_for_turn
-                    pending_confirm_for_turn = None
-                    if approved_item.cmd.verb == "quit_self":
-                        self_quit_explicitly_resolved = True
-                        rcpt, ctrl = await self._execute_confirmed_self_quit()
-                        turn_verbs.append("quit_self")
-                        turn_steps += 1
-                        if ctrl == "quit_self":
-                            self_quit_emitted = True
-                            voice_goal = ""
-                            outcome = "done"
-                        elif ctrl == "cancelled":
-                            outcome = "cancelled"
-                        else:
-                            self.stats["last_error"] = rcpt
-                            turn_err = rcpt
-                            await self._emit_reply(
-                                _failure_reply_message(rcpt, platform=live_platform(self.s)),
-                                text_input=text_input,
-                            )
-                            outcome = "failed"
-                        early_confirm_done = True
-                    else:
-                        latest_frame = await self._get_latest_frame(authority=turn_authority)
-                        if latest_frame is None:
-                            reason = getattr(self, "_no_frame_reason", "") or "no_frame"
-                            outcome = "error"
-                            turn_err = reason
-                            turn_verbs.append(approved_item.cmd.verb)
-                            turn_steps += 1
-                            await self._reject_blocked(reason, clear_ink=False, text_input=text_input)
+                    if pending_confirm_for_turn.cmd.verb == "quit_self":
+                        auth_err = self._authority_block_reason(turn_authority)
+                        if auth_err is not None and auth_err != "frame_held":
+                            if active_native_turn is not None:
+                                if self.native_vad is not None:
+                                    await self.native_vad.abort_turn(active_native_turn, auth_err)
+                                else:
+                                    active_native_turn.cancel_event.set()
+                                    active_native_turn.stop_tx()
+                                active_native_turn = None
+                            pending_confirm_for_turn = None
+                            self_quit_explicitly_resolved = True
+                            self._in_flight_self_quit_confirm = None
+                            outcome = "error" if auth_err != "cancelled" else "cancelled"
+                            turn_err = auth_err
+                            if auth_err != "cancelled" and _can_notify_frame_held():
+                                await self._reject_blocked(auth_err, clear_ink=False, text_input=text_input)
                             early_confirm_done = True
-                        else:
-                            step_t0_confirm = time.monotonic()
-                            rcpt, ctrl = await self._dispatch_dsl(
-                                approved_item.cmd,
-                                latest_frame,
-                                step_t0_confirm,
-                                authority=turn_authority,
-                                readonly=False,
-                                sensitive_intent=approved_item.sensitive_intent,
-                                text_input=text_input,
-                                progress=progress,
-                                generation=_turn_write_gen(),
-                                confirm_token=approved_item.token,
-                                barrier=barrier,
-                            )
-                            dispatched_ok = ctrl in ("observe", "continue") and rcpt in (
-                                "ok",
-                                "dispatched",
-                                "dispatched_check_new_frame",
-                                "dispatched_no_visual_change",
-                                "field_value_verified",
-                                "already_open_foreground",
-                            )
-                            if ctrl == "authority_blocked":
-                                outcome = "error"
-                                turn_err = rcpt
-                                turn_verbs.append(approved_item.cmd.verb)
-                                turn_steps += 1
-                                self._emit_diag_trace(
-                                    turn=self.stats["turns"],
-                                    step=self.context.step_count + 1,
-                                    idx=0,
-                                    ev="step",
-                                    **{"in": turn_in},
-                                    mode=self.s.mode,
-                                    tier="cruise",
-                                    inspect_src="none",
-                                    hires="none",
-                                    verbs=[approved_item.cmd.verb],
-                                    ctrl="cancelled",
-                                    rcpt=[rcpt],
-                                    err=rcpt,
-                                    dur_ms=round((time.monotonic() - step_t0_confirm) * 1000),
-                                )
-                                await self._reject_blocked(rcpt, clear_ink=True, text_input=text_input)
-                                early_confirm_done = True
-                            elif ctrl == "confirm_handoff":
-                                turn_verbs.append(approved_item.cmd.verb)
-                                turn_steps += 1
-                                outcome = "asked"
-                                early_confirm_done = True
-                            elif not dispatched_ok:
+                    if early_confirm_done:
+                        pass
+                    else:
+                        if active_native_turn is not None:
+                            if self.native_vad is not None:
+                                await self.native_vad.abort_turn(active_native_turn, "confirm_approved")
+                            else:
+                                active_native_turn.cancel_event.set()
+                                active_native_turn.stop_tx()
+                            active_native_turn = None
+                        elif self.duplex and self.duplex.active and (self.duplex.active.sent or self.duplex.active.preview):
+                            await self.duplex.clear_active_audio()
+                        elif prestreamed_audio and isinstance(self.adapter, QwenRealtimeAdapter):
+                            with suppress(Exception):
+                                await self.adapter.clear_live_audio()
+                        self._checkpoint_paused = False
+                        self._takeover_paused = False
+                        self._pending_ask_options.clear()
+                        approved_item = pending_confirm_for_turn
+                        pending_confirm_for_turn = None
+                        if approved_item.cmd.verb == "quit_self":
+                            self_quit_explicitly_resolved = True
+                            self._in_flight_self_quit_confirm = None
+                            rcpt, ctrl = await self._execute_confirmed_self_quit()
+                            turn_verbs.append("quit_self")
+                            turn_steps += 1
+                            if ctrl == "quit_self":
+                                self_quit_emitted = True
+                                voice_goal = ""
+                                outcome = "done"
+                            elif ctrl == "cancelled":
+                                outcome = "cancelled"
+                            else:
                                 self.stats["last_error"] = rcpt
                                 turn_err = rcpt
-                                turn_verbs.append(approved_item.cmd.verb)
-                                turn_steps += 1
-                                self._emit_diag_trace(
-                                    turn=self.stats["turns"],
-                                    step=self.context.step_count + 1,
-                                    idx=0,
-                                    ev="step",
-                                    **{"in": turn_in},
-                                    mode=self.s.mode,
-                                    tier="cruise",
-                                    inspect_src="none",
-                                    hires="none",
-                                    verbs=[approved_item.cmd.verb],
-                                    ctrl="failed",
-                                    rcpt=[rcpt],
-                                    err=rcpt,
-                                    dur_ms=round((time.monotonic() - step_t0_confirm) * 1000),
-                                )
-                                await self._emit_action_failure(
+                                await self._emit_reply(
                                     _failure_reply_message(rcpt, platform=live_platform(self.s)),
                                     text_input=text_input,
                                 )
                                 outcome = "failed"
+                            early_confirm_done = True
+                        else:
+                            latest_frame = await self._get_latest_frame(authority=turn_authority)
+                            if latest_frame is None:
+                                reason = getattr(self, "_no_frame_reason", "") or "no_frame"
+                                outcome = "error"
+                                turn_err = reason
+                                turn_verbs.append(approved_item.cmd.verb)
+                                turn_steps += 1
+                                await self._reject_blocked(reason, clear_ink=False, text_input=text_input)
                                 early_confirm_done = True
                             else:
-                                action_steps += 1
-                                turn_verbs.append(approved_item.cmd.verb)
-                                last_receipt = f"{approved_item.cmd.verb}->{rcpt}"
-                                self.context.remember_action(approved_item.cmd.raw, rcpt)
-                                pending_pcm = None
-                                pending_prestreamed = False
-                                goal_ref = approved_item.goal_text or self.context.active_primary_goal_text
-                                goal_note = f"原目标「{goal_ref}」。" if goal_ref else ""
-                                pending_text = (
-                                    f"[用户已确认并执行高危操作：{approved_item.summary}（回执：{rcpt}）。"
-                                    f"{goal_note}请核对最新画面确认结果；如已完成请直接输出 done，如还有后续步骤请继续。]"
+                                step_t0_confirm = time.monotonic()
+                                rcpt, ctrl = await self._dispatch_dsl(
+                                    approved_item.cmd,
+                                    latest_frame,
+                                    step_t0_confirm,
+                                    authority=turn_authority,
+                                    readonly=False,
+                                    sensitive_intent=approved_item.sensitive_intent,
+                                    text_input=text_input,
+                                    progress=progress,
+                                    generation=_turn_write_gen(),
+                                    confirm_token=approved_item.token,
+                                    barrier=barrier,
                                 )
-                                if rcpt == "dispatched_no_visual_change":
-                                    input_hint = _NO_VISUAL_CHANGE_HINT
+                                dispatched_ok = ctrl in ("observe", "continue") and rcpt in (
+                                    "ok",
+                                    "dispatched",
+                                    "dispatched_check_new_frame",
+                                    "dispatched_no_visual_change",
+                                    "field_value_verified",
+                                    "already_open_foreground",
+                                )
+                                if ctrl == "authority_blocked":
+                                    outcome = "error"
+                                    turn_err = rcpt
+                                    turn_verbs.append(approved_item.cmd.verb)
+                                    turn_steps += 1
+                                    self._emit_diag_trace(
+                                        turn=self.stats["turns"],
+                                        step=self.context.step_count + 1,
+                                        idx=0,
+                                        ev="step",
+                                        **{"in": turn_in},
+                                        mode=self.s.mode,
+                                        tier="cruise",
+                                        inspect_src="none",
+                                        hires="none",
+                                        verbs=[approved_item.cmd.verb],
+                                        ctrl="cancelled",
+                                        rcpt=[rcpt],
+                                        err=rcpt,
+                                        dur_ms=round((time.monotonic() - step_t0_confirm) * 1000),
+                                    )
+                                    await self._reject_blocked(rcpt, clear_ink=True, text_input=text_input)
+                                    early_confirm_done = True
+                                elif ctrl == "confirm_handoff":
+                                    turn_verbs.append(approved_item.cmd.verb)
+                                    turn_steps += 1
+                                    outcome = "asked"
+                                    early_confirm_done = True
+                                elif not dispatched_ok:
+                                    self.stats["last_error"] = rcpt
+                                    turn_err = rcpt
+                                    turn_verbs.append(approved_item.cmd.verb)
+                                    turn_steps += 1
+                                    self._emit_diag_trace(
+                                        turn=self.stats["turns"],
+                                        step=self.context.step_count + 1,
+                                        idx=0,
+                                        ev="step",
+                                        **{"in": turn_in},
+                                        mode=self.s.mode,
+                                        tier="cruise",
+                                        inspect_src="none",
+                                        hires="none",
+                                        verbs=[approved_item.cmd.verb],
+                                        ctrl="failed",
+                                        rcpt=[rcpt],
+                                        err=rcpt,
+                                        dur_ms=round((time.monotonic() - step_t0_confirm) * 1000),
+                                    )
+                                    await self._emit_action_failure(
+                                        _failure_reply_message(rcpt, platform=live_platform(self.s)),
+                                        text_input=text_input,
+                                    )
+                                    outcome = "failed"
+                                    early_confirm_done = True
+                                else:
+                                    action_steps += 1
+                                    turn_verbs.append(approved_item.cmd.verb)
+                                    last_receipt = f"{approved_item.cmd.verb}->{rcpt}"
+                                    self.context.remember_action(approved_item.cmd.raw, rcpt)
+                                    pending_pcm = None
+                                    pending_prestreamed = False
+                                    goal_ref = approved_item.goal_text or self.context.active_primary_goal_text
+                                    goal_note = f"原目标「{goal_ref}」。" if goal_ref else ""
+                                    pending_text = (
+                                        f"[用户已确认并执行高危操作：{approved_item.summary}（回执：{rcpt}）。"
+                                        f"{goal_note}请核对最新画面确认结果；如已完成请直接输出 done，如还有后续步骤请继续。]"
+                                    )
+                                    if rcpt == "dispatched_no_visual_change":
+                                        input_hint = _NO_VISUAL_CHANGE_HINT
                 elif audio_pcm and not confirm_reply:
                     # Pure-audio confirmation (Official Edition without local ASR):
                     # isolate untrusted screen pixels (frame=None) on idx == 0 so on-screen
@@ -7129,6 +7171,7 @@ class QwenDirectLiveAgent:
                                 pending_confirm_for_turn = None
                                 if approved_item.cmd.verb == "quit_self":
                                     self_quit_explicitly_resolved = True
+                                    self._in_flight_self_quit_confirm = None
                                     rcpt, control = await self._execute_confirmed_self_quit()
                                 else:
                                     rcpt, control = await self._dispatch_dsl(
@@ -7162,24 +7205,25 @@ class QwenDirectLiveAgent:
                             )
                             if (
                                 was_self_quit_audio_confirm
-                                and cmd.verb == "done"
+                                and cmd.verb in ("done", "answer")
                                 and not str(cmd.args.get("text", "")).strip()
                             ):
                                 if live_native_tx and _is_confirm_cancel_phrase(live_native_tx):
                                     await decline_confirmation()
                                     replied_this_step = True
-                                    executed.append("done->cancelled_by_transcript")
+                                    executed.append(f"{cmd.verb}->cancelled_by_transcript")
                                     control = "cancelled"
                                     return
                                 if not _is_pending_confirm_expired(pending_confirm_for_turn):
                                     restore_self_quit_confirm = True
                                 pending_confirm_for_turn = None
                                 replied_this_step = True
-                                executed.append("done->keep_self_quit_confirm")
+                                executed.append(f"{cmd.verb}->keep_self_quit_confirm")
                                 control = "asked"
                                 return
                             if index == 0 and pending_confirm_for_turn is not None:
                                 pending_confirm_for_turn = None
+                                self._in_flight_self_quit_confirm = None
                                 self._active_self_quit_confirm_authority = None
                                 # Only the first model command disambiguates a new audio request from approval.
                                 self._reset_replay_state()
@@ -9234,11 +9278,20 @@ class QwenDirectLiveAgent:
                 if callable(record_cb):
                     with suppress(Exception):
                         await record_cb(completed_title, outcome=status)
+            explicit_cancel_interrupt = bool(
+                self._cancel_event.is_set()
+                and (
+                    self._last_barge_was_stop
+                    or is_input_takeover
+                    or self._interrupt_reason in ("memory_revoked", "cancel_tools", "user_takeover")
+                )
+            )
             should_restore_self_quit = False
             if (
                 initial_self_quit_confirm is not None
                 and not self_quit_emitted
                 and not self_quit_explicitly_resolved
+                and not explicit_cancel_interrupt
                 and not self._closed
                 and not self.s.stopping
                 and not revoked_mid_turn
@@ -9249,17 +9302,12 @@ class QwenDirectLiveAgent:
             ):
                 if restore_self_quit_confirm:
                     should_restore_self_quit = True
-                elif (
-                    pure_audio_confirm_turn
-                    and (self._cancel_event.is_set() or status == "cancelled")
-                    and not self._last_barge_was_stop
-                    and not is_input_takeover
-                    and self._interrupt_reason != "memory_revoked"
-                ):
+                elif pure_audio_confirm_turn and (self._cancel_event.is_set() or status == "cancelled"):
                     should_restore_self_quit = True
             if should_restore_self_quit:
                 self._pending_confirm = initial_self_quit_confirm
                 self._checkpoint_paused = True
+            self._in_flight_self_quit_confirm = None
             self._trace("turn_end", status=status)
             turn_end_fields: dict[str, Any] = {
                 "turn": self.stats["turns"],
