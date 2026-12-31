@@ -25,7 +25,7 @@ from freefall.decide.fake import FakeDecider
 from freefall.point import PointerError, get_pointer, guard_for, pointer_url
 from freefall.point.dexter import DexterPointer, PointResult, cleartext_remote, probe
 from freefall.point.gestures import Gesture, Lane, classify
-from freefall.point.wire import Rect, WireError, decode
+from freefall.point.wire import Rect, WireError, decode, session
 from freefall.privacy import box_around
 from freefall.providers.fake import FakeProvider
 from freefall.safety.gate import SafetyGate
@@ -162,6 +162,7 @@ def test_decode_rejects_malformed_server_messages():
         {**good, "step_status": ["complete"]},
         {**good, "step_status": {"complete": True}},
         {**good, "session_id": "../x"},
+        {**good, "session_id": "s1\n"},
         {**good, "rows": [[True, 0.5, 0, 0, 0]]},
     ):
         with pytest.raises(WireError):
@@ -170,6 +171,18 @@ def test_decode_rejects_malformed_server_messages():
         decode(b"\xc1not msgpack")
     with pytest.raises(WireError):
         decode(pack("shell", cmd="rm"))
+
+
+def test_session_id_rejects_a_trailing_newline():
+    # `$` also matches before a final newline, so the id check uses fullmatch:
+    # neither side of the wire may accept a newline in a session id.
+    assert decode(pack("session_ready", session_id="s1")) == ("session_ready", "s1")
+    assert decode(pack("obs_ack", session_id="s1", frame_id=2)) == ("obs_ack", ("s1", 2))
+    for bad in ("s1\n", "s1\r\n", "\ns1", "s1\nx", "x" * 65, ""):
+        with pytest.raises(WireError):
+            decode(pack("session_ready", session_id=bad))
+        with pytest.raises(ValueError):
+            session("session_begin", bad)
 
 
 # -------------------------------------------------------------- gestures

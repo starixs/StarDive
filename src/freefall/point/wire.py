@@ -18,7 +18,9 @@ import msgpack
 
 PROTOCOL_VERSION = 106
 STATE_WIDTH = ROW_WIDTH = 5  # x, y (0..1 of the capture), left, right, scroll
-SESSION_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+# fullmatch, not `^...$`: `$` also matches just before a final newline, so
+# "s1\n" would pass the check.
+SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 STEP_STATUSES = {"none", "complete", "impossible"}
 MAX_ROWS = 64
 
@@ -83,7 +85,7 @@ def warmup(jpeg: bytes) -> bytes:
 
 
 def session(kind: str, session_id: str) -> bytes:
-    if kind not in ("session_begin", "session_end") or not SESSION_ID.match(session_id):
+    if kind not in ("session_begin", "session_end") or not SESSION_ID.fullmatch(session_id):
         raise ValueError("bad session message")
     return pack(kind, session_id=session_id)
 
@@ -145,7 +147,7 @@ def _rect(raw: Any) -> Rect:
 
 def _session_id(raw: Any) -> str:
     sid = _field(raw, "session_id", str)
-    if not SESSION_ID.match(sid):
+    if not SESSION_ID.fullmatch(sid):
         raise WireError("bad session id")
     return sid
 
