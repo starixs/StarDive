@@ -210,6 +210,56 @@ async def _step(
     return turn, "".join(parts)
 
 
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize(
+    "details,expected",
+    [
+        (["unexpected"], (0, 0, 0)),
+        ({"audio_tokens": "unknown", "image_tokens": 5, "cached_tokens": 2}, (0, 5, 2)),
+        ({"audio_tokens": "3", "video_tokens": [], "image_tokens": 4, "cached_tokens": -1}, (3, 4, 0)),
+        ({"audio_tokens": 3, "video_tokens": 6, "image_tokens": 4, "cached_tokens": 2}, (3, 6, 2)),
+    ],
+)
+def test_optional_token_details_do_not_abort_a_completed_turn(monkeypatch, native, details, expected):
+    class Peer(_Peer):
+        def _put(self, event):
+            if event.get("type") == "response.done":
+                event["response"]["usage"] = {"input_tokens": 17, "output_tokens": 9, "input_tokens_details": details}
+            super()._put(event)
+
+    async def run():
+        peer = Peer([_Turn(reply="done ok")])
+        monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(return_value=peer))
+        adapter = qwen_realtime.QwenRealtimeAdapter("offline", max_hot_ws_turns=2)
+        ctx = ContextManager("sys")
+        try:
+            if native:
+                peer._in.clear()
+                peer._put({"type": "response.text.delta", "delta": "done ok"})
+                peer._put({"type": "response.done", "response": {"status": "completed"}})
+                prep = dict(
+                    ws=peer,
+                    deleting=set(),
+                    sent_snapshot_key="",
+                    sent_live_key=None,
+                    urgent_keys=frozenset(),
+                    hydrated_recover=False,
+                    steering=False,
+                )
+                await adapter.read_native_vad_turn(context=ctx, prep=prep)
+            else:
+                await _step(adapter, ctx, 1, text="fixture")
+            tel = adapter.last_telemetry
+            assert tel.raw_text == "done ok" and not tel.error and not tel.cancelled
+            assert (tel.input_tokens, tel.output_tokens) == (17, 9)
+            assert (tel.audio_tokens, tel.image_tokens, tel.cached_tokens) == expected
+        finally:
+            await adapter.close()
+            ctx.store.close()
+
+    asyncio.run(run())
+
+
 def test_long_session_320_steps_bounded_items_single_socket_and_compaction(monkeypatch):
     """320 steps on 1 WS: committed audio/image & output items stay bounded with zero leaks."""
     peer = _Peer([_Turn() for _ in range(320)])

@@ -65,6 +65,25 @@ class _WsTurn:
     preserve_audio_order: bool = False
 
 
+def _record_input_details(tel: TurnTelemetry, details: object) -> None:
+    """A malformed diagnostic field must not discard a completed response or change its total usage."""
+    if not isinstance(details, dict):
+        return
+
+    def count(key: str) -> int:
+        value = details.get(key)
+        if isinstance(value, str):
+            try:
+                value = int(value)
+            except ValueError:
+                return 0
+        return value if type(value) is int and value >= 0 else 0
+
+    tel.audio_tokens = count("audio_tokens")
+    tel.image_tokens = count("video_tokens") or count("image_tokens")
+    tel.cached_tokens = count("cached_tokens")
+
+
 _ROI_SNAPSHOT_COORD_VERB_RE = re.compile(
     r"\b(click|double_click|right_click|move|drag|scroll|inspect|copy|"
     r"draw_box|draw_circle|draw_arrow|draw_line|draw_label|callout|draw_ink)\b"
@@ -1735,10 +1754,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     usage = resp.get("usage") or {}
                     tel.input_tokens = int(usage.get("input_tokens") or 0)
                     tel.output_tokens = int(usage.get("output_tokens") or 0)
-                    in_det = usage.get("input_tokens_details") or {}
-                    tel.audio_tokens = int(in_det.get("audio_tokens") or 0)
-                    tel.image_tokens = int(in_det.get("video_tokens") or in_det.get("image_tokens") or 0)
-                    tel.cached_tokens = int(in_det.get("cached_tokens") or 0)
+                    _record_input_details(tel, usage.get("input_tokens_details"))
                     break
                 elif et == "error":
                     raw_err = ev.get("error")
@@ -2490,10 +2506,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 usage = resp.get("usage") or {}
                 tel.input_tokens = int(usage.get("input_tokens") or 0)
                 tel.output_tokens = int(usage.get("output_tokens") or 0)
-                in_det = usage.get("input_tokens_details") or {}
-                tel.audio_tokens = int(in_det.get("audio_tokens") or 0)
-                tel.image_tokens = int(in_det.get("video_tokens") or in_det.get("image_tokens") or 0)
-                tel.cached_tokens = int(in_det.get("cached_tokens") or 0)
+                _record_input_details(tel, usage.get("input_tokens_details"))
                 break
             elif et == "error":
                 raw_err = ev.get("error")
