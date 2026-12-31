@@ -831,4 +831,143 @@ struct ClientContractClientTests {
         #expect(tieResult == nil, "tie between distinct running apps must fail closed")
         #expect(!fellBackOnTie, "tie at running-app level must never fall through to installed fallback")
     }
+
+    private struct SelfQuitCasesFile: Decodable {
+        struct WireCase: Decodable {
+            let id: String
+            let rule: String
+            let data: JSONValue
+            let expect_valid: Bool
+        }
+        struct CapabilityCase: Decodable {
+            let id: String
+            let rule: String
+            let allows_app_quit: Bool
+            let has_owner_token: Bool
+            let blank_owner_token: Bool?
+            let expect_advertised: Bool
+        }
+        struct ClientGateCase: Decodable {
+            let id: String
+            let rule: String
+            let allows_app_quit: Bool
+            let has_owner_token: Bool?
+            let owner_verified: Bool
+            let stopped: Bool
+            let screens_asleep: Bool
+            let takeover_active: Bool
+            let data: JSONValue
+            let expect_accept: Bool
+            let expect_voice_flushed: Bool
+            let expect_input_released: Bool
+            let expect_nack_sent: Bool
+        }
+        let schema: Int
+        let wire_cases: [WireCase]
+        let capability_cases: [CapabilityCase]
+        let client_gate_cases: [ClientGateCase]
+    }
+
+    private final class RecordingVoiceOutput: LiveVoiceOutput {
+        var flushes = 0
+        func play(_ pcm: Data) {}
+        func flush() { flushes += 1 }
+    }
+
+    @MainActor
+    @Test("CAP-QUIT-01: Swift ClientSession matches shared self_quit_cases.json contract")
+    func swiftClientMatchesSelfQuitCases() async throws {
+        let fixture = try Self.load("self_quit_cases.json", as: SelfQuitCasesFile.self)
+        #expect(fixture.schema == 1)
+
+        // 1. Wire cases: strict AppQuitEvent decode (unknown keys & non-user_request rejected directly)
+        for c in fixture.wire_cases {
+            #expect(c.rule == "R-QUIT-01")
+            let env = Envelope(type: EventType.appQuit, ts: 1.0, data: c.data)
+            let parsed = try? env.payload(AppQuitEvent.self)
+            let valid = (parsed != nil)
+            #expect(valid == c.expect_valid, "\(c.id): expected valid=\(c.expect_valid), got \(valid)")
+        }
+
+        // 2. Capability cases
+        for c in fixture.capability_cases {
+            #expect(c.rule == "R-QUIT-01")
+            var cfg = SessionConfig()
+            cfg.captureEnabled = false
+            cfg.inputTap = false
+            cfg.allowsAppQuit = c.allows_app_quit
+            if c.has_owner_token {
+                cfg.ownerToken = (c.blank_owner_token == true) ? "   " : "owner-contract-token"
+            }
+            let s = ClientSession(config: cfg, overlay: nil, poster: RecordingPoster())
+            defer { s.close() }
+            #expect(s.capabilities.contains("app.quit") == c.expect_advertised, "\(c.id)")
+        }
+
+        // 3. Client gate cases against real ClientSession
+        for c in fixture.client_gate_cases {
+            #expect(c.rule == "R-QUIT-01")
+            let hasToken = c.has_owner_token ?? c.owner_verified
+            var cfg = SessionConfig()
+            cfg.mode = .drive
+            cfg.captureEnabled = false
+            cfg.inputTap = false
+            cfg.allowsAppQuit = c.allows_app_quit
+            cfg.ownerToken = hasToken ? "owner-contract-token" : nil
+            let poster = RecordingPoster()
+            let voice = RecordingVoiceOutput()
+            let s = ClientSession(config: cfg, overlay: nil, poster: poster)
+            s.voice = voice
+            defer { s.close() }
+
+            var nonce = ""
+            var nacksSent = 0
+            s.connection.sentTap = { env in
+                if env.type == EventType.sessionCreate,
+                   case .object(let obj) = env.data,
+                   case .string(let n)? = obj["owner_nonce"] {
+                    nonce = n
+                } else if env.type == EventType.inputNack {
+                    nacksSent += 1
+                }
+            }
+            s.opened()
+            if c.owner_verified {
+                let proof = BrainLaunch.ownerProof(token: "owner-contract-token", role: .brain, nonce: nonce)
+                s.handle(Envelope(
+                    type: EventType.sessionCreated,
+                    ts: 0.1,
+                    data: ["session": "s_quit", "brain": "freefall/0.2", "owner_proof": .string(proof)]
+                ))
+            } else {
+                s.handle(Envelope(
+                    type: EventType.sessionCreated,
+                    ts: 0.1,
+                    data: ["session": "s_unverified", "brain": "freefall/0.2"]
+                ))
+            }
+
+            if c.stopped { s.userStop() }
+            if c.screens_asleep { s.screensAsleep = true }
+            if c.takeover_active {
+                s.executor.held.keys.append("shift")
+                s.halt(nack: .userInput)
+            }
+
+            nacksSent = 0
+            voice.flushes = 0
+            s.executor.held.keys = ["shift"]
+            var quitReceived = false
+            s.events.appQuit = { _ in quitReceived = true }
+            s.handle(Envelope(type: EventType.appQuit, ts: 1.0, data: c.data))
+
+            let deadline = ContinuousClock.now + .milliseconds(150)
+            while !quitReceived && ContinuousClock.now < deadline { await Task.yield() }
+
+            #expect(quitReceived == c.expect_accept, "\(c.id): expected accept=\(c.expect_accept), got \(quitReceived)")
+            #expect((voice.flushes > 0) == c.expect_voice_flushed, "\(c.id): voice flush mismatch")
+            #expect(s.executor.held.isEmpty == c.expect_input_released, "\(c.id): held release mismatch")
+            #expect((nacksSent > 0) == c.expect_nack_sent, "\(c.id): unexpected nack count \(nacksSent)")
+        }
+    }
 }

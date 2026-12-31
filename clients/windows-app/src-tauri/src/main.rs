@@ -470,6 +470,9 @@ pub(crate) fn finalize_island_drag(app: &AppHandle) {
 }
 
 fn wake_island_on_ui_thread(app: &AppHandle, emit_wake: bool) {
+    if is_shutting_down() {
+        return;
+    }
     let Some(island) = app.get_webview_window("island") else {
         return;
     };
@@ -487,6 +490,9 @@ fn wake_island_on_ui_thread(app: &AppHandle, emit_wake: bool) {
 }
 
 pub(crate) fn wake_island_no_activate(app: &AppHandle, emit_wake: bool) {
+    if is_shutting_down() {
+        return;
+    }
     let main_tid = MAIN_THREAD_ID.load(Ordering::Acquire);
     if main_tid == 0 || current_tid() == main_tid {
         wake_island_on_ui_thread(app, emit_wake);
@@ -1153,6 +1159,9 @@ fn set_voice_shortcut_suspended(window: WebviewWindow, suspended: bool) -> Resul
 }
 
 fn show(app: &AppHandle, label: &str) {
+    if is_shutting_down() {
+        return;
+    }
     app.state::<island::FocusTracker>().observe_foreground();
     if let Some(window) = app.get_webview_window(label) {
         log_bridge_note("INFO", "win_show", Some(label), None, None);
@@ -1172,8 +1181,14 @@ fn show(app: &AppHandle, label: &str) {
 
 /// Brings the main StarDive window back above the browser once OAuth sign-in succeeds.
 fn bring_main_to_front_after_login(app: &AppHandle) {
+    if is_shutting_down() {
+        return;
+    }
     let app_ui = app.clone();
     let _ = app.run_on_main_thread(move || {
+        if is_shutting_down() {
+            return;
+        }
         if let Some(window) = app_ui.get_webview_window("main") {
             log_bridge_note("INFO", "win_show", Some("main_login"), None, None);
             island::show_main_window(&window);
@@ -1290,6 +1305,7 @@ fn notify_stop(app: &AppHandle) {
 }
 
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+static SILENT_QUIT: AtomicBool = AtomicBool::new(false);
 
 fn stop(app: &AppHandle) {
     let active = app.state::<session_host::SessionHost>().stop_active();
@@ -1313,10 +1329,12 @@ fn cancel_local(app: &AppHandle, reason: Option<&str>) {
     *stream = None;
     app.state::<native_audio::NativeAudioService>().interrupt();
     drop(stream);
-    let _ = app.emit_to("island", "confirm_dismiss", json!({}));
-    let _ = app.emit_to("island", "ui_surface_escape", json!({}));
-    let _ = app.emit_to("pinned", "ui_surface_escape", json!({}));
-    let _ = app.emit("cancel", reason);
+    if !is_silent_quit() {
+        let _ = app.emit_to("island", "confirm_dismiss", json!({}));
+        let _ = app.emit_to("island", "ui_surface_escape", json!({}));
+        let _ = app.emit_to("pinned", "ui_surface_escape", json!({}));
+        let _ = app.emit("cancel", reason);
+    }
     clear_overlay(app);
 }
 
@@ -1329,14 +1347,22 @@ fn cancel_local(app: &AppHandle, reason: Option<&str>) {
 /// 4. Join the Rust `SessionHost` worker thread;
 /// 5. Stop the resident Python Brain cleanly.
 fn shutdown_app_services(app: &AppHandle) {
+    let silent = is_silent_quit();
     app.state::<brain_manager::BrainManager>().request_shutdown();
     session_lock::shutdown();
     voice_shortcut::shutdown();
     island::shutdown();
-    app.state::<NativeMicGate>().open.store(false, Ordering::Release);
+    {
+        let gate = app.state::<NativeMicGate>();
+        let mut stream = gate.stream.lock().unwrap_or_else(|e| e.into_inner());
+        gate.open.store(false, Ordering::Release);
+        *stream = None;
+    }
     app.state::<session_host::SessionHost>().stop_active();
-    let _ = app.emit_to("island", "confirm_dismiss", json!({}));
-    let _ = app.emit("cancel", ());
+    if !silent {
+        let _ = app.emit_to("island", "confirm_dismiss", json!({}));
+        let _ = app.emit("cancel", ());
+    }
     clear_overlay(app);
     app.state::<native_audio::NativeAudioService>().stop(None);
     notify_stop(app);
@@ -1345,17 +1371,48 @@ fn shutdown_app_services(app: &AppHandle) {
     app.state::<brain_manager::BrainManager>().shutdown();
 }
 
-fn begin_quit(app: &AppHandle) {
+pub(crate) fn is_shutting_down() -> bool {
+    SHUTTING_DOWN.load(Ordering::Acquire)
+}
+
+pub(crate) fn is_silent_quit() -> bool {
+    SILENT_QUIT.load(Ordering::Acquire)
+}
+
+fn begin_quit_inner(app: &AppHandle, silent: bool) {
+    if silent {
+        SILENT_QUIT.store(true, Ordering::Release);
+    }
     if SHUTTING_DOWN.swap(true, Ordering::AcqRel) {
         return;
     }
     // Immediately abort any 30 s resident Brain startup wait and gate UI/audio
     // before handing blocking joins off the main UI thread.
     app.state::<brain_manager::BrainManager>().request_shutdown();
-    app.state::<NativeMicGate>().open.store(false, Ordering::Release);
+    {
+        let gate = app.state::<NativeMicGate>();
+        let mut stream = gate.stream.lock().unwrap_or_else(|e| e.into_inner());
+        gate.open.store(false, Ordering::Release);
+        *stream = None;
+    }
+    app.state::<native_audio::NativeAudioService>().interrupt();
+    let app_ui = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        answer::clear_and_hide(&app_ui);
+        for label in ["island", "pinned"] {
+            if let Some(win) = app_ui.get_webview_window(label) {
+                island::hide_no_activate(&win);
+            }
+        }
+        if let Some(main_win) = app_ui.get_webview_window("main") {
+            island::hide_main_window(&main_win);
+        }
+    });
     app.state::<session_host::SessionHost>().stop_active();
-    let _ = app.emit_to("island", "confirm_dismiss", json!({}));
-    let _ = app.emit("cancel", ());
+    if !silent {
+        let _ = app.emit_to("island", "confirm_dismiss", json!({}));
+        let _ = app.emit("cancel", ());
+    }
     clear_overlay(app);
     let bg = app.clone();
     let _ = std::thread::Builder::new().name("stardive-quit".into()).spawn(move || {
@@ -1369,6 +1426,16 @@ fn begin_quit(app: &AppHandle) {
         shutdown_app_services(&bg);
         bg.exit(0);
     });
+}
+
+fn begin_quit(app: &AppHandle) {
+    begin_quit_inner(app, false);
+}
+
+/// Immediate, silent self-quit triggered by a verified `app.quit` brain event (`R-QUIT-01`).
+/// Clears and hides the Corner Answer / floating windows without emitting `"cancel"` toasts.
+pub(crate) fn begin_silent_quit(app: &AppHandle) {
+    begin_quit_inner(app, true);
 }
 
 fn panel_inner(app: AppHandle, action: &str) -> Result<(), String> {
@@ -1411,6 +1478,9 @@ fn panel_inner(app: AppHandle, action: &str) -> Result<(), String> {
             let _ = app.emit_to("main", "open-update", ());
         }
         "setup-complete" => {
+            if is_shutting_down() {
+                return Ok(());
+            }
             let island = app.get_webview_window("island").ok_or("找不到小岛")?;
             island::show_no_activate(&island)?;
             app.emit_to("island", "setup-complete", ()).map_err(|e| e.to_string())?;
@@ -1613,6 +1683,9 @@ fn pinned_layout(window: WebviewWindow, visible: bool, height: u32) -> Result<()
         freefall_windows::win::monitor::set_pinned_window(0);
         let _ = island::set_click_through(&window, true);
         island::hide_no_activate(&window);
+        return Ok(());
+    }
+    if is_shutting_down() {
         return Ok(());
     }
     let was_visible = island::is_hwnd_visible(&window);
@@ -2282,7 +2355,7 @@ async fn native_mic_start(
 
 #[tauri::command]
 fn native_mic_gate(app: AppHandle, window: WebviewWindow, stream: String, open: bool) {
-    if window.label() != "island" || stream.len() != 36 {
+    if window.label() != "island" || stream.len() != 36 || is_shutting_down() {
         return;
     }
     let gate = app.state::<NativeMicGate>();
