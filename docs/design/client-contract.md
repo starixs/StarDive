@@ -184,10 +184,14 @@ These boundaries were previously uncontracted and are now mandatory across both 
 
 ## 7. Shared Fixtures, Bidirectional Parity Matrix & PR Guard
 
-All executable contract artifacts live in [`protocol/client-contract/`](../../protocol/client-contract/README.md) and are enforced by:
+The core executable contract artifacts live in [`protocol/client-contract/`](../../protocol/client-contract/README.md) and are enforced by:
 
 - **Python**: [`tests/test_client_contract.py`](../../tests/test_client_contract.py) (`pending_python.json`, `platform_forks_allowlist.json`)
 - **Swift**: [`app/Tests/FreefallCoreTests/ClientContractTests.swift`](../../app/Tests/FreefallCoreTests/ClientContractTests.swift) + [`app/Tests/FreefallClientTests/ClientContractClientTests.swift`](../../app/Tests/FreefallClientTests/ClientContractClientTests.swift) (`pending_swift.json`)
 - **Rust**: [`clients/core/tests/client_contract.rs`](../../clients/core/tests/client_contract.rs) (`pending_rust.json`)
 
 All current cross-platform gaps and Phase 2 burn-down items are tracked directly in [`parity_matrix.json`](../../protocol/client-contract/parity_matrix.json) and `pending_{python,swift,rust}.json` rather than prose lists so CI fails the moment any entry drifts or becomes stale.
+
+### 7.1 Offline AX diff helpers (`R-AXDIFF-01`)
+
+The Python, Swift and Rust helper tests read the same [synthetic AX fixture](../../tests/fixtures/ax_diff_parity.json). For a node with the same role, layer, lowercased name and occurrence, a case-only change to the displayed name emits one `~cN` update with the existing ID. Repeating the snapshot emits no changes. The Python flat-table helper takes one redaction snapshot on the first eligible text and never shares it across tables. These library checks add no capture, input, persistence or wire capability.

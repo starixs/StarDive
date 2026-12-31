@@ -443,7 +443,7 @@ impl AxDiffTracker {
     }
 
     fn changed(&self, old: &PrunedAxNode, new: &PrunedAxNode) -> bool {
-        if old.value != new.value || old.enabled != new.enabled || old.layer != new.layer {
+        if old.name != new.name || old.value != new.value || old.enabled != new.enabled || old.layer != new.layer {
             return true;
         }
         (old.x - new.x).abs() > self.move_threshold_norm || (old.y - new.y).abs() > self.move_threshold_norm

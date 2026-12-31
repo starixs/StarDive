@@ -132,3 +132,78 @@ def test_ax_diff_flat_table_redacts_secrets_keeps_labels_and_bounds_large_diffs(
     assert b2.startswith("[AX snapshot (0..1000)]\n")
     assert "... (+" not in b2
     assert tracker2.format_prompt_block(rows("B", 31), max_lines=60) == "[AX: unchanged]"
+
+
+def test_flat_ax_case_change_waits_for_successful_delivery():
+    from freefall.elements import parse_table
+
+    tracker = AXDiffTracker()
+
+    def plan(title, seq):
+        row = {"n": 1, "role": "AXButton", "title": title, "x": 10, "y": 10, "w": 80, "h": 34}
+        table = parse_table({"table": f"t{seq}", "frame_seq": seq, "frame": [1000, 1000], "elements": [row]})
+        nodes = prune_element_table(table.elements, frame_width=table.width, frame_height=table.height)
+        return tracker.plan_prompt_block(nodes)
+
+    tracker.commit_plan(plan("图层 A", 1))
+    failed = plan("图层 a", 2)
+    assert failed.text == '[AX diff (0..1000)]\n~c1 button "图层 a" @50,27'
+    retry = plan("图层 a", 3)
+    assert retry.text == failed.text
+    tracker.commit_plan(retry)
+    assert plan("图层 a", 4).text == "[AX: unchanged]"
+
+
+def test_flat_ax_reuses_one_redaction_snapshot_per_table(monkeypatch):
+    from freefall import redact
+
+    original = redact.batch_redactor
+    batches = []
+
+    def tracked(*args, **kwargs):
+        batch = original(*args, **kwargs)
+        seen = []
+        batches.append(seen)
+
+        def scrub(text):
+            seen.append(text)
+            return batch(text)
+
+        return scrub
+
+    monkeypatch.setattr(redact, "batch_redactor", tracked)
+    row = {"role": "AXButton", "x": 10, "y": 10, "w": 40, "h": 20}
+    prune_element_table({1: row}, frame_width=200, frame_height=100)
+    assert not batches
+    elements = {1: {**row, "title": "详情", "value": "甲"}, 2: {**row, "title": "详情", "value": "乙"}}
+    for i in range(2):
+        result = prune_element_table(elements, frame_width=200, frame_height=100)
+        assert [(node.name, node.value) for node in result] == [("详情", "甲"), ("详情", "乙")]
+        assert len(batches) == i + 1
+        assert batches[i].count("详情") == 2
+        assert "甲" in batches[i] and "乙" in batches[i]
+
+
+def test_flat_ax_refreshes_rules_and_does_not_fall_back_on_failure(monkeypatch):
+    import pytest
+
+    from freefall import redact
+
+    original = redact.batch_redactor
+    blue, yellow = "合成演示工作区蓝色栏目名称", "合成演示工作区黄色栏目名称"
+    row = {"role": "AXButton", "x": 10, "y": 10, "w": 40, "h": 20}
+    elements = {1: {**row, "title": blue, "value": yellow}, 2: {**row, "title": yellow, "value": blue}}
+
+    def snapshot(extra=()):
+        if rule is None:
+            raise RuntimeError("snapshot unavailable")
+        return original((*extra, rule))
+
+    monkeypatch.setattr(redact, "batch_redactor", snapshot)
+    for rule in (blue, yellow, blue):
+        nodes = prune_element_table(elements, frame_width=200, frame_height=100)
+        expected = [(redact.MARK, yellow), (yellow, "")] if rule == blue else [(blue, ""), (redact.MARK, blue)]
+        assert [(node.name, node.value) for node in nodes] == expected
+    rule = None
+    with pytest.raises(RuntimeError, match="snapshot unavailable"):
+        prune_element_table(elements, frame_width=200, frame_height=100)

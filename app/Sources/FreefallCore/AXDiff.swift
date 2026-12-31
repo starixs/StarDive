@@ -313,7 +313,7 @@ public struct AXDiffTracker: Sendable {
     }
 
     private func changed(_ old: PrunedAXNode, _ new: PrunedAXNode) -> Bool {
-        if old.value != new.value || old.enabled != new.enabled || old.layer != new.layer {
+        if old.name != new.name || old.value != new.value || old.enabled != new.enabled || old.layer != new.layer {
             return true
         }
         return abs(old.x - new.x) > moveThresholdNorm || abs(old.y - new.y) > moveThresholdNorm

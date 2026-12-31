@@ -58,6 +58,11 @@
               },
               {
                 "role": "AXButton",
+                "title": "图层 A",
+                "rect": [700, 450, 100, 20]
+              },
+              {
+                "role": "AXButton",
                 "title": "Hidden Offscreen",
                 "rect": [1200, 220, 120, 40]
               },
@@ -104,6 +109,11 @@
             "rect": [220, 220, 120, 40]
           },
           {
+            "role": "AXButton",
+            "title": "图层 a",
+            "rect": [700, 450, 100, 20]
+          },
+          {
             "role": "AXSheet",
             "title": "Confirm",
             "rect": [300, 300, 400, 200],
@@ -146,16 +156,27 @@
       "layer": "",
       "x": 310,
       "y": 302
+    },
+    {
+      "role": "button",
+      "name": "图层 A",
+      "value": "",
+      "enabled": true,
+      "layer": "",
+      "x": 750,
+      "y": 460
     }
   ],
   "expected_diff_1": [
     "+c1 textfield \"API Endpoint\" = \"https://api.local\" @420,115",
     "+c2 button \"Save\" @280,240",
-    "+c3 link \"[Privacy Docs](link)\" @310,302"
+    "+c3 link \"[Privacy Docs](link)\" @310,302",
+    "+c4 button \"图层 A\" @750,460"
   ],
   "expected_diff_2": [
-    "+c4 button \"Apply Now\" (in sheet) @510,440",
+    "+c5 button \"Apply Now\" (in sheet) @510,440",
     "~c1 textfield \"API Endpoint\" = \"https://api.v2.local\" @420,115",
+    "~c4 button \"图层 a\" @750,460",
     "~c2 button \"Save\" (disabled) @280,240",
     "-c3"
   ]

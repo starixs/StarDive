@@ -99,6 +99,27 @@
       }
     },
     {
+      "id": "CAP-PRIM-04",
+      "area": "primitives",
+      "rule": "R-AXDIFF-01",
+      "summary": "Offline AX diff helpers retain the same node ID for a display-name case change and report that update once.",
+      "tests": ["tests/fixtures/ax_diff_parity.json"],
+      "brain": {
+        "code": ["src/freefall/stardive/ax_diff.py"],
+        "tests": ["tests/test_ax_diff.py"]
+      },
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallCore/AXDiff.swift"],
+        "tests": ["app/Tests/FreefallCoreTests/AXDiffTests.swift"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["clients/core/src/ax_diff.rs"],
+        "tests": ["clients/core/tests/ax_diff_parity.rs"]
+      }
+    },
+    {
       "id": "CAP-SAFE-01",
       "area": "safety",
       "rule": "R-G1-01",

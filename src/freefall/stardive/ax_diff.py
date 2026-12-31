@@ -13,9 +13,11 @@ Security & ADR compliance:
 from __future__ import annotations
 
 import unicodedata
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
+from .. import redact
 from .context import _contains_sensitive_intent, contains_sensitive_secret, sanitize_memory_text
 
 DEFAULT_MAX_NODES = 60
@@ -257,14 +259,15 @@ def _finalize_node(
     nx: int,
     ny: int,
     redact_secrets: bool = False,
+    scrub: Callable[[str], str] = redact.redact,
 ) -> tuple[int, int, int, int, PrunedNode] | None:
     if redact_secrets:
-        name = _clean_text(sanitize_memory_text(name)) if name else ""
+        name = _clean_text(sanitize_memory_text(name, scrub=scrub)) if name else ""
         if raw_val:
-            if _contains_sensitive_intent(name) or contains_sensitive_secret(raw_val):
+            if _contains_sensitive_intent(name) or contains_sensitive_secret(raw_val, scrub=scrub):
                 raw_val = ""
             else:
-                raw_val = _clean_text(sanitize_memory_text(raw_val))
+                raw_val = _clean_text(sanitize_memory_text(raw_val, scrub=scrub))
 
     if role == "link":
         clean_label = _strip_link_url(name)
@@ -394,6 +397,8 @@ def prune_element_table(
     if frame_width <= 0 or frame_height <= 0 or max_nodes <= 0:
         return []
     out: list[tuple[int, int, int, int, PrunedNode]] = []
+    # Capture one redaction snapshot per synchronous table, only if it contains text.
+    scrub = None
     for el in elements.values():
         if _is_secure(el):
             continue
@@ -405,6 +410,8 @@ def prune_element_table(
             continue
         name = _own_name(el) or _clean_text(el.get("ancestor"))
         raw_val = _clean_text(el.get("value"))
+        if scrub is None and (name or raw_val):
+            scrub = redact.batch_redactor()
         nx, ny = center
         entry = _finalize_node(
             role=role,
@@ -415,6 +422,7 @@ def prune_element_table(
             nx=nx,
             ny=ny,
             redact_secrets=True,
+            scrub=scrub or redact.redact,
         )
         if entry is not None:
             out.append(entry)
@@ -454,7 +462,7 @@ class AXDiffTracker:
         return keyed
 
     def _changed(self, old: PrunedNode, new: PrunedNode) -> bool:
-        if old.value != new.value or old.enabled != new.enabled or old.layer != new.layer:
+        if old.name != new.name or old.value != new.value or old.enabled != new.enabled or old.layer != new.layer:
             return True
         return abs(old.x - new.x) > self.move_threshold_norm or abs(old.y - new.y) > self.move_threshold_norm
 
