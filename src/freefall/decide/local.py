@@ -348,6 +348,14 @@ def _choice_name(option: str) -> str:
     return name if isinstance(name, str) else option
 
 
+class ControlChoice(Question):
+    """The live resolver's numbered controls followed by one explicit fallback."""
+
+
+class ClarificationChoice(Answer):
+    """The local score tied and the answer is a request to clarify."""
+
+
 class LocalDecider:
     name = "local"
 
@@ -390,6 +398,10 @@ class LocalDecider:
                 if top > 0 and scores.count(top) > 1:
                     ask = next((i for i, name in enumerate(names) if _CLARIFY.match(name)), None)
                     if ask is not None:
+                        if isinstance(q, ControlChoice) and ask != len(opts) - 1:
+                            # A real control named "Ask" cannot serve as the fallback.
+                            a = ClarificationChoice(q.name, q.kind, backend=self.name)
+                            ask = len(opts) - 1
                         scores[ask] = top * 2
                 total = sum(scores) or 1.0
                 a.probabilities = {o: s / total for o, s in zip(opts, scores)}

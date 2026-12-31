@@ -1299,8 +1299,9 @@ class Resolver:
             _ax_key(c),
         )
 
-    async def _choose(self, target: str, cands: list[dict]) -> dict | None:
+    async def _choose(self, target: str, cands: list[dict]) -> dict | Ambiguous | None:
         from ..decide.base import Question
+        from ..decide.local import ClarificationChoice, ControlChoice, LocalDecider
 
         usable = [c for c in cands if c.get("enabled") is not False and _has_box(c) and c["w"] > 0 and c["h"] > 0][
             : self.max_choices
@@ -1318,7 +1319,8 @@ class Resolver:
             for i, c in enumerate(usable)
         ]
         options.append("none of these")
-        q = Question(
+        question_type = ControlChoice if isinstance(self.chooser, LocalDecider) else Question
+        q = question_type(
             name="target",
             kind="choice",
             instructions=f"Elements of the app on screen, in reading order (top to bottom). Which one does the user mean by: {target!r}?",
@@ -1330,6 +1332,8 @@ class Resolver:
         except Exception:
             return None
         a = answers[0] if answers else None
+        if isinstance(a, ClarificationChoice):
+            return Ambiguous(target)
         if a is None or not a.choice or a.choice == "none of these":
             return None
         p = (a.probabilities or {}).get(a.choice, a.confidence if a.confidence is not None else 1.0)
@@ -1474,6 +1478,10 @@ class Resolver:
             return Ambiguous(target)
         if not contact and cands and self.chooser is not None:
             c = await self._choose(target, cands)
+            if isinstance(c, Ambiguous):
+                self.stats["ambiguous"] += 1
+                report("ambiguous")
+                return c
             if c is not None:
                 self.stats["ax_choice"] += 1
                 report("ax_choice")

@@ -182,10 +182,63 @@ def run() -> dict:
     )
 
 
+async def clarification_matrix() -> dict:
+    """Distinguish a real button from a request to clarify or a visual fallback."""
+    from unittest.mock import AsyncMock, Mock
+
+    from freefall.live.resolve import Ambiguous, Resolver
+
+    rows = []
+    for name, other, searches, missing, tied, named in (
+        ("Ask", "Notes", ["Search messages", "Search files"], "Travel draft", "Search travel reports", "blue Ask icon"),
+        ("请问", "笔记", ["搜索消息", "搜索文件"], "出行草稿", "搜索报表", "绿色的 请问 图标"),
+    ):
+        for labels, target, expected in (
+            ([name, other], missing, "ambiguous"),
+            ([name, other, *searches], missing, "ambiguous"),
+            ([name, *searches], tied, "ambiguous"),
+            ([name, other], named, f"AXButton {name!r}"),
+            ([name, other], other, f"AXButton {other!r}"),
+            ([other, *searches], missing, None),
+        ):
+            for order in (labels, labels[::-1]):
+                controls = [
+                    dict(role="AXButton", title=caption, x=20, y=20 + i * 40, w=80, h=26)
+                    for i, caption in enumerate(order)
+                ]
+                frame = Mock(return_value=None)
+                resolver = Resolver(AsyncMock(return_value=controls), None, frame, chooser=LocalDecider())
+                found = await resolver.lookup(target, wait_s=0)
+                # Only an ordinary miss should ask for a frame. An empty result alone is insufficient.
+                if isinstance(found, Ambiguous):
+                    selected = "ambiguous"
+                else:
+                    selected = found.label if found is not None else None
+                rows.append(
+                    dict(
+                        labels=order,
+                        target=target,
+                        expected=expected,
+                        selected=selected,
+                        frame_requests=frame.call_count,
+                        correct=selected == expected and frame.call_count == int(expected is None),
+                    )
+                )
+    return dict(
+        cases=len(rows),
+        correct=sum(row["correct"] for row in rows),
+        wrong_controls=sum(row["selected"] not in (None, "ambiguous", row["expected"]) for row in rows),
+        frame_requests=sum(row["frame_requests"] for row in rows),
+        results=rows,
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.parse_args()
-    print(json.dumps(run(), ensure_ascii=False, indent=2))
+    parser.add_argument("--clarification-matrix", action="store_true", help="check buttons named Ask or 请问 on ties")
+    args = parser.parse_args()
+    report = asyncio.run(clarification_matrix()) if args.clarification_matrix else run()
+    print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0
 
 

@@ -118,6 +118,35 @@ def test_a_saved_ref_cannot_bypass_a_new_tie(line):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(
+    ("caption", "target", "others"),
+    [
+        ("Ask", "blue draft file", ["Notes"]),
+        ("请问", "蓝色日历", ["Notes"]),
+        ("Ask", "blue search file", ["Left Search", "Right Search"]),
+    ],
+)
+def test_local_clarification_cannot_select_a_real_button_or_request_visual_grounding(caption, target, others):
+    async def run():
+        from freefall.decide.local import LocalDecider
+        from freefall.live.resolve import Ambiguous, Resolver
+
+        controls = [button(caption)] + [button(name, y=80 + 50 * i) for i, name in enumerate(others)]
+        grounder = Mock(locate=AsyncMock(return_value=(20, 30)))
+        frame = Mock(return_value=Frame(b"fixture", 200, 200, 0))
+        resolver = Resolver(AsyncMock(return_value=controls), grounder, frame, chooser=LocalDecider())
+        assert isinstance(await resolver.lookup(target, wait_s=0), Ambiguous)
+        assert resolver.stats["ambiguous"] == 1
+        grounder.locate.assert_not_awaited()
+
+        found = await resolver.lookup(f"blue {caption} file", wait_s=0)
+        assert found is not None and found.label == f"AXButton '{caption}'"
+        frame.assert_not_called()
+        grounder.locate.assert_not_awaited()
+
+    asyncio.run(run())
+
+
 def test_local_chooser_scores_numbered_controls_against_the_target():
     async def run():
         from freefall.decide.local import LocalDecider

@@ -48,3 +48,23 @@ key in both cases.
 
 The cases are synthetic and verify choice scoring only. They do not estimate
 grounding accuracy on real accessibility trees or speech transcripts.
+
+## Buttons named Ask or 请问
+
+```sh
+python scripts/bench_choice_visible_name.py --clarification-matrix
+```
+
+This optional check calls `Resolver.lookup(wait_s=0)` with a local chooser.
+It tries six situations in English and Chinese, each in both reading orders.
+The frame callback counts requests and returns no image. There is no grounder.
+
+A missing target beside a real Ask or 请问 button and a tie between two search
+buttons should both return `Ambiguous` without requesting a frame. Naming
+the button or its neighbour should still find that control. An ordinary
+miss without a clarification label should still request a frame exactly once.
+
+On e0e97061, 12 of 24 cases pass. Eight return the wrong control and four
+request a frame instead of asking for clarification. With the fix, all 24
+pass, with zero wrong controls and four frame requests for the ordinary
+misses. Running without the flag keeps the original report.
