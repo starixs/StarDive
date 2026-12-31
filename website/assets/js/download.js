@@ -139,6 +139,9 @@
             state.mac.published = macRel.published_at || state.mac.published;
             if (dmg.size) state.mac.sizeBytes = dmg.size;
             if (dmg.browser_download_url) state.mac.githubUrl = dmg.browser_download_url;
+            if (typeof dmg.digest === "string" && /^sha256:[0-9a-f]{64}$/i.test(dmg.digest)) {
+              state.mac.sha256 = dmg.digest.slice(7).toLowerCase();
+            }
           }
         }
         const winRel = releases.find((r) => !r.draft && /^vwindows-\d+\.\d+/.test(r.tag_name || ""));
@@ -150,6 +153,9 @@
             state.win.published = winRel.published_at || state.win.published;
             if (exe.size) state.win.sizeBytes = exe.size;
             if (exe.browser_download_url) state.win.githubUrl = exe.browser_download_url;
+            if (typeof exe.digest === "string" && /^sha256:[0-9a-f]{64}$/i.test(exe.digest)) {
+              state.win.sha256 = exe.digest.slice(7).toLowerCase();
+            }
           }
         }
         renderReleaseCards(site);

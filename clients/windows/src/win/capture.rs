@@ -8,6 +8,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::{Capture, Frame, FrameCaptureTime, GrabOptions, SampleResult};
@@ -926,6 +927,11 @@ pub struct WinCapture {
     last_crop_region: Option<[f64; 4]>,
     /// Capture-time password-field pixel & tile redaction tracker (`#699`).
     secure_mask: super::review::CaptureSecureMask,
+    /// When true (StarDive fast-brain Qwen mode), cruise frames emit 32x32
+    /// tile-aligned dimensions (`aligned_cruise_size`, e.g. `1152x640` on 4K)
+    /// for zero-reencode Brain `passthrough_jpeg` and full-screen `frame.inspect`
+    /// uses nearest-integer rounding (`fitted_size_rounded`) matching macOS.
+    cruise_aligned: Arc<AtomicBool>,
 }
 
 impl WinCapture {
@@ -941,6 +947,12 @@ impl WinCapture {
     /// Construct capture with an explicit display spec (`None` uses the primary
     /// monitor without consulting `STARDIVE_DISPLAY`).
     pub fn new_with_display(display: Option<&str>) -> Result<WinCapture, String> {
+        Self::new_with_options(display, Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Construct capture with an explicit display spec and a live atomic toggle
+    /// enabling StarDive `32x32`-aligned cruise sizing (`CAP-VISION-01`).
+    pub fn new_with_options(display: Option<&str>, cruise_aligned: Arc<AtomicBool>) -> Result<WinCapture, String> {
         pin_capture_dll()?;
         let mut session = 0u32;
         // SAFETY: a plain out-parameter call on this process's own id.
@@ -986,6 +998,7 @@ impl WinCapture {
             roi_grids: VecDeque::with_capacity(ROI_GRIDS_KEEP),
             last_crop_region: None,
             secure_mask: super::review::CaptureSecureMask::default(),
+            cruise_aligned,
         })
     }
 
@@ -1177,17 +1190,19 @@ impl WinCapture {
         let src_w = img.width;
         let src_h = img.height;
         let env_edge = std::env::var("STARDIVE_MAX_EDGE").ok();
-        let (max_edge, quality) = match inspect_max_edge {
-            Some(req) => (
-                frame::resolve_inspect_max_edge(img.width, img.height, dpi, env_edge.as_deref(), req),
-                super::jpeg::INSPECT_QUALITY,
-            ),
-            None => (
-                frame::resolve_max_edge(img.width, img.height, dpi, env_edge.as_deref()),
-                super::jpeg::QUALITY,
-            ),
+        let cruise_aligned = self.cruise_aligned.load(Ordering::Acquire);
+        let (target_w, target_h, quality) = match inspect_max_edge {
+            Some(req) => {
+                let (w, h) =
+                    frame::resolve_inspect_target_size(src_w, src_h, dpi, cruise_aligned, env_edge.as_deref(), req);
+                (w, h, super::jpeg::INSPECT_QUALITY)
+            }
+            None => {
+                let (w, h) = frame::resolve_cruise_target_size(src_w, src_h, dpi, cruise_aligned, env_edge.as_deref());
+                (w, h, super::jpeg::QUALITY)
+            }
         };
-        let img = frame::fit(img, max_edge);
+        let img = frame::fit_exact(img, target_w, target_h);
         let (width, height) = (img.width, img.height);
         let source_tiles = Arc::clone(&tiles);
         let tiles = if (src_w, src_h) != (width, height) {
@@ -1262,13 +1277,13 @@ fn check_roi_ring(
     if !has_frames {
         return false;
     }
-    if let (Some((source_region, source)), Some((latest_region, latest))) = (
+    if let (Some((source_region, source)), Some((latest_seq, latest_region, latest))) = (
         roi_frames
             .iter()
             .rev()
             .find(|(s, _, _)| *s == source_seq)
             .map(|(_, r, b)| (*r, Arc::clone(b))),
-        roi_frames.back().map(|(_, r, b)| (*r, Arc::clone(b))),
+        roi_frames.back().map(|(s, r, b)| (*s, *r, Arc::clone(b))),
     ) {
         if Arc::ptr_eq(&source, &latest) {
             return false;
@@ -1277,6 +1292,43 @@ fn check_roi_ring(
         // (prevents treating a moved or resized Private window as the same surface).
         if source_region != latest_region {
             return true;
+        }
+        // Cross-scale comparison (e.g. 2048x1152 or 1920x1080 inspect <-> 1152x640
+        // StarDive aligned cruise): prefer the native pre-fit 256x160 3-plane BGR
+        // grids stored alongside each frame in `roi_grids`. Both grids were sampled
+        // directly from the identical native monitor buffer before `fit_exact`,
+        // eliminating integer box-resampling drift on static dense text / 1px borders
+        // (`d == 0`) while still catching real UI mutations immediately.
+        if (source.width != latest.width || source.height != latest.height)
+            && let (Some((src_region, sw, sh, src_grid)), Some((lat_region, lw, lh, lat_grid))) = (
+                roi_grids
+                    .iter()
+                    .rev()
+                    .find(|(s, _, _, _, _)| *s == source_seq)
+                    .map(|(_, r, w, h, g)| (*r, *w, *h, Arc::clone(g))),
+                roi_grids
+                    .iter()
+                    .rev()
+                    .find(|(s, _, _, _, _)| *s == latest_seq)
+                    .map(|(_, r, w, h, g)| (*r, *w, *h, Arc::clone(g))),
+            )
+        {
+            if src_region != lat_region || src_region != source_region {
+                return true;
+            }
+            return roi_grid_mutated(
+                &src_grid,
+                sw,
+                sh,
+                &lat_grid,
+                lw,
+                lh,
+                FrameGate::COLS,
+                FrameGate::ROWS,
+                x,
+                y,
+                radius,
+            );
         }
         return roi_patch_mutated_scaled(
             &source.data,
@@ -1434,10 +1486,7 @@ impl Capture for WinCapture {
             super::desktop_guard::CaptureVerdict::Hold => return Ok(SampleResult::Idle { captured_at: None }),
             super::desktop_guard::CaptureVerdict::Stop(reason) => return Err(reason.message().to_owned()),
         }
-        let redacted_global = match self.secure_mask.rects_for_capture(plan.region, None, 0) {
-            super::review::SecureMaskVerdict::Mask(r) => r,
-            super::review::SecureMaskVerdict::Hold => return Ok(SampleResult::Idle { captured_at: None }),
-        };
+        let redacted_global = self.secure_mask.rects_for_sample(plan.region, None);
         let now = Instant::now();
         let Some(m) = self.monitors.get(display.wrapping_sub(1) as usize).copied() else {
             return Err("capture: unknown display".into());
@@ -1720,12 +1769,16 @@ impl WinCapture {
         idle_confirm: bool,
     ) -> Result<(Frame, FrameCaptureTime, Option<PendingRecheck>), String> {
         let dpi = self.display_dpi(display);
-        let redacted_global = match self.secure_mask.rects_for_capture(plan.region, None, 45) {
-            super::review::SecureMaskVerdict::Mask(r) => r,
-            super::review::SecureMaskVerdict::Hold => {
-                return Err(freefall_client_core::backend::CAPTURE_FRAME_HELD.into());
-            }
-        };
+        let redacted_global =
+            match self
+                .secure_mask
+                .rects_for_capture(plan.region, None, super::review::CAPTURE_MASK_FOCUS_WAIT_MS)
+            {
+                super::review::SecureMaskVerdict::Mask(r) => r,
+                super::review::SecureMaskVerdict::Hold => {
+                    return Err(freefall_client_core::backend::CAPTURE_FRAME_HELD.into());
+                }
+            };
         if let Some(norm_region) = inspect_region {
             let (mut img, captured_at, received_fresh, pending) =
                 self.monitor_roi_image(display, plan.region, grab_started)?;
@@ -1798,6 +1851,142 @@ mod tests {
         // Moved/resized Private window with identical 16:9 aspect -> must fail closed!
         ring.push_back((3, [100.0, 50.0, 1280.0, 720.0], f2));
         assert!(check_roi_ring(&ring, &grids, 1, 160, 90, 32));
+    }
+
+    #[test]
+    fn roi_ring_accepts_4k_inspect_and_aligned_cruise_on_same_monitor_and_detects_mutations() {
+        let mut ring = VecDeque::new();
+        let mut grids = VecDeque::new();
+        let region_4k = [0.0, 0.0, 3840.0, 2160.0];
+        let inspect = Arc::new(Bgra::black(2048, 1152));
+        let cruise = Arc::new(Bgra::black(1152, 640));
+        ring.push_back((1, region_4k, Arc::clone(&inspect)));
+        ring.push_back((2, region_4k, Arc::clone(&cruise)));
+        // Unchanged 4K inspect (2048x1152) -> aligned cruise (1152x640) passes Gate 3.
+        assert!(!check_roi_ring(&ring, &grids, 1, 1024, 576, 32));
+
+        // Mutated patch around the target fails closed.
+        let mut mutated_cruise = Bgra::black(1152, 640);
+        for py in 300..340 {
+            for px in 556..596 {
+                let o = ((py * mutated_cruise.width + px) * 4) as usize;
+                mutated_cruise.data[o..o + 3].fill(255);
+            }
+        }
+        ring.push_back((3, region_4k, Arc::new(mutated_cruise)));
+        assert!(check_roi_ring(&ring, &grids, 1, 1024, 576, 32));
+
+        // Grid fallback ring (after full-res eviction) also accepts aligned cruise <-> inspect.
+        ring.clear();
+        ring.push_back((50, region_4k, Arc::clone(&cruise)));
+        let black_grid = Arc::new(FrameGate::sample_bgra(&cruise.data, cruise.width, cruise.height));
+        grids.push_back((1, region_4k, 2048, 1152, Arc::clone(&black_grid)));
+        grids.push_back((50, region_4k, 1152, 640, Arc::clone(&black_grid)));
+        assert!(!check_roi_ring(&ring, &grids, 1, 1024, 576, 32));
+    }
+
+    #[test]
+    fn roi_ring_has_zero_false_vetoes_on_static_dense_text_and_outlined_buttons_across_cruise_and_inspect() {
+        // Reproduces real WinCapture::encode + record_sent_frame on dense 1px black-on-white
+        // text strokes and 1px outlined buttons at both 1080p (1920x1080 <-> 1152x640) and
+        // 4K (2048x1152 <-> 1152x640): pre-fit native roi_grids eliminate box-resampling drift.
+        for (nat_w, nat_h, insp_w, insp_h) in [(1920u32, 1080u32, 1920u32, 1080u32), (3840, 2160, 2048, 1152)] {
+            let mut native = Bgra {
+                width: nat_w,
+                height: nat_h,
+                data: vec![255u8; (nat_w as usize) * (nat_h as usize) * 4],
+            };
+            let scale = nat_w / 1920;
+            // Dense 1px high-contrast text grid in (200..700, 200..500) * scale.
+            for y in (200 * scale)..(500 * scale) {
+                if (y % (14 * scale)) < 9 * scale {
+                    for x in (200 * scale)..(700 * scale) {
+                        if (x % (5 * scale)) < scale
+                            || (x % (5 * scale)) == 2 * scale
+                            || (y % (14 * scale)) == 0
+                            || (y % (14 * scale)) == 4 * scale
+                        {
+                            let o = ((y as usize * nat_w as usize) + x as usize) * 4;
+                            native.data[o..o + 3].fill(0);
+                        }
+                    }
+                }
+            }
+            // Outlined button at (900..1020, 300..336) * scale.
+            let (bx0, bx1) = (900 * scale, 1020 * scale);
+            let (by0, by1) = (300 * scale, 336 * scale);
+            for y in by0..by1 {
+                for x in bx0..bx1 {
+                    let o = ((y as usize * nat_w as usize) + x as usize) * 4;
+                    let v = if y == by0 || y + 1 == by1 || x == bx0 || x + 1 == bx1 {
+                        0u8
+                    } else {
+                        240u8
+                    };
+                    native.data[o..o + 3].fill(v);
+                }
+            }
+
+            let region = [0.0, 0.0, f64::from(nat_w), f64::from(nat_h)];
+            let native_grid_1 = Arc::new(FrameGate::sample_bgra(&native.data, nat_w, nat_h));
+            let native_grid_2 = Arc::new(FrameGate::sample_bgra(&native.data, nat_w, nat_h));
+            let inspect_img = Arc::new(frame::fit_exact(native.clone(), insp_w, insp_h));
+            let cruise_img = Arc::new(frame::fit_exact(native.clone(), 1152, 640));
+
+            let mut ring = VecDeque::new();
+            let mut grids = VecDeque::new();
+            // Frame 1: inspect, Frame 2: static aligned cruise.
+            ring.push_back((1, region, Arc::clone(&inspect_img)));
+            grids.push_back((1, region, insp_w, insp_h, Arc::clone(&native_grid_1)));
+            ring.push_back((2, region, Arc::clone(&cruise_img)));
+            grids.push_back((2, region, 1152, 640, Arc::clone(&native_grid_2)));
+
+            // Sweep clicks across dense text and outlined button: 0 false vetoes (inspect -> cruise).
+            for gy in (220..480).step_by(37) {
+                for gx in (220..680).step_by(53) {
+                    let ix = (gx * insp_w as i32) / 1920;
+                    let iy = (gy * insp_h as i32) / 1080;
+                    assert!(
+                        !check_roi_ring(&ring, &grids, 1, ix, iy, 32),
+                        "false veto on static dense text ({nat_w}x{nat_h} inspect->cruise at {ix},{iy})"
+                    );
+                }
+            }
+            let btn_ix = (960 * insp_w as i32) / 1920;
+            let btn_iy = (318 * insp_h as i32) / 1080;
+            assert!(!check_roi_ring(&ring, &grids, 1, btn_ix, btn_iy, 32));
+
+            // Reverse direction (cruise -> inspect): 0 false vetoes.
+            ring.push_back((3, region, Arc::clone(&inspect_img)));
+            grids.push_back((3, region, insp_w, insp_h, native_grid_1));
+            for gy in (220..480).step_by(37) {
+                for gx in (220..680).step_by(53) {
+                    let cx = (gx * 1152) / 1920;
+                    let cy = (gy * 640) / 1080;
+                    assert!(
+                        !check_roi_ring(&ring, &grids, 2, cx, cy, 32),
+                        "false veto on static dense text ({nat_w}x{nat_h} cruise->inspect at {cx},{cy})"
+                    );
+                }
+            }
+
+            // Real button mutation (fill 240 -> 80) MUST veto immediately across scales!
+            let mut mutated = native;
+            for y in (by0 + scale)..(by1 - scale) {
+                for x in (bx0 + scale)..(bx1 - scale) {
+                    let o = ((y as usize * nat_w as usize) + x as usize) * 4;
+                    mutated.data[o..o + 3].fill(80);
+                }
+            }
+            let mutated_grid = Arc::new(FrameGate::sample_bgra(&mutated.data, nat_w, nat_h));
+            let mutated_cruise = Arc::new(frame::fit_exact(mutated, 1152, 640));
+            ring.push_back((4, region, mutated_cruise));
+            grids.push_back((4, region, 1152, 640, mutated_grid));
+            assert!(
+                check_roi_ring(&ring, &grids, 1, btn_ix, btn_iy, 32),
+                "real button mutation must veto across inspect->cruise ({nat_w}x{nat_h})"
+            );
+        }
     }
 
     #[test]
