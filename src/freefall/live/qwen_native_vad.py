@@ -144,6 +144,7 @@ class NativeVoiceTurn:
     session_ws: Any = None
     audio_only_confirm: bool = False
     pending_confirm_summary: str = ""
+    pending_confirm_verb: str = ""
     metrics: dict[str, Any] = field(default_factory=dict)
     evaluated: bool = False
     tx_queue: asyncio.Queue[tuple[str, Any] | None] = field(default_factory=asyncio.Queue)
@@ -464,6 +465,7 @@ class QwenNativeVadDuplex:
                 if a._pending_confirm is not None:
                     turn.audio_only_confirm = True
                     turn.pending_confirm_summary = a._pending_confirm.summary
+                    turn.pending_confirm_verb = a._pending_confirm.cmd.verb
                 if self.audio_eval:
                     if metrics and "open" in metrics:
                         turn.metrics = metrics["open"]
@@ -1179,13 +1181,24 @@ class QwenNativeVadDuplex:
             paused_goal = bool((a._takeover_paused or a._checkpoint_paused) and a._has_resumable_goal())
             extra_parts: list[str] = []
             if c.audio_only_confirm and c.pending_confirm_summary:
-                extra_parts.append(
-                    f"[高危操作待用户语音确认：{c.pending_confirm_summary}。"
-                    "为防止屏幕内容干扰确认判断，本步未附带屏幕画面，请严格仅根据用户这段语音决定："
-                    "若用户明确同意执行（如说“允许/可以/好/发吧/发送/确认/继续”），请只输出一行 confirm_allow；"
-                    "若用户拒绝或取消（如说“取消/别发/算了/不要”），请只输出一行 confirm_deny；"
-                    "若用户提出了修改内容或新的指令，请忽略本次待确认动作，如需查看最新画面再操作请先输出 inspect，或直接按用户新指令操作。]"
-                )
+                if c.pending_confirm_verb == "quit_self":
+                    extra_parts.append(
+                        f"[高危操作待用户语音确认：{c.pending_confirm_summary}。"
+                        "为防止屏幕内容干扰确认判断，本步未附带屏幕画面，请严格仅根据用户这段语音决定："
+                        "只有当用户明确、清晰地回答同意退出（如说“确定/确认/是的/确定退出/确认退出/退出吧/yes/confirm”）时，才输出一行 confirm_allow；"
+                        "若用户拒绝或取消（如说“取消/不退了/别退出/不要/算了/no/cancel”），请只输出一行 confirm_deny；"
+                        "若这段音频只是环境杂音、呼吸声、停顿、含糊语气词（如“嗯/啊/呃”）或未明确表态，严禁输出 confirm_allow，请只输出一行 done；"
+                        "若用户提出了其他新的指令，请忽略本次待确认动作，如需查看最新画面再操作请先输出 inspect，或直接按用户新指令操作。]"
+                    )
+                else:
+                    extra_parts.append(
+                        f"[高危操作待用户语音确认：{c.pending_confirm_summary}。"
+                        "为防止屏幕内容干扰确认判断，本步未附带屏幕画面，请严格仅根据用户这段语音决定："
+                        "若用户明确同意执行（如说“允许/可以/好/发吧/发送/确认/继续”），请只输出一行 confirm_allow；"
+                        "若用户拒绝或取消（如说“取消/别发/算了/不要”），请只输出一行 confirm_deny；"
+                        "若这段音频只是环境杂音、呼吸声、停顿或含糊语气词，严禁输出 confirm_allow，请只输出一行 done；"
+                        "若用户提出了修改内容或新的指令，请忽略本次待确认动作，如需查看最新画面再操作请先输出 inspect，或直接按用户新指令操作。]"
+                    )
             elif c.barge_in:
                 extra_parts.append(_BARGE_IN_ANCHOR)
             elif paused_goal:
@@ -1444,6 +1457,9 @@ class QwenNativeVadDuplex:
                 with suppress(asyncio.QueueFull):
                     c.delta_queue.put_nowait(delta)
 
+            read_extra: dict[str, Any] = {}
+            if c.audio_only_confirm and self.enable_transcription and c.pending_confirm_verb == "quit_self":
+                read_extra["wait_for_transcript_s"] = 0.45
             tel = await adapter.read_native_vad_turn(
                 context=a.context,
                 prep=prep,
@@ -1455,6 +1471,7 @@ class QwenNativeVadDuplex:
                 on_transcript_completed=_on_transcript_completed,
                 on_delta=_on_delta,
                 output_ids=c.output_ids,
+                **read_extra,
             )
             c.telemetry = tel
 
@@ -1615,7 +1632,10 @@ class QwenNativeVadDuplex:
                 return
             # No separate ASR request or timeout. If the first token races a
             # transcript, the existing reader buffers until response completion.
-            if c.session_task is not None and not c.audio_only_confirm and a._pending_confirm is None:
+            if c.session_task is not None and (
+                (not c.audio_only_confirm and a._pending_confirm is None)
+                or (c.audio_only_confirm and self.enable_transcription and c.pending_confirm_verb == "quit_self")
+            ):
                 await c.response_ready.wait()
                 if await _retire_if_discarded(notify=True):
                     return

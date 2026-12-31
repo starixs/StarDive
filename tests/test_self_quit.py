@@ -403,7 +403,7 @@ def test_qwen_model_dsl_quit_self_always_confirms_then_silent_exit_on_voice_conf
                 prestreamed_audio=False,
                 local_transcript="",
                 text_input=False,
-                utterance_started_at=time.monotonic(),
+                utterance_started_at=agent._pending_confirm.created_at + 1.0,
             )
             assert [k for k, _ in s.events if k in ("say", "live.transcript")] == []
             assert [d for k, d in s.events if k == "app.quit"] == [{"reason": APP_QUIT_REASON_USER}]
@@ -662,7 +662,7 @@ def test_round1_review_regressions_p0_p1_p2(monkeypatch):
                 prestreamed_audio=False,
                 local_transcript="",
                 text_input=False,
-                utterance_started_at=time.monotonic(),
+                utterance_started_at=ag_v._pending_confirm.created_at + 1.0,
             )
             assert [d for k, d in s_voice.events if k == "app.quit"] == [{"reason": APP_QUIT_REASON_USER}]
             assert [k for k, _ in s_voice.events if k in ("say", "live.transcript")] == []
@@ -677,7 +677,7 @@ def test_round1_review_regressions_p0_p1_p2(monkeypatch):
                 prestreamed_audio=False,
                 local_transcript="",
                 text_input=False,
-                utterance_started_at=time.monotonic(),
+                utterance_started_at=ag_v._pending_confirm.created_at + 1.0,
             )
             assert s_voice.live_act_calls == []
             assert not any(k == "app.quit" for k, _ in s_voice.events)
@@ -880,5 +880,534 @@ def test_round2_review_regressions_p0_p1_p2(monkeypatch):
             assert not any(t == "error" for t, _ in s_ans.events)
         finally:
             await ag_ans.close()
+
+    asyncio.run(run())
+
+
+# ------------------------------------------------------------------ Live-Voice Native-VAD Real-Device Regressions
+
+
+def _make_native_turn(
+    agent: QwenDirectLiveAgent,
+    *,
+    transcript: str = "",
+    transcript_partial: str = "",
+    deltas: tuple[str, ...] = (),
+    audio_only_confirm: bool = False,
+    pending_confirm_summary: str = "",
+    pending_confirm_verb: str = "",
+    created_mono: float | None = None,
+    on_before_deltas: Any = None,
+):
+    from freefall.live.qwen_native_vad import NativeVoiceTurn
+
+    turn = NativeVoiceTurn(
+        authority=agent._capture_authority(),
+        key=(1, "7"),
+        onset_ts=time.monotonic(),
+        barge_in=False,
+        seq=1,
+        created_mono=time.monotonic() if created_mono is None else created_mono,
+        transcript=transcript,
+        transcript_partial=transcript_partial,
+        audio_only_confirm=audio_only_confirm,
+        pending_confirm_summary=pending_confirm_summary,
+    )
+    if hasattr(turn, "pending_confirm_verb"):
+        turn.pending_confirm_verb = pending_confirm_verb
+    turn.permit = SimpleNamespace(can_dispatch_action=lambda *_a, **_k: True)
+
+    async def _feed():
+        if callable(on_before_deltas):
+            on_before_deltas(turn)
+        for d in deltas:
+            await turn.delta_queue.put(d)
+        await turn.delta_queue.put(None)
+        turn.response_ready.set()
+
+    turn.session_task = asyncio.create_task(_feed())
+    return turn
+
+
+def test_native_vad_self_quit_deterministic_intercept_when_model_emits_bare_done():
+    async def run():
+        from freefall.live.qwen_native_vad import QwenNativeVadDuplex
+
+        frame = Frame(_jpeg_bytes(), 320, 200, 1.0, meta={"display": 1, "meta_received": True})
+        s = _FakeSession(frame=frame)
+        agent, _ = _make_agent(s)
+        nvad = QwenNativeVadDuplex(agent, SimpleNamespace(), None, enable_transcription=True)
+        aborted: list[str] = []
+
+        async def _fake_abort(turn, reason="aborted"):
+            aborted.append(reason)
+            turn.cancel_event.set()
+            turn.stop_tx()
+            if turn.session_task is not None:
+                await asyncio.gather(turn.session_task, return_exceptions=True)
+
+        nvad.abort_turn = _fake_abort
+        agent.native_vad = nvad
+        try:
+            # 1) Entry-time final transcript "退出你自己" with speculative bare "done" from Qwen.
+            turn1 = _make_native_turn(agent, transcript="退出你自己", deltas=("done\n",))
+            turn1.raw_frame = frame
+            await agent._run_utterance(
+                b"\x01\x00" * 1600,
+                "",
+                local_transcript="",
+                text_input=False,
+                prestreamed_audio=True,
+                native_vad_turn=turn1,
+            )
+            assert not any(k == "app.quit" for k, _ in s.events)
+            assert agent._pending_confirm is not None
+            assert agent._pending_confirm.cmd.verb == "quit_self"
+            qs = [d for k, d in s.events if k == "live.transcript" and d.get("role") == "agent"]
+            assert any(q["text"] == "确定要退出 StarDive 吗？" and q.get("kind") == "question" for q in qs)
+            assert aborted
+
+            # 2) Post-stream final transcript arriving during iter_deltas while model streams bare "done".
+            agent._pending_confirm = None
+            s.events.clear()
+
+            def _set_late_tx(t):
+                t.transcript = "退出你自己"
+
+            turn2 = _make_native_turn(agent, transcript="", deltas=("done\n",), on_before_deltas=_set_late_tx)
+            turn2.raw_frame = frame
+            await agent._run_utterance(
+                b"\x01\x00" * 1600,
+                "",
+                local_transcript="",
+                text_input=False,
+                prestreamed_audio=True,
+                native_vad_turn=turn2,
+            )
+            assert not any(k == "app.quit" for k, _ in s.events)
+            assert agent._pending_confirm is not None
+            assert agent._pending_confirm.cmd.verb == "quit_self"
+            qs2 = [d for k, d in s.events if k == "live.transcript" and d.get("role") == "agent"]
+            assert any(q["text"] == "确定要退出 StarDive 吗？" and q.get("kind") == "question" for q in qs2)
+
+            # 3) Non-self-quit voice phrases ("退出微信", "怎么退出 StarDive") must NOT be intercepted.
+            for non_self_quit in ("退出微信", "怎么退出 StarDive", "先保存再退出 StarDive"):
+                agent._pending_confirm = None
+                s.events.clear()
+                t_other = _make_native_turn(agent, transcript=non_self_quit, deltas=("done 好的\n",))
+                t_other.raw_frame = frame
+                await agent._run_utterance(
+                    b"\x01\x00" * 1600,
+                    "",
+                    local_transcript="",
+                    text_input=False,
+                    prestreamed_audio=True,
+                    native_vad_turn=t_other,
+                )
+                assert agent._pending_confirm is None, non_self_quit
+                assert not any(k == "app.quit" for k, _ in s.events), non_self_quit
+        finally:
+            agent.native_vad = None
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_native_vad_self_quit_confirm_allow_requires_verified_transcript():
+    async def run():
+        from freefall.live.qwen_native_vad import QwenNativeVadDuplex
+
+        frame = Frame(_jpeg_bytes(), 320, 200, 1.0, meta={"display": 1, "meta_received": True})
+        s = _FakeSession(frame=frame)
+        agent, _ = _make_agent(s)
+        nvad = QwenNativeVadDuplex(agent, SimpleNamespace(), None, enable_transcription=True)
+
+        async def _fake_abort(turn, reason="aborted"):
+            turn.cancel_event.set()
+            turn.stop_tx()
+            if turn.session_task is not None:
+                await asyncio.gather(turn.session_task, return_exceptions=True)
+
+        nvad.abort_turn = _fake_abort
+        agent.native_vad = nvad
+        try:
+            await agent._request_self_quit_confirmation(text_input=False)
+            assert agent._pending_confirm is not None
+            orig_created = agent._pending_confirm.created_at
+
+            # Unverified transcripts (empty noise, filler, partial-only, casual "好的", unrelated) must NEVER quit!
+            for bad_tx, bad_partial in (
+                ("", ""),
+                ("[BLANK_AUDIO]", ""),
+                ("嗯", ""),
+                ("啊", ""),
+                ("", "确定"),
+                ("好的", ""),
+                ("帮我打开计算器", ""),
+                ("确定要退出 StarDive 吗", ""),
+            ):
+                s.events.clear()
+                t = _make_native_turn(
+                    agent,
+                    transcript=bad_tx,
+                    transcript_partial=bad_partial,
+                    deltas=("confirm_allow\n",),
+                    audio_only_confirm=True,
+                    pending_confirm_summary="退出 StarDive",
+                    pending_confirm_verb="quit_self",
+                    created_mono=orig_created + 1.5,
+                )
+                await agent._run_utterance(
+                    b"\x01\x00" * 1600,
+                    "",
+                    local_transcript="",
+                    text_input=False,
+                    prestreamed_audio=True,
+                    utterance_started_at=orig_created + 1.5,
+                    native_vad_turn=t,
+                )
+                assert not any(k == "app.quit" for k, _ in s.events), (bad_tx, bad_partial)
+                assert agent._pending_confirm is not None, (bad_tx, bad_partial)
+                assert agent._pending_confirm.created_at == orig_created
+                qs = [d for k, d in s.events if k == "live.transcript" and d.get("role") == "agent"]
+                assert any(q["text"] == "确定要退出 StarDive 吗？" and q.get("kind") == "question" for q in qs)
+
+            # Explicit cancellation transcript overrides hallucinated confirm_allow.
+            s.events.clear()
+            t_cancel = _make_native_turn(
+                agent,
+                transcript="不退了",
+                deltas=("confirm_allow\n",),
+                audio_only_confirm=True,
+                pending_confirm_summary="退出 StarDive",
+                pending_confirm_verb="quit_self",
+                created_mono=orig_created + 2.0,
+            )
+            await agent._run_utterance(
+                b"\x01\x00" * 1600,
+                "",
+                local_transcript="",
+                text_input=False,
+                prestreamed_audio=True,
+                utterance_started_at=orig_created + 2.0,
+                native_vad_turn=t_cancel,
+            )
+            assert not any(k == "app.quit" for k, _ in s.events)
+            assert agent._pending_confirm is None
+            assert any(k == "live.transcript" and "取消" in d.get("text", "") for k, d in s.events)
+
+            # Genuine explicit affirmative transcripts ("确定", "是的", "嗯，确定") DO exit silently!
+            for ok_tx in ("确定", "是的", "嗯，确定"):
+                await agent._request_self_quit_confirmation(text_input=False)
+                created = agent._pending_confirm.created_at
+                s.events.clear()
+                t_ok = _make_native_turn(
+                    agent,
+                    transcript=ok_tx,
+                    deltas=("confirm_allow\n",),
+                    audio_only_confirm=True,
+                    pending_confirm_summary="退出 StarDive",
+                    pending_confirm_verb="quit_self",
+                    created_mono=created + 1.5,
+                )
+                await agent._run_utterance(
+                    b"\x01\x00" * 1600,
+                    "",
+                    local_transcript="",
+                    text_input=False,
+                    prestreamed_audio=True,
+                    utterance_started_at=created + 1.5,
+                    native_vad_turn=t_ok,
+                )
+                assert [d for k, d in s.events if k == "app.quit"] == [{"reason": APP_QUIT_REASON_USER}], ok_tx
+                assert [k for k, _ in s.events if k in ("say", "live.transcript")] == [], ok_tx
+                assert agent._pending_confirm is None
+        finally:
+            agent.native_vad = None
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_native_vad_self_quit_settle_guard_gate_reset_and_cancelled_turn_preservation():
+    async def run():
+        from freefall.live.qwen_native_vad import QwenNativeVadDuplex
+
+        frame = Frame(_jpeg_bytes(), 320, 200, 1.0, meta={"display": 1, "meta_received": True})
+        s = _FakeSession(frame=frame)
+        agent, _ = _make_agent(s)
+        nvad = QwenNativeVadDuplex(agent, SimpleNamespace(), None, enable_transcription=True)
+        gate_resets = 0
+        cand_resets: list[str] = []
+        orig_reset_gate = nvad.reset_gate
+        orig_reset_cand = nvad.reset_candidate
+
+        def _spy_reset_gate():
+            nonlocal gate_resets
+            gate_resets += 1
+            orig_reset_gate()
+
+        def _spy_reset_cand(reason, **kw):
+            cand_resets.append(reason)
+            orig_reset_cand(reason, **kw)
+
+        async def _fake_abort(turn, reason="aborted"):
+            turn.cancel_event.set()
+            turn.stop_tx()
+            if turn.session_task is not None:
+                await asyncio.gather(turn.session_task, return_exceptions=True)
+
+        nvad.reset_gate = _spy_reset_gate
+        nvad.reset_candidate = _spy_reset_cand
+        nvad.abort_turn = _fake_abort
+        agent.native_vad = nvad
+        try:
+            # 1) Asking self-quit confirmation resets BOTH local VAD gate and candidate.
+            await agent._request_self_quit_confirmation(text_input=False)
+            assert gate_resets >= 1
+            assert "superseded" in cand_resets
+            orig_created = agent._pending_confirm.created_at
+
+            # 2) Trailing audio within 600ms settle window is dropped as stale_confirm without live.activity wipe.
+            s.events.clear()
+            t_trail = _make_native_turn(
+                agent,
+                transcript="确定",
+                deltas=("confirm_allow\n",),
+                audio_only_confirm=True,
+                pending_confirm_summary="退出 StarDive",
+                pending_confirm_verb="quit_self",
+                created_mono=orig_created + 0.2,
+            )
+            await agent._run_utterance(
+                b"\x01\x00" * 1600,
+                "",
+                local_transcript="",
+                text_input=False,
+                prestreamed_audio=True,
+                utterance_started_at=orig_created + 0.2,
+                native_vad_turn=t_trail,
+            )
+            assert not any(k == "app.quit" for k, _ in s.events)
+            assert not any(k == "live.activity" for k, _ in s.events)
+            assert agent._pending_confirm is not None
+            assert agent._pending_confirm.created_at == orig_created
+
+            # 3) Model obeying prompt and emitting bare `done` on noise keeps pending confirm & re-shows card.
+            s.events.clear()
+            t_noise_done = _make_native_turn(
+                agent,
+                transcript="",
+                deltas=("done\n",),
+                audio_only_confirm=True,
+                pending_confirm_summary="退出 StarDive",
+                pending_confirm_verb="quit_self",
+                created_mono=orig_created + 1.5,
+            )
+            await agent._run_utterance(
+                b"\x01\x00" * 1600,
+                "",
+                local_transcript="",
+                text_input=False,
+                prestreamed_audio=True,
+                utterance_started_at=orig_created + 1.5,
+                native_vad_turn=t_noise_done,
+            )
+            assert not any(k == "app.quit" for k, _ in s.events)
+            assert agent._pending_confirm is not None
+            assert agent._pending_confirm.created_at == orig_created
+            assert any(
+                k == "live.transcript" and d.get("text") == "确定要退出 StarDive 吗？" and d.get("kind") == "question"
+                for k, d in s.events
+            )
+
+            # 4) Mid-flight transient voice barge-in cancel (reproducing brain.log 10:28:46Z) preserves confirm!
+            s.events.clear()
+
+            def _cancel_mid_turn(_t):
+                agent._interrupt_reason = "voice_barge_in"
+                agent._last_barge_was_stop = False
+                agent._cancel_event.set()
+
+            t_cancelled = _make_native_turn(
+                agent,
+                transcript="",
+                deltas=(),
+                audio_only_confirm=True,
+                pending_confirm_summary="退出 StarDive",
+                pending_confirm_verb="quit_self",
+                created_mono=orig_created + 2.0,
+                on_before_deltas=_cancel_mid_turn,
+            )
+            agent._cancel_event.clear()
+            await agent._run_utterance(
+                b"\x01\x00" * 1600,
+                "",
+                local_transcript="",
+                text_input=False,
+                prestreamed_audio=True,
+                utterance_started_at=orig_created + 2.0,
+                native_vad_turn=t_cancelled,
+            )
+            agent._cancel_event.clear()
+            assert not any(k == "app.quit" for k, _ in s.events)
+            assert agent._pending_confirm is not None
+            assert agent._pending_confirm.created_at == orig_created
+            assert any(
+                k == "live.transcript" and d.get("text") == "确定要退出 StarDive 吗？" and d.get("kind") == "question"
+                for k, d in s.events
+            )
+
+            # 5) Explicit stop cancel MUST clear pending confirm and NOT re-prompt.
+            s.events.clear()
+
+            def _stop_mid_turn(_t):
+                agent._interrupt_reason = "voice_barge_in"
+                agent._last_barge_was_stop = True
+                agent._cancel_event.set()
+
+            t_stopped = _make_native_turn(
+                agent,
+                transcript="",
+                deltas=(),
+                audio_only_confirm=True,
+                pending_confirm_summary="退出 StarDive",
+                pending_confirm_verb="quit_self",
+                created_mono=orig_created + 2.5,
+                on_before_deltas=_stop_mid_turn,
+            )
+            await agent._run_utterance(
+                b"\x01\x00" * 1600,
+                "",
+                local_transcript="",
+                text_input=False,
+                prestreamed_audio=True,
+                utterance_started_at=orig_created + 2.5,
+                native_vad_turn=t_stopped,
+            )
+            agent._cancel_event.clear()
+            assert agent._pending_confirm is None
+            assert not any(
+                k == "live.transcript" and d.get("text") == "确定要退出 StarDive 吗？" for k, d in s.events
+            )
+        finally:
+            agent.native_vad = None
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_native_vad_waits_for_late_transcript_on_self_quit_confirm():
+    async def run():
+        from freefall.live.qwen_native_vad import NativeVoiceTurn, QwenNativeVadDuplex
+        from freefall.stardive.adapters.qwen_realtime import QwenRealtimeAdapter
+        from freefall.stardive.context import ColdMemoryStore, ContextManager
+
+        # 1) read_native_vad_turn with wait_for_transcript_s collects transcription arriving right after response.done,
+        #    and strictly ignores stale transcripts belonging to an earlier audio item_id on the same warm WS.
+        class _LateTranscriptWS:
+            def __init__(self):
+                self._msgs = [
+                    json.dumps({"type": "input_audio_buffer.committed", "item_id": "item_q1"}),
+                    json.dumps(
+                        {
+                            "type": "conversation.item.input_audio_transcription.completed",
+                            "item_id": "item_prev",
+                            "transcript": "退出 StarDive",
+                        }
+                    ),
+                    json.dumps({"type": "response.text.delta", "delta": "confirm_allow\n"}),
+                    json.dumps({"type": "response.done", "response": {"status": "completed", "usage": {}}}),
+                    json.dumps(
+                        {
+                            "type": "conversation.item.input_audio_transcription.completed",
+                            "item_id": "item_q1",
+                            "transcript": "确定",
+                        }
+                    ),
+                ]
+
+            async def recv(self):
+                if not self._msgs:
+                    await asyncio.sleep(5)
+                msg = self._msgs.pop(0)
+                if "transcription.completed" in msg:
+                    await asyncio.sleep(0.02)
+                return msg
+
+            async def send(self, _data):
+                pass
+
+        adapter = QwenRealtimeAdapter("offline")
+        ws_late = _LateTranscriptWS()
+        adapter._ws = ws_late
+        store = ColdMemoryStore(":memory:")
+        ctx = ContextManager("sys", store=store)
+        transcripts: list[str] = []
+        deltas: list[str] = []
+        tel = await adapter.read_native_vad_turn(
+            context=ctx,
+            prep={
+                "ws": ws_late,
+                "deleting": set(),
+                "sent_snapshot_key": "",
+                "sent_live_key": None,
+                "urgent_keys": frozenset(),
+                "hydrated_recover": False,
+                "steering": False,
+            },
+            on_transcript_completed=lambda tx: transcripts.append(tx),
+            on_delta=lambda d: deltas.append(d),
+            wait_for_transcript_s=0.45,
+        )
+        store.close()
+        assert not tel.error
+        assert "".join(deltas).strip() == "confirm_allow"
+        assert transcripts == ["确定"]
+
+        # 2) QwenNativeVadDuplex.run() awaits c.response_ready for quit_self audio_only_confirm when ASR is enabled.
+        s = _FakeSession(frame=None)
+        agent, _ = _make_agent(s)
+        nvad = QwenNativeVadDuplex(agent, SimpleNamespace(), None, enable_transcription=True)
+        ran_utterance = False
+
+        async def _spy_run_utterance(*_a, **_k):
+            nonlocal ran_utterance
+            ran_utterance = True
+
+        agent._run_utterance = _spy_run_utterance
+        await agent._request_self_quit_confirmation(text_input=False)
+        turn = NativeVoiceTurn(
+            authority=agent._capture_authority(),
+            key=(1, "8"),
+            onset_ts=time.monotonic(),
+            barge_in=False,
+            seq=1,
+            audio_only_confirm=True,
+            pending_confirm_summary="退出 StarDive",
+        )
+        assert hasattr(turn, "pending_confirm_verb")
+        turn.pending_confirm_verb = "quit_self"
+        turn.permit = SimpleNamespace(can_dispatch_action=lambda *_a, **_k: True)
+        gate_ev = asyncio.Event()
+
+        async def _park():
+            await gate_ev.wait()
+            turn.response_ready.set()
+
+        turn.session_task = asyncio.create_task(_park())
+        run_task = asyncio.create_task(nvad.run(turn))
+        try:
+            await asyncio.sleep(0.03)
+            assert not ran_utterance, "run() must await response_ready before entering _run_utterance for quit_self"
+            gate_ev.set()
+            await asyncio.wait_for(run_task, timeout=2.0)
+            assert ran_utterance
+        finally:
+            gate_ev.set()
+            if not run_task.done():
+                run_task.cancel()
+                await asyncio.gather(run_task, return_exceptions=True)
+            await agent.close()
 
     asyncio.run(run())
