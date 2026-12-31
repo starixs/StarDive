@@ -33,6 +33,142 @@ pub const FINE_TILE_MIN_PIXELS: u32 = 4;
 pub const MAX_DIFF_TILES: usize = 32;
 /// Protocol cap on per-tile changed bounding-box span width/height.
 const MAX_DIFF_TILE_SPAN: u32 = 16_384;
+/// StarDive cruise frame ViT tile side length in pixels (`vision.py::TILE_SIZE`).
+pub const TILE_SIZE: u32 = 32;
+/// StarDive cruise frame ViT token budget (`vision.py::CRUISE_TOKEN_BUDGET`).
+pub const CRUISE_TOKEN_BUDGET: u32 = 768;
+/// Minimum area ratio below which tiny surfaces are gently lifted up to 1.5x (`vision.py::MIN_LIFT_RATIO`).
+pub const CRUISE_MIN_LIFT_RATIO: f64 = 0.41;
+/// Protocol full-screen inspect long-edge cap (`vision.py::INSPECT_CAPTURE_MAX_EDGE`).
+pub const INSPECT_CAPTURE_MAX_EDGE: u32 = 2048;
+
+/// Compute `(width, height)` aligned to `tile_size` within `budget_tokens`.
+///
+/// Mirrors `src/freefall/stardive/vision.py::compute_tile_dimensions` and macOS
+/// `app/Sources/FreefallCore/Mapping.swift::Mapping.alignedFrameSize` 1:1,
+/// including ties-to-even (`round_ties_even`) rounding so client-encoded cruise
+/// JPEGs pass through Brain's `passthrough_jpeg` with zero decode/re-encode.
+pub fn aligned_frame_size(src_w: u32, src_h: u32, budget_tokens: u32, tile_size: u32) -> (u32, u32) {
+    if budget_tokens == 0 || tile_size == 0 {
+        return (src_w.max(1), src_h.max(1));
+    }
+    let tile = f64::from(tile_size);
+    let w = f64::from(src_w.max(tile_size));
+    let h = f64::from(src_h.max(tile_size));
+    let pixels = w * h;
+    let target = f64::from(budget_tokens) * tile * tile;
+    let minimum = target * (CRUISE_MIN_LIFT_RATIO * CRUISE_MIN_LIFT_RATIO);
+    let factor = if pixels > target {
+        (target / pixels).sqrt()
+    } else if pixels < minimum {
+        1.5_f64.min((minimum / pixels).sqrt())
+    } else {
+        1.0
+    };
+
+    let cols = (w * factor) / tile;
+    let rows = (h * factor) / tile;
+    let src_ar = w / h;
+    let ideal = ((cols * rows).round_ties_even().max(1.0) as u32).min(budget_tokens);
+    let min_tiles = ((f64::from(ideal) * 0.88).floor() as u32).max(1);
+    let c_lo = (cols.floor() as i64 - 3).clamp(1, i64::from(u32::MAX)) as u32;
+    let c_hi = (cols.ceil() as i64 + 2).clamp(1, i64::from(u32::MAX)) as u32;
+    let r_lo = (rows.floor() as i64 - 3).clamp(1, i64::from(u32::MAX)) as u32;
+    let r_hi = (rows.ceil() as i64 + 2).clamp(1, i64::from(u32::MAX)) as u32;
+
+    let mut best: Option<(f64, u32, u32, u32)> = None;
+    for c in c_lo..=c_hi {
+        for r in r_lo..=r_hi {
+            let Some(tiles) = c.checked_mul(r) else {
+                continue;
+            };
+            if tiles > budget_tokens || tiles < min_tiles {
+                continue;
+            }
+            let distort = ((f64::from(c) / f64::from(r)) / src_ar - 1.0).abs();
+            let better = match best {
+                None => true,
+                Some((b_dist, b_tiles, b_c, b_r)) => distort
+                    .total_cmp(&b_dist)
+                    .then_with(|| b_tiles.cmp(&tiles))
+                    .then_with(|| c.cmp(&b_c))
+                    .then_with(|| r.cmp(&b_r))
+                    .is_lt(),
+            };
+            if better {
+                best = Some((distort, tiles, c, r));
+            }
+        }
+    }
+    if let Some((_, _, c, r)) = best {
+        return (c.saturating_mul(tile_size), r.saturating_mul(tile_size));
+    }
+
+    let mut c = cols.round_ties_even().max(1.0) as u32;
+    let mut r = rows.round_ties_even().max(1.0) as u32;
+    // Strict O(1) reduction (<= 2 iterations) bit-for-bit identical to
+    // decrementing the larger axis by 1 until `c * r <= budget_tokens`.
+    while u64::from(c) * u64::from(r) > u64::from(budget_tokens) {
+        if c > r {
+            c = (budget_tokens / r).max(r);
+        } else if r > c {
+            r = (budget_tokens / c).max(c);
+        } else {
+            let s = budget_tokens.isqrt().max(1);
+            if u64::from(s) * u64::from(s.saturating_add(1)) <= u64::from(budget_tokens) && s < c {
+                c = s;
+                r = s + 1;
+            } else {
+                c = s;
+                r = s;
+            }
+        }
+    }
+    (c.saturating_mul(tile_size), r.saturating_mul(tile_size))
+}
+
+/// StarDive default 32x32-aligned cruise resolution (`CRUISE_TOKEN_BUDGET = 768`).
+pub fn aligned_cruise_size(src_w: u32, src_h: u32) -> (u32, u32) {
+    aligned_frame_size(src_w, src_h, CRUISE_TOKEN_BUDGET, TILE_SIZE)
+}
+
+/// True when `(w1, h1)` and `(w2, h2)` can represent the same shared surface
+/// across either proportional scaling (`same_scaled_surface`, 1-pixel rounding
+/// tolerance) or StarDive `32x32` tile-aligned cruise vs full-res inspect
+/// scaling (`same_tiled_surface`, matching `src/freefall/stardive/vision.py`).
+pub fn matches_capture_sizes(w1: u32, h1: u32, w2: u32, h2: u32) -> bool {
+    if w1 == 0 || h1 == 0 || w2 == 0 || h2 == 0 {
+        return false;
+    }
+    let cross_diff = (u64::from(w1) * u64::from(h2)).abs_diff(u64::from(w2) * u64::from(h1));
+    let max_dim = u64::from(w1.max(w2).max(h1).max(h2));
+    if cross_diff <= max_dim {
+        return true;
+    }
+    for ((w, h), (cw, ch)) in [((w1, h1), (w2, h2)), ((w2, h2), (w1, h1))] {
+        if cw % TILE_SIZE != 0 || ch % TILE_SIZE != 0 {
+            continue;
+        }
+        if aligned_cruise_size(w, h) == (cw, ch) {
+            return true;
+        }
+        if w.max(h) == INSPECT_CAPTURE_MAX_EDGE {
+            for delta in [-1i64, 1i64] {
+                let (cand_w, cand_h) = if w > h {
+                    (u64::from(w) * 2, (i64::from(h) * 2 + delta).max(1) as u64)
+                } else {
+                    ((i64::from(w) * 2 + delta).max(1) as u64, u64::from(h) * 2)
+                };
+                if let (Ok(uw), Ok(uh)) = (u32::try_from(cand_w), u32::try_from(cand_h))
+                    && aligned_cruise_size(uw, uh) == (cw, ch)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
 
 /// Deterministically sort sparse `diff_tiles` by `(changed_px DESC, max_delta DESC, tile_idx ASC)`
 /// and truncate to `MAX_DIFF_TILES`, returning `true` if more than `MAX_DIFF_TILES` tiles changed.
@@ -702,11 +838,10 @@ pub fn roi_patch_mutated_scaled(
             clamped_r,
         );
     }
-    // Same-surface aspect check (1-pixel rounding tolerance, matching Python
-    // `vision.py::same_scaled_surface`). A surface geometry change fails closed.
-    let cross_diff = (u64::from(source_w) * u64::from(latest_h)).abs_diff(u64::from(latest_w) * u64::from(source_h));
-    let max_dim = u64::from(source_w.max(latest_w).max(source_h).max(latest_h));
-    if cross_diff > max_dim {
+    // Same-surface aspect check (proportional 1-pixel rounding or StarDive
+    // 32x32 tile-aligned cruise vs inspect, matching Python
+    // `vision.py::matches_capture_sizes`). Unrelated geometry fails closed.
+    if !matches_capture_sizes(source_w, source_h, latest_w, latest_h) {
         return true;
     }
 
@@ -869,13 +1004,8 @@ pub fn roi_grid_mutated(
         return true;
     }
     let cross_scale = source_w != latest_w || source_h != latest_h;
-    if cross_scale {
-        let cross_diff =
-            (u64::from(source_w) * u64::from(latest_h)).abs_diff(u64::from(latest_w) * u64::from(source_h));
-        let max_dim = u64::from(source_w.max(latest_w).max(source_h).max(latest_h));
-        if cross_diff > max_dim {
-            return true;
-        }
+    if cross_scale && !matches_capture_sizes(source_w, source_h, latest_w, latest_h) {
+        return true;
     }
     // Match macOS `Capture.swift::filteredGrid`: a 1-px edge rounding shift across
     // cruise vs inspect scales can perturb single cells; 3x3 box-average across scales.
@@ -1397,5 +1527,119 @@ mod tests {
             }
         }
         assert!(!roi_patch_mutated(&red, &caret, w, h, 64, 64, 32));
+    }
+
+    #[test]
+    fn gate3_accepts_tile_aligned_cruise_and_inspect_cross_scale_surfaces() {
+        // 4K 16:9 inspect (2048x1152) <-> StarDive 32x32-aligned cruise (1152x640)
+        // share the same physical monitor with 1.25% tile-grid rounding. Gate 3 must
+        // compare pixels across both directions instead of failing closed as a geometry mismatch.
+        let cruise_solid = solid_bgra(1152, 640, 80, 120, 160);
+        let inspect_solid = solid_bgra(2048, 1152, 80, 120, 160);
+        assert!(!roi_patch_mutated_scaled(
+            &inspect_solid,
+            2048,
+            1152,
+            &cruise_solid,
+            1152,
+            640,
+            1024,
+            576,
+            32
+        ));
+        assert!(!roi_patch_mutated_scaled(
+            &cruise_solid,
+            1152,
+            640,
+            &inspect_solid,
+            2048,
+            1152,
+            576,
+            320,
+            32
+        ));
+        let inspect_mutated = solid_bgra(2048, 1152, 220, 40, 40);
+        assert!(roi_patch_mutated_scaled(
+            &inspect_mutated,
+            2048,
+            1152,
+            &cruise_solid,
+            1152,
+            640,
+            1024,
+            576,
+            32
+        ));
+
+        // 256x160 grid fallback ring also accepts tile-aligned cruise <-> inspect.
+        let (cols, rows) = (256usize, 160usize);
+        let base_grid = vec![100u8; cols * rows * 3];
+        assert!(!roi_grid_mutated(
+            &base_grid, 2048, 1152, &base_grid, 1152, 640, cols, rows, 1024, 576, 32
+        ));
+        assert!(!roi_grid_mutated(
+            &base_grid, 1152, 640, &base_grid, 2048, 1152, cols, rows, 576, 320, 32
+        ));
+        // Wrong tile grid (1184x640 vs 1152x640) still fails closed.
+        assert!(roi_grid_mutated(
+            &base_grid, 1184, 640, &base_grid, 1152, 640, cols, rows, 576, 320, 32
+        ));
+
+        // Rounding-compensated inspect (2048x1122 <-> 1152x640) and non-16:9 Retina (2048x1330 <-> 1088x704) pass.
+        assert!(matches_capture_sizes(2048, 1122, 1152, 640));
+        assert!(matches_capture_sizes(1152, 640, 2048, 1122));
+        assert!(matches_capture_sizes(2048, 1330, 1088, 704));
+        assert!(matches_capture_sizes(1920, 1080, 1152, 640));
+        assert!(!matches_capture_sizes(1184, 640, 1152, 640));
+        assert!(!matches_capture_sizes(1280, 720, 1024, 1024));
+        assert!(!matches_capture_sizes(0, 640, 1152, 640));
+
+        // Defensive zero-budget/zero-tile and extreme-aspect/u32::MAX bounds do not wrap, panic, or spin.
+        assert_eq!(aligned_frame_size(1920, 1080, 0, 32), (1920, 1080));
+        assert_eq!(aligned_frame_size(1920, 1080, 768, 0), (1920, 1080));
+        assert_eq!(aligned_frame_size(u32::MAX, 1, 768, 1), (768, 1));
+        let (max_w, max_h) = aligned_frame_size(u32::MAX, 1, u32::MAX, 1);
+        assert!(u64::from(max_w) * u64::from(max_h) <= u64::from(u32::MAX));
+        for (sw, sh) in [(u32::MAX, 3), (3, u32::MAX), (u32::MAX, u32::MAX)] {
+            let (bw, bh) = aligned_frame_size(sw, sh, u32::MAX, 1);
+            assert!(u64::from(bw) * u64::from(bh) <= u64::from(u32::MAX));
+        }
+        assert_eq!(aligned_cruise_size(3840, 2160), (1152, 640));
+        assert_eq!(aligned_cruise_size(3440, 1440), (1312, 544));
+        assert_eq!(aligned_cruise_size(2160, 3840), (640, 1152));
+        assert_eq!(aligned_cruise_size(320, 240), (512, 384));
+        assert_eq!(aligned_cruise_size(31, 29), (128, 128));
+
+        // Unchanged UI button block rendered in normalized coordinates at inspect (2048x1152)
+        // vs aligned cruise (1152x640) must not false-veto across the 1.25% tile-grid aspect stretch.
+        let (cw, ch) = (1152u32, 640u32);
+        let (iw, ih) = (2048u32, 1152u32);
+        let make_pattern = |w: u32, h: u32| -> Vec<u8> {
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                let ny = (y as f64 + 0.5) / h as f64;
+                for x in 0..w {
+                    let nx = (x as f64 + 0.5) / w as f64;
+                    let o = ((y * w + x) * 4) as usize;
+                    let in_btn = (0.45..0.55).contains(&nx) && (0.45..0.55).contains(&ny);
+                    let shade = if in_btn { 210u8 } else { 42u8 };
+                    buf[o] = shade;
+                    buf[o + 1] = shade;
+                    buf[o + 2] = shade;
+                    buf[o + 3] = 255;
+                }
+            }
+            buf
+        };
+        let cruise_ui = make_pattern(cw, ch);
+        let inspect_ui = make_pattern(iw, ih);
+        assert!(
+            !roi_patch_mutated_scaled(&inspect_ui, iw, ih, &cruise_ui, cw, ch, 1024, 576, 32),
+            "unchanged UI button must not false-veto between 2048x1152 inspect and 1152x640 cruise"
+        );
+        assert!(
+            !roi_patch_mutated_scaled(&cruise_ui, cw, ch, &inspect_ui, iw, ih, 576, 320, 32),
+            "unchanged UI button must not false-veto between 1152x640 cruise and 2048x1152 inspect"
+        );
     }
 }

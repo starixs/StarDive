@@ -145,7 +145,7 @@
 | **本地服务** | 原生支持 **Ollama / LM Studio / llama-server / vLLM**、任意 OpenAI 兼容 `/v1` 接口（免 Key 可选）及 **ChatGPT 订阅（经 Codex CLI）** | 固定走锐识规划模型，免配置本地推理环境 |
 | **计费方式** | 按你自选的云端服务商计费，本地模型零费用 | 按锐识账号积分计费 |
 | **语音方案** | 支持自备密钥按句/实时识别、本机单次转写（**Qwen3-ASR / SenseVoice / 本机 Whisper**）或文字指令 | 支持**豆包实时音视频**与**千问实时语音**（开箱即用，无需本机转写配置） |
-| **获取方式** | `git clone` 后本地执行 `make app`（Mac，稳定签名免反复授权）或 [Windows 源码构建](clients/windows-app/README.md) | [macOS DMG](https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/StarDive-macOS.dmg) / Homebrew / 一键脚本，或 [Windows EXE](https://github.com/starixs/StarDive/releases/tag/vwindows-0.0.29) |
+| **获取方式** | `git clone` 后本地执行 `make app`（Mac，稳定签名免反复授权）或 [Windows 源码构建](clients/windows-app/README.md) | [macOS DMG](https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/StarDive-macOS.dmg) / Homebrew / 一键脚本，或 [Windows EXE](https://github.com/starixs/StarDive/releases/tag/vwindows-0.0.33) |
 | **推荐人群** | 开发者、已有 API Key / 本地模型用户、需要二次开发或私有接口的极客 | 希望 1 分钟开箱体验中文实时语音桌面控制的普通用户 |
 
 ---
@@ -206,7 +206,7 @@ StarDive 提供两种执行模式，默认 **前台（Drive）** 模式直接操
 | 平台 | 入口与交付物 | 支持范围与说明 |
 |---|---|---|
 | **macOS 14+ (Apple 芯片)** | [下载 Mac 版 DMG](https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/StarDive-macOS.dmg) · Homebrew · 一键脚本 · `StarDive.app` | 菜单栏、Agent Island、实时语音、单屏严格隔离与后台/前台原生执行；**Intel Mac（macOS 14+）适配计划 2027 年 1 月启动** |
-| **Windows 10 / 11 x64** | [GitHub Release (EXE)](https://github.com/starixs/StarDive/releases/tag/vwindows-0.0.29) · [官方下载页](https://stardive.cc/download/) · [源码构建](clients/windows-app/README.md) | 语音浮窗、3 步引导与 10 秒声纹、后台与前台双模式操作（核对主分支新版，旧版 0.0.6 不支持锐识账号） |
+| **Windows 10 / 11 x64** | [GitHub Release (EXE)](https://github.com/starixs/StarDive/releases/tag/vwindows-0.0.33) · [官方下载页](https://stardive.cc/download/) · [源码构建](clients/windows-app/README.md) | 语音浮窗、3 步引导与 10 秒声纹、后台与前台双模式操作（核对主分支新版，旧版 0.0.6 不支持锐识账号） |
 | **Windows 命令行版** | [`stardive-windows.exe`（MSI）](clients/windows/README.md) | 仅提供终端入口（不含语音浮窗），支持单屏后台/前台命令行执行 |
 
 <details open>
