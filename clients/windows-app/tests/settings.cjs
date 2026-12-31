@@ -134,6 +134,7 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
       }
       if(!req)return;
       calls.push(req.op);
+      (window.reqPayloads??=[]).push(req);
       if(/^(ark|deepseek|bailian|openai|anthropic|gemini|openrouter|openai-compatible)_(status|save|verify|remove)$/.test(req.op)){
         const [provider,op]=req.op.split("_");
         if(req.op==="ark_status"&&window.deferArk){
@@ -420,6 +421,8 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   assert.equal(await page.evaluate(()=>localStorage.getItem("task-token-limit-busy")),"0");
   assert.equal(await page.isDisabled("#taskTokenLimit"),false);
   assert.deepEqual(await page.locator("#modes button").evaluateAll(nodes=>nodes.map(b=>b.dataset.mode)),["drive","background"]);
+  assert.equal(await page.locator("#pointer").count(),0,"Windows pointer VFX checkbox must be retired");
+  assert.doesNotMatch(await page.innerText("body"),/桌面指示器|操作时显示落点光标/);
   assert.equal(await page.isChecked("#drawingOn"),true);
   assert.equal(await page.isChecked("#confirmRisky"),true);
   assert.equal(await page.inputValue("#tolerance"),"standard");
@@ -670,14 +673,32 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.click("#voiceDelete");
   await page.waitForFunction(()=>!owner.enrolled);
   assert.equal(await page.inputValue("#speaker"),"off");
-  // Legacy prefs (ark / local-live / read / overlayVisible / speechLanguage / scope:app) auto-converge on reload.
+  // Legacy prefs (ark / local-live / read / overlayVisible / speechLanguage / scope:app / pointer:true) auto-converge on reload.
   await page.evaluate(()=>{
-    localStorage.prefs=JSON.stringify({...JSON.parse(localStorage.prefs),scope:"app",target:"123,456",label:"旧应用",provider:"ark",speech:"local-live",read:true,overlayVisible:true,speechLanguage:"zh"});
+    localStorage.prefs=JSON.stringify({...JSON.parse(localStorage.prefs),scope:"app",target:"123,456",label:"旧应用",provider:"ark",speech:"local-live",read:true,overlayVisible:true,speechLanguage:"zh",pointer:true});
   });
   await page.reload();
   await page.click('[data-jump="2"]');
-  assert.deepEqual(await page.evaluate(()=>{const p=JSON.parse(localStorage.prefs);return [p.scope,p.target,p.provider,p.speech,p.read,p.overlayVisible,p.speechLanguage]}),["screen","pointer","raixis","raixis-live",false,false,""]);
+  assert.deepEqual(await page.evaluate(()=>{const p=JSON.parse(localStorage.prefs);return [p.scope,p.target,p.provider,p.speech,p.read,p.overlayVisible,p.speechLanguage,p.pointer]}),["screen","pointer","raixis","raixis-live",false,false,"",false]);
   assert.equal(await page.isVisible("#raixisPanel"),true);
+  // Booting Settings with legacy pointer:true / pointer_visual:true must not crash, keeps #pointer absent, strips pointer_visual, normalizes pointer=false, and never sends them.
+  await page.evaluate(()=>{
+    localStorage.prefs=JSON.stringify({...JSON.parse(localStorage.prefs),pointer:true,pointer_visual:true});
+  });
+  await page.reload();
+  await page.waitForSelector("#modes button");
+  assert.deepEqual(errors,[]);
+  assert.equal(await page.locator("#pointer").count(),0);
+  assert.equal(await page.isChecked("#drawingOn"),true);
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).pointer),false);
+  assert.equal(await page.evaluate(()=>"pointer_visual" in JSON.parse(localStorage.prefs)),false);
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).target),"pointer");
+  assert.equal(await page.evaluate(()=>(window.reqPayloads||[]).some(r=>r&&(r.pointer===true||r.pointer_visual===true))),false);
+  assert.equal(await page.evaluate(()=>"pointer" in sessionOptions({pointer:true,pointer_visual:true,mode:"drive",scope:"screen",target:"pointer"},"task")),false);
+  assert.equal(await page.evaluate(()=>"pointer_visual" in sessionOptions({pointer:true,pointer_visual:true,mode:"drive",scope:"screen",target:"pointer"},"task")),false);
+  assert.equal(await page.evaluate(()=>"pointer" in sessionOptions(prefs(JSON.stringify({pointer:true,pointer_visual:true,mode:"drive",scope:"screen",target:"pointer"})),"live")),false);
+  assert.equal(await page.evaluate(()=>"pointer_visual" in sessionOptions(prefs(JSON.stringify({pointer:true,pointer_visual:true,mode:"drive",scope:"screen",target:"pointer"})),"live")),false);
+  assert.equal(await page.evaluate(()=>sessionOptions(prefs(JSON.stringify({pointer:true,pointer_visual:true,mode:"drive",scope:"screen",target:"pointer"})),"task").target),"pointer");
   await page.click('[data-page="0"]');
   await page.click("#tabs button:last-child");
   assert.equal(await page.innerText("#voiceShortcutCap"),"左 Shift + Z");
@@ -1116,6 +1137,22 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.check("#voiceLocal");
   await page.selectOption("#speech","");
   assert.equal(await page.evaluate(()=>JSON.parse(localStorage["prefs-oss"]).speech),"whisper-local");
+  // OSS prefs-oss with legacy pointer:true / pointer_visual:true must not crash, keeps #pointer absent, strips pointer_visual, normalizes pointer=false, and never sends them.
+  await page.evaluate(()=>{
+    const saved=JSON.parse(localStorage["prefs-oss"]||"{}");
+    localStorage["prefs-oss"]=JSON.stringify({...saved,provider:"ollama",pointer:true,pointer_visual:true});
+  });
+  await page.reload();
+  await page.waitForSelector("#modes button");
+  assert.deepEqual(errors,[]);
+  assert.equal(await page.locator("#pointer").count(),0);
+  assert.equal(await page.isChecked("#drawingOn"),true);
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage["prefs-oss"]).pointer),false);
+  assert.equal(await page.evaluate(()=>"pointer_visual" in JSON.parse(localStorage["prefs-oss"])),false);
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage["prefs-oss"]).target),"pointer");
+  assert.equal(await page.evaluate(()=>(window.reqPayloads||[]).some(r=>r&&(r.pointer===true||r.pointer_visual===true))),false);
+  assert.equal(await page.evaluate(()=>"pointer" in sessionOptions({pointer:true,pointer_visual:true,mode:"drive",scope:"screen",target:"pointer"},"task")),false);
+  assert.equal(await page.evaluate(()=>"pointer_visual" in sessionOptions({pointer:true,pointer_visual:true,mode:"drive",scope:"screen",target:"pointer"},"task")),false);
   await page.evaluate(()=>localStorage.edition="official");
   await page.reload();
   await security();
