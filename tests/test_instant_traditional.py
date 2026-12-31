@@ -208,8 +208,6 @@ def test_traditional_polite_prefixes_keep_the_instant_command(prefix, base, kind
         ("打開系統設定軟體", "系統設定"),
         ("打開系統設定程式", "系統設定"),
         ("打開“備忘錄”", "備忘錄"),
-        ("打開瀏覽器", "瀏覽器"),
-        ("打開預設瀏覽器", "預設瀏覽器"),
     ],
 )
 def test_traditional_open_requests(text, name):
@@ -218,6 +216,11 @@ def test_traditional_open_requests(text, name):
 
 def test_traditional_open_and_polite_guards():
     # Long tasks, unknown bare names and anaphora still go to the model.
+    # Browser/preset-browser/Finder aliases are not resolvable by the macOS/Windows open
+    # tables yet, so they must fall through to the model instead of failing fast-lane.
+    assert instant.match("打開瀏覽器", platform="macos") is None
+    assert instant.match("打開預設瀏覽器", platform="macos") is None
+    assert instant.match("打開尋找器", platform="macos") is None
     assert instant.match("打開系統設定然後點擊確認", platform="macos") is None
     assert instant.match("打開系統設定並且輸入文字", platform="macos") is None
     assert instant.match("打開設定", platform="macos") is None
