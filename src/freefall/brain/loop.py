@@ -568,6 +568,7 @@ class Brain:
         self._last_dispatch_t: float | None = None
         self._last_dispatch_client_t: float | None = None  # the client's own clock (ack `at`)
         self._last_posted_client_t: float | None = None  # same, for _last_mutating_cmd only
+        self._timed_frames = False  # never downgrade to arrival order if a capture timestamp goes missing
         self._last_mutating_cmd: Command | None = None
         self._last_mutation_was_link = False
         self._copied_this_turn = False
@@ -1692,6 +1693,7 @@ class Brain:
                 self._last_mutating_cmd, self._changes_at_mutation = cmd, changes0
                 self._seq_at_mutation = seq0
                 self._last_posted_client_t = res.posted_client_t
+                self._timed_frames |= type(frame.meta.get("captured")) in (int, float)
                 self._last_mutation_was_link = (
                     cmd.verb == "open"
                     and res.opened_kind == "url"
@@ -2005,6 +2007,9 @@ class Brain:
             if self._stopping():
                 return 0, True
             if self.frame_ready is None or self.frame_ready(frame):
+                # A delayed JPEG can supersede the settled frame before this task starts.
+                if not self._shows_input(frame):
+                    return 0, True
                 break
             if (why := await self._wait_frames()) is not None:
                 if not self._stopping():
@@ -3109,6 +3114,25 @@ class Brain:
             return False
         return rect[2] * rect[3] < self.cfg.replan_min_area * f.width * f.height
 
+    def _shows_input(self, frame: Frame | None) -> bool:
+        """A timed client's pixels must be new enough to show the last successful app input.
+
+        Frame sequence alone cannot date a JPEG queued before the input. Compare
+        both times on the client clock, accepting a tie on coarse clocks. Keep
+        the existing arrival rules for streams that never send capture times.
+        """
+        seq = self._seq_at_mutation
+        if seq is None:
+            return True
+        captured = frame.meta.get("captured") if frame is not None else None
+        timed = type(captured) in (int, float)
+        if not self._timed_frames and not timed:
+            return True
+        if frame is None or frame.seq <= seq or frame.meta.get("discarded"):
+            return False
+        posted = self._last_posted_client_t
+        return posted is None or (timed and captured >= posted)
+
     async def _settle(self) -> bool:
         """Wait (bounded) until the screen shows a reaction to our last action.
         True when a click or a Return since the last settle changed nothing on
@@ -3120,9 +3144,20 @@ class Brain:
         when each frame was captured, that frame counts (ring.shows_after)."""
         no_change = False
         if self._last_dispatch_t is not None:
+            deadline = self.clock.now() + self.cfg.app_response_timeout_s
             changed = await self.ring.wait_change_after(
                 self._last_dispatch_t, self.cfg.app_response_timeout_s, client_t=self._last_dispatch_client_t
             )
+            # A changed JPEG can arrive without its capture metadata, or be
+            # followed by an older image. Spend only the remaining response
+            # budget, waking on a new frame or the pending metadata.
+            latest = self.ring.newest()
+            if latest is not None:
+                self._timed_frames |= type(latest.meta.get("captured")) in (int, float)
+            remaining = deadline - self.clock.now()
+            if remaining > 0 and not self._shows_input(latest) and not self._stopping():
+                floor = latest.seq if latest else 0
+                await self.ring.wait_for(lambda f: f.seq >= floor and self._shows_input(f), remaining)
             moved = self._moved_since_mutation(self._last_posted_client_t)
             if self.completion_trace is not None:
                 latest = self.ring.newest()
@@ -3360,6 +3395,10 @@ class Brain:
                 frame = latest
                 continue
             if table and table.frame_seq == latest.seq and self._navigation_changed() and goal.matches(table):
+                # The AX read may have raced a late JPEG. A matching table
+                # cannot date the pixels it belongs to.
+                if not self._shows_input(latest):
+                    break
                 self._progress(check="folder_transition", frame=latest.seq)
                 result.status = "done"
                 chinese = self.cfg.language.startswith("zh") or re.search(r"[一-鿿]", self.task)
@@ -3403,7 +3442,7 @@ class Brain:
         if self._frames_held_now():
             return None  # the newest frame may be stale; the turn waits for a fresh one
         frame = self.ring.newest()
-        if frame is None or (accept_frame is not None and not accept_frame(frame)):
+        if frame is None or not self._shows_input(frame) or (accept_frame is not None and not accept_frame(frame)):
             return None
         if self._app_check():
             return 0.0
@@ -3437,6 +3476,7 @@ class Brain:
                 latest is not None
                 and latest.seq > frame.seq
                 and latest.jpeg != frame.jpeg
+                and self._shows_input(latest)
                 and (accept_frame is None or accept_frame(latest))
             ):
                 if self._observing:
@@ -3461,7 +3501,7 @@ class Brain:
             self._verify_held = why
             return None
         frame = self.ring.newest()
-        if frame is None:
+        if frame is None or not self._shows_input(frame):
             return None
 
         async def _judge(target_frame: Frame) -> float | None:
@@ -3492,7 +3532,12 @@ class Brain:
             and not self._app_check()
         ):
             latest = self.ring.newest()
-            if latest is not None and latest.seq > frame.seq and latest.jpeg != frame.jpeg:
+            if (
+                latest is not None
+                and latest.seq > frame.seq
+                and latest.jpeg != frame.jpeg
+                and self._shows_input(latest)
+            ):
                 rechecked = await _judge(latest)
                 if rechecked is not None:
                     p = rechecked
@@ -3593,6 +3638,7 @@ class Brain:
 
     async def _run(self, task: str, result: RunResult) -> RunResult:
         self.task = task
+        self._seq_at_mutation = None
         self._planned_folder = None
         self._verify_only = False
         self._folder_response_until = None
@@ -3627,6 +3673,9 @@ class Brain:
                 "error",
                 error="no frames captured (Screen Recording permission? The Mac app also holds frames while Accessibility is off or a focused password field cannot be hidden)",
             )
+        # The planning frame can already have lost its timestamp. Learn the
+        # stream clock once from the retained history, before input can evict it.
+        self._timed_frames = any(type(f.meta.get("captured")) in (int, float) for f in self.ring.latest(1 << 16))
         utterance = self.transcript[-1] if self.transcript else task
         await self.ground_target(utterance, self.ring.newest() or first)
         hard_limit = max(self.cfg.max_turns, self.cfg.max_turns_hard or self.cfg.max_turns)
@@ -3879,15 +3928,29 @@ class Brain:
                 result.status, result.summary = "asked", self.said[-1]
                 self._log("asked", turn=turn, said=self.said[-1])
                 break
+            # The same observation gates explicit done, the final read-only
+            # check, and the next turn's overlapping planner and early check.
+            if self._turn_mutated:
+                early_verified_p = None
+            acted = self._last_mutating_cmd is not None
+            settle = self._done_summary is None or (early_verified_p is None and (self.cfg.verify_done or acted))
+            unchanged = settle and await self._settle()
+            if await self._folder_result(result):
+                break
+            if not self._shows_input(self.ring.newest()):
+                if self._stopping():
+                    result.status, result.summary = "stopped", self.killswitch.reason or "interrupted"
+                else:
+                    result.status = "unverified"
+                    result.error = (
+                        "The picture was copied, but no screen frame could verify the last input."
+                        if self._copied_this_turn
+                        else "No screen frame captured after the last input. Check the result before retrying."
+                    )
+                    self._progress(check="no_post_input_frame")
+                break
             if self._done_summary is not None:
                 summary = self._done_summary
-                acted = self._last_mutating_cmd is not None
-                # A held answer did not change the frame that step_done just verified.
-                if self._turn_mutated:
-                    early_verified_p = None
-                unchanged = early_verified_p is None and (self.cfg.verify_done or acted) and await self._settle()
-                if await self._folder_result(result):
-                    break
                 if unchanged:
                     # The done turn's own action changed nothing on screen
                     # (public #624): that is not done, whatever the summary says.
@@ -3953,10 +4016,6 @@ class Brain:
                     )
                     break
                 result.status, result.summary = "done", summary
-                break
-            # Let the screen react before the next observation.
-            await self._settle()
-            if await self._folder_result(result):
                 break
             if self._observing and self._turn_verbs == {"wait"} and not self._stopping():
                 # Recheck a delayed transition even when this turn had no

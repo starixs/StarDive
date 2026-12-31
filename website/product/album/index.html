@@ -179,9 +179,9 @@
   </style>
 </head>
 <body>
-  <a id="returnBtn" href="../">
+  <a id="returnBtn" href="../../">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m11 5-7 7 7 7M4 12h16"/></svg>
-    <span id="returnLabel">返回产品介绍</span>
+    <span id="returnLabel">返回 StarDive</span>
   </a>
 
   <section class="stage" id="stage" tabindex="0" aria-roledescription="carousel" aria-label="StarDive 语音整理相册 5 步演示">
@@ -222,7 +222,7 @@
       const forcedDomain = params.get("domain");
       const ret = document.getElementById("returnBtn");
       if (forcedDomain && ret) {
-        ret.href = `../?domain=${encodeURIComponent(forcedDomain)}`;
+        ret.href = `../../?domain=${encodeURIComponent(forcedDomain)}`;
       }
       const isEn = (function () {
         const q = (params.get("lang") || "").toLowerCase();
