@@ -34,7 +34,7 @@ def test_mcp_reads_keep_the_earlier_action_in_the_stop_note(tmp_path, monkeypatc
         app = App(tmp_path)
         app.approve = False
         if case == "failed-first":
-            app.reply = {"ok": False, "error": "no_target_app"}
+            app.reply = {"ok": False, "error": "no_target_app", "observed": {"via": "none", "posted": "0"}}
         app.session.cfg.max_turns = 8
         async with create_connected_server_and_client_session(build(app.session)) as mcp:
             await app.session.create(dict(mode=mode, modes=[mode], platform="windows"))

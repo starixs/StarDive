@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import tomllib
 from pathlib import Path
 
@@ -90,8 +91,14 @@ def test_windows_docs_and_e2e_scripts_reference_production_profile_dir():
 def test_release_pipeline_builds_windows_and_macos_together_for_new_versions():
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     macos_only = set(pyproject["tool"]["stardive"]["release"]["macos-only"])
-    # Historical macOS-only tags (through v0.0.30 #786) stay documented, while the next version (0.0.31+) runs full multi-platform mode.
-    assert "0.0.31" not in macos_only
+    # Only already-declared releases may be exceptions. Validate against the checked-out
+    # version, so the next unlisted release still defaults to the full platform matrix.
+    current = tuple(map(int, pyproject["project"]["version"].split(".")))
+    assert len(current) == 3
+    for version in macos_only:
+        assert re.fullmatch(r"\d+\.\d+\.\d+", version)
+        assert tuple(map(int, version.split("."))) <= current
+    assert f"{current[0]}.{current[1]}.{current[2] + 1}" not in macos_only
     wf = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
     assert "windows-desktop:" in wf
     assert "if: needs.version.outputs.mode == 'full'" in wf
