@@ -810,7 +810,8 @@ def test_session_live_act_and_qwen_direct_visible_control_lane_end_to_end(monkey
             assert sent_wire_cmds[0]["ax_only"] is False
             assert agent.stats["visible_control_lane_hits"] == 1
 
-            # 3. Zero-delivery refusal (e.g. stale_target / ax_focus_failed) returns False so caller falls back to visual model
+            # 3. Zero-delivery refusal (e.g. stale_target / ax_focus_failed) returns False so caller falls back to visual model,
+            #    even when user-typed text itself contains the word "denied" ("access denied")
             sent_wire_cmds.clear()
             next_cmd_reply = {
                 "ok": False,
@@ -821,6 +822,11 @@ def test_session_live_act_and_qwen_direct_visible_control_lane_end_to_end(monkey
             handled_zero = await agent._try_visible_control_lane("点击设置", text_input=True)
             assert handled_zero is False
             assert not agent._replay_lock.is_locked("press #2")
+            handled_denied_word = await agent._try_visible_control_lane(
+                "在搜索框里输入 access denied",
+                text_input=True,
+            )
+            assert handled_denied_word is False
 
             # 4. Partial/ambiguous delivery failure (press_unverified, posted="1") locks replay
             #    across BOTH element line and normalized pixel coordinates & stops without falling back
@@ -850,6 +856,17 @@ def test_session_live_act_and_qwen_direct_visible_control_lane_end_to_end(monkey
             }
             handled_perm = await agent._try_visible_control_lane("点击设置", text_input=True)
             assert handled_perm is True
+
+            # 5b. Explicit SafetyGate denial (press #2 (denied: ...)) does NOT dial cloud visual model
+            orig_live_act = session.live_act
+
+            async def denied_live_act(lines, **kw):
+                return [f"{lines[0]} (denied: policy test)"]
+
+            session.live_act = denied_live_act
+            handled_gate_deny = await agent._try_visible_control_lane("点击设置", text_input=True)
+            assert handled_gate_deny is True
+            session.live_act = orig_live_act
 
             # 6. Unverified el_type (hid-events fallback without AX insertion_verified) emits unverified warning
             sent_wire_cmds.clear()

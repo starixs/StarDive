@@ -4378,12 +4378,15 @@ class QwenDirectLiveAgent:
                 if not self._closed and not self.s.stopping and not self._has_queued_task():
                     await self.s.label("Listening")
                 return True
-            gate_denied = any(isinstance(r, str) and "denied" in r.lower() for r in results) or step.error in (
-                "denied",
-                "readonly_mode",
-                "skipped:readonly_mode",
-            )
             raw_err = (step.error or "").split(":", 1)[0].strip()
+            gate_denied = (
+                any(
+                    isinstance(r, str) and r.removeprefix(cmd.as_written).startswith((" (denied: ", " (error: denied:"))
+                    for r in results
+                )
+                or raw_err in ("denied", "readonly_mode")
+                or step.error == "skipped:readonly_mode"
+            )
             # Zero-delivery target/AX/Gate-4-handoff refusal: when audio was not retired,
             # fall back seamlessly to the visual model. Hard OS/session blocks and SafetyGate
             # denials stop immediately without dialing the cloud WebSocket.
