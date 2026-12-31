@@ -38,9 +38,12 @@ def test_post_action_observation(monkeypatch, scenario, receipt, earliest, lates
 
     async def run():
         loop = asyncio.get_running_loop()
+        receipt_at = None
 
         def on_command(ws, session, cmd):
+            nonlocal receipt_at
             at = session.clock.now()
+            receipt_at = at
             session.resolve(cmd["cmd_id"], {"ok": True, "at": at, "observed": {"via": "hid-events"}})
 
             def deliver():
@@ -92,12 +95,16 @@ def test_post_action_observation(monkeypatch, scenario, receipt, earliest, lates
         try:
             raw = _push_frame(session, 1, 640, 400, base)
             cmd = parse_dsl_line("click 500 500" if scenario == "digit" else "key right")
-            start = time.monotonic()
-            result = await agent._dispatch_dsl(cmd, raw, start)
-            elapsed = time.monotonic() - start
+            # The observation budget starts at the command receipt, just
+            # like the scheduled repaint and the live observation deadline.
+            start = session.clock.now()
+            result = await agent._dispatch_dsl(cmd, raw, time.monotonic())
+            finished = session.clock.now()
             assert result == (receipt, "observe")
-            assert earliest <= elapsed < latest
             assert len(ws.commands) == 1
+            assert receipt_at is not None and start <= receipt_at <= finished
+            elapsed = finished - receipt_at
+            assert earliest <= elapsed < latest, (elapsed, receipt_at - start)
         finally:
             await agent.close()
 

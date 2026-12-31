@@ -12,10 +12,15 @@ environment active:
 python scripts/bench_rm_flag_forms.py
 ```
 
+The benchmark targets the macOS rule set on every host, matching
+`tests/test_gate_rm_flag_forms.py`. The report records `platform` as
+`macos`. A Windows client also applies Windows shell rules, so its results
+use separate expectations.
+
 This calls only `SafetyGate.text_rules` on in-memory strings. It opens no
-screen, uses no network, model, key or input device, and always exits 0. The
-JSON lists every case with the resulting action, and a summary split into three
-groups:
+screen, uses no network, model, key or input device, and exits nonzero on a
+failed or empty control. The JSON gives the action for each case and a summary
+for each group.
 
 - `destructive` (15 cases): separated or long recursive + force combinations,
   in both orders, with extra short flags in between or around them, and behind

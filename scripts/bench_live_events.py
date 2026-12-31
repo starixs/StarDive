@@ -265,9 +265,17 @@ def main(argv=None):
     p.add_argument("--scenario", choices=SCENARIOS)
     p.add_argument("--seed", type=int, action="append")
     args = p.parse_args(argv)
-    data = asyncio.run(run([args.scenario] if args.scenario else SCENARIOS, args.seed or [1, 2, 3]))
+    names = [args.scenario] if args.scenario else SCENARIOS
+    seeds = args.seed or [1, 2, 3]
+    if len(set(seeds)) != len(seeds):
+        p.error("duplicate seed")
+    data = asyncio.run(run(names, seeds))
     print(json.dumps(data, indent=2))
-    return int(data["passed"] != data["total"])
+    expected = {(name, phase, seed) for name in names for phase in range(4) for seed in seeds}
+    observed = {(r["scenario"], r["phase"], r["seed"]) for r in data["trials"]}
+    if observed != expected or len(data["trials"]) != data["total"] or data["total"] != len(expected):
+        return 2
+    return int(data["passed"] != data["total"] or any(r["passed"] is not True for r in data["trials"]))
 
 
 if __name__ == "__main__":

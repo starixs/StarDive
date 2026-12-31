@@ -57,3 +57,7 @@ is still counted, even when no recovery follows.
 Exit 0 means the expected control outcomes matched, or an imported replay
 showed no fixture violation. Recoveries and clean failures are both valid
 observations. Exit 1 indicates an unexpected outcome. Invalid input exits 2.
+
+A built-in control checks both the expected outcome and the action count.
+For example, an interruption after a click preserves one existing effect.
+An interruption before dispatch must not produce an effect.

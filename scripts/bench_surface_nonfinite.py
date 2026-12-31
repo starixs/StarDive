@@ -105,8 +105,11 @@ def run() -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.parse_args()
-    print(json.dumps(run(), ensure_ascii=False, indent=2))
-    return 0
+    data = run()
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+    if not data["surface_results"] or not data["preset_results"]:
+        return 2
+    return int(any(r["outcome"] != "rejected_schema" for r in data["surface_results"] + data["preset_results"]))
 
 
 if __name__ == "__main__":

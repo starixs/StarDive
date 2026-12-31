@@ -815,8 +815,36 @@ def machine() -> str:
     return f"{chip or platform.processor() or platform.machine()}, {platform.system()} {platform.release()}, Python {platform.python_version()}"
 
 
+def _exit_code(saved: dict, results: dict, report_only: bool) -> int:
+    # Same shape checks as the archive reader. A fresh run must also meet its goals.
+    if __package__:
+        from .bench_regressions import REPLAY_CASES, SPEED_CASES, raw
+    else:
+        from bench_regressions import REPLAY_CASES, SPEED_CASES, raw
+
+    expected = REPLAY_CASES if saved["replay"] else (SPEED_CASES if saved["scenario"] == "all" else {saved["scenario"]})
+    try:
+        counts = raw({"args": saved, "results": results})
+        if set(results) != expected:
+            raise ValueError("scenario mismatch")
+        if not saved["replay"]:
+            for name, rows in results.items():
+                for row in rows:
+                    if not row["ok"]:
+                        continue
+                    clock = "answer_ms" if name == "answer" else "action_ms"
+                    if row.get("state") != "done" or any(
+                        row.get(key) is None for key in ("feedback_ms", clock, "done_ms")
+                    ):
+                        raise ValueError("success without a terminal receipt or required timing")
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+        print("INVALID: incomplete speed results.", file=sys.stderr)
+        return 2
+    return int(not report_only and counts["recorded_failures"] > 0)
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], allow_abbrev=False)
     ap.add_argument("--runs", type=int, default=30)
     ap.add_argument("--scenario", choices=["all", *SCENARIOS], default="all")
     ap.add_argument("--label", default="speed")
@@ -851,14 +879,19 @@ def main() -> int:
         action="store_true",
         help="end of speech only: replay every fixture (plus a fan and a cough) through the energy endpoint",
     )
+    ap.add_argument("--report-only", action="store_true", help="Keep measurements without enforcing task success")
     args = ap.parse_args()
+    if args.runs < 1:
+        ap.error("--runs must be positive")
     if not args.endpoint == "vad" and not args.endpoint.startswith("release:"):
         ap.error("--endpoint is vad or release:MS")
     import freefall
 
     print(f"brain from {Path(freefall.__file__).parent}")
     Path(args.scratch).mkdir(parents=True, exist_ok=True)
-    saved = {k: v for k, v in vars(args).items() if k != "scratch"}  # no local paths in shared results
+    saved = {
+        k: v for k, v in vars(args).items() if k not in ("scratch", "report_only")
+    }  # no local paths in shared results
     if args.replay:
         results = replay(args)
         out = Path(args.scratch) / f"endpoint-result-{args.label}.json"
@@ -871,8 +904,10 @@ def main() -> int:
             f"\n{args.label}: end-of-speech replay, {args.runs} runs per audio, seed {args.seed}\n"
             f"machine: {machine()}\ndate: {time.strftime('%Y-%m-%d')}\nms from the last voiced 20 ms of the speech"
         )
-        print(replay_table(results))
-        return 0
+        code = _exit_code(saved, results, args.report_only)
+        if code != 2:
+            print(replay_table(results))
+        return code
     results = asyncio.run(main_async(args))
     summary = (
         f"{args.label}: {args.runs} runs per scenario, seed {args.seed}, endpoint {args.endpoint}, "
@@ -893,13 +928,16 @@ def main() -> int:
         )
     )
     print("\n" + summary)
+    code = _exit_code(saved, results, args.report_only)
+    if code == 2:
+        return code
     print(table(results))
     if "click" in results:
         print(
             "Click uses scripted targets. Action percentiles require at least two trials "
             "covering both placements and a clean click on every trial."
         )
-    return 0
+    return code
 
 
 if __name__ == "__main__":

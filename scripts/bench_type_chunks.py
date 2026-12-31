@@ -72,7 +72,17 @@ def main() -> int:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
         print(" ".join(f"{k}={v}" for k, v in result["summary"].items()))
-    return 0
+    if not result["cases"]:
+        return 2
+    return int(
+        any(
+            row["chunks_over_20"]
+            or not row["preserved"]
+            or row["crlf_split"]
+            or not row["windows_normalized_preserved"]
+            for row in result["cases"]
+        )
+    )
 
 
 if __name__ == "__main__":

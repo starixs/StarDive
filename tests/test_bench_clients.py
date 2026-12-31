@@ -106,7 +106,7 @@ def test_import_and_duplicates(tmp_path, capsys):
     obs = observation("windows")
     path = tmp_path / "one.jsonl"
     path.write_text(json.dumps(obs))
-    assert bench.main(["--observations", str(path)]) == 0
+    assert bench.main(["--observations", str(path)]) == 2
     assert json.loads(capsys.readouterr().out)["layers"]["native"]["observations"] == {"passed": 1, "not_run": 71}
     with pytest.raises(ValueError):
         bench.compare([obs, obs])
