@@ -1,23 +1,30 @@
 //! Live Windows application catalog discovery with short in-process caching:
-//! 1. `shell:AppsFolder` (localized display name + AUMID + verified `.exe` path)
-//! 2. `.exe` version metadata (`FileDescription` / `ProductName`) via `GetFileVersionInfoW`
-//! 3. System default browser via Registry `HKCU\...\UrlAssociations\http\UserChoice`
+//! 1. `shell:AppsFolder` (localized display name + AUMID + verified `.exe` path + multi-locale PE metadata)
+//! 2. Registry `SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths` (`HKCU` + `HKLM`)
+//! 3. `.exe` multi-locale version metadata (`ProductName` / `FileDescription`) via `GetFileVersionInfoW`
+//! 4. System default browser (`http\UserChoice`), registered browsers (`StartMenuInternet`), and `mailto` handler
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use windows::Win32::Foundation::PROPERTYKEY;
-use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
+use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, PROPERTYKEY};
+use windows::Win32::Storage::FileSystem::{
+    GetFileVersionInfoSizeW, GetFileVersionInfoW, GetLongPathNameW, VerQueryValueW,
+};
 use windows::Win32::System::Com::CoTaskMemFree;
-use windows::Win32::System::Registry::{HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_SZ, RegCloseKey,
+    RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
+};
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, IEnumShellItems, IShellItem, IShellItem2, SHCreateItemFromParsingName, SIGDN_NORMALDISPLAY,
 };
 use windows::core::{GUID, HSTRING, Interface, PCWSTR, PWSTR, w};
 
-use crate::catalog::{self, CatalogEntry, DefaultBrowser, TimedSingleFlightCache, VersionNames};
+use crate::catalog::{self, CatalogEntry, CatalogSource, DefaultBrowser, TimedSingleFlightCache, VersionNames};
 
 const APP_ID: PROPERTYKEY = PROPERTYKEY {
     fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
@@ -42,6 +49,100 @@ fn apps_folder_cache() -> &'static TimedSingleFlightCache<Vec<CatalogEntry>> {
 fn default_browser_cache() -> &'static TimedSingleFlightCache<Option<DefaultBrowser>> {
     static CACHE: OnceLock<TimedSingleFlightCache<Option<DefaultBrowser>>> = OnceLock::new();
     CACHE.get_or_init(|| TimedSingleFlightCache::new(CACHE_TTL))
+}
+
+fn registered_browsers_cache() -> &'static TimedSingleFlightCache<Vec<String>> {
+    static CACHE: OnceLock<TimedSingleFlightCache<Vec<String>>> = OnceLock::new();
+    CACHE.get_or_init(|| TimedSingleFlightCache::new(CACHE_TTL))
+}
+
+struct RegKeyGuard(HKEY);
+
+impl Drop for RegKeyGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was opened by RegOpenKeyExW and is owned exclusively by this guard.
+        unsafe {
+            let _ = RegCloseKey(self.0);
+        }
+    }
+}
+
+/// True only when `path` is an existing regular file and NOT a reparse point / symlink.
+pub(super) fn is_plain_local_file(path: &str) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    let p = Path::new(path);
+    p.symlink_metadata()
+        .is_ok_and(|m| m.is_file() && (m.file_attributes() & 0x400) == 0)
+}
+
+/// Canonicalize a verified local `.exe` path via Win32 `GetLongPathNameW` so 8.3 short paths
+/// (e.g. `C:\PROGRA~1\...`) deduplicate cleanly against full paths across `AppsFolder` and `App Paths`.
+fn canonicalize_long_path(path: &str) -> String {
+    let short = HSTRING::from(path);
+    // SAFETY: read-only length query for `GetLongPathNameW`.
+    let needed = unsafe { GetLongPathNameW(&short, None) };
+    if !(1..=32_768).contains(&needed) {
+        return path.to_string();
+    }
+    let mut buf = vec![0u16; needed as usize + 1];
+    // SAFETY: writable UTF-16 slice sized to `needed + 1`.
+    let len = unsafe { GetLongPathNameW(&short, Some(&mut buf)) };
+    if len == 0 || (len as usize) >= buf.len() {
+        return path.to_string();
+    }
+    let long = String::from_utf16_lossy(&buf[..len as usize]).trim().to_string();
+    if catalog::is_local_exe(&long) {
+        long
+    } else {
+        path.to_string()
+    }
+}
+
+fn enum_subkeys(root: HKEY, subkey: &str) -> Vec<String> {
+    let sub = HSTRING::from(subkey);
+    let mut hkey = HKEY::default();
+    // SAFETY: read-only registry key open.
+    let status = unsafe { RegOpenKeyExW(root, &sub, Some(0), KEY_READ, &mut hkey) };
+    if status != ERROR_SUCCESS {
+        return Vec::new();
+    }
+    let _guard = RegKeyGuard(hkey);
+    let mut names = Vec::new();
+    let mut index = 0u32;
+    let mut buf = [0u16; 260];
+    loop {
+        let mut len = buf.len() as u32;
+        // SAFETY: `buf` holds `len` UTF-16 code units; `hkey` stays open for the lifetime of `_guard`.
+        let err = unsafe {
+            RegEnumKeyExW(
+                hkey,
+                index,
+                Some(PWSTR(buf.as_mut_ptr())),
+                &mut len,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        if err == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        if err == ERROR_MORE_DATA {
+            index = index.saturating_add(1);
+            continue;
+        }
+        if err != ERROR_SUCCESS {
+            break;
+        }
+        let end = (len as usize).min(buf.len());
+        let name = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+        if !name.is_empty() {
+            names.push(name);
+        }
+        index = index.saturating_add(1);
+    }
+    names
 }
 
 // Keep benign Start Menu shortcut telemetry allow-list identical to launch.rs.
@@ -107,24 +208,46 @@ pub(super) fn scan_apps_folder() -> Vec<CatalogEntry> {
             };
             let id = shell_text(info.GetString(&APP_ID)).unwrap_or_default();
             if id.contains('!') && id.chars().all(|c| c.is_ascii_alphanumeric() || ".!_-".contains(c)) {
-                let target = shell_text(info.GetString(&TARGET)).filter(|p| catalog::is_local_exe(p));
+                let target = shell_text(info.GetString(&TARGET))
+                    .filter(|p| catalog::is_local_exe(p))
+                    .map(|p| {
+                        if is_plain_local_file(&p) {
+                            canonicalize_long_path(&p)
+                        } else {
+                            p
+                        }
+                    });
                 let stem = target.as_deref().and_then(catalog::exe_stem);
+                let (product_names, file_descriptions) =
+                    target.as_deref().map(all_version_names_cached).unwrap_or_default();
                 entries.push(CatalogEntry {
                     display_name: label,
                     exe_path: target,
                     exe_stem: stem,
                     aumid: Some(id),
+                    product_names,
+                    file_descriptions,
+                    source: CatalogSource::AppsFolder,
                 });
-            } else if let Some(path) = shell_text(info.GetString(&TARGET))
-                && catalog::is_local_exe(&path)
+            } else if let Some(raw_path) = shell_text(info.GetString(&TARGET))
+                && catalog::is_local_exe(&raw_path)
                 && shell_text(info.GetString(&ARGUMENTS)).is_none_or(|a| benign_shortcut_args(&a))
             {
+                let path = if is_plain_local_file(&raw_path) {
+                    canonicalize_long_path(&raw_path)
+                } else {
+                    raw_path
+                };
                 let stem = catalog::exe_stem(&path);
+                let (product_names, file_descriptions) = all_version_names_cached(&path);
                 entries.push(CatalogEntry {
                     display_name: label,
                     exe_path: Some(path),
                     exe_stem: stem,
                     aumid: None,
+                    product_names,
+                    file_descriptions,
+                    source: CatalogSource::AppsFolder,
                 });
             }
         }
@@ -132,16 +255,68 @@ pub(super) fn scan_apps_folder() -> Vec<CatalogEntry> {
     entries
 }
 
-/// Cached `shell:AppsFolder` catalog (60s TTL, single-flight coalesced).
-pub fn apps_folder_cached() -> Vec<CatalogEntry> {
-    apps_folder_cache().get_or_load_if(scan_apps_folder, |entries| !entries.is_empty())
+/// Scan `HKCU` and `HKLM` `SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths` for
+/// registered local `.exe` applications (validating `is_local_exe` and real non-reparse file).
+pub(super) fn scan_app_paths() -> Vec<CatalogEntry> {
+    const APP_PATHS_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths";
+    let mut entries = Vec::new();
+    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        for subkey_name in enum_subkeys(root, APP_PATHS_KEY) {
+            if !subkey_name.to_ascii_lowercase().ends_with(".exe") {
+                continue;
+            }
+            let full_subkey = format!(r"{APP_PATHS_KEY}\{subkey_name}");
+            let Some(raw) = reg_string(root, &full_subkey, None) else {
+                continue;
+            };
+            let trimmed = raw.trim().trim_matches('"').trim();
+            let raw_path = if catalog::is_local_exe(trimmed) {
+                trimmed.to_string()
+            } else if let Some(parsed) = catalog::parse_command_exe(&raw) {
+                parsed
+            } else {
+                continue;
+            };
+            if !catalog::is_local_exe(&raw_path) || !is_plain_local_file(&raw_path) {
+                continue;
+            }
+            let path = canonicalize_long_path(&raw_path);
+            let stem = catalog::exe_stem(&path);
+            let (product_names, file_descriptions) = all_version_names_cached(&path);
+            let display_name = product_names
+                .first()
+                .or_else(|| file_descriptions.first())
+                .cloned()
+                .or_else(|| stem.clone())
+                .unwrap_or_else(|| subkey_name.clone());
+            entries.push(CatalogEntry {
+                display_name,
+                exe_path: Some(path),
+                exe_stem: stem,
+                aumid: None,
+                product_names,
+                file_descriptions,
+                source: CatalogSource::AppPaths,
+            });
+        }
+    }
+    entries
 }
 
-/// Warm both the default browser registry lookup and the `shell:AppsFolder`
-/// catalog on a dedicated background thread so the first `open` command hits
-/// warm in-memory state instead of paying cold Shell enumeration latency.
-/// Safe to call repeatedly: skips spawning when both caches are already fresh
-/// or loading, and coalesces with any overlapping foreground lookup.
+/// Cached application catalog (`shell:AppsFolder` merged with Registry `App Paths`,
+/// 60s TTL, single-flight coalesced).
+pub fn apps_folder_cached() -> Vec<CatalogEntry> {
+    apps_folder_cache().get_or_load_if(
+        || catalog::merge_catalog_entries(scan_apps_folder(), scan_app_paths()),
+        |entries| !entries.is_empty(),
+    )
+}
+
+/// Warm the default browser registry lookup, registered browsers, and merged
+/// application catalog on a dedicated background thread so the first `open`
+/// command hits warm in-memory state instead of paying cold Shell enumeration latency.
+/// Safe to call repeatedly: skips spawning when caches are already fresh or loading,
+/// and coalesces with any overlapping foreground lookup.
 #[cfg(feature = "client-core")]
 pub fn prewarm_async() {
     if apps_folder_cache().is_fresh_or_loading() && default_browser_cache().is_fresh_or_loading() {
@@ -152,11 +327,16 @@ pub fn prewarm_async() {
             return;
         };
         let _ = default_browser_cached();
+        let _ = registered_browser_exes_cached();
         let _ = apps_folder_cached();
     });
 }
 
-fn reg_string(root: windows::Win32::System::Registry::HKEY, subkey: &str, value: Option<&str>) -> Option<String> {
+const MAX_REG_STRING_BYTES: u32 = 65_536;
+const MAX_VER_TRANSLATIONS: usize = 32;
+const MAX_VERSION_CACHE_ENTRIES: usize = 2048;
+
+fn reg_string(root: HKEY, subkey: &str, value: Option<&str>) -> Option<String> {
     let sub = HSTRING::from(subkey);
     let val = value.map(HSTRING::from);
     let mut bytes = 0u32;
@@ -172,7 +352,7 @@ fn reg_string(root: windows::Win32::System::Registry::HKEY, subkey: &str, value:
             Some(&mut bytes),
         )
     };
-    if status.is_err() || bytes < 2 {
+    if status.is_err() || !(2..=MAX_REG_STRING_BYTES).contains(&bytes) {
         return None;
     }
     let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
@@ -189,11 +369,12 @@ fn reg_string(root: windows::Win32::System::Registry::HKEY, subkey: &str, value:
             Some(&mut actual),
         )
     };
-    if status.is_err() {
+    if status.is_err() || actual > (buf.len() * 2) as u32 {
         return None;
     }
-    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    let text = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+    let filled = &buf[..(actual as usize) / 2];
+    let end = filled.iter().position(|&c| c == 0).unwrap_or(filled.len());
+    let text = String::from_utf16_lossy(&filled[..end]).trim().to_string();
     (!text.is_empty()).then_some(text)
 }
 
@@ -210,7 +391,12 @@ fn read_default_browser() -> Option<DefaultBrowser> {
         Some("ProgId"),
     )?;
     let cmd = reg_string(HKEY_CLASSES_ROOT, &format!(r"{prog_id}\shell\open\command"), None)?;
-    let exe_path = catalog::parse_command_exe(&cmd)?;
+    let raw_exe = catalog::parse_safe_handler_exe(&cmd)?;
+    let exe_path = if is_plain_local_file(&raw_exe) {
+        canonicalize_long_path(&raw_exe)
+    } else {
+        raw_exe
+    };
     let exe_stem = catalog::exe_stem(&exe_path)?;
     Some(DefaultBrowser {
         prog_id,
@@ -219,46 +405,138 @@ fn read_default_browser() -> Option<DefaultBrowser> {
     })
 }
 
-fn query_ver_string(buf: &[u8], subblock: &str) -> Option<String> {
+fn read_registered_browser_exes() -> Vec<String> {
+    const START_MENU_INTERNET: &str = r"SOFTWARE\Clients\StartMenuInternet";
+    let mut exes = Vec::new();
+    let mut push_unique = |path: String| {
+        if catalog::is_local_exe(&path)
+            && !catalog::is_denied_handler_exe(&path)
+            && !exes.iter().any(|p: &String| catalog::same_app_image(p, &path))
+        {
+            exes.push(path);
+        }
+    };
+    if let Some(browser) = default_browser_cached() {
+        push_unique(browser.exe_path);
+    }
+    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        for client in enum_subkeys(root, START_MENU_INTERNET) {
+            let cmd_key = format!(r"{START_MENU_INTERNET}\{client}\shell\open\command");
+            if let Some(cmd) = reg_string(root, &cmd_key, None)
+                && let Some(raw_exe) = catalog::parse_safe_handler_exe(&cmd)
+            {
+                let exe = if is_plain_local_file(&raw_exe) {
+                    canonicalize_long_path(&raw_exe)
+                } else {
+                    raw_exe
+                };
+                push_unique(exe);
+            }
+        }
+    }
+    exes
+}
+
+/// Cached list of OS-registered web browser `.exe` paths from `http\UserChoice` and
+/// `StartMenuInternet` (live OS metadata only; zero hardcoded third-party brands).
+pub(crate) fn registered_browser_exes_cached() -> Vec<String> {
+    registered_browsers_cache().get_or_load(read_registered_browser_exes)
+}
+
+/// True when `path` matches the system default browser or a registered `StartMenuInternet` browser.
+pub(crate) fn is_registered_browser_exe(path: &str) -> bool {
+    !catalog::is_denied_handler_exe(path)
+        && registered_browser_exes_cached()
+            .iter()
+            .any(|exe| catalog::same_app_image(exe, path) || catalog::same_app_image(path, exe))
+}
+
+/// Resolve the registered local `.exe` mail client and strictly allow-listed compose
+/// prefix args for `mailto:` links via Registry `HKCU\...\UrlAssociations\mailto\UserChoice`
+/// (failing closed without fallback when `UserChoice` is set to a `DelegateExecute`-only or
+/// unsupported handler), falling back to `HKCR\mailto\shell\open\command` only when no
+/// `UserChoice` `ProgId` is configured.
+pub(crate) fn mailto_handler_command() -> Option<catalog::MailtoCommand> {
+    let cmd_subkey = match reg_string(
+        HKEY_CURRENT_USER,
+        r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\mailto\UserChoice",
+        Some("ProgId"),
+    ) {
+        Some(prog_id) => format!(r"{prog_id}\shell\open\command"),
+        None => r"mailto\shell\open\command".to_string(),
+    };
+    let raw_cmd = reg_string(HKEY_CLASSES_ROOT, &cmd_subkey, None)?;
+    let mut parsed = catalog::parse_mailto_command(&raw_cmd)?;
+    if !is_plain_local_file(&parsed.exe_path) {
+        return None;
+    }
+    parsed.exe_path = canonicalize_long_path(&parsed.exe_path);
+    Some(parsed)
+}
+
+fn ver_query_u16_slice(buf: &[u32], ptr: *const c_void, count_u16: usize) -> Option<&[u16]> {
+    if ptr.is_null() || count_u16 == 0 || !ptr.cast::<u16>().is_aligned() {
+        return None;
+    }
+    let buf_start = buf.as_ptr() as usize;
+    let buf_byte_len = buf.len().checked_mul(std::mem::size_of::<u32>())?;
+    let buf_end = buf_start.checked_add(buf_byte_len)?;
+    let addr = ptr as usize;
+    if !(buf_start..=buf_end).contains(&addr) {
+        return None;
+    }
+    let byte_len = count_u16.checked_mul(std::mem::size_of::<u16>())?;
+    let end = addr.checked_add(byte_len)?;
+    if end > buf_end {
+        return None;
+    }
+    // SAFETY: `ptr` is non-null, properly aligned for `u16`, and lies strictly inside `buf`.
+    Some(unsafe { std::slice::from_raw_parts(ptr.cast::<u16>(), count_u16) })
+}
+
+fn query_ver_string(buf: &[u32], subblock: &str) -> Option<String> {
     let block = HSTRING::from(subblock);
     let mut ptr: *mut c_void = std::ptr::null_mut();
     let mut len = 0u32;
     // SAFETY: `buf` holds the version resource populated by GetFileVersionInfoW;
-    // `ptr` points into `buf` and stays valid for the lifetime of `buf`.
+    // `ver_query_u16_slice` validates pointer bounds and alignment before reading.
     let ok = unsafe { VerQueryValueW(buf.as_ptr().cast(), &block, &mut ptr, &mut len) }.as_bool();
-    if !ok || ptr.is_null() || len == 0 {
+    if !ok {
         return None;
     }
-    let slice = unsafe { std::slice::from_raw_parts(ptr.cast::<u16>(), len as usize) };
+    let slice = ver_query_u16_slice(buf, ptr, len as usize)?;
     let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
     let text = String::from_utf16_lossy(&slice[..end]).trim().to_string();
     (!text.is_empty()).then_some(text)
 }
 
-fn read_version_names(image_path: &str) -> VersionNames {
+fn read_all_version_names(image_path: &str) -> (Vec<String>, Vec<String>) {
     let path = HSTRING::from(image_path);
     let mut handle = 0u32;
     // SAFETY: read-only query of PE version resource size.
     let size = unsafe { GetFileVersionInfoSizeW(&path, Some(&mut handle)) };
     if size == 0 || size > 4 * 1024 * 1024 {
-        return VersionNames::default();
+        return (Vec::new(), Vec::new());
     }
-    let mut buf = vec![0u8; size as usize];
-    // SAFETY: `buf` is `size` bytes long.
+    // Allocate as `Vec<u32>` so the version buffer is 4-byte aligned for `u16`/`u32` reads.
+    let mut buf = vec![0u32; (size as usize).div_ceil(std::mem::size_of::<u32>())];
+    // SAFETY: `buf` has at least `size` writable bytes.
     if unsafe { GetFileVersionInfoW(&path, Some(0), size, buf.as_mut_ptr().cast()) }.is_err() {
-        return VersionNames::default();
+        return (Vec::new(), Vec::new());
     }
     let mut langs: Vec<String> = Vec::new();
     let mut ptr: *mut c_void = std::ptr::null_mut();
     let mut len = 0u32;
-    // SAFETY: read translation table (pairs of u16 language/codepage IDs).
+    // SAFETY: read translation table (pairs of u16 language/codepage IDs); `len` is in bytes.
     if unsafe { VerQueryValueW(buf.as_ptr().cast(), w!(r"\VarFileInfo\Translation"), &mut ptr, &mut len) }.as_bool()
-        && !ptr.is_null()
         && len >= 4
+        && let Some(words) = ver_query_u16_slice(&buf, ptr, ((len as usize) / 2).min(MAX_VER_TRANSLATIONS * 2))
     {
-        let words = unsafe { std::slice::from_raw_parts(ptr.cast::<u16>(), (len as usize) / 2) };
-        for pair in words.chunks_exact(2) {
-            langs.push(format!("{:04x}{:04x}", pair[0], pair[1]));
+        for pair in words.chunks_exact(2).take(MAX_VER_TRANSLATIONS) {
+            let lang = format!("{:04x}{:04x}", pair[0], pair[1]);
+            if !langs.iter().any(|l| l.eq_ignore_ascii_case(&lang)) {
+                langs.push(lang);
+            }
         }
     }
     for fallback in ["080404b0", "040904b0", "040904e4"] {
@@ -266,20 +544,28 @@ fn read_version_names(image_path: &str) -> VersionNames {
             langs.push(fallback.to_string());
         }
     }
-    let pick = |field: &str| {
-        langs
-            .iter()
-            .find_map(|lang| query_ver_string(&buf, &format!(r"\StringFileInfo\{lang}\{field}")))
+    let collect = |field: &str| {
+        let mut out: Vec<String> = Vec::new();
+        for lang in &langs {
+            if let Some(val) = query_ver_string(&buf, &format!(r"\StringFileInfo\{lang}\{field}")) {
+                let norm = catalog::normalize_exact(&val);
+                if !out.iter().any(|existing| catalog::normalize_exact(existing) == norm) {
+                    out.push(val);
+                }
+            }
+        }
+        out
     };
-    VersionNames {
-        file_description: pick("FileDescription"),
-        product_name: pick("ProductName"),
-    }
+    (collect("ProductName"), collect("FileDescription"))
 }
 
-/// Cached `.exe` `FileDescription` / `ProductName` lookup per image path.
-pub fn version_names_cached(image_path: &str) -> VersionNames {
-    static CACHE: OnceLock<Mutex<HashMap<String, VersionNames>>> = OnceLock::new();
+type MultiVersionNames = (Vec<String>, Vec<String>);
+type MultiVersionCache = OnceLock<Mutex<HashMap<String, MultiVersionNames>>>;
+
+/// Cached multi-locale `.exe` `(product_names, file_descriptions)` across every
+/// translation block in `\VarFileInfo\Translation` plus standard fallbacks.
+pub fn all_version_names_cached(image_path: &str) -> (Vec<String>, Vec<String>) {
+    static CACHE: MultiVersionCache = OnceLock::new();
     let key = image_path.to_ascii_lowercase();
     let lock = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = lock.lock()
@@ -287,11 +573,25 @@ pub fn version_names_cached(image_path: &str) -> VersionNames {
     {
         return cached.clone();
     }
-    let names = read_version_names(image_path);
-    if let Ok(mut guard) = lock.lock() {
+    let names = read_all_version_names(image_path);
+    if (!names.0.is_empty() || !names.1.is_empty())
+        && let Ok(mut guard) = lock.lock()
+    {
+        if guard.len() >= MAX_VERSION_CACHE_ENTRIES {
+            guard.clear();
+        }
         guard.insert(key, names.clone());
     }
     names
+}
+
+/// Cached `.exe` `FileDescription` / `ProductName` lookup per image path.
+pub fn version_names_cached(image_path: &str) -> VersionNames {
+    let (product_names, file_descriptions) = all_version_names_cached(image_path);
+    VersionNames {
+        file_description: file_descriptions.into_iter().next(),
+        product_name: product_names.into_iter().next(),
+    }
 }
 
 #[cfg(all(test, feature = "client-core"))]

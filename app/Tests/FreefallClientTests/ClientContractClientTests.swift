@@ -567,4 +567,268 @@ struct ClientContractClientTests {
         #expect(received.count == 2 && received[1].terminal == true && received[1].category == "task")
         #expect(overlay.model.state == .error)
     }
+
+    private struct OpenResolutionFile: Decodable {
+        struct URLCase: Decodable {
+            let id: String
+            let rule: String
+            let input: String
+            let expect: String
+            let expect_scheme: String?
+            let expect_error: String?
+        }
+        struct FolderCase: Decodable {
+            let id: String
+            let rule: String
+            let input: String
+            let expect_subpath: String?
+        }
+        struct BrowserQueryCase: Decodable {
+            let id: String
+            let rule: String
+            let query: String
+            let expect_is_default_browser: Bool
+        }
+        struct CatalogApp: Decodable {
+            let id: String
+            let display_name: String
+            let bundle_id: String?
+            let bundle_name: String
+            let localized_display_names: [String: String]
+        }
+        struct AppCase: Decodable {
+            let id: String
+            let rule: String
+            let query: String
+            let macos_query: String?
+            let catalog: [CatalogApp]
+            let expect_outcome: String
+            let expect_winner_id: String?
+        }
+        let schema: Int
+        let url_cases: [URLCase]
+        let folder_cases: [FolderCase]
+        let default_browser_queries: [BrowserQueryCase]
+        let app_cases: [AppCase]
+    }
+
+    private struct StubRunningApp: ApplicationNames.Running {
+        let bundleIdentifier: String?
+        let localizedName: String?
+        let executableURL: URL?
+        let bundleURL: URL?
+    }
+
+    private static func makeSyntheticAppBundle(in dir: URL, app: OpenResolutionFile.CatalogApp) throws -> URL {
+        let fm = FileManager.default
+        let bundleURL = dir.appendingPathComponent("\(app.id).app", isDirectory: true)
+        let contents = bundleURL.appendingPathComponent("Contents", isDirectory: true)
+        let resources = contents.appendingPathComponent("Resources", isDirectory: true)
+        try fm.createDirectory(at: resources, withIntermediateDirectories: true)
+
+        var plist: [String: Any] = [
+            "CFBundleName": app.bundle_name,
+            "CFBundlePackageType": "APPL",
+            "CFBundleExecutable": app.id,
+        ]
+        if let bid = app.bundle_id {
+            plist["CFBundleIdentifier"] = bid
+        }
+        if !app.localized_display_names.isEmpty {
+            plist["CFBundleLocalizations"] = Array(app.localized_display_names.keys).sorted()
+        }
+        let plistData = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+        try plistData.write(to: contents.appendingPathComponent("Info.plist"))
+
+        for (lang, localized) in app.localized_display_names {
+            let lproj = resources.appendingPathComponent("\(lang).lproj", isDirectory: true)
+            try fm.createDirectory(at: lproj, withIntermediateDirectories: true)
+            let escaped = localized.replacingOccurrences(of: "\"", with: "\\\"")
+            let strings = "\"CFBundleDisplayName\" = \"\(escaped)\";\n"
+            try Data(strings.utf8).write(to: lproj.appendingPathComponent("InfoPlist.strings"))
+        }
+        return bundleURL
+    }
+
+    @Test("Swift OpenTarget and ApplicationNames match all shared open_resolution.json fixtures (CAP-OPEN-01)")
+    func swiftOpenResolutionMatchesSharedFixtures() throws {
+        let fixture = try Self.load("open_resolution.json", as: OpenResolutionFile.self)
+        #expect(fixture.schema == 1)
+        #expect(fixture.url_cases.count >= 8)
+        #expect(fixture.folder_cases.count >= 10)
+        #expect(fixture.default_browser_queries.count >= 7)
+        #expect(fixture.app_cases.count >= 7)
+
+        // 1. URL validation cases against OpenTarget.linkURL
+        for c in fixture.url_cases {
+            switch c.expect {
+            case "url", "draft":
+                let url = try OpenTarget.linkURL(c.input)
+                let unwrapped = try #require(url, "\(c.id): expected URL for \(c.input)")
+                #expect(unwrapped.scheme?.lowercased() == c.expect_scheme, "\(c.id): scheme mismatch")
+            case "not_url":
+                let url = try OpenTarget.linkURL(c.input)
+                #expect(url == nil, "\(c.id): expected nil URL for plain name \(c.input)")
+            case "error":
+                do {
+                    let unexpected = try OpenTarget.linkURL(c.input)
+                    Issue.record("\(c.id): expected error \(c.expect_error ?? ""), got \(String(describing: unexpected))")
+                } catch let err as OpenTarget.LinkError {
+                    #expect(err.rawValue == c.expect_error, "\(c.id): expected \(c.expect_error ?? ""), got \(err.rawValue)")
+                }
+            default:
+                Issue.record("\(c.id): unknown url expect \(c.expect)")
+            }
+        }
+        // Single-letter Windows drive-letter paths must never trigger open_scheme_refused on macOS;
+        // they pass through linkURL as nil and fail closed as nil (open_not_found) in resolve.
+        #expect(try OpenTarget.linkURL(#"C:\Users\alice\Desktop"#) == nil)
+        #expect(try OpenTarget.linkURL("D:/Projects") == nil)
+        #expect(OpenTarget.resolve(#"C:\Users\alice\Desktop"#, home: "/SyntheticHome/tester", isFolder: { _ in true }, list: { _ in [] }) == nil)
+        #expect(throws: OpenTarget.LinkError.scheme) { try OpenTarget.linkURL("x:foo") }
+
+        // 2. Folder resolution cases against OpenTarget.resolve
+        let syntheticHome = "/SyntheticHome/tester"
+        let knownDirs: Set<String> = [
+            syntheticHome,
+            "\(syntheticHome)/Desktop",
+            "\(syntheticHome)/Downloads",
+            "\(syntheticHome)/Documents",
+            "\(syntheticHome)/Pictures",
+            "\(syntheticHome)/Music",
+            "\(syntheticHome)/Movies",
+            "\(syntheticHome)/Public",
+        ]
+        for c in fixture.folder_cases {
+            let resolved = OpenTarget.resolve(
+                c.input,
+                home: syntheticHome,
+                isFolder: { knownDirs.contains($0) },
+                list: { _ in [] }
+            )
+            if let sub = c.expect_subpath {
+                let expectedPath = sub.isEmpty ? syntheticHome : "\(syntheticHome)/\(sub)"
+                #expect(resolved == .folder(path: expectedPath), "\(c.id): folder resolution mismatch")
+            } else {
+                #expect(resolved == nil, "\(c.id): expected nil for rejected folder \(c.input)")
+            }
+        }
+        // Symmetric videos / 视频 alias resolves to macOS Movies directory.
+        for alias in ["videos", "视频", " 视频 "] {
+            #expect(
+                OpenTarget.resolve(alias, home: syntheticHome, isFolder: { knownDirs.contains($0) }, list: { _ in [] })
+                    == .folder(path: "\(syntheticHome)/Movies"),
+                "expected \(alias) -> Movies on macOS"
+            )
+        }
+
+        // 2b. System default-browser queries (CAP-OPEN-01) via OpenTarget + Executor.open
+        let browserApp = URL(fileURLWithPath: "/Applications/SampleBrowser.app")
+        for c in fixture.default_browser_queries {
+            #expect(
+                OpenTarget.isDefaultBrowserQuery(c.query) == c.expect_is_default_browser,
+                "\(c.id): default browser classification mismatch for \(c.query)"
+            )
+            if c.expect_is_default_browser {
+                #expect(
+                    OpenTarget.resolveDefaultBrowser(c.query, defaultHandler: { _ in browserApp })
+                        == .app(path: browserApp.path),
+                    "\(c.id): expected default browser app target"
+                )
+                #expect(
+                    OpenTarget.resolveDefaultBrowser(c.query, defaultHandler: { _ in nil }) == nil,
+                    "\(c.id): missing default browser must fail closed as nil"
+                )
+            }
+        }
+        let executor = Executor(mode: .drive, poster: RecordingPoster())
+        var openedTargets: [OpenTarget] = []
+        executor.defaultHandler = { _ in browserApp }
+        executor.resolveOpen = { _ in nil }
+        executor.performOpen = { target, _ in
+            openedTargets.append(target)
+            return nil
+        }
+        executor.taskOpens = Executor.TaskOpens()
+        let okRes = executor.open("浏览器")
+        #expect(okRes.ok, "Executor.open(\"浏览器\") must open the system default browser")
+        #expect(openedTargets == [.app(path: browserApp.path)])
+        #expect(executor.taskOpens?.lastApp == browserApp)
+
+        executor.defaultHandler = { _ in nil }
+        let missRes = executor.open(" Default Browser ")
+        #expect(!missRes.ok && missRes.error == "open_not_found")
+
+        // 3. App multi-ID matching cases against ApplicationNames.installed (real Bundle metadata in temp dirs)
+        let fm = FileManager.default
+        for c in fixture.app_cases {
+            let dir = fm.temporaryDirectory
+                .resolvingSymlinksInPath()
+                .appendingPathComponent("stardive-open-\(UUID().uuidString)", isDirectory: true)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: dir) }
+
+            var bundlePaths: [String: String] = [:]
+            for app in c.catalog {
+                let url = try Self.makeSyntheticAppBundle(in: dir, app: app)
+                bundlePaths[app.id] = url.path
+            }
+
+            let query = c.macos_query ?? c.query
+            let result = ApplicationNames.installed(query, directories: [dir.path])
+            switch c.expect_outcome {
+            case "found":
+                let winner = try #require(c.expect_winner_id)
+                let expectedPath = try #require(bundlePaths[winner])
+                guard case .app(let gotPath) = result else {
+                    Issue.record("\(c.id): expected .app for winner \(winner), got \(String(describing: result))")
+                    continue
+                }
+                let gotNorm = URL(fileURLWithPath: gotPath).resolvingSymlinksInPath().path
+                let expNorm = URL(fileURLWithPath: expectedPath).resolvingSymlinksInPath().path
+                #expect(gotNorm == expNorm, "\(c.id): expected winner \(winner) at \(expNorm), got \(gotNorm)")
+            case "ambiguous", "not_found":
+                #expect(result == nil, "\(c.id): expected nil for \(c.expect_outcome), got \(String(describing: result))")
+            default:
+                Issue.record("\(c.id): unknown app expect_outcome \(c.expect_outcome)")
+            }
+        }
+
+        // 4. Running-app resolution via ApplicationNames.running (bundle ID priority, same-bundle dedup, tie fails closed).
+        let chatURL = URL(fileURLWithPath: "/Applications/SampleChat.app")
+        let altURL = URL(fileURLWithPath: "/Applications/AltChat.app")
+        let running = [
+            StubRunningApp(
+                bundleIdentifier: "com.example.samplechat",
+                localizedName: "样例聊天",
+                executableURL: chatURL.appendingPathComponent("Contents/MacOS/SampleChat"),
+                bundleURL: chatURL
+            ),
+            StubRunningApp(
+                bundleIdentifier: "com.example.samplechat",
+                localizedName: "样例聊天",
+                executableURL: chatURL.appendingPathComponent("Contents/MacOS/SampleChatHelper"),
+                bundleURL: chatURL
+            ),
+        ]
+        #expect(
+            ApplicationNames.running("com.example.samplechat", in: running, otherwise: { nil })
+                == .app(path: chatURL.path)
+        )
+        #expect(
+            ApplicationNames.running("样例聊天", in: running, otherwise: { nil })
+                == .app(path: chatURL.path)
+        )
+        let tiedRunning = [
+            StubRunningApp(bundleIdentifier: "com.example.a", localizedName: "工具", executableURL: nil, bundleURL: chatURL),
+            StubRunningApp(bundleIdentifier: "com.example.b", localizedName: "工具", executableURL: nil, bundleURL: altURL),
+        ]
+        var fellBackOnTie = false
+        let tieResult = ApplicationNames.running("工具", in: tiedRunning) {
+            fellBackOnTie = true
+            return .app(path: chatURL.path)
+        }
+        #expect(tieResult == nil, "tie between distinct running apps must fail closed")
+        #expect(!fellBackOnTie, "tie at running-app level must never fall through to installed fallback")
+    }
 }
