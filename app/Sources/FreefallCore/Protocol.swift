@@ -45,6 +45,7 @@ public enum EventType {
     public static let error = "error"
     public static let uiSurface = "ui.surface"
     public static let uiSurfaceClose = "ui.surface.close"
+    public static let appQuit = "app.quit"
 }
 
 /// `{"type", "id", "session", "ts", "data"}`.
@@ -1002,8 +1003,55 @@ public struct UISurfaceClose: Codable, Equatable, Sendable {
     }
 }
 
+private struct StrictCodingKey: CodingKey {
+    var stringValue: String
+    var intValue: Int?
+
+    init?(stringValue: String) {
+        self.stringValue = stringValue
+    }
+
+    init?(intValue: Int) {
+        return nil
+    }
+}
+
+public struct AppQuitEvent: Codable, Equatable, Sendable {
+    public var reason: String?
+
+    public init(reason: String? = nil) {
+        self.reason = reason
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.container(keyedBy: StrictCodingKey.self)
+        for key in raw.allKeys where key.stringValue != CodingKeys.reason.stringValue {
+            throw DecodingError.dataCorrupted(
+                DecodingError.Context(
+                    codingPath: decoder.codingPath + [key],
+                    debugDescription: "AppQuitEvent does not allow additional property '\(key.stringValue)'"
+                )
+            )
+        }
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if c.contains(.reason) {
+            let decodedReason = try c.decode(String.self, forKey: .reason)
+            guard decodedReason == "user_request" else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .reason,
+                    in: c,
+                    debugDescription: "AppQuitEvent.reason must be 'user_request'"
+                )
+            }
+            self.reason = decodedReason
+        } else {
+            self.reason = nil
+        }
+    }
+}
+
 public enum StarDive {
-    public static let version = "0.0.34"
+    public static let version = "0.0.35"
     public static let clientName = "StarDive.app/0.0"
     /// Value put in kCGEventSourceUserData on every event StarDive posts, so the
     /// listen-only tap can tell agent input from user input. Same as the Python core.

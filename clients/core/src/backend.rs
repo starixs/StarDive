@@ -345,6 +345,13 @@ pub trait Input {
     fn take_posted_via(&mut self) -> Option<&'static str> {
         None
     }
+    /// Take the resolved target bundle / executable identity (`opened_bundle`,
+    /// e.g. `chrome.exe` or UWP AUMID) of the last successful `open_app`,
+    /// clearing it so it cannot be reused by a later command (1:1 with macOS
+    /// `Executor.open` `observed["opened_bundle"]`).
+    fn take_opened_bundle(&mut self) -> Option<String> {
+        None
+    }
     /// Take whether the last foreground Drive `type` command was verified by
     /// a content-free single-element UIA value readback (`#721`), clearing the
     /// flag so it can never be reused by a later command.

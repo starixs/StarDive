@@ -42,10 +42,30 @@ pub(super) enum LastBrowserUpdate {
     Clear,
 }
 
+/// Unified client-side foreground activation wait budget for all app launches
+/// (desktop `.exe` and packaged/UWP apps alike, 1:1 with macOS `Executor.performOpen` 5 s).
+pub(super) const OPEN_ACTIVATION_WAIT: Duration = Duration::from_secs(5);
+
 pub(super) struct ActivateOutcome {
     pub(super) activation: Option<Activation>,
     pub(super) last_browser_update: LastBrowserUpdate,
     pub(super) kind: OpenKind,
+    pub(super) opened_bundle: Option<String>,
+}
+
+fn opened_bundle_for_app(app: &App) -> Option<String> {
+    match app {
+        App::Packaged(id) => {
+            let trimmed = id.trim();
+            (!trimmed.is_empty() && trimmed.len() <= 255).then(|| trimmed.to_owned())
+        }
+        App::Desktop(path) => Path::new(path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && s.len() <= 255),
+        App::Folder(_) => None,
+    }
 }
 
 fn valid_name(s: &str) -> bool {
@@ -592,7 +612,7 @@ fn wait_activation(
     spawned: bool,
     restored: Option<(u32, u64)>,
 ) -> Result<Option<Activation>, String> {
-    let base_wait = Duration::from_secs(if activated.is_some() { 6 } else { 3 });
+    let base_wait = OPEN_ACTIVATION_WAIT;
     let mut until = Instant::now() + base_wait;
     let mut extended_for_helper = false;
     let mut next_probe = Instant::now() + Duration::from_millis(300);
@@ -762,6 +782,7 @@ pub(super) fn activate(
                     activation,
                     last_browser_update: LastBrowserUpdate::Keep,
                     kind: OpenKind::Url,
+                    opened_bundle: None,
                 });
             }
             app_catalog::OpenLinkScheme::Mailto => {
@@ -784,6 +805,7 @@ pub(super) fn activate(
                     activation,
                     last_browser_update: LastBrowserUpdate::Keep,
                     kind: OpenKind::Draft,
+                    opened_bundle: None,
                 });
             }
         },
@@ -817,6 +839,7 @@ pub(super) fn activate(
             activation,
             last_browser_update: LastBrowserUpdate::Clear,
             kind: OpenKind::Folder,
+            opened_bundle: None,
         });
     }
 
@@ -898,6 +921,7 @@ pub(super) fn activate(
         }
         App::Folder(_) => unreachable!("find() only returns Desktop or Packaged"),
     }
+    let fallback_bundle = opened_bundle_for_app(&app);
     let activation = wait_activation(
         app,
         epoch,
@@ -909,10 +933,17 @@ pub(super) fn activate(
         spawned,
         restored,
     )?;
+    let opened_bundle = activation
+        .as_ref()
+        .and_then(|a| probe::package_app_id(a.owner))
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && s.len() <= 255)
+        .or(fallback_bundle);
     Ok(ActivateOutcome {
         activation,
         last_browser_update,
         kind: OpenKind::App,
+        opened_bundle,
     })
 }
 
@@ -1075,6 +1106,35 @@ mod tests {
         assert_eq!(
             apply_transient_focus_policy(FocusOwnerKind::SecurityPrompt, base_wait, &mut deadline, &mut extended),
             Err("focus_unverified")
+        );
+    }
+
+    #[test]
+    fn open_activation_wait_is_unified_five_seconds() {
+        assert_eq!(OPEN_ACTIVATION_WAIT, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn opened_bundle_for_app_matches_probe_frontmost_bundle_format() {
+        assert_eq!(
+            opened_bundle_for_app(&App::Desktop(
+                r"C:\Program Files\Google\Chrome\Application\Chrome.exe".into()
+            )),
+            Some("chrome.exe".into())
+        );
+        assert_eq!(
+            opened_bundle_for_app(&App::Desktop(
+                r"C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE".into()
+            )),
+            Some("winword.exe".into())
+        );
+        assert_eq!(
+            opened_bundle_for_app(&App::Packaged("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into())),
+            Some("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into())
+        );
+        assert_eq!(
+            opened_bundle_for_app(&App::Folder(r"C:\Windows\explorer.exe".into())),
+            None
         );
     }
 
