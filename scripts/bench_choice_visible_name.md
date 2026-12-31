@@ -13,7 +13,8 @@ python scripts/bench_choice_visible_name.py
 This calls the real `LocalDecider.decide` on in-memory questions and, for the
 resolver section, `Resolver.lookup(wait_s=0)` over synthetic AX rows with no
 frame or grounder. It opens no screen, uses no network, model, key or input
-device, and always exits 0. The JSON lists every case with the selected option
+device, and exits nonzero on a failed or empty control. The JSON lists every
+case with the selected option
 and the expected one, and a summary with three exclusive outcomes: `correct`,
 `abstained` (`none of these` or a clarification option, or no target for the
 resolver, so Live asks again or falls back instead of clicking) and

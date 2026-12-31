@@ -20,6 +20,7 @@ from freefall.audio import local_speech, voice
 from freefall.audio.stt import normalize_language
 from freefall.audio.vad import EnergyVAD
 
+CHUNK_MS = (20, 30, 40)
 PROMPTS = Path(__file__).resolve().parents[1] / "tests/fixtures/bench/speech-prompts.jsonl"
 
 
@@ -268,7 +269,7 @@ def compare_endpoints(path: Path | None) -> dict:
         if label is not None and label > (len(pcm) + 2) * 500 / hz:
             raise ValueError("check last voiced label")
         chunks = {}
-        for ms in (20, 30, 40):
+        for ms in CHUNK_MS:
             raw = endpoint_result(pcm, hz, ms, EnergyVAD(rate=hz), expected, label)
             chosen = changed = delta = None
             if factory is not None:
@@ -329,25 +330,89 @@ async def recognize(spec, base, manifest):
     return results
 
 
+def _complete_endpoints(results, manifest):
+    """A silence case still needs a row, even when it has no speech ends."""
+    return (
+        bool(manifest)
+        and isinstance(results, list)
+        and len(results) == len(manifest)
+        and all(
+            isinstance(row, dict)
+            and isinstance(row.get("id"), str)
+            and isinstance(row.get("ends_ms"), list)
+            and "cut_off" in row
+            and (row["cut_off"] is None or type(row["cut_off"]) is bool)
+            for row in results
+        )
+        and {row["id"] for row in results} == set(manifest)
+    )
+
+
+def _compare_recordings(cases, planned):
+    """Require every requested recording and chunk size before scoring any of them."""
+    if not planned or not isinstance(cases, dict) or set(cases) != planned:
+        return None
+    ok = True
+    for case in cases.values():
+        chunks = case.get("chunks") if isinstance(case, dict) else None
+        if not isinstance(chunks, dict) or set(chunks) != {str(ms) for ms in CHUNK_MS}:
+            return None
+        for chunk in chunks.values():
+            verdict = chunk.get("voice") if isinstance(chunk, dict) else None
+            if (
+                not isinstance(verdict, dict)
+                or type(verdict.get("count_ok")) is not bool
+                or "cut_off" not in verdict
+                or (verdict["cut_off"] is not None and type(verdict["cut_off"]) is not bool)
+            ):
+                return None
+            if not verdict["count_ok"] or verdict["cut_off"] is True:
+                ok = False
+    return ok
+
+
 def main(argv=None):
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     p.add_argument("--manifest", type=Path, help="reference JSONL with audio digests")
     p.add_argument("--results", action="append", type=Path, default=[], help="saved transcripts, one file per backend")
     p.add_argument("--local", action="append", choices=local_speech.MODELS, default=[], help="installed models only")
-    p.add_argument("--endpoint", type=int, choices=(20, 30, 40), help="also replay WAVs at this chunk size in ms")
+    p.add_argument("--endpoint", type=int, choices=CHUNK_MS, help="also replay WAVs at this chunk size in ms")
     p.add_argument(
         "--compare-endpoints", action="store_true", help="compare raw and continuous voice boundaries offline"
     )
+    p.add_argument("--report-only", action="store_true", help="Measure without enforcing the score (not for CI)")
     args = p.parse_args(argv)
     if args.compare_endpoints:
         if args.results or args.local or args.endpoint:
             p.error("--compare-endpoints accepts only an optional --manifest")
         try:
+            planned = set(rows(args.manifest)) if args.manifest else None
             comparison = compare_endpoints(args.manifest)
         except (OSError, KeyError, ValueError, TypeError, AttributeError, wave.Error, EOFError):
             p.error("invalid reference or WAV data")
         print(json.dumps(comparison, indent=2))
-        return 0
+        if (
+            not isinstance(comparison, dict)
+            or comparison.get("voice_policy") != "available"
+            or not comparison.get("cases")
+            or comparison.get("controls") is not (planned is None)
+        ):
+            return 2
+        if planned is None:
+            if __package__:
+                from .bench_regressions import speech_checks
+            else:
+                from bench_regressions import speech_checks
+            try:
+                checks = speech_checks(comparison)
+            except (KeyError, TypeError, ValueError, AttributeError):
+                return 2
+            ok = bool(checks) and all(item["passed"] for item in checks)
+        else:
+            ok = _compare_recordings(comparison["cases"], planned)
+            if ok is None:
+                return 2
+        return int(not ok and not args.report_only)
     if bool(args.manifest) != bool(args.results or args.local or args.endpoint):
         p.error("use --manifest with --results, --local or --endpoint")
     out = dict(schema="speech-v1", controls=not args.manifest, backends={})
@@ -382,13 +447,29 @@ def main(argv=None):
     except (OSError, KeyError, ValueError, TypeError, AttributeError, wave.Error, EOFError):
         p.error("invalid reference, transcript or WAV data")
     print(json.dumps(out, indent=2))
-    return int(
-        any(
-            b.get("status") in {"not_installed", "initialization_error"}
-            or any(r["status"] in {"missing", "transcription_error"} for r in b.get("trials", []))
-            for b in out["backends"].values()
-        )
-    )
+    if args.endpoint and not _complete_endpoints(out.get("endpoints"), manifest):
+        return 2
+    for backend in out["backends"].values():
+        if not backend.get("trials") or any(
+            row["status"] in {"missing", "transcription_error"} for row in backend["trials"]
+        ):
+            return 2
+    if args.report_only:
+        return 0
+    for backend in out["backends"].values():
+        for row in backend["trials"]:
+            if row["status"] == "silence":
+                continue
+            if row["status"] != "recognized" or row["all_slots"] is False:
+                return 1
+            if row["all_slots"] is None and row["edits"]:
+                return 1
+    for row in out.get("endpoints", []):
+        ref = manifest[row["id"]]
+        expected = ref.get("expected_utterances", 0 if ref.get("silence") else 1)
+        if len(row["ends_ms"]) != expected or row["cut_off"] is True:
+            return 1
+    return 0
 
 
 if __name__ == "__main__":
