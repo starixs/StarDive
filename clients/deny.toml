@@ -9,15 +9,6 @@ all-features = false
 version = 2
 yanked = "deny"
 unmaintained = "all"
-# Each ignore names one advisory and why; any other advisory fails the gate.
-ignore = [
-  # Linux uses the blocking API in zbus 5 for AT-SPI and desktop portals.
-  # zbus 6 folds these crates into zbus itself. Remove the three standalone
-  # maintenance notices when the Linux client migrates to zbus 6.
-  { id = "RUSTSEC-2026-0370", reason = "zvariant ships separately with zbus 5" },
-  { id = "RUSTSEC-2026-0371", reason = "zbus_names ships separately with zbus 5" },
-  { id = "RUSTSEC-2026-0372", reason = "zvariant_derive ships separately with zbus 5" },
-]
 
 [licenses]
 version = 2

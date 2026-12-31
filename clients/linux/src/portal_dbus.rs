@@ -16,9 +16,11 @@ use freefall_client_core::backend::{Capture, Frame, Input};
 use freefall_client_core::plan::{Held, PlannedEvent};
 use freefall_client_core::privacy::{CapturePlan, TargetBinding};
 use freefall_client_core::protocol::{DisplayInfo, Mode};
-use zbus::blocking::{Connection, MessageIterator};
+use futures_lite::StreamExt;
 use zbus::proxy::CacheProperties;
-use zbus::zvariant::{ObjectPath, OwnedFd, OwnedObjectPath, OwnedValue, Value};
+use zbus::{
+    Connection, DynamicType, MessageStream, ObjectPath, OwnedFd, OwnedObjectPath, OwnedVariant, Variant, block_on,
+};
 
 use crate::input::{self, Op};
 use crate::keysyms;
@@ -30,7 +32,7 @@ fn e<E: std::fmt::Display>(err: E) -> String {
     format!("portal: {err}")
 }
 
-type Options<'a> = HashMap<&'a str, Value<'a>>;
+type Options<'a> = HashMap<&'a str, Variant<'a>>;
 
 /// One portal session on the session bus (closed when dropped).
 pub struct Portal {
@@ -45,11 +47,12 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(120);
 
 impl Portal {
     pub fn connect() -> Result<Portal, String> {
-        let conn = zbus::blocking::connection::Builder::session()
-            .map_err(e)?
-            .method_timeout(CALL_TIMEOUT)
-            .build()
-            .map_err(e)?;
+        let conn = block_on(
+            zbus::connection::Builder::session()
+                .method_timeout(CALL_TIMEOUT)
+                .build(),
+        )
+        .map_err(e)?;
         Ok(Portal { conn, tokens: 0 })
     }
 
@@ -66,9 +69,9 @@ impl Portal {
         method: &str,
         token: &str,
         body: &B,
-    ) -> Result<HashMap<String, OwnedValue>, String>
+    ) -> Result<HashMap<String, OwnedVariant>, String>
     where
-        B: serde::Serialize + zbus::zvariant::DynamicType,
+        B: serde::Serialize + DynamicType,
     {
         self.request_with_timeout(iface, method, token, body, RESPONSE_TIMEOUT)
     }
@@ -80,9 +83,9 @@ impl Portal {
         token: &str,
         body: &B,
         timeout: Duration,
-    ) -> Result<HashMap<String, OwnedValue>, String>
+    ) -> Result<HashMap<String, OwnedVariant>, String>
     where
-        B: serde::Serialize + zbus::zvariant::DynamicType,
+        B: serde::Serialize + DynamicType,
     {
         let unique = self
             .conn
@@ -90,33 +93,32 @@ impl Portal {
             .ok_or("no unique name on the session bus")?
             .to_string();
         let path = portal::request_path(&unique, token);
-        let proxy = zbus::blocking::proxy::Builder::<zbus::blocking::Proxy>::new(&self.conn)
-            .destination(DESTINATION)
-            .map_err(e)?
-            .path(path)
-            .map_err(e)?
-            .interface("org.freedesktop.portal.Request")
-            .map_err(e)?
-            .cache_properties(CacheProperties::No)
-            .build()
-            .map_err(e)?;
+        let proxy = block_on(
+            zbus::proxy::Builder::<zbus::Proxy>::new(&self.conn)
+                .destination(DESTINATION)
+                .path(path)
+                .interface("org.freedesktop.portal.Request")
+                .cache_properties(CacheProperties::No)
+                .build(),
+        )
+        .map_err(e)?;
         // Subscribe before the call so the Response can not be missed; wait
         // for it on a helper thread so a portal that never answers times out.
-        let mut responses = proxy.receive_signal("Response").map_err(e)?;
+        let mut responses = block_on(proxy.receive_signal("Response")).map_err(e)?;
         let (answer, answered) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("freefall-portal-response".into())
             .spawn(move || {
-                let _ = answer.send(responses.next());
+                let _ = answer.send(block_on(responses.next()));
             })
             .map_err(|err| format!("portal thread: {err}"))?;
-        if let Err(err) = self
-            .conn
-            .call_method(Some(DESTINATION), OBJECT, Some(iface), method, body)
-        {
+        if let Err(err) = block_on(
+            self.conn
+                .call_method(Some(DESTINATION), OBJECT, Some(iface), method, body),
+        ) {
             // Close the connection so the spawned response waiter thread
             // unblocks immediately instead of leaking on failed calls.
-            let _ = self.conn.clone().close();
+            let _ = block_on(self.conn.clone().close());
             return Err(e(err));
         }
         let msg = match answered.recv_timeout(timeout) {
@@ -125,23 +127,23 @@ impl Portal {
             Err(_) => {
                 // The response iterator owns a connection clone. Close it to
                 // release the blocked waiter when the portal never responds.
-                let _ = self.conn.clone().close();
+                let _ = block_on(self.conn.clone().close());
                 return Err(format!(
                     "the portal did not answer {method} within {} s",
                     timeout.as_secs()
                 ));
             }
         };
-        let (code, results): (u32, HashMap<String, OwnedValue>) = msg.body().deserialize().map_err(e)?;
+        let (code, results): (u32, HashMap<String, OwnedVariant>) = msg.body().deserialize().map_err(e)?;
         portal::response(code)?;
         Ok(results)
     }
 
-    fn session_handle(results: &HashMap<String, OwnedValue>) -> Result<OwnedObjectPath, String> {
+    fn session_handle(results: &HashMap<String, OwnedVariant>) -> Result<OwnedObjectPath, String> {
         let v = results.get("session_handle").ok_or("no session handle")?;
         let s: String = match &**v {
-            Value::Str(s) => s.to_string(),
-            Value::ObjectPath(p) => p.to_string(),
+            Variant::Str(s) => s.to_string(),
+            Variant::ObjectPath(p) => p.to_string(),
             _ => return Err("bad session handle".into()),
         };
         OwnedObjectPath::try_from(s).map_err(e)
@@ -151,8 +153,8 @@ impl Portal {
         let token = self.token();
         let session_token = self.token();
         let mut o = Options::new();
-        o.insert("handle_token", Value::from(token.as_str()));
-        o.insert("session_handle_token", Value::from(session_token.as_str()));
+        o.insert("handle_token", Variant::from(token.as_str()));
+        o.insert("session_handle_token", Variant::from(session_token.as_str()));
         let r = self.request(iface, "CreateSession", &token, &(o,))?;
         Self::session_handle(&r)
     }
@@ -167,49 +169,45 @@ impl Portal {
         if remote {
             let token = self.token();
             let mut o = Options::new();
-            o.insert("handle_token", Value::from(token.as_str()));
-            o.insert("types", Value::from(portal::DEVICE_KEYBOARD | portal::DEVICE_POINTER));
+            o.insert("handle_token", Variant::from(token.as_str()));
+            o.insert("types", Variant::from(portal::DEVICE_KEYBOARD | portal::DEVICE_POINTER));
             self.request(RD, "SelectDevices", &token, &(&handle, o))?;
         }
         // SelectSources is allowed only once per session. An unsupported
         // cursor mode closes it, so check first and let older portals default.
-        let modes = self
-            .conn
-            .call_method(
-                Some(DESTINATION),
-                OBJECT,
-                Some("org.freedesktop.DBus.Properties"),
-                "Get",
-                &(SC, "AvailableCursorModes"),
-            )
-            .ok()
-            .and_then(|reply| reply.body().deserialize::<OwnedValue>().ok())
-            .and_then(|value| u32::try_from(value).ok());
+        let modes = block_on(self.conn.call_method(
+            Some(DESTINATION),
+            OBJECT,
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &(SC, "AvailableCursorModes"),
+        ))
+        .ok()
+        .and_then(|reply| reply.body().deserialize::<OwnedVariant>().ok())
+        .and_then(|value| u32::try_from(value).ok());
         let token = self.token();
         let o = source_options(&token, modes);
         self.request(SC, "SelectSources", &token, &(&handle, o))?;
         let token = self.token();
         let mut o = Options::new();
-        o.insert("handle_token", Value::from(token.as_str()));
+        o.insert("handle_token", Variant::from(token.as_str()));
         let results = self.request(if remote { RD } else { SC }, "Start", &token, &(&handle, "", o))?;
         let streams = results.get("streams").map(|v| parse_streams(v)).unwrap_or_default();
         let stream = streams.into_iter().next().ok_or("the portal started no stream")?;
         if stream.source_type.is_some_and(|t| t != portal::SOURCE_MONITOR) {
             return Err("the portal started a non-monitor stream; only single-screen sharing is supported".into());
         }
-        let fd: OwnedFd = self
-            .conn
-            .call_method(
-                Some(DESTINATION),
-                OBJECT,
-                Some(SC),
-                "OpenPipeWireRemote",
-                &(&handle, Options::new()),
-            )
-            .map_err(e)?
-            .body()
-            .deserialize()
-            .map_err(e)?;
+        let fd: OwnedFd = block_on(self.conn.call_method(
+            Some(DESTINATION),
+            OBJECT,
+            Some(SC),
+            "OpenPipeWireRemote",
+            &(&handle, Options::new()),
+        ))
+        .map_err(e)?
+        .body()
+        .deserialize()
+        .map_err(e)?;
         Ok(PortalSession {
             conn: self.conn,
             handle: session,
@@ -222,23 +220,27 @@ impl Portal {
 
 fn source_options(token: &str, cursor_modes: Option<u32>) -> Options<'_> {
     let mut o = Options::new();
-    o.insert("handle_token", Value::from(token));
-    o.insert("types", Value::from(portal::SOURCE_MONITOR));
-    o.insert("multiple", Value::from(false));
+    o.insert("handle_token", Variant::from(token));
+    o.insert("types", Variant::from(portal::SOURCE_MONITOR));
+    o.insert("multiple", Variant::from(false));
     if cursor_modes.is_some_and(|m| m & portal::CURSOR_EMBEDDED != 0) {
-        o.insert("cursor_mode", Value::from(portal::CURSOR_EMBEDDED));
+        o.insert("cursor_mode", Variant::from(portal::CURSOR_EMBEDDED));
     }
     o
 }
 
-fn parse_streams(v: &Value) -> Vec<Stream> {
-    let v = if let Value::Value(inner) = v { &**inner } else { v };
-    let Value::Array(items) = v else { return Vec::new() };
+fn parse_streams(v: &Variant) -> Vec<Stream> {
+    let v = if let Variant::Variant(inner) = v { &**inner } else { v };
+    let Variant::Array(items) = v else { return Vec::new() };
     let mut out = Vec::new();
     for item in items.iter() {
-        let item = if let Value::Value(inner) = item { &**inner } else { item };
-        let Value::Structure(s) = item else { continue };
-        let (Some(Value::U32(node)), Some(Value::Dict(props))) = (s.fields().first(), s.fields().get(1)) else {
+        let item = if let Variant::Variant(inner) = item {
+            &**inner
+        } else {
+            item
+        };
+        let Variant::Structure(s) = item else { continue };
+        let (Some(Variant::U32(node)), Some(Variant::Dict(props))) = (s.fields().first(), s.fields().get(1)) else {
             continue;
         };
         let mut stream = Stream {
@@ -246,19 +248,23 @@ fn parse_streams(v: &Value) -> Vec<Stream> {
             ..Default::default()
         };
         for (k, val) in props.iter() {
-            let val = if let Value::Value(inner) = val { &**inner } else { val };
-            let pair = |v: &Value| match v {
-                Value::Structure(p) => match p.fields() {
-                    [Value::I32(a), Value::I32(b)] => Some([*a, *b]),
+            let val = if let Variant::Variant(inner) = val {
+                &**inner
+            } else {
+                val
+            };
+            let pair = |v: &Variant| match v {
+                Variant::Structure(p) => match p.fields() {
+                    [Variant::I32(a), Variant::I32(b)] => Some([*a, *b]),
                     _ => None,
                 },
                 _ => None,
             };
             match (k, val) {
-                (Value::Str(k), v) if k.as_str() == "position" => stream.position = pair(v),
-                (Value::Str(k), v) if k.as_str() == "size" => stream.size = pair(v),
-                (Value::Str(k), Value::U32(t)) if k.as_str() == "source_type" => stream.source_type = Some(*t),
-                (Value::Str(k), Value::U64(n)) if k.as_str() == "pipewire-serial" => stream.serial = Some(*n),
+                (Variant::Str(k), v) if k.as_str() == "position" => stream.position = pair(v),
+                (Variant::Str(k), v) if k.as_str() == "size" => stream.size = pair(v),
+                (Variant::Str(k), Variant::U32(t)) if k.as_str() == "source_type" => stream.source_type = Some(*t),
+                (Variant::Str(k), Variant::U64(n)) if k.as_str() == "pipewire-serial" => stream.serial = Some(*n),
                 _ => {}
             }
         }
@@ -269,20 +275,28 @@ fn parse_streams(v: &Value) -> Vec<Stream> {
 
 /// BindShortcuts results: `shortcuts` is `a(sa{sv})`; each id with its
 /// `trigger_description` (empty when the compositor gives none).
-fn parse_shortcuts(v: &Value) -> Vec<(String, String)> {
-    let v = if let Value::Value(inner) = v { &**inner } else { v };
-    let Value::Array(items) = v else { return Vec::new() };
+fn parse_shortcuts(v: &Variant) -> Vec<(String, String)> {
+    let v = if let Variant::Variant(inner) = v { &**inner } else { v };
+    let Variant::Array(items) = v else { return Vec::new() };
     let mut out = Vec::new();
     for item in items.iter() {
-        let item = if let Value::Value(inner) = item { &**inner } else { item };
-        let Value::Structure(s) = item else { continue };
-        let (Some(Value::Str(id)), Some(Value::Dict(props))) = (s.fields().first(), s.fields().get(1)) else {
+        let item = if let Variant::Variant(inner) = item {
+            &**inner
+        } else {
+            item
+        };
+        let Variant::Structure(s) = item else { continue };
+        let (Some(Variant::Str(id)), Some(Variant::Dict(props))) = (s.fields().first(), s.fields().get(1)) else {
             continue;
         };
         let mut trigger = String::new();
         for (k, val) in props.iter() {
-            let val = if let Value::Value(inner) = val { &**inner } else { val };
-            if let (Value::Str(k), Value::Str(t)) = (k, val)
+            let val = if let Variant::Variant(inner) = val {
+                &**inner
+            } else {
+                val
+            };
+            if let (Variant::Str(k), Variant::Str(t)) = (k, val)
                 && k.as_str() == "trigger_description"
             {
                 trigger = t.to_string();
@@ -306,30 +320,29 @@ pub struct PortalSession {
 impl PortalSession {
     fn notify<B>(&self, method: &str, body: &B) -> Result<(), String>
     where
-        B: serde::Serialize + zbus::zvariant::DynamicType,
+        B: serde::Serialize + DynamicType,
     {
-        self.conn
-            .call_method(
-                Some(DESTINATION),
-                OBJECT,
-                Some("org.freedesktop.portal.RemoteDesktop"),
-                method,
-                body,
-            )
-            .map(|_| ())
-            .map_err(e)
+        block_on(self.conn.call_method(
+            Some(DESTINATION),
+            OBJECT,
+            Some("org.freedesktop.portal.RemoteDesktop"),
+            method,
+            body,
+        ))
+        .map(|_| ())
+        .map_err(e)
     }
 }
 
 impl Drop for PortalSession {
     fn drop(&mut self) {
-        let _ = self.conn.call_method(
+        let _ = block_on(self.conn.call_method(
             Some(DESTINATION),
             &self.handle,
             Some("org.freedesktop.portal.Session"),
             "Close",
             &(),
-        );
+        ));
     }
 }
 
@@ -625,43 +638,47 @@ const BUS: &str = "org.freedesktop.DBus";
 
 /// The shortcut monitor has its own bus connection. Queue all shortcut,
 /// session, and `BindShortcuts` Request.Response signals on a single
-/// `MessageIterator` before calling `BindShortcuts` so FIFO ordering prevents
+/// `MessageStream` before calling `BindShortcuts` so FIFO ordering prevents
 /// pre-bind empty `ShortcutsChanged` signals from racing past `armed`.
-fn shortcut_signals(
+async fn shortcut_signals(
     conn: &Connection,
     session: &OwnedObjectPath,
     bind_request: &str,
-) -> zbus::Result<(MessageIterator, String)> {
+) -> zbus::Result<(MessageStream, String)> {
     use zbus::{MatchRule, message::Type};
-    let messages = MessageIterator::from(conn);
-    let bus = zbus::blocking::fdo::DBusProxy::new(conn)?;
+    let messages = MessageStream::from(conn);
+    let bus = zbus::fdo::DBusProxy::new(conn).await?;
     let signal = || MatchRule::builder().msg_type(Type::Signal);
     bus.add_match_rule(
         signal()
-            .sender(BUS)?
-            .interface(BUS)?
-            .member("NameOwnerChanged")?
-            .add_arg(DESTINATION)?
-            .build(),
-    )?;
-    let owner = bus.get_name_owner(DESTINATION.try_into()?)?.to_string();
-    bus.add_match_rule(signal().sender(owner.as_str())?.path(OBJECT)?.interface(GS)?.build())?;
+            .sender(BUS)
+            .interface(BUS)
+            .member("NameOwnerChanged")
+            .add_arg(DESTINATION)
+            .build()?,
+    )
+    .await?;
+    let owner = bus.get_name_owner(DESTINATION.try_into()?).await?.to_string();
+    bus.add_match_rule(signal().sender(owner.as_str()).path(OBJECT).interface(GS).build()?)
+        .await?;
     bus.add_match_rule(
         signal()
-            .sender(owner.as_str())?
-            .path(session.as_str())?
-            .interface(SESSION)?
-            .member("Closed")?
-            .build(),
-    )?;
+            .sender(owner.as_str())
+            .path(session.as_str())
+            .interface(SESSION)
+            .member("Closed")
+            .build()?,
+    )
+    .await?;
     bus.add_match_rule(
         signal()
-            .sender(owner.as_str())?
-            .path(bind_request)?
-            .interface(REQUEST)?
-            .member("Response")?
-            .build(),
-    )?;
+            .sender(owner.as_str())
+            .path(bind_request)
+            .interface(REQUEST)
+            .member("Response")
+            .build()?,
+    )
+    .await?;
     Ok((messages, owner))
 }
 
@@ -676,10 +693,11 @@ pub struct ShortcutBinding {
 
 impl Drop for ShortcutBinding {
     fn drop(&mut self) {
-        let _ = self
-            .conn
-            .call_method(Some(DESTINATION), &self.session, Some(SESSION), "Close", &());
-        let _ = self.conn.clone().close();
+        let _ = block_on(
+            self.conn
+                .call_method(Some(DESTINATION), &self.session, Some(SESSION), "Close", &()),
+        );
+        let _ = block_on(self.conn.clone().close());
     }
 }
 
@@ -723,7 +741,7 @@ fn handle_shortcut_message(
         (Some(REQUEST), Some("Response"), Some(p)) if p == bind_request && !*armed => {
             let result = msg
                 .body()
-                .deserialize::<(u32, HashMap<String, OwnedValue>)>()
+                .deserialize::<(u32, HashMap<String, OwnedVariant>)>()
                 .map_err(e)
                 .and_then(|(code, results)| {
                     portal::response(code)?;
@@ -739,7 +757,7 @@ fn handle_shortcut_message(
         (Some(GS), Some("Activated"), Some(OBJECT)) => {
             if msg
                 .body()
-                .deserialize::<(OwnedObjectPath, String, u64, HashMap<String, OwnedValue>)>()
+                .deserialize::<(OwnedObjectPath, String, u64, HashMap<String, OwnedVariant>)>()
                 .is_ok_and(|(handle, id, _, _)| handle == *session && monitor::shortcut_activated(&id).is_some())
             {
                 ShortcutEvent::Stop
@@ -754,7 +772,7 @@ fn handle_shortcut_message(
                 // state (e.g. an initial empty list) and must not self-kill.
                 return ShortcutEvent::Ignore;
             }
-            type Shortcuts = Vec<(String, HashMap<String, OwnedValue>)>;
+            type Shortcuts = Vec<(String, HashMap<String, OwnedVariant>)>;
             let Ok((handle, shortcuts)) = msg.body().deserialize::<(OwnedObjectPath, Shortcuts)>() else {
                 return ShortcutEvent::Stop;
             };
@@ -763,7 +781,7 @@ fn handle_shortcut_message(
                     id == monitor::STOP_SHORTCUT_ID
                         && props
                             .get("trigger_description")
-                            .is_some_and(|v| matches!(&**v, Value::Str(s) if !s.as_str().trim().is_empty()))
+                            .is_some_and(|v| matches!(&**v, Variant::Str(s) if !s.as_str().trim().is_empty()))
                 })
             {
                 ShortcutEvent::Stop
@@ -784,17 +802,15 @@ pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<ShortcutBin
     // #906). Registering must be the connection's first portal call, and it
     // is best-effort: older portals have no Registry (monitor::bind_error).
     let app_id = monitor::app_id(std::env::var("FREEFALL_APP_ID").ok());
-    let registered = p
-        .conn
-        .call_method(
-            Some(DESTINATION),
-            OBJECT,
-            Some("org.freedesktop.host.portal.Registry"),
-            "Register",
-            &(app_id.as_str(), Options::new()),
-        )
-        .map(|_| ())
-        .map_err(e);
+    let registered = block_on(p.conn.call_method(
+        Some(DESTINATION),
+        OBJECT,
+        Some("org.freedesktop.host.portal.Registry"),
+        "Register",
+        &(app_id.as_str(), Options::new()),
+    ))
+    .map(|_| ())
+    .map_err(e);
     let session = p.create_session(GS)?;
     let token = p.token();
     let unique = p
@@ -803,15 +819,15 @@ pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<ShortcutBin
         .ok_or("no unique name on the session bus")?
         .to_string();
     let bind_request = portal::request_path(&unique, &token);
-    let (messages, owner) = shortcut_signals(&p.conn, &session, &bind_request).map_err(e)?;
+    let (mut messages, owner) = block_on(shortcut_signals(&p.conn, &session, &bind_request)).map_err(e)?;
     let mut o = Options::new();
-    o.insert("handle_token", Value::from(token.as_str()));
-    let mut props: HashMap<&str, Value> = HashMap::new();
-    props.insert("description", Value::from("Stop StarDive (everything it is doing)"));
-    props.insert("preferred_trigger", Value::from(monitor::STOP_SHORTCUT_TRIGGER));
+    o.insert("handle_token", Variant::from(token.as_str()));
+    let mut props: HashMap<&str, Variant> = HashMap::new();
+    props.insert("description", Variant::from("Stop StarDive (everything it is doing)"));
+    props.insert("preferred_trigger", Variant::from(monitor::STOP_SHORTCUT_TRIGGER));
     let shortcuts = vec![(monitor::STOP_SHORTCUT_ID, props)];
     // Consume ShortcutsChanged and BindShortcuts's Request.Response from the
-    // exact same MessageIterator so `armed` flips to true strictly after every
+    // exact same MessageStream so `armed` flips to true strictly after every
     // pre-bind signal on this connection has been drained.
     let (bind_tx, bind_rx) = mpsc::sync_channel::<Result<String, String>>(1);
     let watched = session.clone();
@@ -820,8 +836,7 @@ pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<ShortcutBin
         .spawn(move || {
             let mut armed = false;
             let mut bind_tx = Some(bind_tx);
-            for message in messages {
-                let Ok(msg) = message else { break };
+            while let Some(Ok(msg)) = block_on(messages.next()) {
                 match handle_shortcut_message(&msg, &owner, &watched, &bind_request, &mut armed) {
                     ShortcutEvent::Ignore => {}
                     ShortcutEvent::BindDone(res) => {
@@ -842,14 +857,14 @@ pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<ShortcutBin
             drop(tx);
         })
         .map_err(|err| format!("shortcut thread: {err}"))?;
-    if let Err(err) = p.conn.call_method(
+    if let Err(err) = block_on(p.conn.call_method(
         Some(DESTINATION),
         OBJECT,
         Some(GS),
         "BindShortcuts",
         &(ObjectPath::from(&session), shortcuts, "", o),
-    ) {
-        let _ = p.conn.close();
+    )) {
+        let _ = block_on(p.conn.close());
         return Err(monitor::bind_error(e(err), &app_id, &registered));
     }
     let bound = match bind_rx.recv_timeout(RESPONSE_TIMEOUT) {
@@ -862,7 +877,7 @@ pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<ShortcutBin
     };
     if let Err(err) = bound {
         // Do not leave a blocked signal reader behind after cancellation or timeout.
-        let _ = p.conn.close();
+        let _ = block_on(p.conn.close());
         return Err(monitor::bind_error(err, &app_id, &registered));
     }
     Ok(ShortcutBinding { conn: p.conn, session })
@@ -895,31 +910,27 @@ mod tests {
         let changed = |path: &str, trigger: Option<&str>| {
             let mut shortcuts = Vec::new();
             if let Some(t) = trigger {
-                let props = HashMap::from([("trigger_description", Value::from(t))]);
+                let props = HashMap::from([("trigger_description", Variant::from(t))]);
                 shortcuts.push((monitor::STOP_SHORTCUT_ID, props));
             }
             Message::signal(OBJECT, GS, "ShortcutsChanged")
-                .unwrap()
                 .sender(OWNER)
-                .unwrap()
                 .build(&(ObjectPath::try_from(path).unwrap(), shortcuts))
                 .unwrap()
         };
         let response = |req_path: &str, code: u32, trigger: Option<&str>| {
-            let mut shortcuts: Vec<(&str, HashMap<&str, Value>)> = Vec::new();
+            let mut shortcuts: Vec<(&str, HashMap<&str, Variant>)> = Vec::new();
             if let Some(t) = trigger {
-                let props = HashMap::from([("trigger_description", Value::from(t))]);
+                let props = HashMap::from([("trigger_description", Variant::from(t))]);
                 shortcuts.push((monitor::STOP_SHORTCUT_ID, props));
             }
-            let results: HashMap<&str, Value> = if code == 0 {
-                HashMap::from([("shortcuts", Value::from(shortcuts))])
+            let results: HashMap<&str, Variant> = if code == 0 {
+                HashMap::from([("shortcuts", Variant::from(shortcuts))])
             } else {
                 HashMap::new()
             };
             Message::signal(req_path, REQUEST, "Response")
-                .unwrap()
                 .sender(OWNER)
-                .unwrap()
                 .build(&(code, results))
                 .unwrap()
         };
@@ -1000,9 +1011,7 @@ mod tests {
     fn stop_only_for_our_shortcut_and_session() {
         let activated = |path: &str, id: &str| {
             Message::signal(OBJECT, GS, "Activated")
-                .unwrap()
                 .sender(OWNER)
-                .unwrap()
                 .build(&(ObjectPath::try_from(path).unwrap(), id, 1u64, Options::new()))
                 .unwrap()
         };
@@ -1012,9 +1021,7 @@ mod tests {
 
         let closed = |path: &str, sender: &str| {
             Message::signal(path, SESSION, "Closed")
-                .unwrap()
                 .sender(sender)
-                .unwrap()
                 .build(&Options::new())
                 .unwrap()
         };
@@ -1027,9 +1034,7 @@ mod tests {
     fn portal_exit_or_replacement_ends_the_session() {
         let change = |name: &str, old: &str, new: &str| {
             Message::signal("/org/freedesktop/DBus", BUS, "NameOwnerChanged")
-                .unwrap()
                 .sender(BUS)
-                .unwrap()
                 .build(&(name, old, new))
                 .unwrap()
         };
@@ -1045,12 +1050,12 @@ mod tests {
         for modes in [None, Some(1), Some(1 | 4)] {
             let options = source_options("token", modes);
             assert!(!options.contains_key("cursor_mode"));
-            assert_eq!(options["types"], Value::from(portal::SOURCE_MONITOR));
-            assert_eq!(options["multiple"], Value::from(false));
+            assert_eq!(options["types"], Variant::from(portal::SOURCE_MONITOR));
+            assert_eq!(options["multiple"], Variant::from(false));
         }
         let options = source_options("token", Some(1 | 2 | 4));
-        assert_eq!(options["cursor_mode"], Value::from(portal::CURSOR_EMBEDDED));
-        assert_eq!(options["types"], Value::from(portal::SOURCE_MONITOR));
+        assert_eq!(options["cursor_mode"], Variant::from(portal::CURSOR_EMBEDDED));
+        assert_eq!(options["types"], Variant::from(portal::SOURCE_MONITOR));
     }
 
     struct SilentPortal;
@@ -1065,7 +1070,7 @@ mod tests {
     #[test]
     #[ignore = "starts a private dbus-daemon"]
     fn timed_out_request_releases_its_bus_connection() {
-        use zbus::blocking::fdo::DBusProxy;
+        use zbus::fdo::DBusProxy;
 
         use std::io::{BufRead, BufReader};
         use std::process::{Child, Command, Stdio};
@@ -1088,22 +1093,17 @@ mod tests {
         BufReader::new(daemon.0.stdout.take().unwrap())
             .read_line(&mut address)
             .unwrap();
-        let connect = || {
-            zbus::blocking::connection::Builder::address(address.trim())
-                .unwrap()
-                .build()
-                .unwrap()
-        };
+        let connect = || block_on(zbus::connection::Builder::address(address.trim()).build()).unwrap();
         let service = connect();
-        service.request_name(DESTINATION).unwrap();
-        service.object_server().at(OBJECT, SilentPortal).unwrap();
+        block_on(service.request_name(DESTINATION)).unwrap();
+        block_on(service.object_server().at(OBJECT, SilentPortal)).unwrap();
         let client = Portal {
             conn: connect(),
             tokens: 0,
         };
         let name = client.conn.unique_name().unwrap().to_owned();
-        let dbus = DBusProxy::new(&service).unwrap();
-        assert!(dbus.name_has_owner(name.clone().into()).unwrap());
+        let dbus = block_on(DBusProxy::new(&service)).unwrap();
+        assert!(block_on(dbus.name_has_owner(name.clone().into())).unwrap());
         let error = client
             .request_with_timeout(
                 "org.freedesktop.portal.ScreenCast",
@@ -1116,7 +1116,7 @@ mod tests {
         assert!(error.contains("did not answer"), "{error}");
         drop(client);
         for _ in 0..100 {
-            if !dbus.name_has_owner(name.clone().into()).unwrap() {
+            if !block_on(dbus.name_has_owner(name.clone().into())).unwrap() {
                 return;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -1124,15 +1124,15 @@ mod tests {
         panic!("timed-out request kept its bus connection alive");
     }
 
-    fn streams(props: HashMap<&'static str, Value<'static>>) -> Vec<Stream> {
-        parse_streams(&Value::Value(Box::new(Value::from(vec![(99u32, props)]))))
+    fn streams(props: HashMap<&'static str, Variant<'static>>) -> Vec<Stream> {
+        parse_streams(&Variant::Variant(Box::new(Variant::from(vec![(99u32, props)]))))
     }
 
     #[test]
     fn a_stream_keeps_its_pipewire_serial() {
         let props = HashMap::from([
-            ("source_type", Value::from(portal::SOURCE_MONITOR)),
-            ("pipewire-serial", Value::from(4242u64)),
+            ("source_type", Variant::from(portal::SOURCE_MONITOR)),
+            ("pipewire-serial", Variant::from(4242u64)),
         ]);
         let want = Stream {
             node: 99,
@@ -1145,7 +1145,7 @@ mod tests {
 
     #[test]
     fn a_stream_without_a_serial_still_parses() {
-        let props = HashMap::from([("size", Value::from((1920i32, 1080i32)))]);
+        let props = HashMap::from([("size", Variant::from((1920i32, 1080i32)))]);
         let want = Stream {
             node: 99,
             size: Some([1920, 1080]),

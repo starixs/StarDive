@@ -3,9 +3,9 @@
 //! to the requesting connection. No input or capture calls.
 
 use crate::{Mode, monitor::ChannelMonitor};
+use futures_lite::StreamExt;
 use std::time::Duration;
-use zbus::blocking::{Connection, MessageIterator, connection::Builder, fdo::DBusProxy};
-use zbus::{MatchRule, message::Type};
+use zbus::{Connection, MatchRule, MessageStream, block_on, connection::Builder, fdo::DBusProxy, message::Type};
 
 const BUS: &str = "org.freedesktop.DBus";
 const SHELL: &str = "org.gnome.Shell";
@@ -23,7 +23,7 @@ pub struct Binding(Connection);
 
 impl Drop for Binding {
     fn drop(&mut self) {
-        let _ = self.0.clone().close();
+        let _ = block_on(self.0.clone().close());
     }
 }
 
@@ -62,24 +62,29 @@ fn event(msg: &zbus::Message, owner: &str) -> Option<End> {
     }
 }
 
-fn bind() -> zbus::Result<(Binding, MessageIterator, String, String)> {
-    let conn = Builder::session()?.method_timeout(Duration::from_secs(4)).build()?;
+async fn bind() -> zbus::Result<(Binding, MessageStream, String, String)> {
+    let conn = Builder::session()
+        .method_timeout(Duration::from_secs(4))
+        .build()
+        .await?;
     // Queue unicast signals before Arm. Watch for Shell disappearing or
     // changing owners, even if the extension cannot send Closed.
-    let messages = MessageIterator::from(&conn);
-    let bus = DBusProxy::new(&conn)?;
+    let messages = MessageStream::from(&conn);
+    let bus = DBusProxy::new(&conn).await?;
     bus.add_match_rule(
         MatchRule::builder()
             .msg_type(Type::Signal)
-            .sender(BUS)?
-            .interface(BUS)?
-            .member("NameOwnerChanged")?
-            .add_arg(SHELL)?
-            .build(),
-    )?;
-    let owner = bus.get_name_owner(SHELL.try_into()?)?.to_string();
+            .sender(BUS)
+            .interface(BUS)
+            .member("NameOwnerChanged")
+            .add_arg(SHELL)
+            .build()?,
+    )
+    .await?;
+    let owner = bus.get_name_owner(SHELL.try_into()?).await?.to_string();
     let trigger: String = conn
-        .call_method(Some(owner.as_str()), OBJECT, Some(INTERFACE), "Arm", &())?
+        .call_method(Some(owner.as_str()), OBJECT, Some(INTERFACE), "Arm", &())
+        .await?
         .body()
         .deserialize()?;
     Ok((Binding(conn), messages, owner, trigger))
@@ -87,16 +92,15 @@ fn bind() -> zbus::Result<(Binding, MessageIterator, String, String)> {
 
 /// Arm a single shortcut and notify the caller once, including on bus loss.
 pub fn listen(ended: impl FnOnce(End) + Send + 'static) -> Result<Binding, String> {
-    let (binding, messages, owner, trigger) =
-        bind().map_err(|err| format!("GNOME stop shortcut unavailable: {err}"))?;
+    let (binding, mut messages, owner, trigger) =
+        block_on(bind()).map_err(|err| format!("GNOME stop shortcut unavailable: {err}"))?;
     if trigger != TRIGGER {
         return Err("GNOME did not confirm Ctrl+Super+Escape".into());
     }
     std::thread::Builder::new()
         .name("stardive-gnome-stop".into())
         .spawn(move || {
-            for message in messages {
-                let Ok(message) = message else { break };
+            while let Some(Ok(message)) = block_on(messages.next()) {
                 if let Some(reason) = event(&message, &owner) {
                     return ended(reason);
                 }
@@ -133,9 +137,7 @@ mod tests {
     fn only_activation_on_the_bound_object_counts_as_a_press() {
         let signal = |path: &str, interface: &str, member: &str| {
             Message::signal(path, interface, member)
-                .unwrap()
                 .sender(":1.7")
-                .unwrap()
                 .build(&())
                 .unwrap()
         };
@@ -151,9 +153,7 @@ mod tests {
     fn shell_exit_or_replacement_stops_the_bound_session() {
         for new in ["", ":1.8"] {
             let lost = Message::signal("/org/freedesktop/DBus", BUS, "NameOwnerChanged")
-                .unwrap()
                 .sender(BUS)
-                .unwrap()
                 .build(&(SHELL, ":1.7", new))
                 .unwrap();
             assert_eq!(event(&lost, ":1.7"), Some(End::Lost));

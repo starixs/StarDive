@@ -9,8 +9,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use zbus::blocking::Connection;
-use zbus::zvariant::{DynamicType, OwnedObjectPath, OwnedValue, Type, Value};
+use zbus::{Connection, DynamicType, OwnedObjectPath, OwnedVariant, Type, Variant, block_on};
 
 use crate::atspi::{NodeInfo, ObjRef, Source, press_action_index};
 
@@ -40,34 +39,39 @@ impl DbusSource {
     /// Called only for Private mode (an element table of the bound target);
     /// full-screen sessions never connect, so they never switch it on.
     pub fn connect() -> Result<DbusSource, String> {
-        let session = Connection::session().map_err(e)?;
-        // org.a11y.Status.IsEnabled = true: GTK4 and Qt only expose their
-        // trees once an assistive technology is announced. Best effort.
-        let _ = session.call_method(
-            Some("org.a11y.Bus"),
-            "/org/a11y/bus",
-            Some("org.freedesktop.DBus.Properties"),
-            "Set",
-            &("org.a11y.Status", "IsEnabled", Value::from(true)),
-        );
-        let address: String = session
-            .call_method(
-                Some("org.a11y.Bus"),
-                "/org/a11y/bus",
-                Some("org.a11y.Bus"),
-                "GetAddress",
-                &(),
-            )
-            .map_err(e)?
-            .body()
-            .deserialize()
-            .map_err(e)?;
-        let conn = zbus::blocking::connection::Builder::address(address.as_str())
-            .map_err(e)?
-            .method_timeout(CALL_TIMEOUT)
-            .build()
-            .map_err(e)?;
-        Ok(DbusSource { conn })
+        block_on(async {
+            let session = Connection::session().await.map_err(e)?;
+            // org.a11y.Status.IsEnabled = true: GTK4 and Qt only expose their
+            // trees once an assistive technology is announced. Best effort.
+            let _ = session
+                .call_method(
+                    Some("org.a11y.Bus"),
+                    "/org/a11y/bus",
+                    Some("org.freedesktop.DBus.Properties"),
+                    "Set",
+                    &("org.a11y.Status", "IsEnabled", Variant::from(true)),
+                )
+                .await;
+            let address: String = session
+                .call_method(
+                    Some("org.a11y.Bus"),
+                    "/org/a11y/bus",
+                    Some("org.a11y.Bus"),
+                    "GetAddress",
+                    &(),
+                )
+                .await
+                .map_err(e)?
+                .body()
+                .deserialize()
+                .map_err(e)?;
+            let conn = zbus::connection::Builder::address(address.as_str())
+                .method_timeout(CALL_TIMEOUT)
+                .build()
+                .await
+                .map_err(e)?;
+            Ok(DbusSource { conn })
+        })
     }
 
     fn call<B, R>(&self, dest: &str, path: &str, iface: &str, method: &str, body: &B) -> Result<R, String>
@@ -75,8 +79,7 @@ impl DbusSource {
         B: Serialize + DynamicType,
         R: DeserializeOwned + Type,
     {
-        self.conn
-            .call_method(Some(dest), path, Some(iface), method, body)
+        block_on(self.conn.call_method(Some(dest), path, Some(iface), method, body))
             .map_err(e)?
             .body()
             .deserialize::<R>()
@@ -85,10 +88,10 @@ impl DbusSource {
 
     fn prop<T>(&self, dest: &str, path: &str, iface: &str, name: &str) -> Result<T, String>
     where
-        T: TryFrom<OwnedValue>,
+        T: TryFrom<OwnedVariant>,
         T::Error: std::fmt::Display,
     {
-        let v: OwnedValue = self.call(dest, path, "org.freedesktop.DBus.Properties", "Get", &(iface, name))?;
+        let v: OwnedVariant = self.call(dest, path, "org.freedesktop.DBus.Properties", "Get", &(iface, name))?;
         T::try_from(v).map_err(e)
     }
 
