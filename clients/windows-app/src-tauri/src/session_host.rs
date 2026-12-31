@@ -57,6 +57,26 @@ use crate::{desktop_enum, island, journal, storage};
 const RAIXIS_SEED: &str = "raixis:doubao-seed-2-2-turbo";
 const RAIXIS_QWEN_LIVE: &str = "raixis-realtime:qwen3.8-omni-flash-realtime";
 const RAIXIS_REALTIME_LIVE: &str = "raixis-realtime:1.3.0.0";
+
+/// True when `live_provider` routes to StarDive Qwen fast-brain (aligned 1:1
+/// with macOS `LiveProviders.isStarDive`).
+pub(crate) fn is_stardive_live_provider(spec: Option<&str>) -> bool {
+    let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    raw == "qwen-direct" || raw == RAIXIS_QWEN_LIVE || raw.starts_with("qwen-direct:")
+}
+
+/// True when the active session should emit `32x32`-aligned StarDive cruise
+/// frames (`CAP-VISION-01`) so Brain hits `passthrough_jpeg` zero-reencode.
+///
+/// Gated to `Mode::Drive` because Windows `Mode::Background` does not advertise
+/// `seed.direct` (`direct_ws_drive_client` requires Drive), so Brain's
+/// `LiveStep.valid` / `stale()` enforces identical cruise & inspect dimensions
+/// in Background mode.
+pub(crate) fn should_align_cruise(mode: Mode, live_provider: Option<&str>) -> bool {
+    mode == Mode::Drive && is_stardive_live_provider(live_provider)
+}
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const LIVE_START_TIMEOUT: Duration = Duration::from_secs(15);
 const LIVE_STOP_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
@@ -750,7 +770,6 @@ struct SessionKey {
     scope_tag: String,
     confirm_risky: bool,
     pointer_tolerance: String,
-    pointer_visual: bool,
     drawing_on: bool,
     draw_visible: bool,
     seed_direct: bool,
@@ -764,7 +783,6 @@ fn build_session_key(
     scope_tag: &str,
     confirm_risky: bool,
     pointer_tolerance: &str,
-    pointer_visual: bool,
     drawing_on: bool,
     draw_visible: bool,
     seed_direct: bool,
@@ -776,7 +794,6 @@ fn build_session_key(
         scope_tag: scope_tag.to_owned(),
         confirm_risky,
         pointer_tolerance: pointer_tolerance.to_owned(),
-        pointer_visual,
         drawing_on,
         draw_visible,
         seed_direct,
@@ -786,6 +803,16 @@ fn build_session_key(
 /// macOS `configureLiveCapabilities`: `seedDirect = !usesRaixis || hostedStarDive`.
 fn seed_direct_for(provider: &str, qwen_realtime: bool) -> bool {
     provider != "raixis" || qwen_realtime
+}
+
+/// Windows retires its animated action-execution pointer VFX overlay (Direct2D glass cursor,
+/// icy wake ribbon, and click-arrival ripple). macOS does not render animated action-execution
+/// cursor/wake/ripple VFX (its `showBuddy` toggle only controls static `LandingPointer` target
+/// previews on non-direct safety checks and `point` annotations), whereas Windows has no
+/// `LandingPointer` preview and already gates screen annotations separately via `#drawingOn`.
+/// Legacy `"pointer": true` / `"pointer_visual": true` payloads from upgraded profiles are ignored.
+fn pointer_visual_for_request(_req: &Value) -> bool {
+    false
 }
 
 fn prepare_reused_client<T: freefall_client_core::transport::Transport>(
@@ -1428,6 +1455,7 @@ struct PersistentSession {
     key: SessionKey,
     client: Client<PrioritizedWsTransport>,
     sender: PrioritizedSender,
+    cruise_aligned: Arc<AtomicBool>,
     provider: String,
     provider_spec: String,
     scope_description: String,
@@ -2150,6 +2178,9 @@ fn execute_idle_ui_turn(
         return Err("当前没有活动会话。".into());
     };
     session.client.reset_stopped_for_new_run();
+    // Idle UI turns route to the non-StarDive planner when `live` is inactive;
+    // never inherit a stale `cruise_aligned = true` from a finished Qwen run.
+    session.cruise_aligned.store(false, Ordering::Release);
     run.bind(session)?;
     if let Err(err) = session.client.capture_once() {
         *slot = None;
@@ -2592,6 +2623,7 @@ fn run_session_worker(
                         });
                         let res = reservation.run.finish(&mut session, res);
                         if let Some(ref mut s) = session {
+                            s.cruise_aligned.store(false, Ordering::Release);
                             s.client.stop_capture();
                         }
                         overlay.clear();
@@ -2661,6 +2693,7 @@ fn run_session_worker(
                         });
                         let res = reservation.run.finish(&mut session, res);
                         if let Some(ref mut s) = session {
+                            s.cruise_aligned.store(false, Ordering::Release);
                             s.client.stop_capture();
                         }
                         overlay.clear();
@@ -2756,6 +2789,7 @@ fn run_session_worker(
                 });
                 let res = run.finish(&mut session, res);
                 if let Some(ref mut s) = session {
+                    s.cruise_aligned.store(false, Ordering::Release);
                     s.client.stop_capture();
                 }
                 overlay.clear();
@@ -2824,6 +2858,7 @@ fn run_session_worker(
                 });
                 let res = run.finish(&mut session, res);
                 if let Some(ref mut s) = session {
+                    s.cruise_aligned.store(false, Ordering::Release);
                     s.client.stop_capture();
                 }
                 overlay.clear();
@@ -3561,7 +3596,7 @@ fn ensure_connected_session_coded<'a>(
     let mode = Mode::parse(mode_str).ok_or_else(|| ("task", "请检查操作模式。".to_string()))?;
     let confirm_risky = confirmation::enabled(req);
     let tolerance_str = req["tolerance"].as_str().unwrap_or("standard").to_string();
-    let pointer_visual = req["pointer"].as_bool().unwrap_or(true);
+    let pointer_visual = pointer_visual_for_request(req);
 
     let scope = resolve_scope(req).map_err(|e| ("needs_target", e))?;
     run.check().map_err(|e| ("stopped", e))?;
@@ -3628,7 +3663,6 @@ fn ensure_connected_session_coded<'a>(
         &scope.scope_tag,
         confirm_risky,
         &tolerance_str,
-        pointer_visual,
         drawing_on,
         draw_visible,
         seed_direct,
@@ -3654,10 +3688,12 @@ fn ensure_connected_session_coded<'a>(
     if !reusable {
         *slot = None;
 
-        let mut backends = freefall_windows::win::backends_with_overlay(
+        let cruise_aligned = Arc::new(AtomicBool::new(false));
+        let mut backends = freefall_windows::win::backends_with_overlay_and_cruise(
             mode == Mode::Background,
             drawing_on.then(|| overlay.clone()),
             display_key,
+            Arc::clone(&cruise_aligned),
         )
         .map_err(|e| ("disconnected", e))?;
 
@@ -3717,6 +3753,7 @@ fn ensure_connected_session_coded<'a>(
             key: desired_key,
             client,
             sender,
+            cruise_aligned,
             provider: service.provider.clone(),
             provider_spec: service.spec.clone(),
             scope_description: scope.description.clone(),
@@ -3913,6 +3950,16 @@ fn execute_task(
     let mut on_frame = crate::funnel::once_captured(|| {
         report(crate::funnel::Stage::Permissions);
     });
+    let live_provider = if service.provider == "raixis" && profile.as_ref().is_some_and(|p| p.qwen_realtime) {
+        Some(RAIXIS_QWEN_LIVE)
+    } else {
+        None
+    };
+    let live_text = live_provider.is_some();
+    session
+        .cruise_aligned
+        .store(should_align_cruise(session.key.mode, live_provider), Ordering::Release);
+
     let first_sent = match session.client.capture_once() {
         Ok(sent) => sent,
         Err(err) => {
@@ -3926,13 +3973,6 @@ fn execute_task(
     if session.client.stopped() {
         return Ok(json!({"stopped": true, "reason": "escape", "text": "", "needs_input": false}));
     }
-
-    let live_provider = if service.provider == "raixis" && profile.as_ref().is_some_and(|p| p.qwen_realtime) {
-        Some(RAIXIS_QWEN_LIVE)
-    } else {
-        None
-    };
-    let live_text = live_provider.is_some();
 
     run.check()?;
     if let Err(err) = session.client.send_text_with_live_provider(&text, live_provider) {
@@ -4559,6 +4599,10 @@ fn execute_live(
     });
     let (first_sent, bridge, audio_err_rx, first_captured_at) = {
         let session = slot.as_mut().expect("live session connected");
+        session.cruise_aligned.store(
+            should_align_cruise(session.key.mode, Some(live_provider)),
+            Ordering::Release,
+        );
         let sent = match session.client.capture_once() {
             Ok(sent) => sent,
             Err(err) => {
@@ -5717,6 +5761,10 @@ fn execute_live(
                     bridge.clear_pending_audio();
                     while audio_err_rx.try_recv().is_ok() {}
 
+                    re_session.cruise_aligned.store(
+                        should_align_cruise(re_session.key.mode, Some(live_provider)),
+                        Ordering::Release,
+                    );
                     let now_re = Instant::now();
                     pacer = FramePacer::default();
                     last_sample = now_re;
@@ -8885,6 +8933,163 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
     }
 
     #[test]
+    fn pointer_visual_is_retired_even_for_legacy_true_requests() {
+        use freefall_client_core::backend::Overlay;
+        use freefall_client_core::fakes;
+        use freefall_client_core::protocol::InkDraw;
+        use freefall_client_core::transport::{Incoming, Transport, mem_pair};
+
+        assert!(!pointer_visual_for_request(&json!({})));
+        assert!(!pointer_visual_for_request(&json!({"pointer": false})));
+        assert!(!pointer_visual_for_request(&json!({"pointer": true})));
+        assert!(!pointer_visual_for_request(&json!({"pointer_visual": true})));
+        assert!(!pointer_visual_for_request(&json!({
+            "mode": "drive",
+            "scope": "screen",
+            "target": "pointer",
+            "pointer": true,
+            "pointer_visual": true,
+        })));
+
+        // End-to-end Client + counting Overlay proof: even with legacy `"pointer": true` /
+        // `"pointer_visual": true` payloads, executing a `click` command never triggers pointer
+        // VFX (`begin_pointer == 0`, `finish_pointer == 0`) while `ink.draw` annotations still
+        // render (`draw == 1`).
+        struct CountingOverlay {
+            begin_pointer: Arc<AtomicU32>,
+            finish_pointer: Arc<AtomicU32>,
+            draw: Arc<AtomicU32>,
+        }
+        impl Overlay for CountingOverlay {
+            fn supports_draw(&self) -> bool {
+                true
+            }
+            fn supports_norm1000(&self) -> bool {
+                true
+            }
+            fn draw(&mut self, _ink: &InkDraw, _region: [f64; 4], _frame: Option<[u32; 2]>) {
+                self.draw.fetch_add(1, Ordering::Relaxed);
+            }
+            fn begin_pointer(
+                &mut self,
+                _serial: u64,
+                _region: [f64; 4],
+                _frame: [u32; 2],
+                _x: f64,
+                _y: f64,
+                _verb: &str,
+                _live: bool,
+            ) {
+                self.begin_pointer.fetch_add(1, Ordering::Relaxed);
+            }
+            fn finish_pointer(&mut self, _serial: u64, _ok: bool, _verb: &str) {
+                self.finish_pointer.fetch_add(1, Ordering::Relaxed);
+            }
+            fn clear(&mut self) {}
+        }
+
+        let begin_pointer = Arc::new(AtomicU32::new(0));
+        let finish_pointer = Arc::new(AtomicU32::new(0));
+        let draw = Arc::new(AtomicU32::new(0));
+
+        let (mut backends, handles) = fakes::backends();
+        backends.overlay = Some(Box::new(CountingOverlay {
+            begin_pointer: Arc::clone(&begin_pointer),
+            finish_pointer: Arc::clone(&finish_pointer),
+            draw: Arc::clone(&draw),
+        }));
+        let (client_end, mut peer) = mem_pair();
+        let mut cfg = ClientConfig::new(freefall_windows::CLIENT_NAME);
+        cfg.mode = Mode::Drive;
+        cfg.pointer_visual = pointer_visual_for_request(&json!({
+            "pointer": true,
+            "pointer_visual": true,
+        }));
+        assert!(!cfg.pointer_visual);
+
+        let mut client = Client::new(cfg, client_end, backends);
+        let handshake = thread::spawn(move || {
+            let Some(Incoming::Text(create_raw)) = peer.recv(Duration::from_secs(1)).unwrap() else {
+                panic!("expected session.create");
+            };
+            let create: Value = serde_json::from_str(&create_raw).unwrap();
+            assert_eq!(create["type"], "session.create");
+            peer.send_text(
+                json!({
+                    "type": "session.created",
+                    "id": "evt_b",
+                    "session": "s_1",
+                    "ts": 1.0,
+                    "data": {"session": "s_1", "brain": "freefall/0.2"},
+                })
+                .to_string(),
+            )
+            .unwrap();
+            peer
+        });
+        client.start(Duration::from_secs(1)).unwrap();
+        let mut peer = handshake.join().unwrap();
+
+        assert!(client.capture_once().unwrap());
+        let Some(Incoming::Binary(_)) = peer.recv(Duration::from_secs(1)).unwrap() else {
+            panic!("expected binary frame");
+        };
+        let Some(Incoming::Text(meta_raw)) = peer.recv(Duration::from_secs(1)).unwrap() else {
+            panic!("expected media.frame.meta");
+        };
+        let meta: Value = serde_json::from_str(&meta_raw).unwrap();
+        assert_eq!(meta["type"], "media.frame.meta");
+
+        peer.send_text(
+            json!({
+                "type": "computer.commands",
+                "id": "evt_cmd",
+                "session": "s_1",
+                "ts": 2.0,
+                "data": {
+                    "cmds": [{
+                        "cmd_id": "click_1",
+                        "line": "click 100 100",
+                        "frame_seq": 1,
+                        "mode": "drive",
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        client.pump(Duration::from_millis(200)).unwrap();
+        let Some(Incoming::Text(res_raw)) = peer.recv(Duration::from_secs(1)).unwrap() else {
+            panic!("expected computer.command.results");
+        };
+        let res: Value = serde_json::from_str(&res_raw).unwrap();
+        assert_eq!(res["type"], "computer.command.results");
+        assert_eq!(res["data"]["results"][0]["ok"], json!(true));
+        assert!(!handles.posted.borrow().is_empty());
+
+        peer.send_text(
+            json!({
+                "type": "ink.draw",
+                "id": "evt_ink",
+                "session": "s_1",
+                "ts": 3.0,
+                "data": {
+                    "shape": "rect",
+                    "params": {"x": 100, "y": 100, "w": 200, "h": 100},
+                    "coord_space": "norm_1000",
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        client.pump(Duration::from_millis(200)).unwrap();
+
+        assert_eq!(begin_pointer.load(Ordering::Relaxed), 0);
+        assert_eq!(finish_pointer.load(Ordering::Relaxed), 0);
+        assert_eq!(draw.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
     fn session_key_reuses_persistent_ws_across_text_and_live_runs_cleanly() {
         use freefall_client_core::fakes;
         use freefall_client_core::session::VoiceOutput;
@@ -8898,7 +9103,6 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
             true,
             "standard",
             true,
-            true,
             false,
             false,
         );
@@ -8909,7 +9113,6 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
             "screen:65537,0,0,1920,1080",
             true,
             "standard",
-            true,
             true,
             false,
             false,
@@ -9610,4 +9813,69 @@ fn dialogue_consent_requires_voice_request_and_live_mic_and_forbids_ui_approval(
     let (no_dec, no_status) = resolve_confirm_text(&pending, &cid, "取消", start + Duration::from_millis(100));
     assert_eq!(no_dec, Some((cid, false)));
     assert_eq!(no_status.unwrap(), "declined");
+}
+
+#[test]
+fn stardive_live_provider_gating_matches_macos_for_aligned_cruise_capture() {
+    assert!(is_stardive_live_provider(Some(RAIXIS_QWEN_LIVE)));
+    assert!(is_stardive_live_provider(Some("qwen-direct")));
+    assert!(is_stardive_live_provider(Some(
+        "qwen-direct:qwen3.8-omni-flash-realtime"
+    )));
+    assert!(is_stardive_live_provider(Some("  qwen-direct  ")));
+
+    assert!(!is_stardive_live_provider(None));
+    assert!(!is_stardive_live_provider(Some("")));
+    assert!(!is_stardive_live_provider(Some("   ")));
+    assert!(!is_stardive_live_provider(Some(RAIXIS_REALTIME_LIVE)));
+    assert!(!is_stardive_live_provider(Some(RAIXIS_SEED)));
+    assert!(!is_stardive_live_provider(Some("seed-realtime:1.3.0.0")));
+    assert!(!is_stardive_live_provider(Some("openai:gpt-5")));
+
+    // Drive + StarDive Qwen enables 32x32-aligned cruise; Background stays proportional
+    // because Windows Background does not advertise `seed.direct`.
+    assert!(should_align_cruise(Mode::Drive, Some(RAIXIS_QWEN_LIVE)));
+    assert!(should_align_cruise(Mode::Drive, Some("qwen-direct")));
+    assert!(should_align_cruise(
+        Mode::Drive,
+        Some("qwen-direct:qwen3.8-omni-flash-realtime")
+    ));
+    assert!(!should_align_cruise(Mode::Background, Some(RAIXIS_QWEN_LIVE)));
+    assert!(!should_align_cruise(Mode::Background, Some("qwen-direct")));
+    assert!(!should_align_cruise(Mode::Drive, None));
+    assert!(!should_align_cruise(Mode::Drive, Some(RAIXIS_REALTIME_LIVE)));
+    assert!(!should_align_cruise(Mode::Drive, Some(RAIXIS_SEED)));
+    assert!(!should_align_cruise(Mode::Drive, Some("openai:gpt-5")));
+
+    // Lifecycle transitions on the shared AtomicBool flag:
+    // StarDive Drive live -> turn exit reset -> idle UI turn -> StarDive Drive text ->
+    // non-StarDive classic text -> reconnect while muted (Drive vs Background).
+    let flag = Arc::new(AtomicBool::new(false));
+    flag.store(
+        should_align_cruise(Mode::Drive, Some(RAIXIS_QWEN_LIVE)),
+        Ordering::Release,
+    );
+    assert!(flag.load(Ordering::Acquire));
+    // RunLive exit resets flag so subsequent idle UI turns stay proportional.
+    flag.store(false, Ordering::Release);
+    assert!(!flag.load(Ordering::Acquire));
+    // StarDive Drive text re-enables alignment; classic BYOK text clears it cleanly.
+    flag.store(
+        should_align_cruise(Mode::Drive, Some(RAIXIS_QWEN_LIVE)),
+        Ordering::Release,
+    );
+    assert!(flag.load(Ordering::Acquire));
+    flag.store(should_align_cruise(Mode::Drive, None), Ordering::Release);
+    assert!(!flag.load(Ordering::Acquire));
+    // Reconnect while muted sets Drive=true, Background=false before unmute capture.
+    flag.store(
+        should_align_cruise(Mode::Drive, Some(RAIXIS_QWEN_LIVE)),
+        Ordering::Release,
+    );
+    assert!(flag.load(Ordering::Acquire));
+    flag.store(
+        should_align_cruise(Mode::Background, Some(RAIXIS_QWEN_LIVE)),
+        Ordering::Release,
+    );
+    assert!(!flag.load(Ordering::Acquire));
 }

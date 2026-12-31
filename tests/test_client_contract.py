@@ -276,6 +276,7 @@ def test_all_contract_json_files_parse_and_have_valid_schemas():
         "platform_params.json",
         "budget_params.json",
         "parity_matrix.json",
+        "open_resolution.json",
         "plan_cases.json",
         "ax_guard_cases.json",
         "client_state_cases.json",
@@ -440,6 +441,7 @@ def _load_platform_param_sources() -> dict[str, str]:
         "swift_event_plan": "app/Sources/FreefallCore/EventPlan.swift",
         "swift_client_session": "app/Sources/FreefallClient/ClientSession.swift",
         "swift_capture": "app/Sources/FreefallClient/Capture.swift",
+        "swift_secure_mask": "app/Sources/FreefallClient/SecureFieldMask.swift",
         "swift_executor": "app/Sources/FreefallClient/Executor.swift",
         "swift_ax_guard": "app/Sources/FreefallClient/LocalAXGuard.swift",
         "swift_app_state": "app/Sources/FreefallApp/AppState.swift",
@@ -477,6 +479,7 @@ def _assert_platform_params_live_bound(params: dict, sources: dict[str, str]) ->
     swift_event_plan = sources["swift_event_plan"]
     swift_client_session = sources["swift_client_session"]
     swift_capture = sources["swift_capture"]
+    swift_secure_mask = sources["swift_secure_mask"]
     swift_executor = sources["swift_executor"]
     swift_ax_guard = sources["swift_ax_guard"]
     swift_app_state = sources["swift_app_state"]
@@ -558,6 +561,24 @@ def _assert_platform_params_live_bound(params: dict, sources: dict[str, str]) ->
 
     assert inv["secure_hold_pixel_delay_ms"] == 0
     assert "SecureFieldMask.shared.verdict" in swift_capture and "pub(super) fn safe_area" in win_review
+    assert f"static let focusWait = {inv['secure_mask_focus_wait_ms'] / 1000.0}" in swift_secure_mask
+    assert f"CAPTURE_MASK_FOCUS_WAIT_MS: u64 = {inv['secure_mask_focus_wait_ms']};" in win_review
+    assert (
+        f"static let messagingTimeout: Float = {inv['secure_mask_messaging_timeout_ms'] / 1000.0}" in swift_secure_mask
+    )
+    assert f"CAPTURE_MASK_UIA_TIMEOUT_MS: u32 = {inv['secure_mask_messaging_timeout_ms']};" in win_review
+    assert f"maxNodes: Int = {inv['secure_mask_scan_max_nodes']}" in swift_secure_mask
+    assert f"CAPTURE_MASK_SCAN_MAX_NODES: usize = {inv['secure_mask_scan_max_nodes']};" in win_review
+    assert f"deadline: Double = {inv['secure_mask_scan_deadline_ms'] / 1000.0}" in swift_secure_mask
+    assert (
+        f"CAPTURE_MASK_SCAN_DEADLINE: Duration = Duration::from_millis({inv['secure_mask_scan_deadline_ms']});"
+        in win_review
+    )
+    assert f"var pacer = FramePacer(minInterval: {inv['secure_mask_sample_min_interval_ms'] / 1000.0})" in swift_capture
+    assert (
+        f"CAPTURE_MASK_SAMPLE_MIN_INTERVAL: Duration = Duration::from_millis({inv['secure_mask_sample_min_interval_ms']});"
+        in win_review
+    )
     assert inv["ax_query_budget_max_ms"] == max(
         adapt["ax_query_budget_ms"]["macos"]["sensitive"],
         adapt["ax_query_budget_ms"]["windows"]["sensitive"],
@@ -774,7 +795,13 @@ def test_contract_docs_and_fixtures_contain_no_local_paths_or_untracked_decision
     for path in targets:
         rel = path.relative_to(ROOT)
         text = path.read_text(encoding="utf-8")
-        assert "file://" not in text, f"{rel} contains hardcoded file:// URI"
+        if path.name == "open_resolution.json":
+            # Synthetic RFC test input `file:///etc/passwd` is allowed only in open_resolution.json;
+            # local user/repo `file://` URIs remain strictly banned everywhere.
+            scrubbed = text.replace('"file:///etc/passwd"', '""')
+            assert "file://" not in scrubbed, f"{rel} contains disallowed file:// URI"
+        else:
+            assert "file://" not in text, f"{rel} contains hardcoded file:// URI"
         assert "/Users/" not in text, f"{rel} contains hardcoded /Users/ path"
         assert "/home/" not in text, f"{rel} contains hardcoded /home/ path"
         assert not WIN_USER_PATH_RE.search(text), f"{rel} contains Windows user path"
@@ -1478,3 +1505,176 @@ def test_structured_error_feedback_contract_and_no_macos_prose_rewriting():
     app_state_swift = (ROOT / "app/Sources/FreefallApp/AppState.swift").read_text(encoding="utf-8")
     assert "func taskFeedback(" not in companion_swift, "CompanionNotice.taskFeedback must be retired (A8)"
     assert "func localizeLiveError(" not in app_state_swift, "AppState.localizeLiveError must be retired (A8)"
+
+
+def test_cap_ux_06_no_unilateral_pointer_vfx_contract():
+    """CAP-UX-06 / R-PROD-20: neither platform unilaterally enables animated action-execution pointer VFX."""
+    matrix = json.loads((CONTRACT_DIR / "parity_matrix.json").read_text(encoding="utf-8"))
+    by_id = {cap["id"]: cap for cap in matrix["capabilities"]}
+    assert "CAP-UX-06" in by_id, "parity_matrix.json must register CAP-UX-06 (R-PROD-20)"
+    cap = by_id["CAP-UX-06"]
+    assert cap["area"] == "ux"
+    assert cap["rule"] == "R-PROD-20"
+    assert cap["macos"]["status"] == "implemented"
+    assert cap["windows"]["status"] == "implemented"
+    doc = (ROOT / "docs/design/client-contract.md").read_text(encoding="utf-8")
+    assert "R-PROD-20" in doc
+    session_host = (ROOT / "clients/windows-app/src-tauri/src/session_host.rs").read_text(encoding="utf-8")
+    assert "fn pointer_visual_for_request(_req: &Value) -> bool {\n    false\n}" in session_host
+
+
+def test_open_resolution_fixture_and_cap_open_and_prim04_contract_coverage():
+    """CAP-OPEN-01 & CAP-PRIM-04: validate open_resolution.json, parity_matrix entries, and Contract-as-You-Build rules."""
+    from freefall.open_links import instant_link, link_error
+
+    # Windows drive-letter paths pass through link_error and instant_link without open_scheme_refused,
+    # while true unknown single-letter schemes without slash/backslash remain refused.
+    assert link_error(r"C:\Users\alice\Desktop") is None
+    assert link_error("D:/Projects") is None
+    assert instant_link(r"C:\Users\alice\Desktop") is None
+    assert (link_error("x:foo") or "").startswith("open_scheme_refused")
+
+    fixture = _load_json("open_resolution.json")
+    assert isinstance(fixture.get("description"), str) and len(fixture["description"]) >= 20
+
+    # 1. URL validation cases must match Python brain open_links.link_error 1:1.
+    url_cases = fixture["url_cases"]
+    assert len(url_cases) >= 8
+    seen_ids: set[str] = set()
+    for case in url_cases:
+        cid = case["id"]
+        assert cid not in seen_ids, f"duplicate open_resolution id {cid}"
+        seen_ids.add(cid)
+        assert isinstance(case["rule"], str) and case["rule"].startswith("R-OPEN-")
+        raw = case["input"]
+        expect = case["expect"]
+        assert expect in ("url", "draft", "error", "not_url"), cid
+        err = link_error(raw)
+        if expect == "error":
+            assert err is not None, f"{cid}: expected link_error for {raw!r}"
+            got_code = err.split(":", 1)[0].strip()
+            assert got_code == case["expect_error"], f"{cid}: expected {case['expect_error']}, got {got_code}"
+        else:
+            assert err is None, f"{cid}: unexpected link_error for {raw!r}: {err}"
+            if expect in ("url", "draft"):
+                assert raw.lower().startswith(f"{case['expect_scheme']}:"), cid
+
+    # 2. Folder resolution cases schema check.
+    folder_cases = fixture["folder_cases"]
+    assert len(folder_cases) >= 10
+    for case in folder_cases:
+        cid = case["id"]
+        assert cid not in seen_ids, f"duplicate open_resolution id {cid}"
+        seen_ids.add(cid)
+        assert isinstance(case["rule"], str) and case["rule"].startswith("R-OPEN-")
+        assert isinstance(case["input"], str) and case["input"]
+        assert case["expect_subpath"] is None or isinstance(case["expect_subpath"], str), cid
+
+    # 2b. System default-browser queries schema check (CAP-OPEN-01 symmetric across macOS & Windows).
+    browser_queries = fixture["default_browser_queries"]
+    assert len(browser_queries) >= 7
+    positive_browser_queries = set()
+    for case in browser_queries:
+        cid = case["id"]
+        assert cid not in seen_ids, f"duplicate open_resolution id {cid}"
+        seen_ids.add(cid)
+        assert isinstance(case["rule"], str) and case["rule"].startswith("R-OPEN-")
+        assert isinstance(case["query"], str) and case["query"].strip()
+        assert isinstance(case["expect_is_default_browser"], bool), cid
+        if case["expect_is_default_browser"]:
+            positive_browser_queries.add(case["query"].strip().lower())
+    assert positive_browser_queries == {"浏览器", "browser", "默认浏览器", "系统默认浏览器", "default browser"}
+
+    # 3. App multi-ID matching cases schema check.
+    app_cases = fixture["app_cases"]
+    assert len(app_cases) >= 7
+    for case in app_cases:
+        cid = case["id"]
+        assert cid not in seen_ids, f"duplicate open_resolution id {cid}"
+        seen_ids.add(cid)
+        assert isinstance(case["rule"], str) and case["rule"].startswith("R-OPEN-")
+        assert isinstance(case["query"], str) and case["query"]
+        assert case["expect_outcome"] in ("found", "ambiguous", "not_found"), cid
+        catalog = case["catalog"]
+        assert isinstance(catalog, list) and catalog, cid
+        entry_ids = {e["id"] for e in catalog}
+        assert len(entry_ids) == len(catalog), f"{cid}: duplicate catalog entry id"
+        if case["expect_outcome"] == "found":
+            assert case["expect_winner_id"] in entry_ids, cid
+        else:
+            assert case["expect_winner_id"] is None, cid
+
+    # 4. parity_matrix.json must register CAP-OPEN-01 and CAP-PRIM-04 as implemented on both macOS and Windows.
+    matrix = _load_json("parity_matrix.json")
+    caps_by_id = {c["id"]: c for c in matrix["capabilities"]}
+    for cap_id in ("CAP-OPEN-01", "CAP-PRIM-04"):
+        assert cap_id in caps_by_id, f"parity_matrix.json missing {cap_id}"
+        cap = caps_by_id[cap_id]
+        for side in ("macos", "windows"):
+            assert cap[side]["status"] == "implemented", f"{cap_id}.{side} must be implemented"
+            assert cap[side].get("code"), f"{cap_id}.{side} must list code paths"
+            assert cap[side].get("tests"), f"{cap_id}.{side} must list test paths"
+
+    # 5. Contract-as-You-Build develop-time discipline must be present across all AI entrypoint docs.
+    for rel in ("AGENTS.md", "CLAUDE.md", ".github/pull_request_template.md", "docs/design/client-contract.md"):
+        text = (ROOT / rel).read_text(encoding="utf-8")
+        assert "Contract-as-You-Build" in text, f"{rel} must document Contract-as-You-Build develop-time rule"
+    doc_text = (ROOT / DOC_REL).read_text(encoding="utf-8")
+    for required_token in ("CAP-OPEN-01", "CAP-PRIM-04", "open_resolution.json", "MAPVK_VK_TO_VSC"):
+        assert required_token in doc_text, f"{DOC_REL} missing required contract section/token {required_token!r}"
+
+
+def test_cap_vision_01_aligned_cruise_contract_and_tile_grid_fixture():
+    """CAP-VISION-01 / R-TIME-11: macOS & Windows StarDive 32x32-aligned cruise sizing parity."""
+    from freefall.stardive.vision import (
+        CRUISE_TOKEN_BUDGET,
+        TILE_SIZE,
+        compute_tile_dimensions,
+        same_tiled_surface,
+    )
+    from freefall.types import Frame
+
+    fixture_path = ROOT / "tests/fixtures/tile_grid_parity.json"
+    assert fixture_path.is_file(), "missing shared tests/fixtures/tile_grid_parity.json"
+    cases = json.loads(fixture_path.read_text(encoding="utf-8"))
+    assert len(cases) >= 25
+    for case in cases:
+        w, h, _ = compute_tile_dimensions(
+            int(case["widthPt"] * case["scale"]),
+            int(case["heightPt"] * case["scale"]),
+            budget_tokens=CRUISE_TOKEN_BUDGET,
+            tile_size=TILE_SIZE,
+        )
+        assert (w, h) == (case["width"], case["height"]), case
+        # Idempotency required for Brain passthrough_jpeg zero-reencode fast path
+        # (holds for every real display above the 0.41x tiny-surface lift floor).
+        if w * h >= int(CRUISE_TOKEN_BUDGET * (TILE_SIZE**2) * (0.41**2)):
+            assert compute_tile_dimensions(w, h, budget_tokens=CRUISE_TOKEN_BUDGET, tile_size=TILE_SIZE)[:2] == (w, h)
+
+    # 4K / 2K / 1080p StarDive cruise (1152x640) must match rounded inspect frames in same_tiled_surface.
+    for phys_w, phys_h, exp_cruise, exp_inspect in (
+        (3840, 2160, (1152, 640), (2048, 1152)),
+        (2560, 1440, (1152, 640), (2048, 1152)),
+        (1920, 1080, (1152, 640), (1920, 1080)),
+        (3440, 1440, (1312, 544), (2048, 857)),
+        (2160, 3840, (640, 1152), (1152, 2048)),
+    ):
+        assert compute_tile_dimensions(phys_w, phys_h)[:2] == exp_cruise
+        f_cruise = Frame(b"c", *exp_cruise, 0.0, meta={"meta_received": True, "display": 1, "scale": 1.0})
+        f_inspect = Frame(b"i", *exp_inspect, 0.0, meta={"meta_received": True, "display": 1, "scale": 1.0})
+        assert same_tiled_surface(f_cruise, f_inspect)
+        assert same_tiled_surface(f_inspect, f_cruise)
+
+    # parity_matrix.json must register CAP-VISION-01 as implemented on both macOS and Windows.
+    matrix = _load_json("parity_matrix.json")
+    caps_by_id = {cap["id"]: cap for cap in matrix["capabilities"]}
+    assert "CAP-VISION-01" in caps_by_id, "parity_matrix.json missing CAP-VISION-01"
+    cap = caps_by_id["CAP-VISION-01"]
+    assert cap["rule"] == "R-TIME-11"
+    assert cap["macos"]["status"] == "implemented"
+    assert cap["windows"]["status"] == "implemented"
+
+    # client-contract.md must document R-TIME-11 and tile_grid_parity.json.
+    doc = (ROOT / "docs/design/client-contract.md").read_text(encoding="utf-8")
+    for token in ("R-TIME-11", "CAP-VISION-01", "tile_grid_parity.json", "passthrough_jpeg"):
+        assert token in doc, f"docs/design/client-contract.md missing {token}"
