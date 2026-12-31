@@ -702,6 +702,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         self.active_vad_type: str | None = None
         self._sent_any_audio = False
         self._ws_turn_items: list[_WsTurn] = []
+        self._ws_seen_item_ids: set[str] = set()
         self._goal_item_id: str | None = None
         self._pinned_audio_item_id: str | None = None
         self._stale_pinned_ids: list[str] = []
@@ -761,6 +762,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         self._ws_turn_items.clear()
         self._ws_observed_image_tokens = 0
         self._ws_base_compactions = None
+        self._ws_seen_item_ids.clear()
         self._goal_item_id = None
         self._pinned_audio_item_id = None
         self._stale_pinned_ids.clear()
@@ -1702,6 +1704,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         on_transcript_delta: Callable[[str], None] | None = None,
         on_transcript_completed: Callable[[str], None] | None = None,
         on_delta: Callable[[str], Awaitable[None] | None] | None = None,
+        wait_for_transcript_s: float = 0.0,
     ) -> TurnTelemetry:
         """Read one DashScope native-VAD turn while audio/images stream concurrently."""
         ws = prep["ws"]
@@ -1730,9 +1733,26 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         acc: list[str] = []
         cur_item_ids: list[str] = []
         seen_item_ids: set[str] = set()
+        prior_item_ids: set[str] = set(self._ws_seen_item_ids)
+        for prev_turn in self._ws_turn_items:
+            prior_item_ids.update(prev_turn.item_ids)
+            if prev_turn.audio_item_id:
+                prior_item_ids.add(prev_turn.audio_item_id)
         audio_item = ""
+        transcript_seen = False
         completed = False
         idle_aborted = False
+
+        def _is_stale_transcript_item(ev_obj: dict[str, object]) -> bool:
+            ev_iid = str(ev_obj.get("item_id") or "")
+            if not ev_iid:
+                return False
+            if audio_item and ev_iid != audio_item:
+                return True
+            if not audio_item and ev_iid in prior_item_ids:
+                return True
+            return False
+
         recoverable_drop = False
         remaining = self.timeout_s
         max_stream_budget = self.timeout_s * 3.0
@@ -1742,6 +1762,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             if not raw_id:
                 return
             iid = str(raw_id)
+            self._ws_seen_item_ids.add(iid)
             if output and output_ids is not None:
                 output_ids.add(iid)
             if iid == self._goal_item_id or iid in seen_item_ids:
@@ -1846,11 +1867,16 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                             audio_item = committed_id
                         _record_item(committed_id)
                 elif et == "conversation.item.input_audio_transcription.delta":
+                    if _is_stale_transcript_item(ev):
+                        continue
                     preview = f"{ev.get('text') or ''}{ev.get('stash') or ''}"
                     if preview and on_transcript_delta is not None:
                         on_transcript_delta(preview)
                 elif et == "conversation.item.input_audio_transcription.completed":
+                    if _is_stale_transcript_item(ev):
+                        continue
                     transcript = str(ev.get("transcript") or "")
+                    transcript_seen = True
                     if (
                         transcript.strip()
                         and not steering
@@ -1860,6 +1886,10 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                         self._pinned_voice_transcript = _sanitize_pinned_voice_transcript(transcript)
                     if on_transcript_completed is not None:
                         on_transcript_completed(transcript)
+                elif et == "conversation.item.input_audio_transcription.failed":
+                    if _is_stale_transcript_item(ev):
+                        continue
+                    transcript_seen = True
                 elif et == "conversation.item.created":
                     item = ev.get("item") or {}
                     iid = str(item.get("id") or "")
@@ -1925,6 +1955,83 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     break
 
             completed = not (tel.cancelled or tel.error or idle_aborted)
+            retire_late_ws = False
+            if (
+                completed
+                and wait_for_transcript_s > 0
+                and not transcript_seen
+                and (cancel_event is None or not cancel_event.is_set())
+            ):
+                deadline = time.monotonic() + float(wait_for_transcript_s)
+                while not transcript_seen:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0 or (cancel_event is not None and cancel_event.is_set()):
+                        break
+                    recv_late = asyncio.create_task(ws.recv())
+                    waiters_late: set[asyncio.Task[object]] = {recv_late}
+                    cancel_late: asyncio.Task[object] | None = (
+                        asyncio.create_task(cancel_event.wait()) if cancel_event is not None else None
+                    )
+                    if cancel_late is not None:
+                        waiters_late.add(cancel_late)
+                    try:
+                        done_late, pending_late = await asyncio.wait(
+                            waiters_late, timeout=rem, return_when=asyncio.FIRST_COMPLETED
+                        )
+                        for p_late in pending_late:
+                            p_late.cancel()
+                        if pending_late:
+                            await asyncio.gather(*pending_late, return_exceptions=True)
+                        if not done_late:
+                            break
+                        if cancel_late is not None and (
+                            cancel_late in done_late or (cancel_event is not None and cancel_event.is_set())
+                        ):
+                            if recv_late in done_late and not recv_late.cancelled():
+                                with suppress(Exception):
+                                    recv_late.exception()
+                            break
+                        raw_late = recv_late.result()
+                    except (TimeoutError, asyncio.TimeoutError):
+                        break
+                    except ConnectionClosed:
+                        retire_late_ws = True
+                        break
+                    except asyncio.CancelledError:
+                        for w_late in waiters_late:
+                            if not w_late.done():
+                                w_late.cancel()
+                        await asyncio.gather(*waiters_late, return_exceptions=True)
+                        raise
+                    if not isinstance(raw_late, (str, bytes, bytearray)):
+                        continue
+                    try:
+                        ev_late = json.loads(raw_late)
+                    except Exception:
+                        continue
+                    et_late = ev_late.get("type", "")
+                    if et_late == "conversation.item.input_audio_transcription.delta":
+                        if _is_stale_transcript_item(ev_late):
+                            continue
+                        preview = f"{ev_late.get('text') or ''}{ev_late.get('stash') or ''}"
+                        if preview and on_transcript_delta is not None:
+                            on_transcript_delta(preview)
+                    elif et_late == "conversation.item.input_audio_transcription.completed":
+                        if _is_stale_transcript_item(ev_late):
+                            continue
+                        transcript = str(ev_late.get("transcript") or "")
+                        transcript_seen = True
+                        if on_transcript_completed is not None:
+                            on_transcript_completed(transcript)
+                        break
+                    elif et_late == "conversation.item.input_audio_transcription.failed":
+                        if _is_stale_transcript_item(ev_late):
+                            continue
+                        transcript_seen = True
+                        break
+                    elif et_late in ("input_audio_buffer.speech_started", "error"):
+                        retire_late_ws = True
+                        break
             recoverable_drop = (
                 bool(tel.error) and not tel.cancelled and (cancel_event is None or not cancel_event.is_set())
             )
@@ -1954,6 +2061,8 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                         )
                     )
                 self._prestreamed.clear()
+                if retire_late_ws and self._ws is ws:
+                    await self._retire_socket(abort=True, preserve_goal=True)
             elif idle_aborted:
                 tel.error = "native_vad_idle_filtered"
                 if self._ws is ws:
