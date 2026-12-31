@@ -25,10 +25,13 @@ pub mod control {
     pub const TAB_ITEM: i32 = 50019;
     pub const TEXT: i32 = 50020;
     pub const TREE_ITEM: i32 = 50024;
+    pub const CUSTOM: i32 = 50025;
+    pub const GROUP: i32 = 50026;
     pub const DATA_ITEM: i32 = 50029;
     pub const DOCUMENT: i32 = 50030;
     pub const SPLIT_BUTTON: i32 = 50031;
     pub const WINDOW: i32 = 50032;
+    pub const PANE: i32 = 50033;
 }
 
 pub fn role(control_type: i32) -> &'static str {
@@ -343,6 +346,25 @@ pub fn plan_point_press(
     } else {
         Ok(None)
     }
+}
+
+/// True when a UIA hit node is passive content (`Text`/`Image`) or a
+/// non-interactive XAML/WinUI/WPF layout wrapper (`Group`/`Custom`/`Pane`
+/// without any interactive control pattern) whose parent may be inspected for
+/// an enclosing pressable control. Never walks past windows, documents, fields,
+/// scrollbars, thumbs, or interactive custom controls.
+pub fn is_passive_press_wrapper(control_type: i32, role: &str, patterns: Patterns) -> bool {
+    if matches!(role, "text" | "image") {
+        return true;
+    }
+    role == "group"
+        && matches!(control_type, control::CUSTOM | control::GROUP | control::PANE)
+        && !patterns.invoke
+        && !patterns.toggle
+        && !patterns.selection_item
+        && !patterns.expand_collapse
+        && !patterns.value
+        && !patterns.default_action
 }
 
 /// Whether a UIA element belongs to a browser / Electron / WebView2 Web DOM
@@ -1057,6 +1079,48 @@ mod tests {
             plan_point_press("button", true, true, invoke, false),
             Err("secure_target")
         );
+    }
+
+    #[test]
+    fn passive_press_wrapper_allows_xaml_layout_wrappers_only_when_non_interactive() {
+        let empty = Patterns::default();
+        // Text and image leaves inside buttons are always passive wrappers
+        assert!(is_passive_press_wrapper(control::TEXT, "text", empty));
+        assert!(is_passive_press_wrapper(control::IMAGE, "image", empty));
+        // Non-interactive XAML/WinUI/WPF Group, Custom, and Pane wrappers inside button templates are passive
+        assert!(is_passive_press_wrapper(control::GROUP, "group", empty));
+        assert!(is_passive_press_wrapper(control::CUSTOM, "group", empty));
+        assert!(is_passive_press_wrapper(control::PANE, "group", empty));
+
+        // Interactive Group/Custom/Pane controls with any action pattern must NOT be skipped
+        for pat in [
+            Patterns { invoke: true, ..empty },
+            Patterns { toggle: true, ..empty },
+            Patterns { selection_item: true, ..empty },
+            Patterns { expand_collapse: true, ..empty },
+            Patterns { value: true, ..empty },
+            Patterns { default_action: true, ..empty },
+        ] {
+            assert!(!is_passive_press_wrapper(control::GROUP, "group", pat));
+            assert!(!is_passive_press_wrapper(control::CUSTOM, "group", pat));
+            assert!(!is_passive_press_wrapper(control::PANE, "group", pat));
+        }
+
+        // Windows, documents, fields, buttons, and non-wrapper controls (e.g. ScrollBar 50014, Thumb 50027) are never wrappers
+        for (ct, r) in [
+            (control::WINDOW, "window"),
+            (control::DOCUMENT, "document"),
+            (control::BUTTON, "button"),
+            (control::EDIT, "field"),
+            (control::COMBO_BOX, "combobox"),
+            (control::SLIDER, "slider"),
+            (control::LIST_ITEM, "row"),
+            (control::DATA_ITEM, "cell"),
+            (50014, "group"), // UIA_ScrollBarControlTypeId
+            (50027, "group"), // UIA_ThumbControlTypeId
+        ] {
+            assert!(!is_passive_press_wrapper(ct, r, empty), "unexpected wrapper for {ct}/{r}");
+        }
     }
 
     #[test]

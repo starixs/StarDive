@@ -26,10 +26,11 @@ use windows::Win32::UI::Accessibility::{
     IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
     IUIAutomationSelectionItemPattern, IUIAutomationTextPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
     TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start, TreeScope_Subtree, UIA_AutomationIdPropertyId,
-    UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId,
-    UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId,
-    UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId, UIA_PROPERTY_ID,
-    UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TextPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
+    UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_CustomControlTypeId,
+    UIA_ExpandCollapsePatternId, UIA_GroupControlTypeId, UIA_HelpTextPropertyId, UIA_InvokePatternId,
+    UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId,
+    UIA_NamePropertyId, UIA_PROPERTY_ID, UIA_PaneControlTypeId, UIA_ProcessIdPropertyId,
+    UIA_SelectionItemPatternId, UIA_TextPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
     UIA_WindowIsModalPropertyId,
 };
 use windows::Win32::UI::HiDpi::{
@@ -58,6 +59,9 @@ const _: () = {
     assert!(UIA_ClassNamePropertyId.0 == property::CLASS_NAME);
     assert!(UIA_WindowIsModalPropertyId.0 == property::WINDOW_IS_MODAL);
     assert!(UIA_IsDialogPropertyId.0 == property::IS_DIALOG);
+    assert!(UIA_CustomControlTypeId.0 == uia::control::CUSTOM);
+    assert!(UIA_GroupControlTypeId.0 == uia::control::GROUP);
+    assert!(UIA_PaneControlTypeId.0 == uia::control::PANE);
 };
 
 /// Bounds of one read, so a huge app cannot stall the session.
@@ -1229,7 +1233,7 @@ impl Accessibility for WinAx {
                 |uia: &IUIAutomation| -> Option<(IUIAutomationElement, IUIAutomationElement, UiaAct)> {
                     let mut el = uia.ElementFromPoint(point).ok()?;
                     let leaf = el.clone();
-                    for depth in 0..3 {
+                    for depth in 0..4 {
                         let el_pid = el.CurrentProcessId().ok().map(|p| p as u32)?;
                         if el_pid != owner_pid && !(allow_frame_host_chrome && el_pid == root_pid) {
                             return None;
@@ -1237,7 +1241,17 @@ impl Accessibility for WinAx {
                         let is_pw = el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(true);
                         let kind = el.CurrentControlType().ok()?.0;
                         let role = uia::role(kind);
-                        if !is_pw && matches!(role, "text" | "image") && depth < 2 {
+                        let mut cached_patterns: Option<Patterns> = None;
+                        let is_wrapper = if matches!(role, "text" | "image") {
+                            true
+                        } else if matches!(kind, uia::control::CUSTOM | uia::control::GROUP | uia::control::PANE) {
+                            let p = Self::patterns(&el);
+                            cached_patterns = Some(p);
+                            uia::is_passive_press_wrapper(kind, role, p)
+                        } else {
+                            false
+                        };
+                        if !is_pw && depth < 3 && is_wrapper {
                             el = uia.ControlViewWalker().and_then(|w| w.GetParentElement(&el)).ok()?;
                             continue;
                         }
@@ -1246,7 +1260,8 @@ impl Accessibility for WinAx {
                             return None;
                         }
                         let enabled = el.CurrentIsEnabled().is_ok_and(|b| b.as_bool());
-                        let act = uia::plan_point_press(role, enabled, is_pw, Self::patterns(&el), true).ok()??;
+                        let patterns = cached_patterns.unwrap_or_else(|| Self::patterns(&el));
+                        let act = uia::plan_point_press(role, enabled, is_pw, patterns, true).ok()??;
                         return Some((leaf, el, act));
                     }
                     None
@@ -1520,7 +1535,7 @@ pub(super) fn background_press(
             return Ok(None);
         };
         let leaf = el.clone();
-        for depth in 0..3 {
+        for depth in 0..4 {
             if el.CurrentProcessId().ok().map(|x| x as u32) != Some(target.pid) {
                 return Err("off_target_window".into());
             }
@@ -1529,7 +1544,17 @@ pub(super) fn background_press(
                 return Ok(None);
             };
             let role = uia::role(kind.0);
-            if !is_pw && matches!(role, "text" | "image") && depth < 2 {
+            let mut cached_patterns: Option<Patterns> = None;
+            let is_wrapper = if matches!(role, "text" | "image") {
+                true
+            } else if matches!(kind.0, uia::control::CUSTOM | uia::control::GROUP | uia::control::PANE) {
+                let p = WinAx::patterns(&el);
+                cached_patterns = Some(p);
+                uia::is_passive_press_wrapper(kind.0, role, p)
+            } else {
+                false
+            };
+            if !is_pw && depth < 3 && is_wrapper {
                 let Ok(parent) = client.ControlViewWalker().and_then(|w| w.GetParentElement(&el)) else {
                     return Ok(None);
                 };
@@ -1543,9 +1568,8 @@ pub(super) fn background_press(
                 return Ok(None);
             }
             let enabled = el.CurrentIsEnabled().is_ok_and(|b| b.as_bool());
-            let Some(act) =
-                uia::plan_point_press(role, enabled, is_pw, WinAx::patterns(&el), false).map_err(str::to_owned)?
-            else {
+            let patterns = cached_patterns.unwrap_or_else(|| WinAx::patterns(&el));
+            let Some(act) = uia::plan_point_press(role, enabled, is_pw, patterns, false).map_err(str::to_owned)? else {
                 return Ok(None);
             };
             let verify = || -> Result<(), String> {
