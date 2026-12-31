@@ -773,6 +773,7 @@ struct SessionKey {
     drawing_on: bool,
     draw_visible: bool,
     seed_direct: bool,
+    allows_app_quit: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -786,6 +787,7 @@ fn build_session_key(
     drawing_on: bool,
     draw_visible: bool,
     seed_direct: bool,
+    allows_app_quit: bool,
 ) -> SessionKey {
     SessionKey {
         brain_pid,
@@ -797,7 +799,24 @@ fn build_session_key(
         drawing_on,
         draw_visible,
         seed_direct,
+        allows_app_quit,
     }
+}
+
+/// Interactive owner desktop opt-in for `app.quit` (`R-QUIT-01` / `CAP-QUIT-01`),
+/// symmetric with macOS `AppState`: requires a non-blank `owner_token` and never
+/// opts in for demo, first-look, quiet, self-test, or shutting-down sessions.
+fn allows_app_quit_for_request(req: &Value, owner_token: Option<&str>) -> bool {
+    owner_token.is_some_and(|t| !t.trim().is_empty())
+        && req["demo"].as_bool() != Some(true)
+        && req["firstLook"].as_bool() != Some(true)
+        && req["quiet"].as_bool() != Some(true)
+        && req["selfTest"].as_bool() != Some(true)
+        && !crate::is_shutting_down()
+}
+
+fn is_app_quit_result(res: &Result<Value, String>) -> bool {
+    res.as_ref().is_ok_and(|v| v["app_quit"] == true)
 }
 
 /// macOS `configureLiveCapabilities`: `seedDirect = !usesRaixis || hostedStarDive`.
@@ -1484,7 +1503,8 @@ pub(crate) fn event_clears_live_turn_handoff(event: &BrainEvent) -> bool {
         | BrainEvent::TaskUpdated(_)
         | BrainEvent::Error(_)
         | BrainEvent::LiveState(_)
-        | BrainEvent::Say(_) => true,
+        | BrainEvent::Say(_)
+        | BrainEvent::AppQuit(_) => true,
         BrainEvent::LiveTranscript(tr) => tr.role == Speaker::Agent && tr.is_final == Some(true),
         _ => false,
     }
@@ -1751,6 +1771,9 @@ impl SessionHost {
         };
         self.send_cmd(cmd)?;
         let result = rx.recv().unwrap_or_else(|_| Err("本机桌面会话已中断。".into()));
+        if is_app_quit_result(&result) {
+            return result;
+        }
         reservation.run.check()?;
         result
     }
@@ -2081,6 +2104,10 @@ impl IdleTurnTracker {
                     !self.task_active
                 }
             }
+            BrainEvent::AppQuit(_) => {
+                self.note_activity(now);
+                true
+            }
             BrainEvent::Say(_)
             | BrainEvent::UiSurface(_)
             | BrainEvent::UiSurfaceClose(_)
@@ -2208,6 +2235,7 @@ fn execute_idle_ui_turn(
     let mut pending_confirm: Option<Card> = None;
     let mut pending_idle_error: Option<BrainErrorDecision> = None;
     let mut drop_session = false;
+    let mut app_quit_requested = false;
     let scope_desc = session.scope_description.clone();
     let provider_name = session.provider.clone();
 
@@ -2391,6 +2419,13 @@ fn execute_idle_ui_turn(
                     let _ = app.emit_to("island", "ui_surface_close", close);
                     let _ = app.emit_to("pinned", "ui_surface_close", close);
                 }
+                BrainEvent::AppQuit(_) => {
+                    pending_confirm = None;
+                    app.state::<NativeAudioService>().interrupt();
+                    drop_session = true;
+                    app_quit_requested = true;
+                    break Ok(());
+                }
                 BrainEvent::Say(s) => {
                     let is_q = s.kind.as_deref() == Some("question");
                     let raw_opts = if is_q {
@@ -2493,6 +2528,10 @@ fn execute_idle_ui_turn(
         }
     };
 
+    if app_quit_requested {
+        *slot = None;
+        return Ok(json!({"ok": true, "app_quit": true}));
+    }
     if let Some(ref mut s) = *slot {
         fail_closed_confirm(app, &mut s.client, &mut pending_confirm, None);
         let _ = s.client.release_input();
@@ -2621,6 +2660,16 @@ fn run_session_worker(
                                 &mut pending_cmd,
                             )
                         });
+                        if is_app_quit_result(&res) {
+                            session.take();
+                            overlay.clear();
+                            voice_enabled.store(false, Ordering::Release);
+                            voice_player.flush();
+                            drop(reservation);
+                            crate::begin_silent_quit(&app);
+                            shutdown_flag.store(true, Ordering::Release);
+                            break;
+                        }
                         let res = reservation.run.finish(&mut session, res);
                         if let Some(ref mut s) = session {
                             s.cruise_aligned.store(false, Ordering::Release);
@@ -2691,6 +2740,16 @@ fn run_session_worker(
                                 &mut pending_cmd,
                             )
                         });
+                        if is_app_quit_result(&res) {
+                            session.take();
+                            overlay.clear();
+                            voice_enabled.store(false, Ordering::Release);
+                            voice_player.flush();
+                            drop(reservation);
+                            crate::begin_silent_quit(&app);
+                            shutdown_flag.store(true, Ordering::Release);
+                            break;
+                        }
                         let res = reservation.run.finish(&mut session, res);
                         if let Some(ref mut s) = session {
                             s.cruise_aligned.store(false, Ordering::Release);
@@ -2787,6 +2846,16 @@ fn run_session_worker(
                         &mut trace,
                     )
                 });
+                if is_app_quit_result(&res) {
+                    session.take();
+                    overlay.clear();
+                    voice_enabled.store(false, Ordering::Release);
+                    voice_player.flush();
+                    crate::begin_silent_quit(&app);
+                    let _ = reply.send(res);
+                    shutdown_flag.store(true, Ordering::Release);
+                    break;
+                }
                 let res = run.finish(&mut session, res);
                 if let Some(ref mut s) = session {
                     s.cruise_aligned.store(false, Ordering::Release);
@@ -2856,6 +2925,20 @@ fn run_session_worker(
                         &raixis_profile,
                     )
                 });
+                if is_app_quit_result(&res) {
+                    session.take();
+                    overlay.clear();
+                    if let Ok(mut g) = live_audio.lock() {
+                        *g = None;
+                    }
+                    app.state::<NativeAudioService>().interrupt();
+                    voice_enabled.store(false, Ordering::Release);
+                    voice_player.flush();
+                    crate::begin_silent_quit(&app);
+                    let _ = reply.send(res);
+                    shutdown_flag.store(true, Ordering::Release);
+                    break;
+                }
                 let res = run.finish(&mut session, res);
                 if let Some(ref mut s) = session {
                     s.cruise_aligned.store(false, Ordering::Release);
@@ -3656,6 +3739,7 @@ fn ensure_connected_session_coded<'a>(
         && app
             .try_state::<crate::OverlayVisibility>()
             .is_some_and(|v| v.0.load(Ordering::Acquire));
+    let allows_app_quit = allows_app_quit_for_request(req, Some(endpoint.owner_token.as_str()));
     let desired_key = build_session_key(
         endpoint.pid,
         &endpoint.ws_url,
@@ -3666,6 +3750,7 @@ fn ensure_connected_session_coded<'a>(
         drawing_on,
         draw_visible,
         seed_direct,
+        allows_app_quit,
     );
 
     let mut reusable = slot
@@ -3726,6 +3811,7 @@ fn ensure_connected_session_coded<'a>(
         cfg.draw_visible = draw_visible;
         cfg.takeover_cooldown_secs = 0.45;
         cfg.owner_token = Some(endpoint.owner_token.clone());
+        cfg.allows_app_quit = allows_app_quit;
 
         let mut client = Client::new(cfg, transport, backends);
         client.final_gate().bind_run(run.input.token.clone());
@@ -3817,6 +3903,13 @@ fn ensure_connected_session_coded<'a>(
 // Only a completed task can be saved as a successful interaction.
 fn task_completed(state: Option<&str>, needs_input: bool) -> bool {
     state == Some("done") && !needs_input
+}
+
+/// Settles `execute_task` cleanly on `Label("Listening")` after `Label("Working")`
+/// when Brain answered without creating a tracked task (e.g. `live_text` turns or
+/// typed self-quit question/cancel/unavailable replies bracketed with `Working`/`Listening`).
+fn should_settle_on_listening(live_text: bool, has_answers: bool, task_state: Option<&str>) -> bool {
+    (live_text || has_answers) && task_state.is_none()
 }
 
 const ALLOWED_TASK_TOKEN_LIMITS: [u64; 4] = [0, 1_000_000, 2_000_000, 5_000_000];
@@ -4005,6 +4098,7 @@ fn execute_task(
     let mut pending_confirm: Option<Card> = None;
 
     let mut escaped_stop = false;
+    let mut app_quit_requested = false;
     let outcome: Result<(), String> = loop {
         run.check()?;
         if shutdown_flag.load(Ordering::Acquire) {
@@ -4184,6 +4278,15 @@ fn execute_task(
                     let _ = app.emit_to("island", "ui_surface_close", close);
                     let _ = app.emit_to("pinned", "ui_surface_close", close);
                 }
+                BrainEvent::AppQuit(_) => {
+                    pending_confirm = None;
+                    voice_enabled.store(false, Ordering::Release);
+                    voice_player.flush();
+                    app.state::<NativeAudioService>().interrupt();
+                    drop_session = true;
+                    app_quit_requested = true;
+                    break Ok(());
+                }
                 BrainEvent::Say(s) => {
                     let is_q = s.kind.as_deref() == Some("question");
                     let raw_opts = if is_q {
@@ -4329,7 +4432,7 @@ fn execute_task(
                         }
                     } else if l.label == "Listening" {
                         if std::mem::take(&mut busy_seen) {
-                            if live_text && task_state.is_none() {
+                            if should_settle_on_listening(live_text, !answers.is_empty(), task_state.as_deref()) {
                                 break Ok(());
                             }
                             match task_state.as_deref() {
@@ -4410,6 +4513,15 @@ fn execute_task(
         }
     };
 
+    if app_quit_requested {
+        *slot = None;
+        return Ok(json!({
+            "text": "",
+            "needs_input": false,
+            "completed": false,
+            "app_quit": true,
+        }));
+    }
     if let Some(ref mut s) = *slot {
         sync_trace_command_results(&s.client, &mut recorded_results_total, trace);
         fail_closed_confirm(app, &mut s.client, &mut pending_confirm, Some(trace));
@@ -4678,6 +4790,7 @@ fn execute_live(
     let mut last_answers: Vec<String> = Vec::new();
     let mut end_error: Option<String> = None;
     let mut ended_muted = false;
+    let mut app_quit_requested = false;
     let live_max = freefall_client_core::runner::live_max_duration();
     let mut hit_limit = false;
     let mut pending_confirm: Option<Card> = None;
@@ -4694,6 +4807,7 @@ fn execute_live(
     let mut pending_turn_error: Option<BrainErrorDecision> = None;
     let mut last_live_emitted_error: Option<BrainErrorDecision> = None;
     let mut recorded_results_total = slot.as_ref().map_or(0, |s| s.client.results_total());
+    let mut last_muted_state_sync = Instant::now();
 
     loop {
         let now_idle = Instant::now();
@@ -5077,6 +5191,18 @@ fn execute_live(
                         BrainEvent::UiSurfaceClose(close) => {
                             let _ = app.emit_to("island", "ui_surface_close", close);
                             let _ = app.emit_to("pinned", "ui_surface_close", close);
+                        }
+                        BrainEvent::AppQuit(_) => {
+                            bridge.active.store(false, Ordering::Release);
+                            bridge.clear_decision_audio();
+                            bridge.clear_pending_audio();
+                            voice_enabled.store(false, Ordering::Release);
+                            voice_player.flush();
+                            app.state::<NativeAudioService>().interrupt();
+                            pending_confirm = None;
+                            need_stop_drain = false;
+                            app_quit_requested = true;
+                            break;
                         }
                         BrainEvent::LiveState(st) => {
                             saw_live_state = true;
@@ -5590,6 +5716,11 @@ fn execute_live(
                             }
                         }
                     }
+                } else if now_idle.saturating_duration_since(last_muted_state_sync)
+                    >= freefall_client_core::runner::STATE_SYNC_INTERVAL
+                {
+                    last_muted_state_sync = now_idle;
+                    let _ = session.client.sync_state();
                 }
             }
         }
@@ -5792,6 +5923,14 @@ fn execute_live(
 
                 match attempt_res {
                     Ok(first_ev) => {
+                        if matches!(first_ev, Some(BrainEvent::AppQuit(_))) {
+                            pending_confirm = None;
+                            voice_enabled.store(false, Ordering::Release);
+                            voice_player.flush();
+                            app.state::<NativeAudioService>().interrupt();
+                            app_quit_requested = true;
+                            break true;
+                        }
                         if should_reset_live_reconnect_attempts(user_muted, first_ev.as_ref()) {
                             reconnect_attempts = 0;
                             if user_muted {
@@ -5820,6 +5959,9 @@ fn execute_live(
                 }
             };
 
+            if app_quit_requested {
+                break;
+            }
             if !reconnected {
                 let msg = format!("{err_prefix}：{last_reconnect_err}");
                 if last_live_emitted_error.is_none() {
@@ -5831,6 +5973,13 @@ fn execute_live(
     }
 
     bridge.active.store(false, Ordering::Release);
+    if app_quit_requested {
+        *slot = None;
+        return Ok(json!({
+            "text": "",
+            "app_quit": true,
+        }));
+    }
     if let Some(ref mut s) = *slot {
         sync_trace_command_results(&s.client, &mut recorded_results_total, &mut turn_trace);
         fail_closed_confirm(app, &mut s.client, &mut pending_confirm, Some(&mut turn_trace));
@@ -9105,6 +9254,7 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
             true,
             false,
             false,
+            true,
         );
         let live_key = build_session_key(
             4242,
@@ -9116,6 +9266,7 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
             true,
             false,
             false,
+            true,
         );
         assert_eq!(text_key, live_key);
 
@@ -9878,4 +10029,88 @@ fn stardive_live_provider_gating_matches_macos_for_aligned_cruise_capture() {
         Ordering::Release,
     );
     assert!(!flag.load(Ordering::Acquire));
+}
+
+#[test]
+fn app_quit_host_gating_handoff_and_idle_tracker_parity() {
+    use freefall_client_core::protocol::brain::{AppQuit, AppQuitReason};
+
+    // Owner token + normal interactive request opts in to app.quit.
+    assert!(allows_app_quit_for_request(
+        &json!({"mode": "drive"}),
+        Some("owner-tok")
+    ));
+    // Missing or whitespace-only owner token fails closed.
+    assert!(!allows_app_quit_for_request(&json!({"mode": "drive"}), None));
+    assert!(!allows_app_quit_for_request(&json!({"mode": "drive"}), Some("")));
+    assert!(!allows_app_quit_for_request(&json!({"mode": "drive"}), Some("   ")));
+    // Demo, first-look, quiet, and self-test requests never opt in to app.quit.
+    assert!(!allows_app_quit_for_request(
+        &json!({"mode": "drive", "demo": true}),
+        Some("owner-tok")
+    ));
+    assert!(!allows_app_quit_for_request(
+        &json!({"mode": "drive", "firstLook": true}),
+        Some("owner-tok")
+    ));
+    assert!(!allows_app_quit_for_request(
+        &json!({"mode": "drive", "quiet": true}),
+        Some("owner-tok")
+    ));
+    assert!(!allows_app_quit_for_request(
+        &json!({"mode": "drive", "selfTest": true}),
+        Some("owner-tok")
+    ));
+
+    // SessionKey distinguishes allows_app_quit so a non-quit session is never reused as quit-capable.
+    let k_yes = build_session_key(
+        1,
+        "ws://127.0.0.1:8765",
+        Mode::Drive,
+        "screen:1",
+        true,
+        "standard",
+        true,
+        false,
+        true,
+        true,
+    );
+    let k_no = build_session_key(
+        1,
+        "ws://127.0.0.1:8765",
+        Mode::Drive,
+        "screen:1",
+        true,
+        "standard",
+        true,
+        false,
+        true,
+        false,
+    );
+    assert_ne!(k_yes, k_no);
+
+    // BrainEvent::AppQuit clears live turn handoff and immediately completes IdleTurnTracker.
+    let quit_ev = BrainEvent::AppQuit(AppQuit {
+        reason: Some(AppQuitReason::UserRequest),
+    });
+    assert!(event_clears_live_turn_handoff(&quit_ev));
+    let t0 = Instant::now();
+    let mut tracker = IdleTurnTracker::new(t0);
+    assert!(tracker.on_event(&quit_ev, t0 + Duration::from_millis(5)));
+
+    // Result helper detects silent self-quit return values cleanly.
+    assert!(is_app_quit_result(&Ok(json!({"text": "", "app_quit": true}))));
+    assert!(!is_app_quit_result(&Ok(json!({"text": "done"}))));
+    assert!(!is_app_quit_result(&Err("stopped".into())));
+
+    // Working -> Say -> Listening settles cleanly for both live_text and non-live_text
+    // when no tracked task is active, without prematurely aborting startup on an async Say
+    // (such as a pinned countdown finishing before Working arrives).
+    assert!(should_settle_on_listening(true, false, None));
+    assert!(should_settle_on_listening(true, true, None));
+    assert!(should_settle_on_listening(false, true, None));
+    assert!(!should_settle_on_listening(false, false, None));
+    assert!(!should_settle_on_listening(true, true, Some("active")));
+    assert!(!should_settle_on_listening(false, true, Some("active")));
+    assert!(!should_settle_on_listening(false, true, Some("stopped")));
 }
