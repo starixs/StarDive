@@ -151,6 +151,7 @@ def test_non_triggering_paths_pass_without_declarations(guard, tmp_path, files):
     [
         "protocol/freefall-protocol.v1.json",
         "src/freefall/commands.py",
+        "src/freefall/open_links.py",
         "src/freefall/config.py",
         "src/freefall/act/events.py",
         "src/freefall/act/keys.py",
@@ -409,6 +410,33 @@ def test_stardive_cmd_triggers_both_rule1_and_rule2_without_false_positives(guar
         repo_root=tmp_path,
     )
     assert res_ok.ok, res_ok.errors
+
+
+@pytest.mark.parametrize(
+    ("path", "platform_side"),
+    [
+        ("app/Sources/FreefallCore/OpenTarget.swift", "macos"),
+        ("app/Sources/FreefallClient/ApplicationNames.swift", "macos"),
+        ("app/Sources/FreefallClient/EventPoster.swift", "macos"),
+        ("app/Sources/FreefallClient/KeyboardLayout.swift", "macos"),
+        ("clients/windows/src/catalog.rs", "windows"),
+        ("clients/windows/src/win/catalog.rs", "windows"),
+        ("clients/windows/src/win/launch.rs", "windows"),
+    ],
+)
+def test_open_and_keyboard_fidelity_surfaces_trigger_both_rule1_and_rule2(guard, tmp_path, path, platform_side):
+    assert guard.is_contracted_path(path), f"{path} must be in CONTRACTED_EXACT"
+    if platform_side == "macos":
+        assert guard.is_macos_parity_path(path)
+    else:
+        assert guard.is_windows_parity_path(path)
+
+    res = guard.evaluate_guard(files=[path], pr_body="", repo_root=tmp_path)
+    assert not res.ok
+    joined = "\n".join(res.errors)
+    assert "Rule 1" in joined, f"{path} must trigger Rule 1: {joined}"
+    assert "Rule 2" in joined, f"{path} must trigger Rule 2: {joined}"
+    assert path in joined
 
 
 def test_parity_matrix_only_edit_does_not_satisfy_rule1(guard, tmp_path):
