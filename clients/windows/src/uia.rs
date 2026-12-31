@@ -367,6 +367,15 @@ pub fn is_passive_press_wrapper(control_type: i32, role: &str, patterns: Pattern
         && !patterns.default_action
 }
 
+/// Resolution when a `background_press` upward traversal sees a different PID:
+/// at `depth == 0` (the clicked leaf itself) a foreign PID is an off-target refusal;
+/// at `depth > 0` (crossing a borderless/popup/CoreWindow root `Pane` into Desktop
+/// `#32769` or `ApplicationFrameHost.exe`), no pressable ancestor exists in the
+/// target process so execution falls back cleanly to `pid-events` (`Ok(None)`).
+pub fn background_pid_mismatch_outcome(depth: usize) -> Result<(), &'static str> {
+    if depth == 0 { Err("off_target_window") } else { Ok(()) }
+}
+
 /// Whether a UIA element belongs to a browser / Electron / WebView2 Web DOM
 /// subtree (where `ValuePattern.SetValue` can bypass JS `keydown`/`input`
 /// handlers or corrupt controlled React/IME state) rather than native desktop UI.
@@ -1121,6 +1130,12 @@ mod tests {
         ] {
             assert!(!is_passive_press_wrapper(ct, r, empty), "unexpected wrapper for {ct}/{r}");
         }
+
+        // Background PID mismatch only refuses at depth 0; crossing a root Pane at depth > 0 falls back cleanly
+        assert_eq!(background_pid_mismatch_outcome(0), Err("off_target_window"));
+        assert_eq!(background_pid_mismatch_outcome(1), Ok(()));
+        assert_eq!(background_pid_mismatch_outcome(2), Ok(()));
+        assert_eq!(background_pid_mismatch_outcome(3), Ok(()));
     }
 
     #[test]

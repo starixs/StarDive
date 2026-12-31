@@ -1239,6 +1239,9 @@ impl Accessibility for WinAx {
                             return None;
                         }
                         let is_pw = el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(true);
+                        if is_pw {
+                            return None;
+                        }
                         let kind = el.CurrentControlType().ok()?.0;
                         let role = uia::role(kind);
                         let mut cached_patterns: Option<Patterns> = None;
@@ -1251,7 +1254,7 @@ impl Accessibility for WinAx {
                         } else {
                             false
                         };
-                        if !is_pw && depth < 3 && is_wrapper {
+                        if depth < 3 && is_wrapper {
                             el = uia.ControlViewWalker().and_then(|w| w.GetParentElement(&el)).ok()?;
                             continue;
                         }
@@ -1261,7 +1264,7 @@ impl Accessibility for WinAx {
                         }
                         let enabled = el.CurrentIsEnabled().is_ok_and(|b| b.as_bool());
                         let patterns = cached_patterns.unwrap_or_else(|| Self::patterns(&el));
-                        let act = uia::plan_point_press(role, enabled, is_pw, patterns, true).ok()??;
+                        let act = uia::plan_point_press(role, enabled, false, patterns, true).ok()??;
                         return Some((leaf, el, act));
                     }
                     None
@@ -1537,9 +1540,13 @@ pub(super) fn background_press(
         let leaf = el.clone();
         for depth in 0..4 {
             if el.CurrentProcessId().ok().map(|x| x as u32) != Some(target.pid) {
-                return Err("off_target_window".into());
+                uia::background_pid_mismatch_outcome(depth).map_err(str::to_owned)?;
+                return Ok(None);
             }
             let is_pw = el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(true);
+            if is_pw {
+                return Err("secure_target".into());
+            }
             let Ok(kind) = el.CurrentControlType() else {
                 return Ok(None);
             };
@@ -1554,7 +1561,7 @@ pub(super) fn background_press(
             } else {
                 false
             };
-            if !is_pw && depth < 3 && is_wrapper {
+            if depth < 3 && is_wrapper {
                 let Ok(parent) = client.ControlViewWalker().and_then(|w| w.GetParentElement(&el)) else {
                     return Ok(None);
                 };
@@ -1569,7 +1576,8 @@ pub(super) fn background_press(
             }
             let enabled = el.CurrentIsEnabled().is_ok_and(|b| b.as_bool());
             let patterns = cached_patterns.unwrap_or_else(|| WinAx::patterns(&el));
-            let Some(act) = uia::plan_point_press(role, enabled, is_pw, patterns, false).map_err(str::to_owned)? else {
+            let Some(act) = uia::plan_point_press(role, enabled, false, patterns, false).map_err(str::to_owned)?
+            else {
                 return Ok(None);
             };
             let verify = || -> Result<(), String> {
