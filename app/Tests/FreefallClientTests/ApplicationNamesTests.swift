@@ -144,4 +144,29 @@ import Testing
             #expect(opened.map(path) == [real(other)])
         }
     }
+
+    @Test func cjkPhoneticHomophoneFallbackResolvesUniqueAppAndRefusesAmbiguous() throws {
+        let dir = tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let freeform = try writeApp(in: dir, file: "Freeform", id: "com.example.freeform", localized: "无边记")
+        // Exact localized match wins with `.localized`; ASR homophone "无边际" resolves via `.phonetic`.
+        #expect(ApplicationNames.match("无边记", url: freeform) == .localized)
+        #expect(ApplicationNames.match("无边际", url: freeform) == .phonetic)
+        #expect(path(ApplicationNames.installed("无边际", directories: [dir.path])) == real(freeform))
+
+        // Exact localized match always takes precedence over a phonetic match on another app.
+        let literal = try writeApp(in: dir, file: "EdgeApp", id: "com.example.edge", localized: "无边际")
+        #expect(path(ApplicationNames.installed("无边际", directories: [dir.path])) == real(literal))
+
+        // Two distinct apps sharing the same pinyin (without any exact match) stay ambiguous -> nil.
+        let dir2 = tempDir()
+        defer { try? FileManager.default.removeItem(at: dir2) }
+        try writeApp(in: dir2, file: "NoteA", id: "com.example.notea", localized: "无边记")
+        try writeApp(in: dir2, file: "NoteB", id: "com.example.noteb", localized: "无边际")
+        #expect(ApplicationNames.installed("无边计", directories: [dir2.path]) == nil)
+
+        // Single-character or pure-ASCII queries never trigger CJK phonetic fallback.
+        #expect(ApplicationNames.cjkPhoneticKey("画") == nil)
+        #expect(ApplicationNames.cjkPhoneticKey("Freeform") == nil)
+    }
 }

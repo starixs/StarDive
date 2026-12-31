@@ -1209,6 +1209,10 @@ def test_roi_step_suppresses_conflicting_fullscreen_hints_and_global_review(monk
         def __init__(self, holder: list[Session | None]):
             self._holder = holder
             self.requests: list[dict] = []
+            # The display is already at its native size. A full-screen inspect
+            # must advance the main ring, even when the pixels are unchanged.
+            self.full = _jpeg_bytes(_noisy_rgb(1024, 640, seed=13, scale=2), quality=85)
+            self.crop = _jpeg_bytes(_noisy_rgb(992, 640, seed=61, scale=2), quality=90, subsampling=0)
 
         async def send(self, raw) -> None:
             msg = json.loads(raw) if isinstance(raw, str) else {"binary": len(raw)}
@@ -1219,8 +1223,8 @@ def test_roi_step_suppresses_conflicting_fullscreen_hints_and_global_review(monk
                 loop = asyncio.get_running_loop()
                 seq = max(s.ring.seq, s.roi_ring.seq) + 1
                 ts = s.clock.now() + 0.01
-                w, h = 992, 640
-                img = _jpeg_bytes(_noisy_rgb(w, h, seed=61, scale=2), quality=90, subsampling=0)
+                cropped = "region" in msg["data"]
+                w, h, img = (992, 640, self.crop) if cropped else (1024, 640, self.full)
                 meta_data = {
                     "seq": seq,
                     "width": w,
@@ -1228,8 +1232,9 @@ def test_roi_step_suppresses_conflicting_fullscreen_hints_and_global_review(monk
                     "display": 1,
                     "scale": 2,
                     "captured": ts,
-                    "crop_region": [500.0, 400.0, 332.0, 332.0],
                 }
+                if cropped:
+                    meta_data["crop_region"] = [500.0, 400.0, 332.0, 332.0]
                 loop.call_soon(s.media, HEADER.pack(1, ts, seq) + img)
                 meta = json.dumps(
                     {"type": "media.frame.meta", "id": f"m_{seq}", "session": s.id, "ts": ts, "data": meta_data}
@@ -1272,8 +1277,7 @@ def test_roi_step_suppresses_conflicting_fullscreen_hints_and_global_review(monk
         )
         s.live = agent
         await agent.start()
-        init_jpg = _jpeg_bytes(_noisy_rgb(1024, 640, seed=13, scale=2), quality=85)
-        s.media(HEADER.pack(1, 0.1, 1) + init_jpg)
+        s.media(HEADER.pack(1, 0.1, 1) + ws.full)
         await s.receive(
             json.dumps(
                 {
@@ -1287,9 +1291,13 @@ def test_roi_step_suppresses_conflicting_fullscreen_hints_and_global_review(monk
         )
         await agent._run_utterance(None, "点击按钮", text_input=True)
         await agent.close()
+        assert agent.stats["hires_miss"] == 0
+        assert ["region" in req for req in ws.requests] == [True, False, True]
         return adapter
 
     ad = asyncio.run(run())
+    assert len(ad.frames) == 4
+    assert ad.frames[2].crop_region is None
     # Step 2 (auto-focus ROI after no-visual-change click) MUST NOT tell model to switch to full-screen!
     assert ad.frames[1].crop_region is not None
     assert "切换到全屏高清大图" not in ad.texts[1]

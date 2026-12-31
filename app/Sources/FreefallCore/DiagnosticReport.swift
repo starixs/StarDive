@@ -247,7 +247,9 @@ public enum DiagnosticReport {
     private static let agentTraceReceipts: Set<String> = [
         "ok", "dispatched", "dispatched_no_visual_change", "verified", "waited", "scheduled_inspect", "recalled",
         "history_unavailable", "note_saved", "done", "asked", "answer", "no_command",
-        "no_command_retry", "loop_blocked_same_zone", "skipped_roi_mutated",
+        "no_command_retry", "loop_blocked_same_zone", "focus_in_recipient_field", "focus_in_subject_field",
+        "no_change_done_retry", "pre_click_not_executed", "roi_coord_frame_mismatch",
+        "own_floating_window", "overlay_draw_in_canvas_task", "ai_meta_text_in_type", "calc_word_func_in_type", "skipped_roi_mutated",
         "skipped_stale_context", "stale_target", "stale_view", "not_dispatched", "no_ack", "effect_unknown",
         "local_ax_guard_confirm", "local_ax_guard_cancelled", "local_ax_guard_timeout", "confirm_target_changed",
         "rejected", "blocked_readonly", "open_not_found",
