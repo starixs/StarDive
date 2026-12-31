@@ -157,21 +157,29 @@ def _contains_sensitive_intent(text: str) -> bool:
 _SECRET_PREFIXES = re.compile(r"(?:sk-|gh[pousr]_|github_pat_|akia|eyj)[a-z0-9_./+=-]{6,}", re.I)
 _BEARER_PATTERN = re.compile(r"\bBearer\s+\S+", re.I)
 _CORRECTION_ZH = re.compile(
-    r"(?:改成|改为|换个任务|不用.*改|取消.*改|别做.*改|不要做.*改|"
-    r"(?:^|[，,\s])(?:不对|算了|不是)[，,\s]*(?:改成|改为|改去|换去|帮我(?:打开|导出|整理|查|发|写|搜索)))"
+    r"(?:改成|改为|改為|换个任务|換個任務|不用.*改|取消.*改|别做.*改|別做.*改|不要做.*改|"
+    r"(?:^|[，,\s])(?:不对|不對|算了|不是)[，,\s]*"
+    r"(?:改成|改为|改為|改去|换去|換去|(?:帮|幫)我(?:打开|打開|导出|匯出|導出|整理|查|发|發|写|寫|搜索|搜尋)))"
 )
 _CORRECTION_EN = re.compile(
     r"^(?:(?:no|actually|wait|instead|cancel that|forget that)[,\s]+)?(?:switch to|change to|instead[, ]+|open a new|do )",
     re.I,
 )
 _STEERING_ZH_DEICTIC = re.compile(
-    r"(?:上面|下面|左边|右边|左侧|右侧|左上|左下|右上|右下|中间|旁边|那个|这个|这里|那儿|这儿|"
-    r"上一个|下一个|第一个|第二个|第三个|最后一个|往[上下左右]|再[上下左右]|稍微|一点点?|多滑|再滑|"
-    r"换[个一]?[上下左右边侧]|点[上下左右边侧]|选第|第[一二三四五1-9]个)"
+    r"(?:上面|下面|左边|左邊|右边|右邊|左侧|左側|右侧|右側|左上|左下|右上|右下|中间|中間|旁边|旁邊|"
+    r"那个|那個|这个|這個|这里|這裡|那儿|那兒|这儿|這兒|"
+    r"上一个|上一個|下一个|下一個|第一个|第一個|第二个|第二個|第三个|第三個|最后一个|最後一個|"
+    r"往[上下左右]|再[上下左右]|稍微|一点点?|一點點?|多滑|再滑|"
+    r"换[个一]?[上下左右边侧]|換[個一]?[上下左右邊側]|点[上下左右边侧]|點[上下左右邊側]|"
+    r"选第|選第|第[一二三四五1-9]个|第[一二三四五1-9]個)"
 )
-_STEERING_ZH_CONSTRAINT = re.compile(r"^(?:先看|先点|先选|只看|不要点|别点|别发|不要发|先别发|继续|接着|恢复刚才)")
+_STEERING_ZH_CONSTRAINT = re.compile(
+    r"^(?:先看|先点|先點|先选|先選|只看|不要点|不要點|别点|別點|别发|別發|不要发|不要發|先别发|先別發|"
+    r"继续|繼續|接着|接著|恢复刚才|恢復剛才)"
+)
 _STEERING_SHORT_ACK = re.compile(
-    r"^(?:继续|好|好的|确定|确认|对|是的|再试一次|再点一下|点一下|回车|continue|resume|confirm|yes|ok|go ahead|try again)[。！!.,\s]*$",
+    r"^(?:继续|繼續|好|好的|确定|確定|确认|確認|对|對|是的|再试一次|再試一次|再点一下|再點一下|点一下|點一下|"
+    r"回车|回車|continue|resume|confirm|yes|ok|go ahead|try again)[。！!.,\s]*$",
     re.I,
 )
 _STEERING_EN_DEICTIC = re.compile(
@@ -180,7 +188,10 @@ _STEERING_EN_DEICTIC = re.compile(
     r"(?: one| button| item| link| tab| row)?(?:\s+(?:a bit|slightly|more|again))?[.,!\s]*$",
     re.I,
 )
-_NEW_TASK_VERBS_ZH = re.compile(r"(?:帮我(?:打开|导出|整理|发送|查询|搜索|创建|写|总结)|导出.+报|发(?:邮件|消息|周报))")
+_NEW_TASK_VERBS_ZH = re.compile(
+    r"(?:(?:帮|幫)我(?:打开|打開|导出|匯出|導出|整理|发送|發送|查询|查詢|搜索|搜尋|创建|創建|建立|写|寫|总结|總結)|"
+    r"(?:导出|匯出|導出).+报|(?:发|發)(?:邮件|郵件|消息|訊息|周报|週報))"
+)
 
 
 def _looks_secret_word(word: str) -> bool:
@@ -363,7 +374,9 @@ def classify_utterance(text: str, *, has_active_goal: bool) -> Literal["new_goal
 
 
 _CHECKPOINT_RESUME_RE = re.compile(
-    r"^(?:请|好的?[,，\s]*)?(?:继续(?:刚才的任务|执行|做|吧|一下)?|接着(?:做|干|执行|吧)?|恢复(?:刚才(?:的任务)?)?|"
+    r"^(?:请|請|好的?[,，\s]*)?(?:(?:继续|繼續)(?:刚才的?任务|剛才的?任務|执行|執行|做|一下)?(?:吧)?|"
+    r"(?:接着|接著)(?:做|干|幹|执行|執行)?(?:吧)?|"
+    r"(?:恢复|恢復)(?:刚才(?:的?任务)?|剛才(?:的?任務)?)?|"
     r"resume|continue|go ahead|keep going)(?:[。！!.,\s]*)$",
     re.I,
 )
