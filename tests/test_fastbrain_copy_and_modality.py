@@ -182,9 +182,11 @@ def test_fastbrain_copy_clipboard_verified_no_legacy_say_and_readonly_blocked(mo
         )
         await agent.start()
         try:
-            # Verify macOS platform & browsing/copy guidance in system prompt
-            sp = agent.context.system_prompt
-            assert "cmd+c" in sp and "copy X Y W H" in sp and "非精细化快速定位" in sp
+            # Standby has no task hint. Verify scoped instructions with an actual copy/browse intent.
+            assert "cmd+c" in agent.context.system_prompt
+            assert "copy X Y W H" not in agent.context.system_prompt
+            sp = agent._effective_base_prompt(user_hint="查找本页并截图复制区域到剪贴板")
+            assert "copy X Y W H" in sp and "key cmd+f" in sp and "快速定位" in sp
 
             # Push hires inspect frame + static cruise heartbeat to prove continuity
             f_hires = _render_frame(2048, 1280, card=(200, 320, 1400, 620), seq=1, ts=100.0)

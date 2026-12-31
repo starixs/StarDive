@@ -903,7 +903,7 @@ Available commands (coordinates X Y are integers on 0-1000 normalized screen gri
 - ask QUESTION
 - note TEXT
 - load_history STEP_ID
-- draw_box X Y W H LABEL
+- draw_box X Y W H LABEL (X Y top-left, W H width and height, not bottom-right X2 Y2)
 - draw_circle X Y R LABEL
 - draw_label X Y TEXT
 - clear

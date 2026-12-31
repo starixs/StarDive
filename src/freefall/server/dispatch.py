@@ -983,11 +983,16 @@ class LiveStep:
     target_valid: Callable[[], bool] | None = None
     opened: tuple[str | None, str | None] | None = None
     open_cmd_id: str | None = None
+    refusal_reason: str | None = None
 
     def record_command(self, item, reply):
         if self.command_observer:
             self.command_observer(item, reply)
         observed = (reply or {}).get("observed")
+        if isinstance(observed, dict):
+            reason = observed.get("reason")
+            if isinstance(reason, str) and reason:
+                self.refusal_reason = reason
         if isinstance(observed, dict) and observed.get("open") == "app":
             name, bundle = observed.get("opened_app"), observed.get("opened_bundle")
             self.opened = (
@@ -1641,7 +1646,8 @@ RECOVERY_HINTS = {
     "inside one of its windows first; system-wide shortcuts such as Spotlight do not work here.",
     "open_not_found": "no app or folder has that name on this computer. Nothing was posted. Use the exact "
     "installed app name as shown in the Start menu in the computer's display language, never a translation: "
-    "on a Chinese Windows write the Chinese name. Or do the job in an app that is already open.",
+    "on a Chinese Windows write the Chinese name. Or do the job in an app that is already open; if the target "
+    "is a web game, online tool, or web resource not installed locally, open the browser and search there.",
     "off_target_app": "the target is outside the currently shared screen. Stay within the shared screen, "
     "or tell the user with say what needs to be moved onto the shared screen.",
     "element_disabled": "that element is disabled right now. Look at the screenshot for what must happen first.",
