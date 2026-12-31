@@ -12100,6 +12100,8 @@ class QwenDirectLiveAgent:
             st_pre = getattr(self.s, "state", None)
             raw_pre_bundle = st_pre.get("frontmost_bundle") if isinstance(st_pre, dict) else None
             pre_open_bundle = raw_pre_bundle if isinstance(raw_pre_bundle, str) and raw_pre_bundle else None
+            raw_pre_app = st_pre.get("frontmost_app") if isinstance(st_pre, dict) else None
+            pre_open_app = raw_pre_app if isinstance(raw_pre_app, str) and raw_pre_app else None
             try:
                 began_ai = self._begin_ai_pointer_move(parsed.verb, parsed.args, raw_frame)
                 dispatch_t = self.s.clock.now()
@@ -12225,12 +12227,25 @@ class QwenDirectLiveAgent:
                     self._unconfirmed = ""
                     self._trace("receipt", step=self.context.step_count, status="verified", evidence_seq=raw_frame.seq)
                     return "clipboard_copied", "observe"
+                pre_open_was_frontmost = False
                 if parsed.verb == "open":
                     if not step.opened:
                         return "effect_unknown", "failed"
                     name, bundle = step.opened
                     self._opened = (name or parsed.args["text"], bundle)
                     self._opened_windows_wire = None
+                    if (
+                        not windows_desktop_open(self.s)
+                        and self.s.mode != "background"
+                        and self.s.frame_hold(raw_frame) is None
+                    ):
+                        opened_name, opened_bundle = self._opened
+                        if opened_bundle:
+                            pre_open_was_frontmost = bool(pre_open_bundle and pre_open_bundle == opened_bundle)
+                        elif opened_name:
+                            pre_open_was_frontmost = bool(
+                                pre_open_app and pre_open_app.casefold() == opened_name.casefold()
+                            )
 
                 def record_barrier() -> None:
                     if barrier is None:
@@ -12394,12 +12409,39 @@ class QwenDirectLiveAgent:
                             accept_quiet=is_proven_post_action_frame,
                         )
 
+                    def can_fastpath_open_quiet(frame: Frame | None = None) -> bool:
+                        return (
+                            parsed.verb == "open"
+                            and pre_open_was_frontmost
+                            and self._opened is not None
+                            and self._target_valid()
+                            and self.s.frame_hold(raw_frame) is None
+                            and (frame is None or self.s.frame_hold(frame) is None)
+                            and step.after_click is None
+                            and confirm_token is None
+                            and not saw_reverted_flash
+                            and not (self._cancel_event.is_set() or self._closed or self.s.stopping)
+                        )
+
                     # A quiet capture proves liveness, not success. Give it and
                     # small off-target paints one shared window for a late redraw.
                     fallback_changed: Frame | None = None
                     seq = raw_frame.seq
                     changed = None
-                    while (candidate := await next_observation(seq)) is not None:
+                    while True:
+                        candidate = await next_observation(seq)
+                        if candidate is None:
+                            if (
+                                parsed.verb == "open"
+                                and obs_deadline < full_obs_deadline
+                                and not can_fastpath_open_quiet()
+                                and self.s.frame_hold(raw_frame) is None
+                                and not (self._cancel_event.is_set() or self._closed or self.s.stopping)
+                            ):
+                                pre_open_was_frontmost = False
+                                obs_deadline = full_obs_deadline
+                                continue
+                            break
                         seq = candidate.seq
                         if candidate.changed:
                             latest = self.s.ring.newest()
@@ -12450,12 +12492,17 @@ class QwenDirectLiveAgent:
                             fallback_changed = candidate
                             obs_deadline = min(obs_deadline, self.s.clock.now() + _POST_ACTION_SMALL_CHANGE_GRACE_S)
                             continue
-                        elif (
-                            parsed.verb == "open"
-                            or step.after_click is not None
-                            or confirm_token is not None
-                            or saw_reverted_flash
-                        ):
+                        elif parsed.verb == "open":
+                            if not can_fastpath_open_quiet(candidate):
+                                pre_open_was_frontmost = False
+                                if (
+                                    obs_deadline < full_obs_deadline
+                                    and self.s.frame_hold(raw_frame) is None
+                                    and not (self._cancel_event.is_set() or self._closed or self.s.stopping)
+                                ):
+                                    obs_deadline = full_obs_deadline
+                                continue
+                        elif step.after_click is not None or confirm_token is not None or saw_reverted_flash:
                             continue
                         obs_deadline = min(obs_deadline, self.s.clock.now() + _POST_ACTION_LATE_PAINT_S)
                     if changed is None and fallback_changed is not None:
@@ -12590,16 +12637,25 @@ class QwenDirectLiveAgent:
                             ):
                                 changed = newest
                     elif changed is None:
+                        if self._cancel_event.is_set() or self._closed or self.s.stopping:
+                            return "skipped_stale_context", "cancelled"
                         # Opening an app that is already frontmost produces no pixel diff;
                         # verify foreground identity + a live post-action frame before continuing.
                         rem = max(0.0, acknowledged_at + open_obs_s - self.s.clock.now())
-                        if not self._target_valid() and rem > 0:
+                        if (
+                            self._opened is not None
+                            and not self._target_valid()
+                            and self.s.frame_hold(raw_frame) is None
+                            and rem > 0
+                        ):
                             await self.s.ring.wait_for(
                                 lambda f: f.seq > raw_frame.seq and self._target_valid(),
                                 rem,
                                 poll=0.02,
                             )
-                        if self._target_valid() and self.s.frame_hold(raw_frame) is None:
+                        if self._cancel_event.is_set() or self._closed or self.s.stopping:
+                            return "skipped_stale_context", "cancelled"
+                        if self._opened is not None and self._target_valid() and self.s.frame_hold(raw_frame) is None:
                             post_open = next(
                                 (
                                     f
