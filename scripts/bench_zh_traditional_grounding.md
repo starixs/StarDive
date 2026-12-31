@@ -27,26 +27,27 @@ opens a network, screen, microphone, model or desktop action, and always exits
   `最下面的關閉按鈕`).
 - `prefix_traditional_correct` / `prefix_traditional_total`: colour, polite and
   click qualifiers before a visible name (`點擊藍色的儲存按鈕`, `請幫我點擊儲存按鈕`,
-  `點擊複製連結`) must match `儲存`/`複製連結`, not `取消儲存`/`複製`.
-- `guards_quiet` / `guards_total`: twelve negative controls that must stay
+  `點擊複製連結`, `按下儲存按鈕`, `點擊複製連結。`) must match `儲存`/`複製連結`, not
+  `取消儲存`/`複製`; trailing punctuation is ignored.
+- `guards_quiet` / `guards_total`: sixteen negative controls that must stay
   unresolved (an action word before the name, an out-of-range ordinal, an
   ambiguous extreme tie, a missing role word on a same-named pair, and a
   visible label shared by two controls).
-- `total` / `correct`: all 56 simplified and Traditional cases.
+- `total` / `correct`: all 60 simplified and Traditional cases.
 
 On main before the fix, the same script reports:
 
 | metric | main | branch |
 | --- | --- | --- |
-| simplified cases resolved correctly | 27 / 28 | 28 / 28 |
-| traditional cases resolved correctly | 8 / 28 | 28 / 28 |
-| traditional cases resolved to the wrong control | 1 / 28 | 0 / 28 |
-| traditional cases unresolved | 19 / 28 | 0 / 28 |
+| simplified cases resolved correctly | 27 / 30 | 30 / 30 |
+| traditional cases resolved correctly | 9 / 30 | 30 / 30 |
+| traditional cases resolved to the wrong control | 1 / 30 | 0 / 30 |
+| traditional cases unresolved | 20 / 30 | 0 / 30 |
 | traditional role requests | 2 / 10 | 10 / 10 |
 | traditional ordinal requests | 4 / 7 | 7 / 7 |
 | traditional spatial requests | 0 / 8 | 8 / 8 |
-| traditional prefix requests | 2 / 3 | 3 / 3 |
-| negative controls quiet | 10 / 12 | 12 / 12 |
+| traditional prefix requests | 3 / 5 | 5 / 5 |
+| negative controls quiet | 12 / 16 | 16 / 16 |
 
 The one wrong Traditional target on main is `倒數第二個結果`: the parser only
 knew `倒数`, so it read the inner `第二` and clicked `結果 2` instead of
@@ -68,3 +69,10 @@ click prefix before splitting a role suffix, so `點擊複製連結` (and simpli
 label shared by two controls stays ambiguous. The spatial prefix now accepts
 `这个` again (it had repeated `那个` and dropped `这个`, so
 `点击这个右上角的关闭按钮` missed while the `那个` form matched).
+
+A later revision orders `按下` before `按` in the button-shaped request check so
+`按下保存按钮` / `按下儲存按鈕` name `保存`/`儲存` instead of leaving `下儲存`, and
+only strips a polite/click prefix down to a single-character label after an
+explicit multi-character click verb. Bare nouns such as `请假`/`請假` and
+`点餐`/`點餐` therefore no longer resolve to a one-character control (`假`/`餐`)
+at confidence 1.0, while `点击是` keeps working.

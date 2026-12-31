@@ -310,6 +310,24 @@ PREFIX_CASES: tuple[tuple, ...] = (
         _expect("AXMenuItem", "复制链接"),
         _expect("AXMenuItem", "複製連結"),
     ),
+    (
+        "prefix",
+        "按下保存按钮",
+        "按下儲存按鈕",
+        [el("AXButton", "取消保存", 0, 0), el("AXButton", "保存", 300, 0)],
+        [el("AXButton", "取消儲存", 0, 0), el("AXButton", "儲存", 300, 0)],
+        _expect("AXButton", "保存"),
+        _expect("AXButton", "儲存"),
+    ),
+    (
+        "prefix",
+        "点击复制链接。",
+        "點擊複製連結。",
+        [el("AXMenuItem", "复制", 10, 50, 144, 28), el("AXMenuItem", "复制链接", 10, 100, 144, 28)],
+        [el("AXMenuItem", "複製", 10, 50, 144, 28), el("AXMenuItem", "複製連結", 10, 100, 144, 28)],
+        _expect("AXMenuItem", "复制链接"),
+        _expect("AXMenuItem", "複製連結"),
+    ),
 )
 
 GUARD_CASES: tuple[tuple, ...] = (
@@ -342,6 +360,20 @@ GUARD_CASES: tuple[tuple, ...] = (
         "點擊複製連結",
         [el("AXMenuItem", "复制链接", 10, 50, 144, 28), el("AXLink", "复制链接", 10, 100, 144, 28)],
         [el("AXMenuItem", "複製連結", 10, 50, 144, 28), el("AXLink", "複製連結", 10, 100, 144, 28)],
+    ),
+    (
+        "guard",
+        "请假",
+        "請假",
+        [el("AXButton", "假", 10, 10)],
+        [el("AXButton", "假", 10, 10)],
+    ),
+    (
+        "guard",
+        "点餐",
+        "點餐",
+        [el("AXButton", "餐", 10, 10)],
+        [el("AXButton", "餐", 10, 10)],
     ),
 )
 

@@ -185,6 +185,40 @@ def test_traditional_chinese_button_qualifiers_still_match_the_visible_name(simp
     assert picked(traditional, trad_cands) == ("AXButton", "儲存")
 
 
+def test_press_prefix_is_reachable_before_single_char_press_verb():
+    simp_cands = [el("AXButton", "取消保存", 0, 0), el("AXButton", "保存", 300, 0)]
+    trad_cands = [el("AXButton", "取消儲存", 0, 0), el("AXButton", "儲存", 300, 0)]
+    for target, cands, expected in (
+        ("按下保存按钮", simp_cands, "保存"),
+        ("按下儲存按鈕", trad_cands, "儲存"),
+        ("按下確定按鈕", [el("AXButton", "取消確定", 0, 0), el("AXButton", "確定", 300, 0)], "確定"),
+    ):
+        hit = match_ax(target, cands)
+        assert hit is not None and hit[0]["title"] == expected and hit[1] == 1.0
+
+
+@pytest.mark.parametrize(
+    "target, label",
+    [("请假", "假"), ("請假", "假"), ("点餐", "餐"), ("點餐", "餐")],
+)
+def test_short_nouns_are_not_stripped_to_a_single_char_control(target, label):
+    assert match_ax(target, [el("AXButton", label, 10, 10)]) is None
+    assert match_ax(target, [el("AXButton", label, 10, 10), el("AXButton", "关闭", 20, 10)]) is None
+
+
+def test_single_char_verb_noun_button_role_is_not_a_whole_label_shortcut():
+    # 按键/按鍵 is a noun (or a bare role word), never a 1.0 whole-label hit on 键.
+    hit = match_ax("按鍵", [el("AXButton", "鍵", 10, 10), el("AXButton", "關閉", 20, 10)])
+    assert hit is None
+
+
+def test_click_prefix_with_trailing_punctuation_keeps_the_whole_label():
+    for target, names in (("點擊複製連結。", ("複製", "複製連結")), ("点击复制链接。", ("复制", "复制链接"))):
+        cands = [el("AXMenuItem", name, 10, i * 50, 144, 28) for i, name in enumerate(names, 1)]
+        hit = match_ax(target, cands)
+        assert hit is not None and hit[0]["title"] == names[1] and hit[1] == 1.0
+
+
 def test_traditional_chinese_action_word_is_not_treated_as_a_qualifier():
     assert match_ax("点击删除保存按钮", [el("AXButton", "保存", 300, 0)]) is None
     assert match_ax("點擊刪除儲存按鈕", [el("AXButton", "儲存", 300, 0)]) is None

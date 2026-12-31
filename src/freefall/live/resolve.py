@@ -328,11 +328,36 @@ def _zh_ordinal_value(phrase: str) -> int | None:
     return -number if countdown else number
 
 
-_ZH_STOP_PREFIX = re.compile(
-    r"^(?:请你帮我|請你幫我|请帮我|請幫我|麻烦你|麻煩你|请你|請你|帮我|幫我|你帮我|你幫我|请|請|麻烦|麻煩)?"
-    r"(?:点一下|點一下|点开|點開|单击|單擊|点击|點擊|按一下|按下|打开|打開|选择|選擇|选中|選中|点|點|按)?"
-    r"(?:这个|這個|那个|那個|这|這|那)?"
+_ZH_POLITE_PREFIX = (
+    r"(?:请你帮我|請你幫我|请帮我|請幫我|麻烦你|麻煩你|请你|請你|帮我|幫我|你帮我|你幫我|请|請|麻烦|麻煩)?"
 )
+_ZH_CLICK_PREFIX = (
+    r"(?:点一下|點一下|点开|點開|单击|單擊|点击|點擊|按一下|按下|打开|打開|选择|選擇|选中|選中|点|點|按)?"
+)
+_ZH_STOP_PREFIX = re.compile(rf"^{_ZH_POLITE_PREFIX}{_ZH_CLICK_PREFIX}(?:这个|這個|那个|那個|这|這|那)?")
+# A multi-character click/selection verb after an optional polite prefix. A single
+# character verb (点/按) plus one leftover char is usually a noun (点餐/按键), so only
+# these explicit verbs may strip down to a one-character target label.
+_ZH_MULTI_CLICK_RE = re.compile(
+    rf"^{_ZH_POLITE_PREFIX}"
+    r"(?:点一下|點一下|点开|點開|单击|單擊|点击|點擊|按一下|按下|打开|打開|选择|選擇|选中|選中)"
+)
+
+
+def _strip_zh_stop_prefix(text: str) -> str:
+    """Strip a leading polite/click prefix only when it leaves a real target.
+
+    Without an explicit multi-character click verb, a single leftover character is
+    usually a noun (请假/按键/点餐), not a visible label; keep the original text then.
+    """
+    stripped = _ZH_STOP_PREFIX.sub("", text)
+    if stripped == text or not stripped:
+        return stripped
+    if _ZH_MULTI_CLICK_RE.match(text) is None and len(stripped) < 2:
+        return text
+    return stripped
+
+
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]+")
 NAME_MARKERS = ("named", "called", "labeled")
 NAME_MARKER = re.compile(r"\b(?:" + "|".join(NAME_MARKERS) + r")\s+", re.I)
@@ -616,7 +641,7 @@ def _parse_query(target: str) -> tuple[list[str], int | None, set[str] | None, l
             roles = (roles or set()) | ROLE_WORDS[t] | ({t} if not _is_cjk(t) else set())
             continue
         if _is_cjk(t):
-            rest = _ZH_STOP_PREFIX.sub("", t)
+            rest = _strip_zh_stop_prefix(t)
             if ordinal is None:
                 m_ord = _ZH_ORDINAL_RE.search(rest)
                 value = _zh_ordinal_value(m_ord.group(1)) if m_ord else None
@@ -872,7 +897,7 @@ def _direct_ax(
     text = " ".join(target.casefold().split()).rstrip(".!?。！？")
     named = re.fullmatch(
         r"(.+) button|(?:the )?button (?:named|called|labeled) (.+)|"
-        r"(?:(?:点击|点一下|按一下|点|按|點擊|點一下|點開|單擊|按下|點|按))?(.+?)(?:的)?(?:按钮|按鈕)",
+        r"(?:(?:点击|點擊|点一下|點一下|点开|點開|单击|單擊|按一下|按下|点|點|按))?(.+?)(?:的)?(?:按钮|按鈕)",
         text,
     )
     if not named:
@@ -1095,8 +1120,9 @@ def _match_ax_once(
     # After an explicit click prefix, check the whole visible label before
     # splitting off a role suffix: "點擊複製連結" names the menu item 複製連結,
     # not a link 複製. A label shared by two controls stays a tie.
-    stripped = _ZH_STOP_PREFIX.sub("", target.strip())
-    if stripped != target.strip() and stripped:
+    trimmed = target.strip().rstrip("。.!！?？…,，;；")
+    stripped = _strip_zh_stop_prefix(trimmed)
+    if stripped and stripped != trimmed:
         exact = [c for c in candidates if stripped.casefold() in _visible_names(c)]
         if exact:
             return _one_point(target, exact, 1.0)
