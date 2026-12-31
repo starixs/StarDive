@@ -1105,10 +1105,19 @@ mod tests {
         for pat in [
             Patterns { invoke: true, ..empty },
             Patterns { toggle: true, ..empty },
-            Patterns { selection_item: true, ..empty },
-            Patterns { expand_collapse: true, ..empty },
+            Patterns {
+                selection_item: true,
+                ..empty
+            },
+            Patterns {
+                expand_collapse: true,
+                ..empty
+            },
             Patterns { value: true, ..empty },
-            Patterns { default_action: true, ..empty },
+            Patterns {
+                default_action: true,
+                ..empty
+            },
         ] {
             assert!(!is_passive_press_wrapper(control::GROUP, "group", pat));
             assert!(!is_passive_press_wrapper(control::CUSTOM, "group", pat));
@@ -1128,7 +1137,10 @@ mod tests {
             (50014, "group"), // UIA_ScrollBarControlTypeId
             (50027, "group"), // UIA_ThumbControlTypeId
         ] {
-            assert!(!is_passive_press_wrapper(ct, r, empty), "unexpected wrapper for {ct}/{r}");
+            assert!(
+                !is_passive_press_wrapper(ct, r, empty),
+                "unexpected wrapper for {ct}/{r}"
+            );
         }
 
         // Background PID mismatch only refuses at depth 0; crossing a root Pane at depth > 0 falls back cleanly

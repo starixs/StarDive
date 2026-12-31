@@ -29,9 +29,8 @@ use windows::Win32::UI::Accessibility::{
     UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_CustomControlTypeId,
     UIA_ExpandCollapsePatternId, UIA_GroupControlTypeId, UIA_HelpTextPropertyId, UIA_InvokePatternId,
     UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId,
-    UIA_NamePropertyId, UIA_PROPERTY_ID, UIA_PaneControlTypeId, UIA_ProcessIdPropertyId,
-    UIA_SelectionItemPatternId, UIA_TextPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
-    UIA_WindowIsModalPropertyId,
+    UIA_NamePropertyId, UIA_PROPERTY_ID, UIA_PaneControlTypeId, UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId,
+    UIA_TextPatternId, UIA_TogglePatternId, UIA_ValuePatternId, UIA_WindowIsModalPropertyId,
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
@@ -1576,8 +1575,7 @@ pub(super) fn background_press(
             }
             let enabled = el.CurrentIsEnabled().is_ok_and(|b| b.as_bool());
             let patterns = cached_patterns.unwrap_or_else(|| WinAx::patterns(&el));
-            let Some(act) = uia::plan_point_press(role, enabled, false, patterns, false).map_err(str::to_owned)?
-            else {
+            let Some(act) = uia::plan_point_press(role, enabled, false, patterns, false).map_err(str::to_owned)? else {
                 return Ok(None);
             };
             let verify = || -> Result<(), String> {
