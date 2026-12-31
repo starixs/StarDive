@@ -2194,6 +2194,7 @@ impl<T: Transport> Client<T> {
             | BrainEvent::ClockReport(_)
             | BrainEvent::UiSurface(_)
             | BrainEvent::UiSurfaceClose(_)
+            | BrainEvent::AppQuit(_)
             | BrainEvent::Other(_) => {}
         }
         Ok(())
