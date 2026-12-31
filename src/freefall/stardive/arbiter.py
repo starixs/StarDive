@@ -12,7 +12,13 @@ from freefall.audio.utterance import clean_transcript
 from freefall.stardive.audio import is_filler_transcript
 from freefall.stardive.context import classify_utterance
 from freefall.stardive.eou import is_abort_phrase
-from freefall.stardive.intent import _NEGATED_OR_HOWTO, _NO_TOUCH, _WAIT_FOR_USER, is_readonly_intent
+from freefall.stardive.intent import (
+    _NEGATED_OR_HOWTO,
+    _NO_TOUCH,
+    _WAIT_FOR_USER,
+    is_readonly_intent,
+    is_self_quit_intent,
+)
 from freefall.stardive.mailbox import TemporalAnchor
 from freefall.stardive.option_index import option_index
 
@@ -109,6 +115,8 @@ class BargeInArbiter:
             branch, reason = "absorb", "feedback"
         elif not is_busy:
             branch, reason = "follow_up", "new_turn"
+        elif is_self_quit_intent(words):
+            branch, reason = "steer", "self_quit"
         elif _restricts_action(words) or _CHANGE.match(words) or words.endswith(" instead"):
             branch, reason = "steer", "change"
         elif _APPEND.match(words):

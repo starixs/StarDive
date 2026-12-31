@@ -118,7 +118,7 @@
       "id": "CAP-OPEN-01",
       "area": "primitives",
       "rule": "R-OPEN-01",
-      "summary": "Symmetric multi-ID app, system default browser query, URL (http/https/mailto with Windows drive-path exemption and task-scoped last-opened browser routing), and localized folder open resolution from live OS metadata (Identity strictly outranks Localized, ties fail closed without guessing or falling through, Windows native open gated to Mode::Drive, zero hardcoded third-party brand aliases) with sanitized diagnostics. Live app open is standalone and requires fresh target evidence before follow-up input. No automatic retry on unknown effect.",
+      "summary": "Symmetric multi-ID app (including macOS InfoPlist.strings and Windows MSIX AppxManifest.xml/mrm_pri2 multi-locale PRI display names + official AppExecutionAlias/App Paths alias stems), system default browser query, URL (http/https/mailto with Windows drive-path exemption and task-scoped last-opened browser routing), and localized folder open resolution from live OS metadata (Identity strictly outranks Localized, ties fail closed without guessing or falling through, Windows native open gated to Mode::Drive, zero hardcoded third-party brand aliases) with sanitized diagnostics. Live app open is standalone and requires fresh target evidence before follow-up input. No automatic retry on unknown effect.",
       "brain": {
         "code": ["src/freefall/live/agent.py", "src/freefall/live/qwen_direct.py"],
         "tests": ["tests/test_stardive_open_app.py"]
@@ -457,6 +457,57 @@
         "status": "implemented",
         "code": ["clients/core/src/tile_diff.rs", "clients/windows/src/frame.rs", "clients/windows/src/win/capture.rs", "clients/windows-app/src-tauri/src/session_host.rs"],
         "tests": ["clients/core/src/tile_diff.rs", "clients/core/tests/client_contract.rs", "clients/windows/src/frame.rs", "clients/windows/src/win/capture.rs", "clients/windows-app/src-tauri/src/session_host.rs"]
+      }
+    },
+    {
+      "id": "CAP-QUIT-01",
+      "area": "ux",
+      "rule": "R-QUIT-01",
+      "summary": "Confirmed silent self-quit via quit_self and owner-gated app.quit: deterministic live-voice & typed self-quit interception, mandatory Corner Answer Dialogue Consent (zero buttons/countdown, 120 s TTL, 600 ms open-mic settle guard, final-ASR confirmation verification with late-transcript & stale-item filtering, frames_held audio-only confirm without screen upload) followed by immediate silent quit with fail-closed owner/proof/state/reason client gates and zero history pollution.",
+      "brain": {
+        "code": [
+          "src/freefall/server/app_quit.py",
+          "src/freefall/server/session.py",
+          "src/freefall/live/qwen_direct.py"
+        ],
+        "tests": [
+          "tests/test_self_quit.py",
+          "tests/test_protocol_spec.py",
+          "tests/test_client_contract.py"
+        ]
+      },
+      "macos": {
+        "status": "implemented",
+        "code": [
+          "app/Sources/FreefallCore/Protocol.swift",
+          "app/Sources/FreefallClient/ClientSession.swift",
+          "app/Sources/FreefallApp/AppState.swift"
+        ],
+        "tests": [
+          "app/Tests/FreefallCoreTests/ProtocolSpecTests.swift",
+          "app/Tests/FreefallClientTests/SelfQuitClientTests.swift",
+          "app/Tests/FreefallClientTests/ClientContractClientTests.swift",
+          "app/Tests/FreefallAppTests/SelfQuitTests.swift"
+        ]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": [
+          "clients/protocol/src/lib.rs",
+          "clients/protocol/src/brain.rs",
+          "clients/core/src/session.rs",
+          "clients/windows-app/src-tauri/src/answer.rs",
+          "clients/windows-app/src-tauri/src/session_host.rs",
+          "clients/windows-app/src-tauri/src/main.rs",
+          "clients/windows-app/ui/app.js"
+        ],
+        "tests": [
+          "clients/protocol/tests/spec.rs",
+          "clients/core/tests/client_contract.rs",
+          "clients/windows-app/src-tauri/src/session_host.rs",
+          "clients/windows-app/tests/compose.cjs",
+          "clients/windows-app/tests/gateway_live.cjs"
+        ]
       }
     }
   ]

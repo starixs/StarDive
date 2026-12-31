@@ -28,6 +28,9 @@ public struct SessionConfig {
     public var confirmations = true
     public var seedDirect = false
     public var seedJev = false
+    /// Local owner desktop app opts in to `app.quit` so the brain can quit StarDive
+    /// after explicit user confirmation. Always false for CLI / headless / remote brains.
+    public var allowsAppQuit = false
     /// How long the confirmation pill waits before answering no. The brain's
     /// countdown is a backstop (it keeps the request open longer); Settings
     /// picks this shorter one. 10 matches the old hard cap.
@@ -119,6 +122,8 @@ public struct SessionEvents {
     public var uiSurface: (UISurface) -> Void = { _ in }
     /// Explicit micro-surface close signal (`ui.surface.close`).
     public var uiSurfaceClose: (UISurfaceClose) -> Void = { _ in }
+    /// Brain-requested self-quit after explicit user confirmation (`app.quit`).
+    public var appQuit: (AppQuitEvent) -> Void = { _ in }
     public var confirmationAnswered: (String, Bool) -> Void = { _, _ in }
     public var commandBegan: (WireCommand) -> Void = { _ in }
     public var commandDone: (WireCommand, ExecOutcome) -> Void = { _, _ in }
@@ -516,6 +521,7 @@ public final class ClientSession {
         if config.captureEnabled { c += ["frame.inspect", "frame.inspect.region", "frame.inspect.id", "vision.tile_grid"] }
         if config.seedDirect { c.append("seed.direct") }
         if config.seedJev { c.append("seed.jev") }
+        if config.allowsAppQuit && config.ownerToken?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false { c.append("app.quit") }
         if overlay != nil {
             c.append("draw")
             c.append("ink.norm1000")
@@ -599,7 +605,7 @@ public final class ClientSession {
     }
 
     func receiveMedia(_ frame: MediaFrame) {
-        guard mayTalk, frame.kind == .voice, !liveBlocked, seedReply != .manual, seedReply != .playbackCanceled,
+        guard mayTalk, frame.kind == .voice, !liveBlocked, !appQuitPending, seedReply != .manual, seedReply != .playbackCanceled,
               live != nil, !stardive, speakLive, !stopped,
               overlay?.model.confirm?.voice != true else { return }
         if seedLive {
@@ -863,6 +869,8 @@ public final class ClientSession {
     /// `close()` ran. Unlike `stopped`, which the user's Stop and Escape set
     /// too, it never clears.
     private var closed = false
+    /// Prevents duplicate in-flight `app.quit` delivery if back-to-back wire frames arrive.
+    private var appQuitPending = false
 
     /// Restarts since the system stopped capture, until a frame gets through;
     /// sets the next one's delay.
@@ -2012,6 +2020,7 @@ public final class ClientSession {
                 events.label(l)
             }
         case EventType.commands:
+            guard !appQuitPending else { return }
             if let c = try? env.payload(CommandsEvent.self) {
                 let prepared: [WireCommand] = c.cmds.map { cmd in
                     var w = cmd
@@ -2070,26 +2079,46 @@ public final class ClientSession {
             }
         case EventType.confirmRequest:
             readingAnswerID = nil
-            guard !takeoverPending || canAskManuallyAfterInterrupt else { return }
+            guard !appQuitPending, !takeoverPending || canAskManuallyAfterInterrupt else { return }
             if let r = try? env.payload(ConfirmRequest.self) { confirm(r) }
         case EventType.inkDraw:
-            guard !liveBlocked else { return }
+            guard !appQuitPending, !liveBlocked else { return }
             if let i = try? env.payload(InkDraw.self) { ink(i) }
         case EventType.say:
             readingAnswerID = nil
-            guard !liveBlocked else { return }
+            guard !appQuitPending, !liveBlocked else { return }
             if let s = try? env.payload(SayEvent.self) {
                 say(s.text, question: s.kind == "question", options: s.options ?? [])
             }
         case EventType.uiSurface:
             readingAnswerID = nil
-            guard !liveBlocked else { return }
+            guard !appQuitPending, !liveBlocked else { return }
             if let surface = try? env.payload(UISurface.self) {
                 DispatchQueue.main.async { [weak self] in self?.events.uiSurface(surface) }
             }
         case EventType.uiSurfaceClose:
             if let close = try? env.payload(UISurfaceClose.self) {
                 DispatchQueue.main.async { [weak self] in self?.events.uiSurfaceClose(close) }
+            }
+        case EventType.appQuit:
+            guard config.allowsAppQuit, !closed, !stopped, !screensAsleep, !takeoverPending,
+                  !finalReviewGate.inTakeoverCooldown(at: clock.now()),
+                  !appQuitPending,
+                  brainVerified, expectedBrainProof != nil,
+                  config.ownerToken?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false else { return }
+            guard let quit = try? env.payload(AppQuitEvent.self),
+                  quit.reason == nil || quit.reason == "user_request" else { return }
+            appQuitPending = true
+            stopSpeaking()
+            flushVoice()
+            halt(nack: nil)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                defer { self.appQuitPending = false }
+                guard !self.closed, !self.stopped, !self.screensAsleep,
+                      !self.takeoverPending,
+                      !self.finalReviewGate.inTakeoverCooldown(at: self.clock.now()) else { return }
+                self.events.appQuit(quit)
             }
         case EventType.taskUpdated:
             readingAnswerID = nil

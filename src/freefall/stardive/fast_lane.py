@@ -15,7 +15,7 @@ from typing import Any
 
 from .. import instant
 from ..commands import Command, parse_line
-from .intent import is_readonly_intent
+from .intent import is_readonly_intent, is_self_quit_intent
 from .option_index import option_index
 from .vision import logical_to_norm
 
@@ -80,6 +80,7 @@ def match_fast_lane(
         or norm_phrase in _FAST_LANE_AMBIGUOUS_PHRASES
         or (norm_phrase in _FAST_LANE_BROWSER_PAGINATION and not instant.is_browser(app))
         or is_readonly_intent(cleaned)
+        or is_self_quit_intent(cleaned)
         or _matches_pending_option(cleaned, pending_ask_options)
     ):
         return None, (time.perf_counter() - t0) * 1000.0
