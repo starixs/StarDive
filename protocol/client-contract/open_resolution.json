@@ -1,6 +1,12 @@
 {
   "schema": 1,
   "description": "Cross-platform CAP-OPEN-01 open target resolution contract cases shared by Python, Swift (macOS), and Rust (Windows): URL validation, well-known and plain folder resolution, and multi-ID application matching (Identity > Localized, ties fail closed as ambiguous, zero hardcoded brand aliases).",
+  "live_app_prompt": [
+    {"platform": "macos", "mode": "drive", "offer": true},
+    {"platform": "macos", "mode": "background", "offer": true},
+    {"platform": "windows", "mode": "drive", "offer": true},
+    {"platform": "windows", "mode": "background", "offer": false}
+  ],
   "url_cases": [
     {
       "id": "OPEN-URL-01/https-basic",

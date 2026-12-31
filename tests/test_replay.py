@@ -15,7 +15,7 @@ def test_replay_instant_commands_without_their_arguments(tmp_path, monkeypatch, 
     async def run():
         async with app(tmp_path, monkeypatch) as client:
             await client.ask("type private words")
-            client.reply = {"ok": False, "error": "private failure"}
+            client.reply = {"ok": False, "error": "private failure", "observed": {"via": "none", "posted": "0"}}
             await client.ask("scroll down")
             return client.session.telemetry.path, client.data("clock.report")
 

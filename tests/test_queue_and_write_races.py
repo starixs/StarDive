@@ -773,3 +773,47 @@ def test_delayed_turn_still_checks_queued_prompt_latest_prompt_and_goal(sensitiv
         assert ("fixture-input" in first.assistant_text) == (sensitive == "none")
     finally:
         store.close()
+
+
+def test_unscoped_notes_do_not_build_a_second_task_history():
+    from freefall.live.qwen_direct import _LiveContext
+
+    async def run():
+        ctx = _LiveContext(hydrate=False)
+
+        async def flush_note():
+            op = ctx.writes.get_nowait()
+            assert op is not None
+            try:
+                await ctx.persist(*op)
+            finally:
+                ctx.writes.task_done()
+            assert ctx.writes.empty()
+
+        try:
+            assert ctx.voice_floor is None
+            ctx.add_note("earlier sync")
+            ctx.queue_note("earlier queued")
+            await flush_note()
+            for text in ("earlier sync", "earlier queued"):
+                assert text in ctx._visible_live_notes()
+                assert text in ctx.store.read_file(ctx._prefix + "vfs/notes.md")
+            assert not ctx._scoped_note_lines
+            assert not ctx._scoped_notes
+
+            ctx.begin_voice(continuing=False)
+            assert ctx.voice_floor == 0
+            assert ctx._visible_live_notes() == ""
+            ctx.queue_note("current queued")
+            await flush_note()
+            ctx.add_note("current sync")
+            ctx.begin_voice(continuing=True)
+            visible = ctx._visible_live_notes()
+            assert "current queued" in visible and "current sync" in visible
+            assert "earlier" not in visible
+            ctx.begin_isolated_task()
+            assert ctx._visible_live_notes() == ""
+        finally:
+            ctx.store.close()
+
+    asyncio.run(run())

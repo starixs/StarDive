@@ -203,9 +203,18 @@ public enum AXSearch {
         return ElementContext.dialogText(title: title, texts: texts)
     }
 
+    private static func linkedTitle(of node: AXNode) -> String {
+        guard let titleEl = node.node(kAXTitleUIElementAttribute) else { return "" }
+        let r = titleEl.role
+        let sr = titleEl.subrole
+        let v = r == "AXStaticText" ? titleEl.string(kAXValueAttribute) : nil
+        return ElementContext.titleFromLabelElement(role: r, subrole: sr, title: titleEl.title, label: titleEl.label, value: v)
+    }
+
     /// The focused element of the app AX may read (`app(target:bound:)`):
-    /// its role, name (title, description, placeholder, help, else its
-    /// nearest named ancestor) and the dialog around it. Never a value.
+    /// its role, name (title, description, placeholder, help, linked
+    /// `AXTitleUIElement`, nearest named ancestor, or allowlisted field
+    /// identifier) and the dialog around it. Never reads user text values.
     /// Call it off the main thread: an app that hangs answers late.
     public static func focus(of a: NSRunningApplication?) -> (role: String, title: String, context: String)? {
         guard let a else { return nil }
@@ -215,18 +224,30 @@ public enum AXSearch {
         let role = isSecure(role: f.role, subrole: f.subrole) ? "AXSecureTextField" : reportedRole(role: f.role, subrole: f.subrole)
         var title = ElementContext.name(title: f.title, label: f.label, placeholder: f.string("AXPlaceholderValue") ?? "",
                                         help: f.string(kAXHelpAttribute) ?? "")
+        if title.isEmpty {
+            title = linkedTitle(of: f)
+        }
         var context = ""
         var p = f.parent
         var depth = 0
         while let n = p, depth < 12, n.role != "AXApplication" {
             depth += 1
             let own = n.title.isEmpty ? n.label : n.title
-            if title.isEmpty, n.role != "AXWindow", !own.isEmpty { title = String(own.prefix(ElementContext.nameLimit)) }
+            if title.isEmpty, n.role != "AXWindow" {
+                if !own.isEmpty {
+                    title = String(own.prefix(ElementContext.nameLimit))
+                } else {
+                    title = linkedTitle(of: n)
+                }
+            }
             if context.isEmpty, ElementContext.isDialog(role: n.role, subrole: n.subrole, title: own) {
                 context = dialogText(n, title: own)
             }
             if !title.isEmpty && !context.isEmpty { break }
             p = n.parent
+        }
+        if title.isEmpty {
+            title = ElementContext.semanticFieldIdentifier(f.identifier)
         }
         return (role, title, context)
     }
