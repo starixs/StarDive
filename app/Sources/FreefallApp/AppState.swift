@@ -2852,6 +2852,9 @@ final class AppState: ObservableObject {
         configureShare(&cfg)
         cfg.confirmations = confirmRisky
         configureLiveCapabilities(&cfg)
+        cfg.allowsAppQuit =
+            (cfg.ownerToken?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            && !quietSessions && !firstLook && demo != .running
         cfg.confirmCountdown = confirmationWait
         cfg.pointerTolerance = pointerTolerance
         cfg.takeoverCooldownSeconds = 0.45
@@ -3218,6 +3221,14 @@ final class AppState: ObservableObject {
             guard let self, let s, self.session === s else { return }
             self.surfaceStore.close(close)
         }
+        s.events.appQuit = { [weak self, weak s] _ in
+            guard let self, let s, self.session === s else { return }
+            guard !self.quietSessions, !self.firstLook, self.demo != .running else { return }
+            self.answer = nil
+            self.questionOptions = []
+            self.answerIsProblem = false
+            self.quitApp()
+        }
         // Live text is cumulative. Keep it visible in the answer card even when
         // playback is disabled or the mic was paused while a task finishes,
         // without starting a second system voice.
@@ -3549,6 +3560,7 @@ final class AppState: ObservableObject {
         cfg.speech = nil  // silent: no spoken `say`, no Keychain read for a cloud voice
         cfg.speechKey = { nil }
         cfg.onDeviceSpeech = nil
+        cfg.allowsAppQuit = false
         return cfg
     }
 

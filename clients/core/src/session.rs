@@ -72,6 +72,9 @@ pub struct ClientConfig {
     /// the owner proof and fails unless the brain proves the same token, so
     /// nothing is captured for a program that only holds the port.
     pub owner_token: Option<String>,
+    /// Local owner desktop app opt-in to `"app.quit"` (`R-QUIT-01` / `CAP-QUIT-01`).
+    /// Always `false` by default for CLI, headless, test, and untrusted clients.
+    pub allows_app_quit: bool,
 }
 
 impl ClientConfig {
@@ -93,6 +96,7 @@ impl ClientConfig {
             platform: platform_of(client_name).map(str::to_string),
             takeover_cooldown_secs: 0.0,
             owner_token: None,
+            allows_app_quit: false,
         }
     }
 }
@@ -624,6 +628,13 @@ pub struct Client<T: Transport> {
     last_halt_at: Option<f64>,
     /// True when `session.created` confirmed `discard_audio == true`.
     brain_discard_audio: bool,
+    /// True only after `start()` verified the brain's HMAC `owner_proof` against a non-blank `owner_token`.
+    brain_verified: bool,
+    /// True while a physical user takeover or explicit Stop Task is pending a new turn/listening boundary.
+    /// Separate from sticky `interrupted` (which `runner.rs` inspects at task exit).
+    takeover_pending: bool,
+    /// Coalesces duplicate back-to-back `app.quit` frames on the same session.
+    app_quit_dispatched: bool,
     /// Unlimited per-session canonical monotonic `cmd_id` deduplicator with
     /// compressed interval storage (matching macOS `SeenCommands.swift`).
     seen_cmd_ids: SeenCommands,
@@ -704,6 +715,9 @@ impl<T: Transport> Client<T> {
             escape_pressed: false,
             last_halt_at: None,
             brain_discard_audio: false,
+            brain_verified: false,
+            takeover_pending: false,
+            app_quit_dispatched: false,
             seen_cmd_ids: SeenCommands::new(),
             last_finished_cmd_id: None,
             last_ax_focus_cmd_id: None,
@@ -1014,6 +1028,14 @@ impl<T: Transport> Client<T> {
         self.send_state_wire(held, Some(rounded), probe_front)
     }
 
+    /// Force-publish `client.state` bypassing unchanged-state deduplication
+    /// (1:1 with macOS `ClientSession.publishState(force: true)` after `open` app).
+    pub fn sync_state_force(&mut self) -> Result<(), String> {
+        self.last_state_wire = None;
+        self.last_state_sent_at = None;
+        self.sync_state()
+    }
+
     fn resolve_frontmost_bundle(&self, frontmost: Option<TargetBinding>) -> Option<String> {
         if self.cfg.mode != Mode::Drive || self.frames_held.is_some() || self.stopped {
             return None;
@@ -1081,6 +1103,7 @@ impl<T: Transport> Client<T> {
     pub fn reset_stopped_for_new_run(&mut self) {
         self.stopped = false;
         self.interrupted = false;
+        self.takeover_pending = false;
         self.last_state_wire = None;
         self.last_state_sent_at = None;
         self.clear_observations();
@@ -1138,6 +1161,9 @@ impl<T: Transport> Client<T> {
         self.last_high_risk_dialog = None;
         self.gate3_animated_memo = None;
         self.interrupted = false;
+        self.takeover_pending = false;
+        self.brain_verified = false;
+        self.app_quit_dispatched = false;
         let modes = vec![self.cfg.mode];
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
         if self.b.capture.supports_tile_grid() {
@@ -1185,6 +1211,9 @@ impl<T: Transport> Client<T> {
             if self.cfg.advertise_ui_pinned {
                 capabilities.push("ui.pinned.v1".into());
             }
+        }
+        if self.cfg.allows_app_quit && self.cfg.owner_token.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+            capabilities.push(ev::APP_QUIT.into());
         }
         // Strict single-screen isolation: announce ONLY the selected display.
         // Never fall back to another (unshared) display if the selected one is missing.
@@ -1255,6 +1284,9 @@ impl<T: Transport> Client<T> {
             if !c.owner_proof.as_deref().is_some_and(|p| owner::matches(p, &expected)) {
                 return Err(NOT_OURS.into());
             }
+            if self.cfg.owner_token.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+                self.brain_verified = true;
+            }
             self.handle(&BrainEvent::SessionCreated(c.clone()))?;
             return Ok(c);
         }
@@ -1275,6 +1307,7 @@ impl<T: Transport> Client<T> {
             payload["live_provider"] = json!(provider);
         }
         self.send(ev::INPUT_TEXT_APPEND, &payload)?;
+        self.takeover_pending = false;
         self.hosted_qwen_text = provider == Some("raixis-realtime:qwen3.8-omni-flash-realtime");
         Ok(())
     }
@@ -1469,6 +1502,7 @@ impl<T: Transport> Client<T> {
             return Ok(());
         }
         self.interrupted = true;
+        self.takeover_pending = true;
         self.clear_transient_observations();
         self.sync_active_task(None);
         self.halt(NackScope::UserInput)
@@ -1495,7 +1529,47 @@ impl<T: Transport> Client<T> {
         self.last_state_sent_at = None;
     }
 
+    fn halt_silent(&mut self) {
+        self.flush_voice();
+        let _ = self.release_input();
+        self.wake = None;
+        self.queue.clear();
+        self.clear_pending_inspect();
+        self.sync_active_task(None);
+        self.sync_agent_busy(false);
+        if let Some(overlay) = self.b.overlay.as_mut() {
+            overlay.clear();
+        }
+        if self.seed_live || self.final_gate.has_observed_epoch() {
+            self.final_gate.advance_epoch_floor();
+        }
+    }
+
+    fn accept_app_quit(&mut self, quit: &crate::protocol::brain::AppQuit) -> bool {
+        if !self.cfg.allows_app_quit
+            || !self.brain_verified
+            || !self.cfg.owner_token.as_deref().is_some_and(|t| !t.trim().is_empty())
+            || self.stopped()
+            || self.screens_asleep()
+            || self.takeover_pending
+            || self.final_gate.in_takeover_cooldown(self.now())
+            || self.app_quit_dispatched
+            || !matches!(
+                quit.reason,
+                None | Some(crate::protocol::brain::AppQuitReason::UserRequest)
+            )
+        {
+            return false;
+        }
+        self.app_quit_dispatched = true;
+        self.halt_silent();
+        true
+    }
+
     fn halt(&mut self, scope: NackScope) -> Result<(), String> {
+        if scope == NackScope::UserInput {
+            self.takeover_pending = true;
+        }
         self.flush_voice();
         let released = self.release_input();
         self.wake = None;
@@ -1881,12 +1955,18 @@ impl<T: Transport> Client<T> {
         }
         let text = match incoming {
             // Only when nothing has arrived: a stop already sent comes first.
-            None => return self.run_queue().map(|_| None),
+            None => {
+                if self.app_quit_dispatched {
+                    return Ok(None);
+                }
+                return self.run_queue().map(|_| None);
+            }
             Some(Incoming::Binary(bytes)) => {
                 if let Ok((MediaKind::VoiceOut, ts, seq, payload)) = media::decode(&bytes)
                     && !payload.is_empty()
                     && !self.stopped()
                     && !self.screens_asleep()
+                    && !self.app_quit_dispatched
                 {
                     self.voice_frames_received = self.voice_frames_received.saturating_add(1);
                     if let Some(voice) = self.voice_output.as_mut() {
@@ -1899,6 +1979,12 @@ impl<T: Transport> Client<T> {
             Some(Incoming::Text(t)) => t,
         };
         let event = BrainEvent::parse(&text)?;
+        if let BrainEvent::AppQuit(ref quit) = event {
+            if !self.accept_app_quit(quit) {
+                return Ok(None);
+            }
+            return Ok(Some(event));
+        }
         self.handle(&event)?;
         Ok(Some(event))
     }
@@ -1918,6 +2004,7 @@ impl<T: Transport> Client<T> {
                     // The task ended. As on macOS (`halt(nack: nil, preservePendingConfirm: l.label == "Listening")`),
                     // what is left never runs and nothing stays held, while returning to "Listening"
                     // keeps an issued Dialogue Consent token alive for the user's spoken confirmation.
+                    self.takeover_pending = false;
                     self.queue.clear();
                     self.wake = None;
                     self.clear_pending_inspect();
@@ -1930,7 +2017,7 @@ impl<T: Transport> Client<T> {
                 push_bounded(&mut self.labels, l.label.clone());
             }
             BrainEvent::InkDraw(ink) => {
-                if self.stopped() || self.screens_asleep() {
+                if self.stopped() || self.screens_asleep() || self.app_quit_dispatched {
                     return Ok(());
                 }
                 if ink.shape == "clear" {
@@ -1976,6 +2063,9 @@ impl<T: Transport> Client<T> {
             BrainEvent::Say(s) => push_bounded(&mut self.said, s.text.clone()),
             BrainEvent::Error(e) => push_bounded(&mut self.log, format!("brain error {}: {}", e.code, e.message)),
             BrainEvent::Commands(c) => {
+                if self.app_quit_dispatched {
+                    return Ok(());
+                }
                 if self.screens_asleep() {
                     return self.reject_commands_screen_unavailable(&c.cmds);
                 }
@@ -1998,6 +2088,9 @@ impl<T: Transport> Client<T> {
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
+                if self.app_quit_dispatched {
+                    return Ok(());
+                }
                 // Match macOS ClientSession.confirm(_:): a new explicit confirmation request
                 // supersedes any previously issued Dialogue Consent token.
                 self.dialogue_confirm = None;
@@ -2139,6 +2232,13 @@ impl<T: Transport> Client<T> {
                 if activity.manual_input == Some(true) {
                     return Ok(());
                 }
+                if activity.who.as_deref() == Some("agent")
+                    && activity.active == Some(true)
+                    && activity.interrupted != Some(true)
+                    && activity.cancel_actions != Some(true)
+                {
+                    self.takeover_pending = false;
+                }
                 // ADR 0001: playback-only interruption (interrupted=true, cancel_actions=false)
                 // must only clear audio playback without fencing pending desktop actions.
                 let cancels_actions = activity.cancel_actions == Some(true)
@@ -2183,10 +2283,14 @@ impl<T: Transport> Client<T> {
                     _ => None,
                 };
                 if t.state == "active" {
+                    self.takeover_pending = false;
                     self.sync_active_task(tid);
                 } else if tid.is_some() && self.active_task_id == tid {
                     self.sync_active_task(None);
                 }
+            }
+            BrainEvent::AppQuit(quit) => {
+                let _ = self.accept_app_quit(quit);
             }
             BrainEvent::LiveTranscript(_)
             | BrainEvent::SafetyStarted(_)
@@ -2202,7 +2306,11 @@ impl<T: Transport> Client<T> {
     /// Run queued commands up to a `wait` that is not over, and send their
     /// results. It never sleeps: frames, queries and stop go on meanwhile.
     fn run_queue(&mut self) -> Result<(), String> {
+        if self.app_quit_dispatched {
+            return Ok(());
+        }
         let mut had_finished = !self.finished.is_empty();
+        let mut had_open_app = false;
         while let Some(c) = self.queue.front().cloned() {
             if self.screens_asleep() {
                 self.on_screen_unavailable_transition();
@@ -2254,6 +2362,9 @@ impl<T: Transport> Client<T> {
             }
             let failed_flush =
                 !result.ok && (is_direct_review || result.error.as_deref() == Some("effect_unknown") || is_close_cmd);
+            if result.ok && result.observed.get("open").and_then(Value::as_str) == Some("app") {
+                had_open_app = true;
+            }
             if !self.queue.is_empty() {
                 self.finished.push(result);
                 self.queue.pop_front();
@@ -2280,7 +2391,11 @@ impl<T: Transport> Client<T> {
         self.sync_agent_busy(false);
         self.send_results()?;
         if had_finished && !self.sharing_stopped()? {
-            self.sync_state()?;
+            if had_open_app {
+                self.sync_state_force()?;
+            } else {
+                self.sync_state()?;
+            }
         }
         Ok(())
     }
@@ -3422,6 +3537,12 @@ impl<T: Transport> Client<T> {
                 return Err(err);
             }
             let reported_via = self.b.input.take_posted_via();
+            let opened_bundle = self
+                .b
+                .input
+                .take_opened_bundle()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && s.len() <= 255);
             let kind = match reported_via {
                 Some("workspace:app") => "app",
                 Some("workspace:url") => "url",
@@ -3430,7 +3551,11 @@ impl<T: Transport> Client<T> {
                 _ => open_receipt_kind(name),
             };
             return if kind == "app" {
-                Ok(json!({"via": "workspace", "open": "app", "opened_app": name}))
+                let mut obs = json!({"via": "workspace", "open": "app", "opened_app": name});
+                if let Some(bundle) = opened_bundle {
+                    obs["opened_bundle"] = json!(bundle);
+                }
+                Ok(obs)
             } else {
                 Ok(json!({"via": "workspace", "open": kind}))
             };
@@ -3475,6 +3600,7 @@ impl<T: Transport> Client<T> {
                 // capture or wiping the frame ring (so stale post-takeover commands
                 // receive recoverable `stale_context`, not terminal `no_frame_mapping`).
                 self.interrupted = true;
+                self.takeover_pending = true;
                 if self.final_gate.run().is_some() {
                     self.clear_transient_observations();
                 }
