@@ -2807,6 +2807,19 @@ fn main() {
         .setup(move |app| {
             MAIN_THREAD_ID.store(current_tid(), Ordering::Release);
             let handle = app.handle().clone();
+            {
+                let ui_handle = handle.clone();
+                freefall_windows::win::monitor::register_overlay_style_dispatcher(Arc::new(move |hwnds, notify| {
+                    let _ = ui_handle.run_on_main_thread(move || {
+                        for hwnd in hwnds {
+                            freefall_windows::win::monitor::sync_overlay_click_through_on_owner_thread(hwnd);
+                        }
+                        if let Some(done) = notify {
+                            done();
+                        }
+                    });
+                }));
+            }
             if let Some(main_win) = handle.get_webview_window("main") {
                 let was_vis = island::is_hwnd_visible(&main_win);
                 let guarded = island::install_main_visibility_guard(&main_win);
