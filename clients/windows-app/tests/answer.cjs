@@ -550,6 +550,26 @@ const {chromium}=require("playwright");
     await island.evaluate(()=>finishLive({muted:true,text:"已关闭的网关答复"}));
     await island.waitForFunction(()=>calls.findLast(c=>c.name==="island_activity")?.args?.active===false);
     assert.equal(await island.evaluate(()=>card),null,"dismissed gateway reply must not resurrect on mute");
+    // A task ending on an error can deliver its resting label in the same batch.
+    await island.goto("https://island.invalid/island.html");
+    await island.click("#mic");
+    await island.waitForFunction(()=>window.stream);
+    await voice({kind:"state",on:true});
+    await voice({kind:"task",state:"active",taskId:17});
+    await voice({kind:"turn_error",terminal:true,code:"unverified",problemKind:"retry",settingsPane:"settings",text:"当前画面无法核对"});
+    const terminalProblem=await display("problem");
+    await voice({kind:"task",state:"stopped",taskId:17});
+    await voice({kind:"status",label:"Listening"});
+    const afterRest=await island.evaluate(()=>card);
+    assert.equal(afterRest?.kind,"problem");
+    assert.equal(afterRest?.id,terminalProblem.id);
+    assert.equal(afterRest?.text,"当前画面无法核对");
+    await answer.click("#dismiss");await send("answer_action",await action("dismiss"));
+    await voice({kind:"status",label:"Listening"});
+    assert.equal(await island.evaluate(()=>card),null);
+    await voice({kind:"state",on:false});
+    await island.evaluate(()=>finishLive({muted:true,text:""}));
+    await island.waitForFunction(()=>calls.findLast(c=>c.name==="island_activity")?.args?.active===false);
     // P1-2b: Gateway turn=asked question must retain question=true (and not auto-dismiss) on mute.
     await island.goto("https://island.invalid/island.html");
     await island.click("#mic");

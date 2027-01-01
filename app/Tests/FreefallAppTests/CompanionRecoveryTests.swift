@@ -250,3 +250,80 @@ extension CompanionRecoveryTests {
         #expect(state.answer == near)
     }
 }
+
+extension CompanionRecoveryTests {
+    @Test(arguments: ["stopped", "unverified"])
+    func terminalProblemSurvivesRestAndDismissalClearsItsDetail(_ code: String) throws {
+        let (state, _, _) = app()
+        state.onboarded = true
+        state.quietSessions = true
+        state.tasks = []
+        state.brainSession = "fixture"
+        state.status = .connected
+        state.provider = Doubao.name
+        state.stardiveForArk = true
+        state.overlay.model.announceStatus = { _, _ in }
+        let client = session(state)
+        // Only explicit terminal events in this test. Keep task state in memory.
+        // Legacy error buffering needs the real task callback in the existing recovery suite.
+        client.events.task = { [weak state] update in
+            guard let state else { return }
+            TaskBook.update(update, session: "fixture", mode: "drive", in: &state.tasks)
+            state.progress(update.state == "active" ? .thinking : .idle)
+        }
+        let island = IslandSession(state: state)
+        func task(_ id: String, _ status: String, at time: Double) throws {
+            let update = TaskUpdated(taskID: id, state: status, title: "Fixture", origin: "user")
+            client.handle(Envelope(type: EventType.taskUpdated, ts: time, data: try JSONValue.from(update)))
+        }
+        func resting(_ ts: Double) {
+            client.handle(Envelope(type: EventType.labelUpdated, ts: ts, data: ["label": "Listening"]))
+        }
+        try task("1", "active", at: 1)
+        client.handle(Envelope(type: EventType.labelUpdated, ts: 2, data: ["label": "Thinking"]))
+        island.refresh()
+        #expect(island.phase == .processing)
+        let message = code == "stopped" ? "Task stopped: command failed or denied"
+            : "Task ended without verification: No new screen frame after the input."
+        let failure = ErrorEvent(code: code, message: message, terminal: true, task_id: "1", category: "task")
+        client.handle(Envelope(type: EventType.error, ts: 3, data: try JSONValue.from(failure)))
+        let revision = state.answerRevision
+        #expect(!state.barDetail.isEmpty && state.answerIsProblem)
+        try task("1", "stopped", at: 4)
+        resting(5)
+        island.refresh()
+        let card = try #require(island.corner)
+        #expect(card.phase == .problem && card.content == .text(message))
+        #expect(card.revision == revision && state.answer == message)
+        #expect(island.armedTimeout == nil)
+        #expect(!state.live && !state.listening && state.pendingText.isEmpty)
+        island.closeCorner()
+        resting(6)
+        island.refresh()
+        #expect(island.corner == nil && !state.answerIsProblem && state.answer == nil)
+        try task("2", "active", at: 7)
+        client.handle(Envelope(type: EventType.labelUpdated, ts: 8, data: ["label": "Thinking"]))
+        island.refresh()
+        #expect(island.phase == .processing && island.content == nil)
+        #expect(state.barDetail.isEmpty)
+    }
+
+    @Test(arguments: ["short", "long", "different"])
+    func dismissingATerminalProblemKeepsAnyLaterDetail(_ replacement: String) {
+        let (state, _, _) = app()
+        state.onboarded = true
+        state.quietSessions = true
+        state.provider = Doubao.name
+        state.overlay.model.announceStatus = { _, _ in }
+        let client = session(state)
+        let body = replacement == "short" ? "Request rejected."
+            : "Task ended without verification: No new screen frame after the input."
+        client.events.error(ErrorEvent(code: "unverified", message: body, terminal: true, category: "task"))
+        #expect(state.answerIsProblem && state.answer == body && !state.barDetail.isEmpty)
+        #expect((state.barDetail == body) == (replacement == "short"))
+        let later = replacement == "different" ? "Current task state" : state.barDetail
+        state.barDetail = later
+        state.dismissProblemNotice()
+        #expect(state.barDetail == later && state.answer == nil && !state.answerIsProblem)
+    }
+}

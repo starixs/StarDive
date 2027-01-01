@@ -348,11 +348,11 @@
       "id": "CAP-UX-02",
       "area": "ux",
       "rule": "R-PROD-02",
-      "summary": "Terminal-only frontend error feedback (no client substring rewriting; non-terminal step errors stay silent on Island/Corner Answer and record in task history).",
+      "summary": "Terminal-only frontend error feedback (no client substring rewriting; non-terminal step errors stay silent on Island/Corner Answer and record in task history). A resting label alone preserves the terminal error. Dismissing its card also retires its own short notice, without clearing a newer status.",
       "macos": {
         "status": "implemented",
-        "code": ["app/Sources/FreefallApp/IslandProgress.swift", "app/Sources/FreefallApp/IslandSession.swift"],
-        "tests": ["app/Tests/FreefallAppTests/StepFailureFeedbackTests.swift"]
+        "code": ["app/Sources/FreefallApp/IslandProgress.swift", "app/Sources/FreefallApp/IslandSession.swift", "app/Sources/FreefallApp/AppState.swift"],
+        "tests": ["app/Tests/FreefallAppTests/StepFailureFeedbackTests.swift", "app/Tests/FreefallAppTests/CompanionRecoveryTests.swift"]
       },
       "windows": {
         "status": "implemented",

@@ -1365,7 +1365,11 @@ final class AppState: ObservableObject {
         didSet { flushPendingTaskTokenLimitApply() }
     }
     @Published var micBars: Int?
-    @Published var barDetail = ""
+    // Any later write owns the detail, even when it repeats the same short text.
+    private var terminalDetail: (revision: UInt64, current: Bool)?
+    @Published var barDetail = "" {
+        didSet { terminalDetail?.current = false }
+    }
     @Published var settingsPane: SettingsView.Pane? = .general
     var showSettings: (SettingsView.Pane) -> Void = { _ in }
     var showHistory: () -> Void = {}
@@ -3428,11 +3432,14 @@ final class AppState: ObservableObject {
 
     private func presentTerminalError(_ decision: CompanionNotice.ErrorDecision) {
         let pane = Self.settingsPane(for: decision.paneClass)
-        if usesSeedModel { barDetail = decision.notice.short }
         if overlay.model.confirm == nil {
             overlay.model.showError(decision.notice.short)
         }
         showProblem(decision.notice.full, pane: pane)
+        if usesSeedModel {
+            barDetail = decision.notice.short
+            terminalDetail = (answerRevision, true)
+        }
     }
 
     private func onSessionError(_ e: ErrorEvent) {
@@ -4423,7 +4430,12 @@ final class AppState: ObservableObject {
     // Dismissing a notification must not clear permission, sharing or approval state.
     func dismissProblemNotice() {
         guard answerIsProblem else { return }
-        if barDetail == answer { barDetail = "" }
+        if let detail = terminalDetail, detail.revision == answerRevision {
+            if detail.current { barDetail = "" }
+        } else if barDetail == answer {
+            barDetail = ""
+        }
+        terminalDetail = nil
         answerIsProblem = false
         answer = nil
         problemPane = nil
