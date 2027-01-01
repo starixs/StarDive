@@ -111,6 +111,9 @@ pub struct FakeInput {
     /// Every release, with what it let go of.
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
     pub fail_after: Rc<RefCell<Option<usize>>>,
+    /// Optional single-shot quit outcome emitted by the next `post()` call.
+    pub next_quit_outcome: Rc<RefCell<Option<&'static str>>>,
+    last_quit_outcome: Option<&'static str>,
 }
 
 impl Input for FakeInput {
@@ -123,6 +126,7 @@ impl Input for FakeInput {
         mode: Mode,
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String> {
+        self.last_quit_outcome = None;
         let cut = self.fail_after.borrow_mut().take();
         for e in events.iter().take(cut.unwrap_or(usize::MAX)) {
             self.posted.borrow_mut().push((mode, e.clone()));
@@ -132,6 +136,7 @@ impl Input for FakeInput {
             self.release_all()?;
             return Err("post_permission_denied: blocked part way (fake)".into());
         }
+        self.last_quit_outcome = self.next_quit_outcome.borrow_mut().take();
         Ok(if mode == Mode::Background && target.is_some() {
             "pid-events"
         } else {
@@ -148,6 +153,9 @@ impl Input for FakeInput {
     fn let_go(&mut self) -> Result<Vec<String>, String> {
         let ups = self.held.borrow().let_go_events();
         self.release_with(ups)
+    }
+    fn take_quit_outcome(&mut self) -> Option<&'static str> {
+        self.last_quit_outcome.take()
     }
 }
 
@@ -193,6 +201,7 @@ pub struct FakeHandles {
     pub held: Rc<RefCell<Held>>,
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
     pub fail_after: Rc<RefCell<Option<usize>>>,
+    pub next_quit_outcome: Rc<RefCell<Option<&'static str>>>,
     pub alive: Rc<RefCell<HashMap<u32, u64>>>,
     pub frontmost: Rc<RefCell<Option<Option<TargetBinding>>>>,
     pub pointer: Rc<RefCell<Option<Point>>>,
@@ -215,6 +224,7 @@ pub fn backends() -> (Backends, FakeHandles) {
         held: input.held.clone(),
         released: input.released.clone(),
         fail_after: input.fail_after.clone(),
+        next_quit_outcome: input.next_quit_outcome.clone(),
         alive: probe.alive.clone(),
         frontmost: probe.frontmost.clone(),
         pointer: probe.pointer.clone(),

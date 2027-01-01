@@ -79,7 +79,7 @@ const why={stale_target:"动作目标已经变化。",stale_context:"画面已�
 const E=D.events, kind=(rows,k)=>rows.filter(v=>v.kind===k), first=(rows,k)=>rows.find(v=>v.kind===k);
 const byType=(rows,k)=>rows.filter(v=>v.kind==="wire"&&v.type===k);
 const mode={drive:"前台操作",background:"后台操作"};
-const groupNames={voice:"语音分段",speech_skip:"语音去向",speech_end:"检测到句尾",barge_in:"语音打断",takeover:"用户接管",local_text:"本机转写",utterance:"语音轮次",screen_wake:"画面唤醒",mic:"音频进度",view:"准备画面",recall:"历史画面",context:"上下文",model_start:"请求开始",first_output:"首段输出",parsed:"实时解析",drained:"剩余输出",action:"采用指令",dispatch:"开始派发",command:"客户端命令",client_ack:"客户端回执",ack:"回执状态",decision:"调度结果",receipt:"核验状态",evidence:"操作后画面",model_end:"模型响应结束",dsl:"本步记录",turn_end:"轮次结束",to_client:"交给客户端",interruption:"运行中断",uncommitted:"未提交音频",end:"监听结束"};
+const groupNames={voice:"语音分段",speech_skip:"语音去向",speech_end:"检测到句尾",barge_in:"语音打断",takeover:"用户接管",local_text:"本机转写",utterance:"语音轮次",screen_wake:"画面唤醒",mic:"音频进度",view:"准备画面",recall:"历史画面",context:"上下文",model_start:"请求开始",first_output:"首段输出",parsed:"实时解析",drained:"剩余输出",action:"采用指令",dispatch:"开始派发",command:"客户端命令",client_ack:"客户端回执",ack:"回执状态",decision:"调度结果",receipt:"核验状态",evidence:"操作后画面",model_end:"模型响应结束",dsl:"本步记录",turn_end:"轮次结束",to_client:"交给客户端",interruption:"运行中断",uncommitted:"未提交音频",end:"聆听结束"};
 const skipLabels=new Map([
  ["filler","识别为语气词"],["superseded","已由新指令替代"],["cancelled","已取消"],
  ["frame_held","画面暂停"],["sharing_disabled","共享未开启"],["scope_changed","共享范围改变"]
@@ -111,7 +111,7 @@ const all=sound.map(v=>getTurn(speechTurns.get(v.speech),v)).concat(utter.filter
 const button=(action,t,cl="ghost")=>'<button class="'+cl+'" data-act="'+action+'">'+esc(t)+'</button>';
 const wireName=e=>e.kind==="wire"?(e.direction==="send"?"↑ ":"↓ ")+e.type:groupNames[e.kind]||e.kind;
 const endEvent=first(E,"end");
-const stopNames={start_failed:"启动未成功",session_closed:"桌面会话结束",frame_guard:"画面保护触发",disconnected:"连接中断",stop_listening:"已停止监听"};
+const stopNames={start_failed:"启动未成功",session_closed:"桌面会话结束",frame_guard:"画面保护触发",disconnected:"连接中断",stop_listening:"已停止聆听"};
 const wireAudio=byType(E,"input_audio_buffer.append").length;
 const packetCount=byType(E,"response.create").length;
 let ti=0, si=0, pane=1, query="", pg=0, scope="main", stepNow=null;
@@ -119,7 +119,7 @@ const title=(text,tone="")=>'<h3 class="'+tone+'">'+esc(text)+'</h3>';
 const pager=()=>'<div class="row"><h3>全部事件</h3><small>从本机开始记录起计时，精确到毫秒</small></div><div class="bar"><select id="scope" aria-label="筛选事件"><option value="main">主要事件</option><option value="model">API 收发</option><option value="voice">语音与打断</option><option value="runtime">解析与调度</option><option value="native">客户端与核验</option><option value="all">所有记录</option></select><input id="search" type="search" placeholder="搜文本、指令、类型或命令编号" aria-label="搜索本机事件"></div><div id="logs"></div>';
 function render(){
  $("main").innerHTML='<div class="top"><div><div class="crumb">'+tag((D.state==="closed"&&!D.issue)?(stopNames[endEvent?.reason]||"已停止录制"):"非完整记录",D.state==="closed"&&!D.issue&&(!endEvent||endEvent.reason==="stop_listening")?"ok dot":"warn dot")+'<time>'+esc(when(D.started))+'</time></div><h1>实测回放</h1><div class="sub">'+esc(mode[D.meta.mode]||D.meta.mode)+' · <code>'+esc(D.meta.model)+'</code> · '+time(D.duration)+' · 共享屏幕</div></div><div class="flex">'+button("eventlist","查看全部事件 ↓")+button("help","如何读这份回放")+'</div></div>'+
- (D.state!=="closed"||D.issue?'<div class="banner">'+(D.issue==="limit"?"本次录制已到容量上限，后续事件没有保存。":D.issue?"写入未完成，当前仅展示已保存的内容。":"这是录制中的快照，或上次意外退出时保存的部分内容。停止监听后请刷新。")+'</div>':"")+
+ (D.state!=="closed"||D.issue?'<div class="banner">'+(D.issue==="limit"?"本次录制已到容量上限，后续事件没有保存。":D.issue?"写入未完成，当前仅展示已保存的内容。":"这是录制中的快照，或上次意外退出时保存的部分内容。停止聆听后请刷新。")+'</div>':"")+
  '<div id="help" class="panel utter" hidden>'+title("如何判断问题出在哪一层")+
  '<p>先听原声，确认当时怎么说、什么时候改口。再听 API 这一步真正提交的音频，看发出的图片和提示。按输出、解析、派发、核验往下对，第一处差异通常最值得查。</p>'+
  '<p class="sub">本机转写只供回看，不会作为指令送给模型。API 栏按连接记录成功写入和实际读到的消息，媒体拆成原文件，保留正文和关键字段，省略认证、错误原文与无关字段。模型内部推理不可见。回放只展示数据，不能执行指令。</p>'+

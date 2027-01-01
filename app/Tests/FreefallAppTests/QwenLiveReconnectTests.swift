@@ -27,9 +27,9 @@ struct QwenLiveReconnectTests {
 
         // Non-retryable auth / billing / permission / limit errors
         #expect(!AppState.isTransientLiveError("锐识登录已过期，请重新登录。"))
-        #expect(!AppState.isTransientLiveError("锐识积分不足，请充值后恢复监听。"))
+        #expect(!AppState.isTransientLiveError("锐识积分不足，请充值后恢复聆听。"))
         #expect(!AppState.isTransientLiveError("请确认锐识账号已开通千问实时语音。"))
-        #expect(!AppState.isTransientLiveError("锐识实时连接过多，请关闭其他监听后重试。"))
+        #expect(!AppState.isTransientLiveError("锐识实时连接过多，请关闭其他聆听后重试。"))
         #expect(!AppState.isTransientLiveError("锐识实时服务拒绝了请求，请检查模型权限。"))
         #expect(!AppState.isTransientLiveError("no Qwen API key (set DASHSCOPE_API_KEY or QWEN_API_KEY)"))
         #expect(!AppState.isTransientLiveError("HTTP 401 Unauthorized"))
@@ -150,7 +150,7 @@ struct QwenLiveReconnectTests {
         client.handle(Envelope(type: EventType.liveState, ts: 2, data: [
             "on": false,
             "provider": .string(LiveProviders.raixisStarDive),
-            "error": .string("锐识积分不足，请充值后恢复监听。"),
+            "error": .string("锐识积分不足，请充值后恢复聆听。"),
         ]))
         #expect(scheduled == 0)
         #expect(!state.live)
@@ -162,7 +162,7 @@ struct QwenLiveReconnectTests {
             ("missing_key", "config", "请先配置千问 API 密钥（DASHSCOPE_API_KEY）。"),
             ("realtime_timeout", "network", "ProviderError: Qwen realtime connection timed out"),
             ("live_connect_failed", "network", "Qwen realtime connection refused (HTTP 503)"),
-            ("insufficient_credits", "credits", "锐识积分不足，请充值后恢复监听。"),
+            ("insufficient_credits", "credits", "锐识积分不足，请充值后恢复聆听。"),
         ]
         for (code, cat, message) in samples {
             #expect(AppState.liveErrorText(reason: message, code: code, category: cat) == message)

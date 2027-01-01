@@ -47,6 +47,9 @@ MAX_TTL_MS = 86_400_000
 _ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 _PATH_RE = re.compile(r"^/[A-Za-z0-9_./-]{1,120}$")
 _FORBIDDEN_KEYS = frozenset({"__proto__", "prototype", "constructor"})
+# A JSON string can carry an unpaired UTF-16 surrogate escape ("\ud800").
+# It is not valid UTF-8 text and fails later when the wire payload is encoded.
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 
 ALLOWED_OPS = frozenset({"upsert", "patch_data"})
 ALLOWED_PLACEMENTS = frozenset({"island", "corner_pill"})
@@ -129,6 +132,8 @@ class ActiveSurfaceRecord:
 def _clean_text(value: Any, *, max_len: int, field_name: str, allow_empty: bool = False) -> str:
     if not isinstance(value, str):
         raise SurfaceValidationError(f"{field_name} must be a string")
+    if _SURROGATE_RE.search(value):
+        raise SurfaceValidationError(f"{field_name} must be valid Unicode text")
     cleaned = "".join(ch for ch in value if ch in ("\n", "\t") or unicodedata.category(ch) not in ("Cc", "Cf"))
     cleaned = cleaned.strip()
     if not cleaned and not allow_empty:

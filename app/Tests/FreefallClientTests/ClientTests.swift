@@ -1097,7 +1097,9 @@ extension ClientTests {
         e.frontmostPID = { reason == "focus" && poster.log.count >= 3 ? 43 : front }
         e.quitWindow = { [unowned e] pid in
             if poster.log.count >= 3 {
-                #expect(e.held.keys == ["cmd"])
+                if poster.log.count == 3 {
+                    #expect(e.held.keys == ["cmd"])
+                }
                 if reason == "timeout" { return .unavailable }
                 if reason == "window" {
                     return .standard(.init(pid: pid, element: AXUIElementCreateSystemWide()))
@@ -1111,7 +1113,14 @@ extension ClientTests {
         let out = e.execute(line("press cmd+q"), mapping: nil, frameRecipient: Self.testTarget, preDispatchCheck: {
             reason == "veto" && poster.log.count >= 3 ? "stale_target" : nil
         })
-        #expect(out.ok == (reason == "exit"))
+        #expect(out.ok == (reason == "exit" || reason == "dialog"))
+        if reason == "dialog" {
+            #expect(out.observed["quit"] == "dialog_shown")
+        } else if reason == "exit" {
+            #expect(out.observed["quit"] == "exited")
+        } else {
+            #expect(out.error == "effect_unknown")
+        }
         #expect(poster.log.compactMap { $0.0.key } == ["cmd", "q", "q", "cmd"])
         #expect(poster.log.last?.0.kind == .keyUp)
         #expect(e.held.isEmpty && poster.log.allSatisfy { $0.1 == .process(42) })
