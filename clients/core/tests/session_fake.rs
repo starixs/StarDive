@@ -2512,3 +2512,31 @@ fn prefer_hid_bypasses_ax_flag_rejects_conflicts_and_keeps_gate4() {
     assert_eq!(replay[0]["ok"], json!(false));
     assert_eq!(replay[0]["error"], json!("stale_target"));
 }
+
+#[test]
+fn quit_dialog_shown_receipt_flushes_queue_without_effect_unknown() {
+    let (mut c, mut brain, h) = session(Mode::Drive);
+    c.cfg.platform = Some("windows".into());
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect(ev::FRAME_META);
+    *h.next_quit_outcome.borrow_mut() = Some("dialog_shown");
+    let res = command(
+        &mut brain,
+        &mut c,
+        json!([
+            {"cmd_id": "c_000000000010", "line": "press alt+f4", "frame_seq": 1},
+            {"cmd_id": "c_000000000011", "line": "click 10 20", "frame_seq": 1}
+        ]),
+    );
+    assert_eq!(res.len(), 2);
+    assert_eq!(res[0]["cmd_id"], "c_000000000010");
+    assert_eq!(res[0]["ok"], true);
+    assert!(res[0]["error"].is_null());
+    assert_eq!(res[0]["observed"], json!({"via": "hid-events", "quit": "dialog_shown"}));
+    assert_eq!(res[1]["cmd_id"], "c_000000000011");
+    assert_eq!(res[1]["ok"], false);
+    assert_eq!(res[1]["error"], "stale_target");
+    assert_eq!(res[1]["observed"], json!({"via": "none", "posted": "0"}));
+    assert!(c.take_action_posted_at().is_some());
+}

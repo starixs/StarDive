@@ -93,6 +93,9 @@ pub struct WinInput {
     /// True only when the last foreground Drive `type` passed bounded content-free
     /// UIA value readback (`#721`). Cleared on every subsequent command or take.
     drive_type_verified: bool,
+    /// Quit outcome (`"exited"` or `"dialog_shown"`) from the last foreground Drive
+    /// `Alt+F4` quit chord. Cleared on every subsequent command or take.
+    quit_outcome: Option<&'static str>,
 }
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
@@ -995,6 +998,7 @@ impl WinInput {
 
     fn drive(&mut self, events: &[PlannedEvent], target: Option<TargetBinding>) -> Result<&'static str, String> {
         self.drive_type_verified = false;
+        self.quit_outcome = None;
         self.posted_at = None;
         self.posted_via = None;
         let display_spec = self.display_filter.resolve();
@@ -1103,7 +1107,16 @@ impl WinInput {
             let Some(start_time) = probe::start_time(pid) else {
                 return Err("stale_target".into());
             };
-            Some((front_hwnd, pid, start_time))
+            // Snapshot currently visible non-cloaked top-level HWNDs of `pid` so
+            // shifting focus to an already-open sibling window after Alt+F4 is never
+            // misclassified as a newly opened confirmation modal (`dialog_shown`).
+            let mut pre_existing_visible: std::collections::HashSet<isize> = probe::windows()
+                .into_iter()
+                .filter(|(_, info)| info.on_screen && info.owner.pid == pid)
+                .map(|(hwnd, _)| hwnd)
+                .collect();
+            pre_existing_visible.insert(front_hwnd.0 as isize);
+            Some((front_hwnd, pid, start_time, pre_existing_visible))
         } else {
             None
         };
@@ -1265,34 +1278,49 @@ impl WinInput {
             return Err(reason);
         }
         driven?;
-        if let Some((front_hwnd, pid, start_time)) = quit_target {
-            let started = Instant::now();
-            let deadline = started + drive_readback::QUIT_SETTLE_TIMEOUT;
+        if let Some((front_hwnd, pid, start_time, pre_existing_visible)) = quit_target {
             let quit_user_input = monitor::user_input_count();
-            loop {
-                if monitor::user_input_count() != quit_user_input {
-                    return Err("stale_context: user input during quit settle".into());
-                }
-                // SAFETY: plain read-only HWND/process liveness checks.
-                let closed = probe::start_time(pid) != Some(start_time)
-                    || unsafe { !IsWindow(Some(front_hwnd)).as_bool() || !IsWindowVisible(front_hwnd).as_bool() };
-                if closed {
-                    return Ok("hid-events");
-                }
-                if started.elapsed() >= drive_readback::QUIT_MODAL_EARLY_DETECT {
-                    // SAFETY: plain foreground check for a same-PID confirmation modal
-                    // (e.g. "Save changes?") while the original window stays visible.
+            let outcome = settle_quit_outcome(
+                drive_readback::QUIT_SETTLE_TIMEOUT,
+                drive_readback::QUIT_MODAL_EARLY_DETECT,
+                drive_readback::QUIT_POLL_STEP,
+                || monitor::user_input_count() != quit_user_input,
+                || {
+                    // SAFETY: plain read-only HWND/process liveness checks.
+                    probe::start_time(pid) != Some(start_time)
+                        || unsafe { !IsWindow(Some(front_hwnd)).as_bool() || !IsWindowVisible(front_hwnd).as_bool() }
+                },
+                || {
+                    // SAFETY: plain read-only foreground check for a newly shown visible
+                    // same-PID confirmation modal inside the shared display while the
+                    // original window stays open and visible.
                     let now_front = unsafe { GetForegroundWindow() };
-                    if !now_front.is_invalid() && now_front != front_hwnd && probe::owner_of(now_front).0 == pid {
-                        return Err("effect_unknown".into());
+                    let now_raw = now_front.0 as isize;
+                    if now_front.is_invalid() || now_front == front_hwnd {
+                        return false;
                     }
-                }
-                if Instant::now() >= deadline {
-                    return Err("effect_unknown".into());
-                }
-                super::interrupt::pause(drive_readback::QUIT_POLL_STEP);
-                super::interrupt::check()?;
-            }
+                    let owner_pid = probe::owner_of(now_front).0;
+                    let in_scope = target.map_or_else(
+                        || in_scope_for(now_front, spec),
+                        |t| owned_by(now_front, t) && in_scope_for(now_front, spec),
+                    );
+                    let class = probe::class_name(now_front);
+                    is_newly_shown_same_pid_modal(
+                        now_raw,
+                        front_hwnd.0 as isize,
+                        owner_pid,
+                        pid,
+                        &pre_existing_visible,
+                        in_scope,
+                        &class,
+                    )
+                },
+                Instant::now,
+                super::interrupt::pause,
+                super::interrupt::check,
+            )?;
+            self.quit_outcome = Some(outcome);
+            return Ok("hid-events");
         }
         if let Some((typed, snapshot)) = drive_text_check {
             self.drive_type_verified = super::review::verify_drive_type_readback(&typed, snapshot);
@@ -1309,6 +1337,7 @@ impl Input for WinInput {
     fn open_app(&mut self, name: &str) -> Result<(), String> {
         self.posted_at = None;
         self.posted_via = None;
+        self.quit_outcome = None;
         self.opened_bundle = None;
         self.activated = None;
         let started = Instant::now();
@@ -1360,6 +1389,7 @@ impl Input for WinInput {
     ) -> Result<&'static str, String> {
         self.posted_at = None;
         self.posted_via = None;
+        self.quit_outcome = None;
         if let (Mode::Background, Some(target)) = (mode, target) {
             let display_spec = self.display_filter.resolve();
             let res = background(
@@ -1483,6 +1513,10 @@ impl Input for WinInput {
 
     fn take_drive_type_verified(&mut self) -> bool {
         std::mem::take(&mut self.drive_type_verified)
+    }
+
+    fn take_quit_outcome(&mut self) -> Option<&'static str> {
+        self.quit_outcome.take()
     }
 
     fn last_background_target(&self) -> Option<(String, String)> {
@@ -1636,6 +1670,7 @@ impl WinInput {
     }
 
     fn release_with(&mut self, records_for: Records) -> Result<Vec<String>, String> {
+        self.quit_outcome = None;
         if super::interrupt::token_stopped() {
             // The independent release path owns the accepted records.
             let mut names = self.held.names();
@@ -1721,6 +1756,67 @@ impl WinInput {
             }
         }
         Ok(names)
+    }
+}
+
+/// Pure classifier deciding whether a foreground HWND observed during quit
+/// settle is a **newly shown** visible same-PID confirmation modal inside the
+/// shared display (excluding pre-existing sibling windows, off-display windows,
+/// and auxiliary IME tool overlays).
+fn is_newly_shown_same_pid_modal(
+    now_front: isize,
+    front_hwnd: isize,
+    owner_pid: u32,
+    target_pid: u32,
+    pre_existing_visible: &std::collections::HashSet<isize>,
+    in_scope: bool,
+    class_name: &str,
+) -> bool {
+    now_front != 0
+        && now_front != front_hwnd
+        && owner_pid == target_pid
+        && !pre_existing_visible.contains(&now_front)
+        && in_scope
+        && !winlist::IME_TOOL_OVERLAY_CLASSES.contains(&class_name)
+}
+
+/// Poll after a foreground Drive quit chord (`Alt+F4`) to distinguish:
+/// - `"exited"`: target process exited or original window closed/hid;
+/// - `"dialog_shown"`: a new visible same-PID confirmation modal took foreground
+///   focus while the original window remains open and visible;
+/// - `Err("stale_context: ...")`: user input arrived during settle;
+/// - `Err("effect_unknown")`: settle deadline elapsed with neither exit nor modal.
+#[allow(clippy::too_many_arguments)]
+fn settle_quit_outcome(
+    timeout: Duration,
+    modal_early_detect: Duration,
+    poll_step: Duration,
+    mut user_input_changed: impl FnMut() -> bool,
+    mut is_closed: impl FnMut() -> bool,
+    mut is_same_pid_modal_visible: impl FnMut() -> bool,
+    mut now: impl FnMut() -> Instant,
+    mut sleep: impl FnMut(Duration),
+    mut check_interrupt: impl FnMut() -> Result<(), String>,
+) -> Result<&'static str, String> {
+    let started = now();
+    let deadline = started + timeout;
+    loop {
+        if user_input_changed() {
+            return Err("stale_context: user input during quit settle".into());
+        }
+        if is_closed() {
+            return Ok("exited");
+        }
+        let elapsed = now().saturating_duration_since(started);
+        if elapsed >= modal_early_detect && is_same_pid_modal_visible() {
+            // Re-check closure to avoid misclassifying a close-to-sibling race as a modal.
+            return Ok(if is_closed() { "exited" } else { "dialog_shown" });
+        }
+        if now() >= deadline {
+            return Err("effect_unknown".into());
+        }
+        sleep(poll_step);
+        check_interrupt()?;
     }
 }
 
@@ -2349,5 +2445,114 @@ mod motion_tests {
         assert!(!is_blocking_own_window_hit(true, true));
         // Non-pass-through StarDive window (Settings/History): blocking.
         assert!(is_blocking_own_window_hit(true, false));
+    }
+
+    #[test]
+    fn settle_quit_outcome_reports_dialog_shown_on_visible_same_pid_modal() {
+        use std::cell::Cell;
+        let base = Instant::now();
+        let elapsed_ms = Cell::new(0u64);
+        let out = settle_quit_outcome(
+            Duration::from_millis(4000),
+            Duration::from_millis(120),
+            Duration::from_millis(40),
+            || false,
+            || false,
+            || elapsed_ms.get() >= 160,
+            || base + Duration::from_millis(elapsed_ms.get()),
+            |d| elapsed_ms.set(elapsed_ms.get() + d.as_millis() as u64),
+            || Ok(()),
+        );
+        assert_eq!(out, Ok("dialog_shown"));
+        assert_eq!(elapsed_ms.get(), 160, "must return immediately once modal appears");
+    }
+
+    #[test]
+    fn settle_quit_outcome_prefers_exited_on_close_race_and_keeps_effect_unknown_on_timeout() {
+        use std::cell::Cell;
+        let base = Instant::now();
+        let elapsed_ms = Cell::new(0u64);
+        let closed_checks = Cell::new(0usize);
+        let race = settle_quit_outcome(
+            Duration::from_millis(4000),
+            Duration::from_millis(120),
+            Duration::from_millis(40),
+            || false,
+            || {
+                let n = closed_checks.get() + 1;
+                closed_checks.set(n);
+                // First closed check after 120ms is false, re-check after modal detection is true.
+                elapsed_ms.get() >= 120 && n % 2 == 0
+            },
+            || elapsed_ms.get() >= 120,
+            || base + Duration::from_millis(elapsed_ms.get()),
+            |d| elapsed_ms.set(elapsed_ms.get() + d.as_millis() as u64),
+            || Ok(()),
+        );
+        assert_eq!(race, Ok("exited"));
+
+        // Timeout with neither close nor modal must still fail with `effect_unknown`.
+        let t_ms = Cell::new(0u64);
+        let timeout_out = settle_quit_outcome(
+            Duration::from_millis(120),
+            Duration::from_millis(40),
+            Duration::from_millis(40),
+            || false,
+            || false,
+            || false,
+            || base + Duration::from_millis(t_ms.get()),
+            |d| t_ms.set(t_ms.get() + d.as_millis() as u64),
+            || Ok(()),
+        );
+        assert_eq!(timeout_out, Err("effect_unknown".into()));
+
+        // User input during quit settle must still abort with stale_context.
+        let u_ms = Cell::new(0u64);
+        let user_out = settle_quit_outcome(
+            Duration::from_millis(400),
+            Duration::from_millis(120),
+            Duration::from_millis(40),
+            || u_ms.get() >= 40,
+            || false,
+            || false,
+            || base + Duration::from_millis(u_ms.get()),
+            |d| u_ms.set(u_ms.get() + d.as_millis() as u64),
+            || Ok(()),
+        );
+        assert_eq!(user_out, Err("stale_context: user input during quit settle".into()));
+    }
+
+    #[test]
+    fn newly_shown_modal_classifier_rejects_preexisting_offdisplay_and_ime_windows() {
+        let mut pre = std::collections::HashSet::new();
+        pre.insert(100isize);
+        pre.insert(200isize); // Pre-existing sibling window of the same PID.
+
+        // Newly shown visible same-PID modal in shared display -> accepted.
+        assert!(is_newly_shown_same_pid_modal(300, 100, 42, 42, &pre, true, "#32770"));
+        // Pre-existing sibling window of the same PID -> rejected.
+        assert!(!is_newly_shown_same_pid_modal(
+            200,
+            100,
+            42,
+            42,
+            &pre,
+            true,
+            "Chrome_WidgetWin_1"
+        ));
+        // Off shared display -> rejected.
+        assert!(!is_newly_shown_same_pid_modal(300, 100, 42, 42, &pre, false, "#32770"));
+        // Auxiliary IME overlay -> rejected.
+        assert!(!is_newly_shown_same_pid_modal(
+            300,
+            100,
+            42,
+            42,
+            &pre,
+            true,
+            "MSCTFIME UI"
+        ));
+        // Different PID -> rejected.
+        assert!(!is_newly_shown_same_pid_modal(300, 100, 99, 42, &pre, true, "#32770"));
     }
 }
