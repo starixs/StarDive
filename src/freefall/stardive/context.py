@@ -1108,6 +1108,30 @@ class FailureRecord:
 
 
 @dataclass(frozen=True)
+class CheckpointSnapshot:
+    """Only frozen records and strings cross from the live loop to the writer."""
+
+    step_counter: int
+    primary_goal: PrimaryGoal | None
+    steering_notes: tuple[SteeringNote, ...]
+    failures: tuple[FailureRecord, ...]
+    live_actions: tuple[str, ...]
+
+    def payload(self) -> str:
+        return json.dumps(
+            {
+                "version": 1,
+                "step_counter": self.step_counter,
+                "primary_goal": self.primary_goal.to_dict() if self.primary_goal is not None else None,
+                "steering_notes": [n.to_dict() for n in self.steering_notes],
+                "failures": [f.to_dict() for f in self.failures],
+                "live_actions": self.live_actions,
+            },
+            ensure_ascii=False,
+        )
+
+
+@dataclass(frozen=True)
 class StepSummary:
     """Compact index entry so the model knows valid `step_id`s for `load_history`."""
 
@@ -1806,6 +1830,9 @@ class ColdMemoryStore:
             return stored
         raw = base64.b64decode(stored[4:])
         return open_local_bytes(raw, self._enc_key).decode("utf-8")
+
+    def write_checkpoint(self, prefix: str, snapshot: CheckpointSnapshot) -> None:
+        self.write_file(prefix + CHECKPOINT_VFS_PATH, snapshot.payload(), redact=False, scope=prefix)
 
     def write_file(self, path: str, content: str, *, redact: bool = True, scope: str | None = None) -> None:
         now = time.time()
@@ -3014,23 +3041,22 @@ class ContextManager:
             return False
         return _contains_sensitive_intent(latest)
 
+    def checkpoint_snapshot(self) -> CheckpointSnapshot:
+        return CheckpointSnapshot(
+            self._step_counter,
+            self._primary_goal,
+            tuple(self._steering_notes),
+            tuple(self._failures),
+            tuple(self._live_actions),
+        )
+
     def checkpoint_payload(self) -> str:
-        payload = {
-            "version": 1,
-            "step_counter": self._step_counter,
-            "primary_goal": self._primary_goal.to_dict() if self._primary_goal is not None else None,
-            "steering_notes": [n.to_dict() for n in self._steering_notes],
-            "failures": [f.to_dict() for f in self._failures],
-            "live_actions": list(self._live_actions),
-        }
-        return json.dumps(payload, ensure_ascii=False)
+        return self.checkpoint_snapshot().payload()
 
     def _persist_checkpoint(self) -> None:
         if not self._stable_scope or not self._persistence_enabled or self.store.path == ":memory:":
             return
-        self.store.write_file(
-            self._prefix + CHECKPOINT_VFS_PATH, self.checkpoint_payload(), redact=False, scope=self._prefix
-        )
+        self.store.write_checkpoint(self._prefix, self.checkpoint_snapshot())
 
     def state_revision(self) -> int:
         """Current monotonic state revision for this context scope."""

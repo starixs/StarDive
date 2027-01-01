@@ -45,6 +45,8 @@ from ..commands import (
 from ..modes import DEFAULT_MODE, ExecutionMode, parse_mode
 from ..decide import base as dq
 from ..decide.base import Decider
+from ..decide.local import LocalDecider
+from ..decide.surfaces import SurfaceComparison, single_app_request
 from ..open_links import SCHEME
 from ..providers.base import Message, Provider, ProviderError, blip_delay, next_step, unreadable_reply
 from freefall.act.keys import normalize_key
@@ -590,6 +592,7 @@ class Brain:
         self._stroke_points = 0
         self._stroke_capped = False
         self._opened: str | None = None  # name of the last `open "..."` that ran
+        self._open_readback: tuple[str, int | None] | None = None
         self.said: list[str] = []  # say lines, in order (follow-up context)
         # Verbs this turn ran (refused and denied lines included): a turn of
         # only say (and note/task) lines is a question to the user.
@@ -706,6 +709,47 @@ class Brain:
             return None
         return Mapping.for_frame(frame).to_shot(gx, gy)
 
+    async def _surface_evidence(self, predicate: str, frame: Frame) -> SurfaceComparison | None:
+        """Use the same client-confirmed foreground identity as the planner.
+
+        The active window in Background belongs to the user. Neither an action
+        receipt alone nor the model's own summary can prove a visible result.
+        """
+        if self.cfg.mode.is_background:
+            return None
+        plan, opened = self._plan_app, self._open_readback
+        if predicate == "step_done":
+            if (
+                opened is None
+                or self.task_from_partial
+                or self.transcript
+                or not single_app_request(self.task, opened[0])
+                or opened[1] is None
+                or frame.seq <= opened[1]
+                or not self._shows_input(frame)
+            ):
+                return None
+        elif predicate != "needs_replan" or not plan:
+            return None
+        bundle = await self.front_bundle()
+        if (
+            not bundle
+            or self._stopping()
+            or self._frames_held_now()
+            or self.ring.newest() is not frame
+            or frame.meta.get("discarded")
+            or self.cfg.mode.is_background
+        ):
+            return None
+        if predicate == "needs_replan":
+            if not plan or self._plan_app != plan:
+                return None
+            return SurfaceComparison("needs_replan", plan, bundle)
+        front = self.frontmost_app()
+        if not front or opened is None or self._open_readback != opened or self.transcript:
+            return None
+        return SurfaceComparison("step_done", opened[0], front)
+
     async def _decide(self, questions, *, text: str, images=()) -> list | None:
         if self.decider is None:
             return None
@@ -714,7 +758,14 @@ class Brain:
             # asyncio.timeout, not wait_for: on Python 3.11 wait_for drops a
             # cancel that lands as the answer arrives (tests/test_no_wait_for.py).
             async with asyncio.timeout(8.0):
-                answers = await self.decider.decide(questions, text=text, images=list(images))
+                decider = self.decider
+                if isinstance(decider, LocalDecider) and len(questions) == 1 and len(images) == 1:
+                    facts = await self._surface_evidence(questions[0].name, images[0])
+                    answers = await decider.decide(
+                        questions, text=text, images=list(images), state={"surface_comparison": facts}
+                    )
+                else:
+                    answers = await decider.decide(questions, text=text, images=list(images))
         except Exception as exc:
             self.print(f"decide {','.join(q.name for q in questions)} failed: {type(exc).__name__}: {str(exc)[:120]}")
             self._log("decision_error", questions=[q.name for q in questions], error=str(exc)[:300])
@@ -1665,6 +1716,7 @@ class Brain:
             # Wait for the last dispatch, including any clipboard preview.
             # The no-change check tracks the last successful app input (#263): its
             # post time, seq and change count always describe that one line.
+            self._open_readback = None
             self._last_dispatch_t = timing.dispatched_t
             self._last_dispatch_client_t = res.posted_client_t
             if res.error is None:
@@ -1717,6 +1769,8 @@ class Brain:
                 self._opened = None
             else:
                 self._opened = res.opened_app or cmd.args["text"]
+            if self.cfg.mode.is_drive and res.opened_kind == "app" and self._opened:
+                self._open_readback = cmd.args["text"], seq0
             if self.cfg.mode.is_background and res.opened_kind == "app" and self._opened is not None:
                 # Background never brings an app forward, so the next
                 # screenshot still shows the old app in front. Without this a
@@ -3464,6 +3518,8 @@ class Brain:
             )
             if not answers or answers[0].probability is None:
                 return None
+            if self._open_readback and isinstance(self.decider, LocalDecider) and answers[0].probability == 0.5:
+                return None
             self.print(f"early step_done p={answers[0].probability:.2f} ({answers[0].latency_ms:.0f} ms)")
             return answers[0].probability
 
@@ -3638,6 +3694,7 @@ class Brain:
 
     async def _run(self, task: str, result: RunResult) -> RunResult:
         self.task = task
+        self._open_readback = None
         self._seq_at_mutation = None
         self._planned_folder = None
         self._verify_only = False
@@ -3980,6 +4037,11 @@ class Brain:
                     break
                 if p is None and self.cfg.verify_done:
                     p = await self._verify_done(summary)
+                    # Session-specific verifiers have already had a chance to read
+                    # the outcome. A local abstention cannot certify an app launch
+                    # or the remaining steps of a larger task. Do not replay it.
+                    if self._open_readback and isinstance(self.decider, LocalDecider) and p == 0.5:
+                        p = None
                     self._progress(check="explicit", score=p, threshold=self.cfg.done_threshold)
                 result.verified_p = p
                 if self.cfg.verify_done and p is None:
