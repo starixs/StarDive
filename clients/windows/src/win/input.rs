@@ -809,6 +809,53 @@ fn physical_cursor() -> Result<POINT, String> {
     Ok(point)
 }
 
+fn has_held_mouse_button(held: &Held) -> bool {
+    use freefall_client_core::lines::Button;
+    held.has_button(Button::Left) || held.has_button(Button::Right) || held.has_button(Button::Middle)
+}
+
+fn drive_pointer_geometry(
+    events: &[PlannedEvent],
+    start_cursor: POINT,
+    initially_down: bool,
+) -> (Vec<POINT>, Vec<(POINT, POINT)>) {
+    let mut points = Vec::new();
+    let mut segments = Vec::new();
+    let mut cur = start_cursor;
+    let mut button_down = initially_down;
+    for e in events {
+        match e {
+            PlannedEvent::MouseMove { x, y } => {
+                let next = POINT {
+                    x: x.floor() as i32,
+                    y: y.floor() as i32,
+                };
+                if button_down {
+                    if points.is_empty() {
+                        points.push(cur);
+                    }
+                    segments.push((cur, next));
+                }
+                points.push(next);
+                cur = next;
+            }
+            PlannedEvent::MouseDown { .. } => {
+                points.push(cur);
+                button_down = true;
+            }
+            PlannedEvent::MouseUp { .. } => {
+                points.push(cur);
+                button_down = false;
+            }
+            PlannedEvent::Scroll { .. } => {
+                points.push(cur);
+            }
+            _ => {}
+        }
+    }
+    (points, segments)
+}
+
 fn hit_at(point: POINT, target: Option<TargetBinding>, display_spec: Option<&str>) -> Result<HWND, String> {
     // SAFETY: the hit handle is queried, never retained as authority.
     let h = unsafe { WindowFromPhysicalPoint(point) };
@@ -907,6 +954,18 @@ impl WinInput {
         let _physical = Physical::enter()?;
         let _ = monitor::motion_epoch().ok_or("mode_unavailable: stopped")?;
         let cursor = physical_cursor()?;
+        let (pt_points, pt_segments) = drive_pointer_geometry(events, cursor, has_held_mouse_button(&self.held));
+        let mut pass_through = if has_non_release {
+            Some(monitor::OwnOverlayPassThroughGuard::acquire_for_points(
+                &pt_points,
+                &pt_segments,
+                25,
+            )?)
+        } else {
+            // Release-only commands (`release mouse`) must never abort and leave held OS
+            // mouse buttons stuck down if overlay pass-through cannot be acquired.
+            monitor::OwnOverlayPassThroughGuard::acquire_for_points(&pt_points, &pt_segments, 25).ok()
+        };
         let mut at = cursor;
         let mut down = None;
         for e in events {
@@ -1047,6 +1106,7 @@ impl WinInput {
         let is_drag = is_drag_sequence(events);
         let mut first_posted_at: Option<Instant> = None;
         let mut drop_posted_at: Option<Instant> = None;
+        let mut any_mouse_posted = false;
         let mut key_stats = keys::KeyboardDispatchStats::default();
         let driven = keys::drive_checked_with_scan(
             events,
@@ -1060,6 +1120,13 @@ impl WinInput {
                     |records| {
                         if is_release_only(records) {
                             let sent = super::interrupt::send(records, self.swapped, send_release_raw);
+                            if sent > 0
+                                && records[..sent.min(records.len())]
+                                    .iter()
+                                    .any(|r| matches!(r, Record::Mouse { .. }))
+                            {
+                                any_mouse_posted = true;
+                            }
                             if is_drag
                                 && sent > 0
                                 && first_posted_at.is_some()
@@ -1081,6 +1148,12 @@ impl WinInput {
                         let sent = super::interrupt::send(records, self.swapped, send_raw);
                         if sent > 0 {
                             key_stats.record(&records[..sent.min(records.len())]);
+                            if records[..sent.min(records.len())]
+                                .iter()
+                                .any(|r| matches!(r, Record::Mouse { .. }))
+                            {
+                                any_mouse_posted = true;
+                            }
                             if first_posted_at.is_none() {
                                 first_posted_at = Some(pre);
                             }
@@ -1107,6 +1180,10 @@ impl WinInput {
             },
             &super::interrupt::check,
         );
+        if any_mouse_posted && let Some(guard) = pass_through.as_mut() {
+            guard.mark_posted();
+        }
+        drop(pass_through);
         if key_stats.vk_count > 0 || key_stats.unicode_count > 0 {
             // SAFETY: read-only foreground window class name for sanitized diagnostics (`CAP-PRIM-04`).
             let fg_class = probe::class_name(unsafe { GetForegroundWindow() });
@@ -1476,14 +1553,51 @@ impl WinInput {
             return Ok(bg_released);
         }
         let mut names = self.held.names();
+        let held_mouse = has_held_mouse_button(&self.held);
+        let let_go_pts: Vec<POINT> = if held_mouse {
+            let mut pts = Vec::new();
+            if let Ok(_phys) = Physical::enter()
+                && let Ok(cur) = physical_cursor()
+            {
+                pts.push(cur);
+            }
+            for ev in self.held.let_go_events() {
+                if let PlannedEvent::MouseMove { x, y } = ev {
+                    pts.push(POINT {
+                        x: x.floor() as i32,
+                        y: y.floor() as i32,
+                    });
+                }
+            }
+            pts
+        } else {
+            Vec::new()
+        };
         let (screen, front_layout) = screen_and_layout();
         let layout = self.held_layout.for_release(front_layout);
         let records = records_for(&self.held, screen, &layout_fn(layout), &scan_fn(layout));
         // Forget them either way: retrying a blocked release would only repeat.
         self.held.clear();
+        // Best-effort pass-through so releasing a held mouse button (`release all` / `let_go`)
+        // under Island or Corner Answer reaches the underlying window without blocking release.
+        let mut release_pass_through = if !let_go_pts.is_empty() {
+            monitor::OwnOverlayPassThroughGuard::acquire_for_points(&let_go_pts, &[], 25).ok()
+        } else {
+            None
+        };
         // Release unconditionally (1:1 with macOS #699 Executor.releaseAll):
         // never block key-up/button-up on desktop_guard.
-        if super::interrupt::send(&records, self.swapped, send_release_raw) < records.len() {
+        let sent = super::interrupt::send(&records, self.swapped, send_release_raw);
+        if sent > 0
+            && records[..sent.min(records.len())]
+                .iter()
+                .any(|r| matches!(r, Record::Mouse { .. }))
+            && let Some(guard) = release_pass_through.as_mut()
+        {
+            guard.mark_posted();
+        }
+        drop(release_pass_through);
+        if sent < records.len() {
             if super::interrupt::token_stopped() {
                 for n in bg_released {
                     if !names.contains(&n) {
@@ -1509,6 +1623,45 @@ impl WinInput {
 #[cfg(test)]
 mod motion_tests {
     use super::*;
+
+    #[test]
+    fn drive_pointer_geometry_covers_clicks_crossings_split_drags_and_release() {
+        use freefall_client_core::lines::Button;
+
+        let start = POINT { x: 200, y: 40 };
+
+        // Regular click
+        let click = [
+            PlannedEvent::MouseMove { x: 600.0, y: 40.0 },
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::MouseUp { button: Button::Left },
+        ];
+        let (pts, segs) = drive_pointer_geometry(&click, start, false);
+        assert!(pts.contains(&POINT { x: 600, y: 40 }));
+        assert!(segs.is_empty());
+
+        // 2-point drag crossing an overlay between endpoints
+        let drag = [
+            PlannedEvent::MouseMove { x: 200.0, y: 40.0 },
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::MouseMove { x: 950.0, y: 40.0 },
+            PlannedEvent::MouseUp { button: Button::Left },
+        ];
+        let (_, drag_segs) = drive_pointer_geometry(&drag, start, false);
+        assert_eq!(drag_segs, vec![(POINT { x: 200, y: 40 }, POINT { x: 950, y: 40 })]);
+
+        // Split drag: `hold mouse` already active, then `move 950 40` crosses overlay
+        let split_move = [PlannedEvent::MouseMove { x: 950.0, y: 40.0 }];
+        let (split_pts, split_segs) = drive_pointer_geometry(&split_move, start, true);
+        assert_eq!(split_pts, vec![POINT { x: 200, y: 40 }, POINT { x: 950, y: 40 }]);
+        assert_eq!(split_segs, vec![(POINT { x: 200, y: 40 }, POINT { x: 950, y: 40 })]);
+
+        // Standalone `release mouse` captures current cursor
+        let release = [PlannedEvent::MouseUp { button: Button::Left }];
+        let (rel_pts, rel_segs) = drive_pointer_geometry(&release, POINT { x: 600, y: 40 }, true);
+        assert_eq!(rel_pts, vec![POINT { x: 600, y: 40 }]);
+        assert!(rel_segs.is_empty());
+    }
 
     #[test]
     fn task_scoped_last_opened_exe_survives_release_and_let_go_until_task_changes() {

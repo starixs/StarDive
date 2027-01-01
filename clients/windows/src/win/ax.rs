@@ -333,6 +333,18 @@ impl Accessibility for WinAx {
             return Ok(Inspection::default());
         }
         let mut elements = freefall_client_core::privacy::element_table(&nodes, target, frame).0;
+        let _pass_through = if only.is_some() && !elements.is_empty() {
+            let centers: Vec<windows::Win32::Foundation::POINT> = elements
+                .iter()
+                .map(|e| windows::Win32::Foundation::POINT {
+                    x: (region[0] + (e.x as f64 + e.w as f64 / 2.) * region[2] / frame[0] as f64).floor() as i32,
+                    y: (region[1] + (e.y as f64 + e.h as f64 / 2.) * region[3] / frame[1] as f64).floor() as i32,
+                })
+                .collect();
+            super::monitor::OwnOverlayPassThroughGuard::acquire_for_points(&centers, &[], 0).ok()
+        } else {
+            None
+        };
         elements.retain_mut(|e| {
             if only.is_some() {
                 e.n = None;
