@@ -1781,6 +1781,9 @@ class QwenDirectLiveAgent:
         self._playback_until: float = 0.0
         self._active_spoken_text: str = ""
         self._spoken_text_at: float = 0.0
+        self._stream_voice_frames: int = 0
+        self._stream_voice_ms: float = 0.0
+        self._stream_voice_overlap_ms: int = 0
         self._dispatch_pending_count: int = 0
         self._unconfirmed_dispatch_seq: int = 0
         self.bypass_gate = bypass_gate
@@ -2498,12 +2501,19 @@ class QwenDirectLiveAgent:
     def is_voice_playing(self) -> bool:
         return bool(self.speak and time.monotonic() < self._playback_until)
 
-    def _flush_voice_playback(self, *, cancel_actions: bool) -> None:
+    def _flush_voice_playback(self, *, cancel_actions: bool, reason: str = "other") -> None:
+        rem_ms = max(0, round((self._playback_until - time.monotonic()) * 1000))
         self._playback_until = 0.0
         self._active_spoken_text = ""
         self._spoken_text_at = 0.0
         if not self.speak or self._closed:
             return
+        self._emit_diag_trace(
+            turn=self.stats["turns"],
+            ev="voice_flush",
+            voice_flush_reason=reason,
+            voice_rem_ms=rem_ms,
+        )
         with suppress(RuntimeError):
             self._track_bg_task(
                 asyncio.create_task(
@@ -2517,15 +2527,29 @@ class QwenDirectLiveAgent:
                 )
             )
 
-    async def _emit_voice_pcm(self, pcm: bytes, *, ignore_cancel: bool = False) -> None:
+    async def _emit_voice_pcm(self, pcm: bytes, *, ignore_cancel: bool = False, voice_turn: Any | None = None) -> None:
         if not pcm or self._closed or (not ignore_cancel and self._cancel_event.is_set()):
             return
         now = time.monotonic()
-        self._playback_until = max(now, self._playback_until) + len(pcm) / float(self.rate * 2)
+        prev_until = self._playback_until
+        chunk_ms = (len(pcm) / float(self.rate * 2)) * 1000.0
+        self._playback_until = max(now, prev_until) + chunk_ms / 1000.0
+        if voice_turn is not None:
+            if voice_turn.voice_frames == 0:
+                voice_turn.voice_overlap_ms = max(0, round((prev_until - now) * 1000))
+            voice_turn.voice_frames += 1
+            voice_turn.voice_ms += chunk_ms
+        else:
+            if self._stream_voice_frames == 0:
+                self._stream_voice_overlap_ms = max(0, round((prev_until - now) * 1000))
+            self._stream_voice_frames += 1
+            self._stream_voice_ms += chunk_ms
         await self.s.emit_media(3, pcm)
 
-    async def _on_native_audio_delta(self, pcm: bytes, *, ignore_cancel: bool = False) -> None:
-        await self._emit_voice_pcm(pcm, ignore_cancel=ignore_cancel)
+    async def _on_native_audio_delta(
+        self, pcm: bytes, *, ignore_cancel: bool = False, voice_turn: Any | None = None
+    ) -> None:
+        await self._emit_voice_pcm(pcm, ignore_cancel=ignore_cancel, voice_turn=voice_turn)
 
     def _can_quit_self(self) -> bool:
         return can_quit_self(self.s)
@@ -3881,7 +3905,7 @@ class QwenDirectLiveAgent:
             if not self._busy and isinstance(self.adapter, QwenRealtimeAdapter):
                 self.adapter.retire_active_goal()
         self._discard_queued_turns("superseded")
-        self._flush_voice_playback(cancel_actions=True)
+        self._flush_voice_playback(cancel_actions=True, reason="stop" if stop else "barge_in")
         self._cancel_event.set()
         if self._active_turn is not None and not self._active_turn.done():
             self._active_turn.cancel()
@@ -5576,6 +5600,7 @@ class QwenDirectLiveAgent:
         no_change_done_retries = 0
         roi_mutated_done_retries = 0
         hollow_done_retries = 0
+        mid_task_plain_reply_retries = 0
         prev_step_was_roi_no_change_click = False
         recipient_type_guard_retries = 0
         subject_type_guard_retries = 0
@@ -5810,7 +5835,7 @@ class QwenDirectLiveAgent:
                 if self.speak:
                     native_vad_turn.suppress_voice_audio = True
                     if native_vad_turn.voice_audio_emitted:
-                        self._flush_voice_playback(cancel_actions=False)
+                        self._flush_voice_playback(cancel_actions=False, reason="abort")
                 if self.native_vad is not None:
                     await self.native_vad.abort_turn(native_vad_turn, "barge_in_abort", preserve_goal=False)
                 else:
@@ -6755,6 +6780,10 @@ class QwenDirectLiveAgent:
                 step_t0 = time.monotonic()
                 step_session_t = self.s.clock.now()
                 frame_ts = step_t0
+                self._stream_voice_frames = 0
+                self._stream_voice_ms = 0.0
+                self._stream_voice_overlap_ms = 0
+                step_native_voice_snapshot: tuple[int, float, int, int] = (0, 0.0, 0, 0)
                 step_remapped_lines: list[str] = []
                 step_verbs: list[str] = []
                 step_action_sigs: list[str] = []
@@ -8980,8 +9009,14 @@ class QwenDirectLiveAgent:
                         # native voice audio and flush already-emitted audio before draining and re-running.
                         if self.speak:
                             step_native_turn.suppress_voice_audio = True
+                            step_native_voice_snapshot = (
+                                step_native_turn.voice_frames,
+                                step_native_turn.voice_ms,
+                                step_native_turn.voice_overlap_ms,
+                                step_native_turn.spoken_chars,
+                            )
                             if step_native_turn.voice_audio_emitted:
-                                self._flush_voice_playback(cancel_actions=False)
+                                self._flush_voice_playback(cancel_actions=False, reason="reference_rerun")
                         async for _ in step_native_turn.iter_deltas(cancel_event=self._cancel_event):
                             pass
                         if _step_frame_discarded():
@@ -9230,7 +9265,7 @@ class QwenDirectLiveAgent:
                             if step_native_turn is not None and self.speak:
                                 step_native_turn.suppress_voice_audio = True
                                 if step_native_turn.voice_audio_emitted:
-                                    self._flush_voice_playback(cancel_actions=False)
+                                    self._flush_voice_playback(cancel_actions=False, reason="self_quit")
                             if (
                                 step_native_turn is not None
                                 and step_native_turn.output_ids
@@ -9273,7 +9308,7 @@ class QwenDirectLiveAgent:
                             if self.speak:
                                 step_native_turn.suppress_voice_audio = True
                                 if step_native_turn.voice_audio_emitted:
-                                    self._flush_voice_playback(cancel_actions=False)
+                                    self._flush_voice_playback(cancel_actions=False, reason="abort")
                             if step_native_turn.output_ids and isinstance(self.adapter, QwenRealtimeAdapter):
                                 with suppress(Exception):
                                     await self.adapter.discard_native_output(set(step_native_turn.output_ids))
@@ -9338,7 +9373,7 @@ class QwenDirectLiveAgent:
                                 if step_native_turn is not None and self.speak:
                                     step_native_turn.suppress_voice_audio = True
                                     if step_native_turn.voice_audio_emitted:
-                                        self._flush_voice_playback(cancel_actions=False)
+                                        self._flush_voice_playback(cancel_actions=False, reason="slow_brain")
                                 if (
                                     step_native_turn is not None
                                     and step_native_turn.output_ids
@@ -9798,6 +9833,7 @@ class QwenDirectLiveAgent:
                                     "click->scheduled_inspect",
                                     "double_click->scheduled_inspect",
                                     "right_click->scheduled_inspect",
+                                    "click->roi_coord_frame_mismatch",
                                     "type->pre_click_not_executed",
                                 )
                             )
@@ -9854,6 +9890,57 @@ class QwenDirectLiveAgent:
                             )
                             executed.append("hollow_done_retry")
                             control = "observe"
+                        elif (
+                            self.speak
+                            and mid_task_plain_reply_retries < 2
+                            and not readonly_intent
+                            and not self.bypass_gate
+                            and step_has_verify_budget
+                            and (step_crop_active or (index > 0 and not turn_acted))
+                            and not reply.rstrip().endswith(("?", "？"))
+                            and not any(
+                                k in reply
+                                for k in (
+                                    "不存在",
+                                    "找不到",
+                                    "未找到",
+                                    "没有找到",
+                                    "没有看到",
+                                    "看不到",
+                                    "无法",
+                                    "不能",
+                                    "失败",
+                                    "not found",
+                                    "cannot find",
+                                )
+                            )
+                        ):
+                            mid_task_plain_reply_retries += 1
+                            if step_crop_active:
+                                viewport_stack.clear()
+                                roi_origin_global_point = None
+                                roi_echo_retries = 0
+                                last_roi_region = None
+                                if "frame.inspect" in self.s.capabilities:
+                                    next_tier = "inspect"
+                                    next_inspect_src = "done_hires_verify"
+                                    next_inspect_roi = None
+                                    control = "inspect"
+                                else:
+                                    control = "observe"
+                                input_hint = (
+                                    "[提醒：当前画面仍是局部放大图（ROI），请勿仅靠口头回复结束未核实的桌面操作！"
+                                    "已切回整屏画面，请核对目标是否全部完成：若还需继续操作，请立刻调用 run_dsl 执行下一步；"
+                                    "若整屏核实全部目标均已完成，必须静默调用 run_dsl 传入 `done 简短结果` 标记任务结束。]"
+                                )
+                            else:
+                                control = "observe"
+                                input_hint = (
+                                    "[提醒：桌面操作中途请勿仅靠口头回复结束任务！"
+                                    "若还有后续步骤，请立刻调用 run_dsl 执行下一步真实操作；"
+                                    "若确认全部目标已完成，必须静默调用 run_dsl 传入 `done 简短结果` 标记任务结束。]"
+                                )
+                            executed.append("mid_task_plain_reply_retry")
                         else:
                             await answer(reply)
                             executed.append("answer")
@@ -9958,6 +10045,47 @@ class QwenDirectLiveAgent:
                 if tel.error:
                     step_trace_fields["err"] = tel.error
                 self._emit_diag_trace(**step_trace_fields)
+                if self.speak:
+                    if step_native_turn is not None:
+                        nv_frames = step_native_turn.voice_frames
+                        nv_ms = step_native_turn.voice_ms
+                        nv_overlap = step_native_turn.voice_overlap_ms
+                        nv_chars = step_native_turn.spoken_chars
+                    else:
+                        nv_frames, nv_ms, nv_overlap, nv_chars = step_native_voice_snapshot
+                    st_frames = self._stream_voice_frames
+                    st_ms = self._stream_voice_ms
+                    st_overlap = self._stream_voice_overlap_ms
+                    st_chars = (
+                        len(str(getattr(self.adapter, "last_spoken_text", "") or "")) if step_native_turn is None else 0
+                    )
+                    total_v_frames = nv_frames + st_frames
+                    total_v_ms = round(nv_ms + st_ms)
+                    total_v_chars = (
+                        nv_chars + st_chars if (nv_frames > 0 and st_frames > 0) else max(nv_chars, st_chars)
+                    )
+                    if total_v_frames > 0 or total_v_chars > 0:
+                        if nv_frames > 0 and st_frames > 0:
+                            v_src = "both"
+                        elif nv_frames > 0:
+                            v_src = "native_vad"
+                        elif st_frames > 0:
+                            v_src = "stream"
+                        else:
+                            v_src = "none"
+                        self._emit_diag_trace(
+                            turn=self.stats["turns"],
+                            step=turn_rec.step_id,
+                            idx=index,
+                            ev="voice_out",
+                            voice_src=v_src,
+                            voice_frames=total_v_frames,
+                            voice_ms=total_v_ms,
+                            voice_overlap_ms=max(nv_overlap, st_overlap),
+                            spoken_chars=total_v_chars,
+                            ctrl=control,
+                            rcpt=executed or ([f"error:{tel.error}"] if tel.error else ["no_command"]),
+                        )
                 _record_step_timing(step_end_t)
 
                 if tel.error or terminal or not executed:

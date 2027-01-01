@@ -981,3 +981,308 @@ def test_qwen_native_voice_silent_done_tool_blocked_when_spoken_text_is_hollow_p
             await s.live_stop()
 
     asyncio.run(run())
+
+
+def test_qwen_realtime_classify_tool_receipt_marks_roi_mismatch_and_stale_context_unexecuted():
+    for unexecuted in (
+        "click->roi_coord_frame_mismatch",
+        "open->stale_context",
+        "click->skipped_roi_mutated(diff=18.4)",
+        "click->stale_target",
+        "click->stale_view",
+        "click->not_dispatched",
+        "click->no_ack",
+        "open->open_not_found",
+        "click->frame_held",
+    ):
+        assert qwen_realtime._classify_tool_receipt(unexecuted) == (False, False), unexecuted
+
+    for executed in (
+        "click->dispatched_check_new_frame",
+        "type->field_value_verified",
+        "wait->waited(198ms)",
+        "done->done",
+        "note->note_saved",
+    ):
+        assert qwen_realtime._classify_tool_receipt(executed) == (True, True), executed
+
+
+def test_qwen_native_voice_blocks_roi_mid_task_plain_reply_without_done_tool(monkeypatch, capsys):
+    """Reproduces real log cd6ccb52 turn=4 step=543..545: roi=1 plain_reply without run_dsl('done') must not exit."""
+    pcm_step = b"\x21\x22" * 240
+    turns = [
+        # Step 0 (cruise): click triggers scheduled_inspect -> enters roi=1.
+        [
+            {"type": "response.created", "response": {"id": "rm0"}},
+            {
+                "type": "response.output_item.added",
+                "item": {"id": "fcm0", "type": "function_call", "call_id": "call_m0", "name": "run_dsl"},
+            },
+            {
+                "type": "response.function_call_arguments.done",
+                "call_id": "call_m0",
+                "arguments": '{"dsl": "click 500 300"}',
+            },
+            {"type": "response.done", "response": {"status": "completed", "output": [{"id": "fcm0"}]}},
+        ],
+        # Step 1 (roi=1): real click dispatched, screen barely changes so session remains in sticky roi=1.
+        [
+            {"type": "response.created", "response": {"id": "rm1"}},
+            {
+                "type": "response.output_item.added",
+                "item": {"id": "fcm1", "type": "function_call", "call_id": "call_m1", "name": "run_dsl"},
+            },
+            {
+                "type": "response.function_call_arguments.done",
+                "call_id": "call_m1",
+                "arguments": '{"dsl": "click 500 500"}',
+            },
+            {"type": "response.done", "response": {"status": "completed", "output": [{"id": "fcm1"}]}},
+        ],
+        # Step 2 (roi=1): model speaks premature completion WITHOUT calling run_dsl("done ...").
+        [
+            {"type": "response.created", "response": {"id": "rm2"}},
+            {"type": "response.audio.delta", "delta": base64.b64encode(pcm_step).decode("ascii")},
+            {"type": "response.audio_transcript.delta", "delta": "好的，结果页面已经打开好了。"},
+            {"type": "response.text.delta", "delta": "好的，结果页面已经打开好了。"},
+            {"type": "response.done", "response": {"status": "completed", "output": []}},
+        ],
+        # Step 3 (full-screen hires verify): model closes properly via silent run_dsl("done ...").
+        [
+            {"type": "response.created", "response": {"id": "rm3"}},
+            {"type": "response.audio.delta", "delta": base64.b64encode(pcm_step).decode("ascii")},
+            {"type": "response.audio_transcript.delta", "delta": "已核实整屏，目标页面确实已打开。"},
+            {
+                "type": "response.output_item.added",
+                "item": {"id": "fcm3", "type": "function_call", "call_id": "call_m3", "name": "run_dsl"},
+            },
+            {
+                "type": "response.function_call_arguments.done",
+                "call_id": "call_m3",
+                "arguments": '{"dsl": "done 已核实整屏，目标页面确实已打开"}',
+            },
+            {"type": "response.done", "response": {"status": "completed", "output": [{"id": "fcm3"}]}},
+        ],
+    ]
+    peer = _StubQwenToolSocket(turns)
+    peer.incoming.put_nowait(json.dumps({"type": "session.created"}))
+
+    class _StickyRoiFakeWS(_FakeClientWS):
+        """Returns matching post-click frame color so sticky ROI stays active into Step 2 (as in cd6ccb52 step=545)."""
+
+        async def send(self, raw) -> None:
+            if isinstance(raw, (bytes, bytearray)):
+                await super().send(raw)
+                return
+            msg = json.loads(raw)
+            if msg.get("type") == "frame.request" and self._holder and self._holder[0] is not None:
+                self.events.append(msg)
+                s = self._holder[0]
+                loop = asyncio.get_running_loop()
+                seq = max(s.ring.seq, s.roi_ring.seq) + 1
+                ts = s.clock.now() + 0.01
+                data = msg.get("data") or {}
+                w, h = (960, 540) if "region" in data else (1920, 1080)
+                img = _jpeg(w, h)
+                meta_data: dict = {"seq": seq, "width": w, "height": h, "display": 1, "scale": 2, "captured": ts}
+                if "region" in data:
+                    meta_data["crop_region"] = [float(v) for v in data["region"]]
+                if "inspect_id" in data:
+                    meta_data["inspect_id"] = data["inspect_id"]
+                loop.call_soon(s.media, HEADER.pack(1, ts, seq) + img)
+                meta = json.dumps(
+                    {"type": "media.frame.meta", "id": f"m_{seq}", "session": s.id, "ts": ts, "data": meta_data}
+                )
+                loop.call_soon(lambda: asyncio.create_task(s.receive(meta)))
+                return
+            if msg.get("type") == "computer.commands" and self._holder and self._holder[0] is not None:
+                self.events.append(msg)
+                s = self._holder[0]
+                for item in (msg.get("data") or {}).get("cmds") or []:
+                    s.resolve(item["cmd_id"], {"ok": True, "at": 10.1, "observed": {"via": "workspace"}})
+                    seq = max(s.ring.seq, s.roi_ring.seq) + 1
+                    # Keep same base frame color so visual diff stays small and sticky ROI persists into Step 2.
+                    img = _jpeg(1152, 640)
+                    asyncio.get_running_loop().call_soon(s.media, HEADER.pack(1, float(seq), seq) + img)
+                    meta = json.dumps(
+                        {
+                            "type": "media.frame.meta",
+                            "id": f"mc_{seq}",
+                            "session": s.id,
+                            "ts": float(seq),
+                            "data": {"seq": seq, "width": 1152, "height": 640, "display": 1, "scale": 2},
+                        }
+                    )
+                    asyncio.get_running_loop().call_soon(lambda m=meta: asyncio.create_task(s.receive(m)))
+                return
+            await super().send(raw)
+
+    monkeypatch.setattr(raixis_auth, "is_official_build", lambda: False)
+    monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(return_value=peer))
+    monkeypatch.setattr(Config, "api_key", lambda self, vendor: "test-key" if vendor == "dashscope" else "")
+    monkeypatch.setenv("STARDIVE_QWEN_NATIVE_AUDIO", "1")
+
+    async def run() -> None:
+        holder: list[Session | None] = [None]
+        ws = _StickyRoiFakeWS(holder)
+        s = holder[0] = Session(Config(provider="fake:scripted", decider="local", stt="none"), ws)
+        s.owner = True
+        s.modes = {"drive"}
+        s.mode = "drive"
+        s.capture_mode = "screen"
+        s.capabilities.update({"frame.inspect", "frame.inspect.region"})
+        s.displays = {1: {"id": 1, "width_pt": 1440, "height_pt": 900, "scale": 2, "origin": [0, 0]}}
+        await s.live_start("qwen-direct:qwen3.8-omni-flash-realtime", speak=True)
+        try:
+            assert isinstance(s.live, QwenDirectLiveAgent)
+            s.live.enable_roi_guard = False
+            s.live.heartbeat_s = 0.05
+            s.media(HEADER.pack(1, 1.0, 1) + _jpeg(1152, 640))
+            await s.receive(
+                json.dumps(
+                    {
+                        "type": "media.frame.meta",
+                        "id": "m_init",
+                        "session": s.id,
+                        "ts": 1.0,
+                        "data": {"seq": 1, "width": 1152, "height": 640, "display": 1, "scale": 2},
+                    }
+                )
+            )
+            await s.live._run_utterance(None, "帮我搜索并打开论文", text_input=True)
+
+            # All 4 scripted turns must have run (Step 2 roi=1 plain_reply was intercepted, not terminal).
+            assert not peer._turns, f"expected Step 2 roi=1 plain_reply to be intercepted, left={len(peer._turns)}"
+            replies = [
+                ev["data"]["text"]
+                for ev in ws.events
+                if ev.get("type") in ("live.transcript", "say") and (ev.get("data") or {}).get("text")
+            ]
+            assert not any("结果页面已经打开好了" in r for r in replies)
+            assert any("已核实整屏，目标页面确实已打开" in r for r in replies)
+        finally:
+            await s.live_stop()
+
+    asyncio.run(run())
+    err = capsys.readouterr().err
+    step_lines = [ln for ln in err.splitlines() if ln.startswith("agent.trace ") and "ev=step" in ln]
+    # Step 2 (idx=2) must be in roi=1 and intercepted with mid_task_plain_reply_retry + ctrl=inspect!
+    idx2 = [ln for ln in step_lines if "idx=2" in ln]
+    assert idx2 and "roi=1" in idx2[0] and "rcpt=mid_task_plain_reply_retry" in idx2[0] and "ctrl=inspect" in idx2[0]
+
+
+def test_qwen_native_voice_emits_per_step_voice_out_and_overlap_trace_logs(monkeypatch, capsys):
+    from freefall.agent_trace import sanitize_agent_trace_line
+
+    pcm_1s = b"\x11\x12" * 24000  # 1000 ms @ 24 kHz mono PCM16
+    pcm_200ms = b"\x21\x22" * 4800  # 200 ms @ 24 kHz mono PCM16
+    secret_spoken = "机密播报内容SecretToken99"
+    turns = [
+        # Step 0: speaks 1000 ms + calls click.
+        [
+            {"type": "response.created", "response": {"id": "rv0"}},
+            {"type": "response.audio.delta", "delta": base64.b64encode(pcm_1s).decode("ascii")},
+            {"type": "response.audio_transcript.delta", "delta": secret_spoken},
+            {
+                "type": "response.output_item.added",
+                "item": {"id": "fcv0", "type": "function_call", "call_id": "call_v0", "name": "run_dsl"},
+            },
+            {
+                "type": "response.function_call_arguments.done",
+                "call_id": "call_v0",
+                "arguments": '{"dsl": "click 500 500"}',
+            },
+            {"type": "response.done", "response": {"status": "completed", "output": [{"id": "fcv0"}]}},
+        ],
+        # Step 1: immediately speaks 200 ms while Step 0 audio still has >500 ms remaining -> overlap logged!
+        [
+            {"type": "response.created", "response": {"id": "rv1"}},
+            {"type": "response.audio.delta", "delta": base64.b64encode(pcm_200ms).decode("ascii")},
+            {"type": "response.audio_transcript.delta", "delta": "已经完成了。"},
+            {
+                "type": "response.output_item.added",
+                "item": {"id": "fcv1", "type": "function_call", "call_id": "call_v1", "name": "run_dsl"},
+            },
+            {
+                "type": "response.function_call_arguments.done",
+                "call_id": "call_v1",
+                "arguments": '{"dsl": "done 已经完成了"}',
+            },
+            {"type": "response.done", "response": {"status": "completed", "output": [{"id": "fcv1"}]}},
+        ],
+    ]
+    peer = _StubQwenToolSocket(turns)
+    peer.incoming.put_nowait(json.dumps({"type": "session.created"}))
+
+    monkeypatch.setattr(raixis_auth, "is_official_build", lambda: False)
+    monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(return_value=peer))
+    monkeypatch.setattr(Config, "api_key", lambda self, vendor: "test-key" if vendor == "dashscope" else "")
+    monkeypatch.setenv("STARDIVE_QWEN_NATIVE_AUDIO", "1")
+
+    async def run() -> None:
+        holder: list[Session | None] = [None]
+        ws = _FakeClientWS(holder)
+        s = holder[0] = Session(Config(provider="fake:scripted", decider="local", stt="none"), ws)
+        s.owner = True
+        s.modes = {"drive"}
+        s.mode = "drive"
+        await s.live_start("qwen-direct:qwen3.8-omni-flash-realtime", speak=True)
+        try:
+            assert isinstance(s.live, QwenDirectLiveAgent)
+            s.media(HEADER.pack(1, 1.0, 1) + _jpeg())
+            await s.live._run_utterance(None, "点击中间", text_input=True)
+        finally:
+            await s.live_stop()
+
+    asyncio.run(run())
+    err = capsys.readouterr().err
+    assert secret_spoken not in err
+    assert "SecretToken99" not in err
+
+    voice_lines = [ln for ln in err.splitlines() if ln.startswith("agent.trace ") and "ev=voice_out" in ln]
+    assert len(voice_lines) == 2, f"expected 2 ev=voice_out lines, got:\n{err}"
+    for ln in voice_lines:
+        assert sanitize_agent_trace_line(ln) == ln, ln
+
+    assert "voice_src=stream" in voice_lines[0]
+    assert "voice_frames=1" in voice_lines[0]
+    assert "voice_ms=1000" in voice_lines[0]
+    assert "voice_overlap_ms=0" in voice_lines[0]
+    assert f"spoken_chars={len(secret_spoken)}" in voice_lines[0]
+
+    assert "voice_src=stream" in voice_lines[1]
+    assert "voice_frames=1" in voice_lines[1]
+    assert "voice_ms=200" in voice_lines[1]
+    overlap_tok = [t for t in voice_lines[1].split() if t.startswith("voice_overlap_ms=")][0]
+    assert int(overlap_tok.split("=")[1]) >= 500
+
+
+def test_qwen_native_voice_emits_voice_flush_trace_on_barge_in(monkeypatch, capsys):
+    import time
+    from freefall.agent_trace import sanitize_agent_trace_line
+
+    monkeypatch.setattr(raixis_auth, "is_official_build", lambda: False)
+    monkeypatch.setenv("STARDIVE_QWEN_NATIVE_AUDIO", "1")
+
+    async def run() -> None:
+        ws = _FakeClientWS()
+        s = Session(Config(provider="fake:scripted", decider="local", stt="none"), ws)
+        agent = QwenDirectLiveAgent(
+            s,
+            "qwen-direct:qwen3.8-omni-flash-realtime",
+            adapter=QwenRealtimeAdapter("test-key", speak=True),
+            speak=True,
+            native_audio_out=True,
+        )
+        agent._playback_until = time.monotonic() + 1.5
+        agent._flush_voice_playback(cancel_actions=False, reason="barge_in")
+        await asyncio.sleep(0)
+
+    asyncio.run(run())
+    err = capsys.readouterr().err
+    flush_lines = [ln for ln in err.splitlines() if ln.startswith("agent.trace ") and "ev=voice_flush" in ln]
+    assert len(flush_lines) == 1, f"expected 1 ev=voice_flush line, got:\n{err}"
+    assert sanitize_agent_trace_line(flush_lines[0]) == flush_lines[0]
+    assert "voice_flush_reason=barge_in" in flush_lines[0]
+    rem_tok = [t for t in flush_lines[0].split() if t.startswith("voice_rem_ms=")][0]
+    assert int(rem_tok.split("=")[1]) >= 1000

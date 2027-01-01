@@ -24,7 +24,18 @@ DEFAULT_LINE_LIMIT = 400
 
 AGENTS = frozenset({"stardive", "planner", "seed"})
 EVENTS = frozenset(
-    {"session_start", "step", "timing", "tool", "turn_end", "session_end", "speaker_rejected", "voice_context"}
+    {
+        "session_start",
+        "step",
+        "timing",
+        "tool",
+        "turn_end",
+        "session_end",
+        "speaker_rejected",
+        "voice_context",
+        "voice_out",
+        "voice_flush",
+    }
 )
 SPEAKER_REASONS = frozenset(
     {
@@ -130,7 +141,9 @@ RECEIPTS = frozenset(
         "pre_click_not_executed",
         "done_needs_hires_verify",
         "hollow_done_retry",
+        "mid_task_plain_reply_retry",
         "roi_coord_frame_mismatch",
+        "stale_context",
         "own_floating_window",
         "overlay_draw_in_canvas_task",
         "ai_meta_text_in_type",
@@ -275,6 +288,13 @@ _KEY_ORDER: tuple[str, ...] = (
     "cache_tok",
     "jpeg_q",
     "jpeg_sub",
+    "voice_src",
+    "voice_frames",
+    "voice_ms",
+    "voice_overlap_ms",
+    "spoken_chars",
+    "voice_flush_reason",
+    "voice_rem_ms",
 )
 ALLOWED_KEYS = frozenset(_KEY_ORDER)
 
@@ -321,6 +341,11 @@ _INT_KEYS = frozenset(
         "code",
         "voiced_ms",
         "utterance_id",
+        "voice_frames",
+        "voice_ms",
+        "voice_overlap_ms",
+        "spoken_chars",
+        "voice_rem_ms",
     }
 )
 _ENUM_KEYS: dict[str, frozenset[str]] = {
@@ -340,6 +365,20 @@ _ENUM_KEYS: dict[str, frozenset[str]] = {
     "context": frozenset({"independent", "continuation", "reference"}),
     "asr": frozenset({"final", "partial", "absent"}),
     "intent": frozenset({"missing_object", "target_conflict", "weak_audio", "extra_action"}),
+    "voice_src": frozenset({"native_vad", "stream", "both", "none"}),
+    "voice_flush_reason": frozenset(
+        {
+            "barge_in",
+            "reference_rerun",
+            "self_quit",
+            "abort",
+            "slow_brain",
+            "ws_retry",
+            "stop",
+            "guard_retry",
+            "other",
+        }
+    ),
 }
 
 _TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")

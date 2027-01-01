@@ -263,6 +263,10 @@ class NativeVoiceTurn:
     reply_emitted: bool = False
     voice_audio_emitted: bool = False
     suppress_voice_audio: bool = False
+    voice_frames: int = 0
+    voice_ms: float = 0.0
+    voice_overlap_ms: int = 0
+    spoken_chars: int = 0
     preserve_goal_on_cancel: bool = False
     retire_prev_ws: bool = False
     preempted_fragment: str = ""
@@ -1080,7 +1084,7 @@ class QwenNativeVadDuplex:
                 a._interrupt_for_voice(stop=True)
             else:
                 if hasattr(a, "_flush_voice_playback"):
-                    a._flush_voice_playback(cancel_actions=False)
+                    a._flush_voice_playback(cancel_actions=False, reason="abort")
                 a._checkpoint_paused = False
                 a._takeover_paused = False
                 a.context.clear_primary_goal()
@@ -1914,7 +1918,7 @@ class QwenNativeVadDuplex:
                 a._interrupt_reason = "superseded"
                 a._discard_queued_turns("superseded")
                 if voice_playing:
-                    a._flush_voice_playback(cancel_actions=False)
+                    a._flush_voice_playback(cancel_actions=False, reason="barge_in")
                 a._cancel_event.set()
                 if prev_turn_task is not None and not prev_turn_task.done():
                     prev_turn_task.cancel()
@@ -1938,7 +1942,7 @@ class QwenNativeVadDuplex:
                 a._interrupt_reason = "voice_barge_in"
                 a._discard_queued_turns("superseded")
                 if voice_playing:
-                    a._flush_voice_playback(cancel_actions=False)
+                    a._flush_voice_playback(cancel_actions=False, reason="barge_in")
                 a._cancel_event.set()
                 if prev_turn_task is not None and not prev_turn_task.done():
                     prev_turn_task.cancel()
@@ -1986,7 +1990,7 @@ class QwenNativeVadDuplex:
             if voice_playing:
                 # Task/model already finished, but WASAPI speaker is still playing reply tail:
                 # flush speaker immediately on confirmed user speech onset without canceling actions.
-                a._flush_voice_playback(cancel_actions=False)
+                a._flush_voice_playback(cancel_actions=False, reason="barge_in")
 
         # Enqueue all audio buffered since onset (pre-roll + onset + speaker-lock wait).
         buffered = bytes(c.pcm_buf)
@@ -2508,7 +2512,7 @@ class QwenNativeVadDuplex:
                 if c.cancel_event.is_set() or c.suppress_voice_audio or self._closed:
                     return
                 c.voice_audio_emitted = True
-                await a._on_native_audio_delta(pcm, ignore_cancel=True)
+                await a._on_native_audio_delta(pcm, ignore_cancel=True, voice_turn=c)
 
             read_extra: dict[str, Any] = {}
             if c.audio_only_confirm and self.enable_transcription and c.pending_confirm_verb == "quit_self":
@@ -2547,6 +2551,7 @@ class QwenNativeVadDuplex:
                 c.reading_response = False
             c.telemetry = tel
             c.tool_calls = list(getattr(adapter, "last_tool_calls", ()))
+            c.spoken_chars = len(str(getattr(adapter, "last_spoken_text", "") or ""))
 
             # Stop TX pump cleanly once reader finishes.
             c.stop_tx()
