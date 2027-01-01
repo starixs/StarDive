@@ -44,6 +44,8 @@ Set-StrictMode -Version Latest
 
 $Here = $PSScriptRoot
 $Root = (Resolve-Path -LiteralPath (Join-Path $Here "..\..\..")).Path
+& $HostPython -I -B -S (Join-Path $Root "scripts/ci/benchmark_gate.py") smoke
+if ($LASTEXITCODE -ne 0) { throw "The offline benchmark blocked MSI packaging." }
 $Out = Join-Path $Here "out"
 $Stage = Join-Path $Out "stage"
 $Cache = if ($CacheDir) { $CacheDir } else { Join-Path $Out "cache" }
