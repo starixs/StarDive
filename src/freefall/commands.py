@@ -225,14 +225,24 @@ def wire_line(cmd: "Command") -> str:
     The brain also accepts whitespace-separated chords; serialize them
     with `+` so the client presses every key the brain planned. A single
     comma key is spelled `press comma` because the Swift client splits
-    `press` arguments on commas and rejects a bare `,`. `cmd.raw` keeps
-    the model's text for display, logs and feedback.
+    `press` arguments on commas and rejects a bare `,`. A raw line that
+    already spells one canonical chord with a desktop-recognized verb
+    (`press`, `key`, `hotkey`, `keypress`) is kept as written, so the
+    client still reports the model's own line. `cmd.raw` keeps the model's
+    text for display, logs and feedback.
     """
     keys = cmd.args.get("keys") if cmd.verb == "press" else None
     if not keys or list(keys) == ["+"]:
         return cmd.raw
     if list(keys) == [","]:
         return "press comma"
+    raw_parts = cmd.raw.strip().split()
+    if (
+        len(raw_parts) == 2
+        and raw_parts[0].lower() in ("press", "key", "hotkey", "keypress")
+        and raw_parts[1].lower() == "+".join(keys)
+    ):
+        return cmd.raw
     return "press " + "+".join(keys)
 
 

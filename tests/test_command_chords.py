@@ -174,6 +174,26 @@ def test_chords_keep_comma_inside_plus_form():
         assert out.endswith("+,") and desktop_press_keys(out) == expected, out
 
 
+def test_wire_line_keeps_already_canonical_raw_lines():
+    # Desktop clients accept these aliases and a single "+"-joined chord, so the
+    # raw model line already presses every planned key and stays on the wire
+    # (benchmarks and declined-action reports keep the model's own spelling).
+    cases = (
+        ("keypress cmd+r", ["cmd", "r"]),
+        ("press cmd+r", ["cmd", "r"]),
+        ("hotkey shift+t", ["shift", "t"]),
+        ("key cmd++", ["cmd", "+"]),
+        ("press return", ["return"]),
+    )
+    for line, expected in cases:
+        cmd = parse_line(line)
+        assert isinstance(cmd, Command) and cmd.verb == "press"
+        assert cmd.args["keys"] == expected
+        assert wire_line(cmd) == line
+        # The desktop parsers normalize the verb alias before parsing the chord.
+        assert desktop_press_keys(wire_line(cmd).replace(line.split(maxsplit=1)[0], "press", 1)) == expected
+
+
 def test_wire_line_leaves_other_lines_alone():
     for line in ("click 10 20", 'type "hello"', "waited", "scroll 10 20 0 -3"):
         cmd = parse_line(line)
