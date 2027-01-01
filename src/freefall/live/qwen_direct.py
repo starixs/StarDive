@@ -6772,6 +6772,7 @@ class QwenDirectLiveAgent:
                 step_verbs: list[str] = []
                 step_action_sigs: list[str] = []
                 step_controls_table: ElementTable | None = None
+                step_start_page_key = self._current_page_key()
                 turn_steps += 1
                 scaled: ScaledFrame | None = None
                 if audio_only_confirm_step:
@@ -7225,6 +7226,23 @@ class QwenDirectLiveAgent:
                             )
                             else _NO_VISUAL_CHANGE_HINT
                         )
+                    step_start_page_key = self._current_page_key()
+                    if (non_responsive_points or self._next_type_prefer_hid) and prev_step_frame is not None:
+                        page_shifted = bool(
+                            prev_step_page_key is not None
+                            and step_start_page_key != prev_step_page_key
+                            and (step_start_page_key[0] != prev_step_page_key[0] or bool(step_start_page_key[1]))
+                        )
+                        geom_shifted = (
+                            bool(raw_frame.meta.get("meta_received")) or not prev_step_frame.meta.get("meta_received")
+                        ) and not same_surface_geometry(prev_step_frame, raw_frame)
+                        if page_shifted or geom_shifted or self._has_large_screen_change(prev_step_frame, raw_frame):
+                            non_responsive_points.clear()
+                            self._next_type_prefer_hid = False
+                        elif raw_frame is not prev_step_frame and non_responsive_points:
+                            _prune_changed_non_responsive_points(non_responsive_points, frame_tile_grid_luma(raw_frame))
+                    prev_step_page_key = step_start_page_key
+                    prev_step_frame = raw_frame
                     if (
                         step_crop_active
                         and last_step_dead_click
@@ -7378,24 +7396,6 @@ class QwenDirectLiveAgent:
                         "4) 全部附件核对完毕后将各张金额求和并与申报总额逐项比对，再在 done 中清晰列出每张金额、合计、差异与风险点；"
                         "5) 除非用户明确要求批准/同意/驳回，否则只核对汇报，严禁擅自点击「同意/批准/驳回/拒绝」等终审按钮。]"
                     )
-                step_start_page_key = self._current_page_key()
-                if not audio_only_confirm_step and non_responsive_points and prev_step_frame is not None:
-                    page_shifted = bool(
-                        prev_step_page_key is not None
-                        and step_start_page_key != prev_step_page_key
-                        and (step_start_page_key[0] != prev_step_page_key[0] or bool(step_start_page_key[1]))
-                    )
-                    geom_shifted = (
-                        bool(raw_frame.meta.get("meta_received")) or not prev_step_frame.meta.get("meta_received")
-                    ) and not same_surface_geometry(prev_step_frame, raw_frame)
-                    if page_shifted or geom_shifted or self._has_large_screen_change(prev_step_frame, raw_frame):
-                        non_responsive_points.clear()
-                        self._next_type_prefer_hid = False
-                    elif raw_frame is not prev_step_frame:
-                        _prune_changed_non_responsive_points(non_responsive_points, frame_tile_grid_luma(raw_frame))
-                if not audio_only_confirm_step:
-                    prev_step_page_key = step_start_page_key
-                    prev_step_frame = raw_frame
                 turn_rec = self.context.start_turn(
                     user_text=pending_text,
                     frame=scaled,

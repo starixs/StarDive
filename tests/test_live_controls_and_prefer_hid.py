@@ -2007,3 +2007,83 @@ async def test_review_hardening_controls_discard_warm_retry_drift_reference_prev
     )
     assert any(r.get("region") is not None for r in roi_reqs_p2), "Expected pre_click_roi on Page B"
     await agent_p2.close()
+
+    # --- Round 2 P2 closures:
+    # (a) Plain `type TEXT` -> `ax_no_effect` (non_responsive_points stays empty) + delayed Page B transition
+    #     MUST still reset `_next_type_prefer_hid = False` before Step 2 dispatches `type` on Page B!
+    sent_type_cmds: list[dict] = []
+    seq_t = [1]
+    holder_t: list[Session | None] = [None]
+
+    class _TypeP2WS(_FakeWS):
+        async def send(self, raw) -> None:
+            msg = json.loads(raw) if isinstance(raw, str) else {"binary": len(raw)}
+            s = self._session_holder[0]
+            if s is None:
+                return
+            if msg.get("type") == "computer.commands":
+                for item in (msg.get("data") or {}).get("cmds") or []:
+                    sent_type_cmds.append(dict(item))
+                    s.resolve(item["cmd_id"], {"ok": True, "observed": {"via": "ax-value", "posted": "1"}})
+                    seq_t[0] += 1
+                    sq = seq_t[0]
+                    s.media(HEADER.pack(1, float(sq), sq) + page_a_jpg)
+
+    sess_t = Session(Config(stt="none", provider="fake:scripted", decider="local"), _TypeP2WS(holder_t))
+    holder_t[0] = sess_t
+    sess_t.mode = "drive"
+    sess_t.modes.add("drive")
+    sess_t.platform = "macos"
+    sess_t.owner = True
+    sess_t.owner_proof = True
+    sess_t.state = {"frontmost_app": "PageA", "window_title": "A"}
+    step_t_idx = [0]
+
+    class _TypeP2Adapter(QwenRealtimeAdapter):
+        def __init__(self) -> None:
+            super().__init__(api_key="test-key", model="qwen3.8-omni-flash-realtime")
+            self._ws = object()
+
+        async def open_session(self, system_prompt: str) -> None:
+            pass
+
+        async def close(self) -> None:
+            pass
+
+        async def stream_turn(self, **kwargs):
+            i = step_t_idx[0]
+            step_t_idx[0] += 1
+            if i == 0:
+                yield "type alpha\n"
+            elif i == 1:
+                yield "type beta\n"
+            else:
+                yield "done ok\n"
+
+    agent_t = QwenDirectLiveAgent(
+        sess_t,
+        "qwen-direct:qwen3.8-omni-flash-realtime",
+        adapter=_TypeP2Adapter(),
+        max_steps=4,
+        heartbeat_s=0.15,
+    )
+    sess_t.live = agent_t
+    await agent_t.start()
+    sess_t.media(HEADER.pack(1, 0.1, 1) + page_a_jpg)
+    orig_get_t = agent_t._get_latest_frame
+
+    async def _delayed_page_b_for_type(*args, **kwargs):
+        if step_t_idx[0] == 1:
+            sess_t.state = {"frontmost_app": "PageB", "window_title": "B"}
+            seq_t[0] += 1
+            sq = seq_t[0]
+            sess_t.media(HEADER.pack(1, float(sq), sq) + page_b_jpg)
+        return await orig_get_t(*args, **kwargs)
+
+    monkeypatch.setattr(agent_t, "_get_latest_frame", _delayed_page_b_for_type)
+    await agent_t.run_text_once("输入文本")
+    assert len(sent_type_cmds) == 2
+    assert "prefer_hid" not in sent_type_cmds[1], (
+        f"Stale _next_type_prefer_hid leaked across delayed page shift: {sent_type_cmds}"
+    )
+    await agent_t.close()
