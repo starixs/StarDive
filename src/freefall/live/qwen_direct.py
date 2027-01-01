@@ -314,6 +314,11 @@ _ROI_RETURN_PARENT_HINT = (
     "请核对刚才操作的结果并决定继续点击、用 inspect X Y W H / inspect X Y 继续向局部聚焦，"
     "或输出不带坐标的 inspect 返回上一层。]"
 )
+_ROI_RETURN_PARENT_NO_CHANGE_HINT = (
+    "[已返回上一层窗口/区域聚焦视图：上一步点击未见明显变化（目标输入框可能已聚焦，或被浮窗遮挡）。"
+    "切勿原地重复盲点：已聚焦输入框请直接 type 或 key enter，搜索/找人可改用快捷键（cmd+k/cmd+f 或 ctrl+k/ctrl+f）；"
+    "如需点击其他控件请按本图 0-1000 局部坐标精准操作，或输出不带坐标的 inspect 返回整屏。]"
+)
 _NO_VISUAL_CHANGE_HINT = (
     "上一步已派发，尚未观察到明显变化。若刚才点击后没有反应，优先输出 inspect 切换到全屏高清大图，"
     "核对目标位置和当前状态后再决定下一步，避免盲目重复点击。页面仍在加载可用 wait，无法判断时用 ask。"
@@ -6868,7 +6873,7 @@ class QwenDirectLiveAgent:
                         sticky_roi_no_change_streak = 0
                     elif step_roi_request is not None and not step_roi_request.sticky:
                         sticky_roi_steps = 0
-                        if step_inspect_src != "click_loop":
+                        if step_inspect_src != "click_loop" and not step_roi_request.returning_to_parent:
                             sticky_roi_no_change_streak = 0
                     if step_crop_active and input_hint == _NO_VISUAL_CHANGE_HINT:
                         input_hint = (
@@ -6882,21 +6887,22 @@ class QwenDirectLiveAgent:
                             _ROI_AUTO_FOCUS_HINT,
                             _ROI_LOCAL_NO_CHANGE_HINT,
                             _ROI_PRE_CLICK_CONFIRM_HINT,
+                            _ROI_RETURN_PARENT_NO_CHANGE_HINT,
                         )
-                        or input_hint.startswith("[局部高清聚焦视图：")
+                        or input_hint.startswith(("[局部高清聚焦视图：", "[已返回上一层"))
                         or (input_hint.startswith("[高清核验：") and "局部坐标" in input_hint)
                     ):
                         input_hint = (
                             ""
                             if (
                                 input_hint == _ROI_PRE_CLICK_CONFIRM_HINT
-                                or input_hint.startswith("[局部高清聚焦视图：")
+                                or input_hint.startswith(("[局部高清聚焦视图：", "[已返回上一层"))
                                 or (input_hint.startswith("[高清核验：") and "局部坐标" in input_hint)
                             )
                             else _NO_VISUAL_CHANGE_HINT
                         )
                     if step_crop_active:
-                        if input_hint.startswith(("[局部高清聚焦视图：", "[高清核验：")):
+                        if input_hint.startswith(("[局部高清聚焦视图：", "[高清核验：", "[已返回上一层")):
                             # Self-contained ROI hint replaces _ROI_CROP_HINT so ROI rules are never sent twice.
                             crop_hint = input_hint
                             input_hint = ""
@@ -7254,6 +7260,7 @@ class QwenDirectLiveAgent:
                     step_requested_region=step_requested_region,
                     step_crop_active=step_crop_active,
                     step_tier=step_tier,
+                    step_inspect_src=step_inspect_src,
                     step_pre_click_roi_failed_seq=pre_click_roi_failed_seq,
                     step_crop_src_dim=step_crop_src_dim,
                     step_remapped_lines=step_remapped_lines,
@@ -8338,15 +8345,22 @@ class QwenDirectLiveAgent:
                                 elif (
                                     step_crop_region is not None
                                     and len(viewport_stack) < 2
-                                    and sticky_roi_no_change_streak < _MAX_STICKY_ROI_NO_CHANGE_STREAK
+                                    and sticky_roi_no_change_streak == 0
                                 ):
                                     phys_w, phys_h = self._physical_surface_size(raw_frame)
                                     drill_region = compute_funnel_drill_region_norm(
                                         phys_w, phys_h, click_pt, step_crop_region
                                     )
-                                    if drill_region[2] < math.floor(step_crop_region[2]) or drill_region[
-                                        3
-                                    ] < math.floor(step_crop_region[3]):
+                                    preserves_context = (
+                                        drill_region[2] >= 200
+                                        and drill_region[3] >= 200
+                                        and (drill_region[2] / max(1.0, float(step_crop_region[2]))) >= 0.40
+                                        and (drill_region[3] / max(1.0, float(step_crop_region[3]))) >= 0.40
+                                    )
+                                    if preserves_context and (
+                                        drill_region[2] < math.floor(step_crop_region[2])
+                                        or drill_region[3] < math.floor(step_crop_region[3])
+                                    ):
                                         viewport_stack.append(_freeze_crop_region(step_crop_region))
                                         next_tier = "inspect"
                                         next_inspect_src = "click_loop"
@@ -8357,7 +8371,11 @@ class QwenDirectLiveAgent:
                                             exact_region=drill_region,
                                             funnel_level=max(2, len(viewport_stack)),
                                         )
-                                        input_hint = _ROI_AUTO_FOCUS_HINT
+                                        input_hint = _ROI_LOCAL_NO_CHANGE_HINT
+                                    else:
+                                        input_hint = _ROI_LOCAL_NO_CHANGE_HINT
+                                elif step_crop_active:
+                                    input_hint = _ROI_LOCAL_NO_CHANGE_HINT
                         elif control == "observe" and rcpt == "target_not_frontmost":
                             input_hint = (
                                 "先前打开的目标应用当前已不在前台，未发送操作。"
@@ -8606,6 +8624,8 @@ class QwenDirectLiveAgent:
                                         funnel_level=max(1, len(viewport_stack)),
                                         returning_to_parent=True,
                                     )
+                                    if step_inspect_src == "click_loop" or sticky_roi_no_change_streak > 0:
+                                        input_hint = _ROI_RETURN_PARENT_NO_CHANGE_HINT
                                 else:
                                     last_roi_region = None
                                     next_inspect_roi = None
@@ -9792,7 +9812,9 @@ class QwenDirectLiveAgent:
                         sticky_roi_no_change_streak = 0
                 elif next_inspect_roi is None or not next_inspect_roi.sticky:
                     sticky_roi_steps = 0
-                    if next_inspect_src != "click_loop":
+                    if next_inspect_src != "click_loop" and not (
+                        next_inspect_roi is not None and next_inspect_roi.returning_to_parent
+                    ):
                         sticky_roi_no_change_streak = 0
                     if not step_crop_active and next_tier != "inspect":
                         viewport_stack.clear()

@@ -187,3 +187,272 @@ async def test_private_replay_preserves_breakpoint_telemetry_fields(
     assert end_row["ttft_ms"] == 412.5
     assert end_row["decode_ms"] == 34.2
     assert end_row["total_ms"] == 446.7
+
+
+@pytest.mark.asyncio
+async def test_bare_inspect_return_from_click_loop_preserves_no_change_streak_and_stops_ping_pong(monkeypatch) -> None:
+    """Regression for Feishu `sid=266332d1`: bare `inspect` popping back from a `click_loop` L2 crop
+    must preserve `sticky_roi_no_change_streak`, carry the no-change `type`/shortcut hint back to L1,
+    and NEVER ping-pong drill L1 -> L2 -> L1 -> L2 on a subsequent no-change click."""
+    from io import BytesIO
+    from PIL import Image
+
+    from freefall.config import Config
+    from freefall.live.qwen_direct import QwenDirectLiveAgent
+    from freefall.server.session import Session
+    from freefall.stardive.adapters.base import ModelSessionAdapter, TurnTelemetry
+    from freefall.types import Frame
+
+    class _CapturingAdapter(ModelSessionAdapter):
+        arch = "realtime_ws"
+        model = "qwen3.8-omni-flash-realtime"
+        name = "stub:capturing"
+
+        def __init__(self, replies: list[str]) -> None:
+            super().__init__()
+            self._replies = list(replies)
+            self.seen_texts: list[str] = []
+
+        async def stream_turn(self, *, context, frame, user_text, audio_pcm=None, audio_wav=None, cancel_event=None):
+            self.seen_texts.append(user_text or "")
+            txt = self._replies.pop(0) if self._replies else "done ok\n"
+            self.last_telemetry = TurnTelemetry(
+                model=self.model, arch=self.arch, audio_mode="text_only", ttft_ms=5.0, raw_text=txt
+            )
+            yield txt
+
+    class _NoopWS:
+        async def send(self, raw) -> None:
+            return None
+
+    buf = BytesIO()
+    Image.new("RGB", (1120, 728), (36, 40, 48)).save(buf, format="JPEG", quality=80)
+    base_jpeg = buf.getvalue()
+
+    session = Session(Config(stt="none", provider="fake:scripted", decider="local"), _NoopWS())
+    session.mode = "drive"
+    session.modes.add("drive")
+    session.capabilities = {"live", "frame.inspect", "frame.inspect.region", "frame.inspect.id"}
+    session.displays = {1: {"id": 1, "width_pt": 1470, "height_pt": 956, "scale": 2.0}}
+    session.active_display = 1
+
+    adapter = _CapturingAdapter(
+        [
+            "think 聚飞书\ninspect 500 500\n",  # Step 1 (L0) -> L1 (500x500 norm = 1470x956 px)
+            "think 点输入框\nclick 500 500\n",  # Step 2 (L1) -> no_visual_change -> L2 drill ONCE
+            "think 不在框内\ninspect\n",  # Step 3 (L2 click_loop) -> bare inspect back to L1
+            "think 点输入框\nclick 500 500\n",  # Step 4 (L1) -> no_visual_change -> MUST NOT re-drill to L2!
+            "done 已核对完成\n",  # Step 5
+        ]
+    )
+    agent = QwenDirectLiveAgent(
+        session,
+        "qwen-direct:qwen3.8-omni-flash-realtime",
+        adapter=adapter,
+        max_steps=6,
+    )
+    session.live = agent
+    await agent.start()
+
+    cruise = Frame(
+        jpeg=base_jpeg,
+        width=1120,
+        height=728,
+        seq=10,
+        t=1.0,
+        meta={"display": 1, "region": [0, 0, 1470, 956], "scale": 2.0, "meta_received": True},
+    )
+    session.ring.push(cruise)
+    agent._latest_frame = cruise
+
+    requested_regions: list[tuple[int, int, int, int]] = []
+    roi_seq = [100]
+
+    async def fake_request_roi(raw_f, req_region, *, authority=None):
+        reg = tuple(int(v) for v in req_region)
+        requested_regions.append(reg)
+        roi_seq[0] += 1
+        agent._last_hires_status = "ok"
+        pw = max(64, round(2940 * reg[2] / 1000.0))
+        ph = max(64, round(1912 * reg[3] / 1000.0))
+        b = BytesIO()
+        Image.new("RGB", (min(1120, pw), min(728, ph)), (36, 40, 48)).save(b, format="JPEG", quality=80)
+        return (
+            Frame(
+                jpeg=b.getvalue(),
+                width=pw,
+                height=ph,
+                seq=roi_seq[0],
+                t=raw_f.t + 0.05,
+                meta={
+                    "display": 1,
+                    "region": [0, 0, 1470, 956],
+                    "scale": 2.0,
+                    "meta_received": True,
+                    "crop_region": [float(v) for v in reg],
+                },
+            ),
+            raw_f,
+        )
+
+    async def fake_dispatch(cmd, *args, **kwargs):
+        if cmd.verb == "inspect":
+            return "scheduled_inspect", "inspect"
+        if cmd.verb == "click":
+            return "dispatched_no_visual_change", "observe"
+        if cmd.verb == "done":
+            return "done", "done"
+        return "ok", "continue"
+
+    monkeypatch.setattr(agent, "_has_crop_context", lambda: True)
+    monkeypatch.setattr(agent, "_request_roi_frame", fake_request_roi)
+    monkeypatch.setattr(agent, "_dispatch_dsl", fake_dispatch)
+
+    await agent.run_text_once("给同事发新年祝福")
+    await agent.close()
+
+    # Step 2->3 drilled ONCE to L2 (narrower than L1), Step 3->4 returned to L1,
+    # and Step 4->5 MUST stay at L1 (NEVER re-drilling into L2 a second time!).
+    assert len(requested_regions) == 4, requested_regions
+    l1, l2, back_l1, after_second_click = requested_regions
+    assert l2[2] < l1[2] and l2[3] < l1[3]
+    assert back_l1 == l1
+    assert after_second_click == l1, (
+        f"Ping-pong regression: re-drilled to {after_second_click} instead of staying at L1 {l1}"
+    )
+
+    # Both L2 (Step 3) and return-to-parent L1 (Step 4) must keep the `type`/shortcut no-change guidance!
+    assert "直接 type" in adapter.seen_texts[2], adapter.seen_texts[2]
+    assert "已返回上一层" in adapter.seen_texts[3] and "直接 type" in adapter.seen_texts[3], adapter.seen_texts[3]
+    assert "直接 type" in adapter.seen_texts[4], adapter.seen_texts[4]
+
+
+@pytest.mark.asyncio
+async def test_narrow_input_bar_no_change_click_does_not_shred_into_tiny_l2_patch(monkeypatch) -> None:
+    """Regression for Feishu `sid=1ff04b03`: clicking a narrow 1:1 input bar (2048x456 px) with
+    zero visual change must NOT shred it into a tiny 460x299 L2 patch; it must stay on the clear
+    input bar and emit `_ROI_LOCAL_NO_CHANGE_HINT` so the model can immediately `type`."""
+    from io import BytesIO
+    from PIL import Image
+
+    from freefall.config import Config
+    from freefall.live.qwen_direct import QwenDirectLiveAgent
+    from freefall.server.session import Session
+    from freefall.stardive.adapters.base import ModelSessionAdapter, TurnTelemetry
+    from freefall.types import Frame
+
+    class _CapturingAdapter(ModelSessionAdapter):
+        arch = "realtime_ws"
+        model = "qwen3.8-omni-flash-realtime"
+        name = "stub:capturing-narrow"
+
+        def __init__(self, replies: list[str]) -> None:
+            super().__init__()
+            self._replies = list(replies)
+            self.seen_texts: list[str] = []
+
+        async def stream_turn(self, *, context, frame, user_text, audio_pcm=None, audio_wav=None, cancel_event=None):
+            self.seen_texts.append(user_text or "")
+            txt = self._replies.pop(0) if self._replies else "done ok\n"
+            self.last_telemetry = TurnTelemetry(
+                model=self.model, arch=self.arch, audio_mode="text_only", ttft_ms=5.0, raw_text=txt
+            )
+            yield txt
+
+    class _NoopWS:
+        async def send(self, raw) -> None:
+            return None
+
+    buf = BytesIO()
+    Image.new("RGB", (1120, 728), (36, 40, 48)).save(buf, format="JPEG", quality=80)
+    base_jpeg = buf.getvalue()
+
+    session = Session(Config(stt="none", provider="fake:scripted", decider="local"), _NoopWS())
+    session.mode = "drive"
+    session.modes.add("drive")
+    session.capabilities = {"live", "frame.inspect", "frame.inspect.region", "frame.inspect.id"}
+    session.displays = {1: {"id": 1, "width_pt": 1470, "height_pt": 956, "scale": 2.0}}
+    session.active_display = 1
+
+    adapter = _CapturingAdapter(
+        [
+            "think 聚输入框\ninspect 150 740 700 238\n",  # Narrow horizontal strip (~2058x455 px)
+            "think 点输入框\nclick 500 500\n",  # Already focused -> dispatched_no_visual_change
+            "think 输入祝福\ntype 新年快乐\n",  # Immediately types on clear bar!
+            "done 已发送新年祝福\n",
+        ]
+    )
+    agent = QwenDirectLiveAgent(
+        session,
+        "qwen-direct:qwen3.8-omni-flash-realtime",
+        adapter=adapter,
+        max_steps=6,
+    )
+    session.live = agent
+    await agent.start()
+
+    cruise = Frame(
+        jpeg=base_jpeg,
+        width=1120,
+        height=728,
+        seq=10,
+        t=1.0,
+        meta={"display": 1, "region": [0, 0, 1470, 956], "scale": 2.0, "meta_received": True},
+    )
+    session.ring.push(cruise)
+    agent._latest_frame = cruise
+
+    requested_regions: list[tuple[int, int, int, int]] = []
+    roi_seq = [100]
+
+    async def fake_request_roi(raw_f, req_region, *, authority=None):
+        reg = tuple(int(v) for v in req_region)
+        requested_regions.append(reg)
+        roi_seq[0] += 1
+        agent._last_hires_status = "ok"
+        pw = max(64, round(2940 * reg[2] / 1000.0))
+        ph = max(64, round(1912 * reg[3] / 1000.0))
+        b = BytesIO()
+        Image.new("RGB", (min(1120, pw), min(728, ph)), (36, 40, 48)).save(b, format="JPEG", quality=80)
+        return (
+            Frame(
+                jpeg=b.getvalue(),
+                width=pw,
+                height=ph,
+                seq=roi_seq[0],
+                t=raw_f.t + 0.05,
+                meta={
+                    "display": 1,
+                    "region": [0, 0, 1470, 956],
+                    "scale": 2.0,
+                    "meta_received": True,
+                    "crop_region": [float(v) for v in reg],
+                },
+            ),
+            raw_f,
+        )
+
+    async def fake_dispatch(cmd, *args, **kwargs):
+        if cmd.verb == "inspect":
+            return "scheduled_inspect", "inspect"
+        if cmd.verb == "click":
+            return "dispatched_no_visual_change", "observe"
+        if cmd.verb == "type":
+            return "field_value_verified", "observe"
+        if cmd.verb == "done":
+            return "done", "done"
+        return "ok", "continue"
+
+    monkeypatch.setattr(agent, "_has_crop_context", lambda: True)
+    monkeypatch.setattr(agent, "_request_roi_frame", fake_request_roi)
+    monkeypatch.setattr(agent, "_dispatch_dsl", fake_dispatch)
+
+    await agent.run_text_once("在飞书输入框发新年快乐")
+    await agent.close()
+
+    # Step 2->3 MUST NOT shred the 700x238 bar into a ~155x155 tiny square; it stays on the bar!
+    assert len(requested_regions) >= 2, requested_regions
+    bar = requested_regions[0]
+    after_click = requested_regions[1]
+    assert after_click == bar, f"Narrow bar shredded from {bar} into {after_click}!"
+    assert "直接 type" in adapter.seen_texts[2], adapter.seen_texts[2]
