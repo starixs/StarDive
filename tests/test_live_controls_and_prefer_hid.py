@@ -5,10 +5,10 @@ unified _NonResponsivePoint 3-state machine + single-shot prefer_hid anti-loop,
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 
 import brain_host
-import pytest
 
 from freefall.config import Config
 from freefall.elements import ElementTable
@@ -27,6 +27,14 @@ from freefall.server.dispatch import LiveStep
 from freefall.server.session import HEADER, Session
 from freefall.stardive.dsl import DSLStreamParser, parse_dsl_line
 from freefall.types import Frame
+
+
+def _async_test(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        return asyncio.run(fn(*args, **kwargs))
+
+    return wrapper
 
 
 def test_dsl_parses_element_click_and_type_with_think_splitting() -> None:
@@ -216,7 +224,7 @@ def test_non_responsive_point_three_state_machine_anti_loop() -> None:
     assert _consume_prefer_hid_promotion(pts3, 524, 500) is True
 
 
-@pytest.mark.asyncio
+@_async_test
 async def test_qwen_direct_live_controls_sensing_element_exec_and_three_state_prefer_hid(monkeypatch) -> None:
     from test_qwen_direct_session import _FakeWS, _StubAdapter, _jpeg
 
@@ -374,7 +382,7 @@ async def test_qwen_direct_live_controls_sensing_element_exec_and_three_state_pr
     await agent.close()
 
 
-@pytest.mark.asyncio
+@_async_test
 async def test_qwen_direct_quit_dialog_shown_transitions_cleanly_to_modal_controls(monkeypatch) -> None:
     from test_qwen_direct_session import _FakeWS, _StubAdapter, _jpeg
 
@@ -513,7 +521,7 @@ async def test_qwen_direct_quit_dialog_shown_transitions_cleanly_to_modal_contro
     await agent.close()
 
 
-@pytest.mark.asyncio
+@_async_test
 async def test_wire_sink_prefer_hid_conflict_matrix_and_no_ax_only_on_live_step(monkeypatch) -> None:
     """WireSink._execute must strip prefer_hid on conflicting wire flags (element, ax_only,
     after_click, open_folder, readonly_mode), and WireGate.fast_allow must never emit ax_only on LiveStep."""
@@ -591,7 +599,7 @@ async def test_wire_sink_prefer_hid_conflict_matrix_and_no_ax_only_on_live_step(
     assert "prefer_hid" not in dispatched[-1]
 
 
-@pytest.mark.asyncio
+@_async_test
 async def test_qwen_direct_click_element_failure_no_keyerror_and_quit_exited_clears_opened(monkeypatch) -> None:
     """Verify: (1) failed `click #N` never crashes with KeyError('x') in progress.observe_click;
     (2) `quit=exited` after `open <App>` clears `_opened` instead of failing with effect_unknown;
@@ -732,7 +740,7 @@ async def test_qwen_direct_click_element_failure_no_keyerror_and_quit_exited_cle
     await agent3.close()
 
 
-@pytest.mark.asyncio
+@_async_test
 async def test_qwen_direct_element_type_progress_click_points_and_confirm_handoff_replay(monkeypatch) -> None:
     from test_qwen_direct_session import _FakeWS, _StubAdapter, _jpeg
 
@@ -896,7 +904,7 @@ async def test_qwen_direct_element_type_progress_click_points_and_confirm_handof
     await agent2.close()
 
 
-@pytest.mark.asyncio
+@_async_test
 async def test_voice_first_turn_legacy_pcm_injects_controls_and_executes_hash_n(monkeypatch) -> None:
     """Optimization A (legacy/duplex PCM voice path): pure-voice step 0 senses & injects controls_note."""
     from test_qwen_direct_session import _FakeWS, _StubAdapter, _jpeg
@@ -990,7 +998,7 @@ async def test_voice_first_turn_legacy_pcm_injects_controls_and_executes_hash_n(
     await agent.close()
 
 
-@pytest.mark.asyncio
+@_async_test
 async def test_native_vad_first_turn_injects_controls_overlaps_open_and_reuses_on_step0(monkeypatch) -> None:
     """Optimization A (Native VAD): senses controls in parallel with open_native_vad, injects into extra_text,
     reuses turn.controls_table on step 0 without re-querying, and fails closed on frame_hold / audio_only_confirm."""
@@ -1240,7 +1248,7 @@ async def test_native_vad_first_turn_injects_controls_overlaps_open_and_reuses_o
     await agent.close()
 
 
-@pytest.mark.asyncio
+@_async_test
 async def test_sense_step_controls_overlaps_frame_scaling_and_cancels_on_frame_hold(monkeypatch) -> None:
     """Optimization A (parallel latency hiding + P1-2 fail-closed): `_sense_step_controls(raw_frame)`
     synchronously overlaps `_run_vision(scale_frame)` (verified via deterministic events, no sleep races),
@@ -1372,7 +1380,7 @@ async def test_sense_step_controls_overlaps_frame_scaling_and_cancels_on_frame_h
     await agent.close()
 
 
-@pytest.mark.asyncio
+@_async_test
 async def test_pre_click_roi_bypasses_for_ax_no_effect_prefer_hid_fallback_only_once(monkeypatch) -> None:
     """Optimization B: On L0 cruise Retina frame, a single-shot physical fallback click matching
     `_peek_prefer_hid_promotion` after `ax_no_effect` MUST bypass `pre_click_roi` and dispatch
@@ -1595,7 +1603,7 @@ async def test_pre_click_roi_bypasses_for_ax_no_effect_prefer_hid_fallback_only_
     await agent.close()
 
 
-@pytest.mark.asyncio
+@_async_test
 async def test_review_hardening_controls_discard_warm_retry_drift_reference_preview_and_stale_page(
     monkeypatch,
 ) -> None:

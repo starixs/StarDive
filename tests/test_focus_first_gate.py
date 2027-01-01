@@ -4,9 +4,9 @@ cross-app window-lifecycle shortcut hard-blocking on macOS and Windows)."""
 from __future__ import annotations
 
 import asyncio
+import functools
 
 import brain_host
-import pytest
 
 from freefall.config import Config
 from freefall.live.qwen_direct import QwenDirectLiveAgent
@@ -21,6 +21,14 @@ from freefall.stardive.focus_policy import (
     format_frontmost_app_note,
     matches_frontmost_app,
 )
+
+
+def _async_test(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        return asyncio.run(fn(*args, **kwargs))
+
+    return wrapper
 
 
 def test_format_frontmost_app_note_sanitizes_and_handles_missing() -> None:
@@ -411,7 +419,7 @@ def test_evaluate_focus_gate_blocks_wrong_app_and_allows_valid() -> None:
     )
 
 
-@pytest.mark.asyncio
+@_async_test
 async def test_qwen_direct_blocks_wrong_app_shortcut_and_preserves_kv_cache(monkeypatch) -> None:
     from test_qwen_direct_session import _FakeWS, _StubAdapter, _jpeg
 
@@ -523,7 +531,7 @@ async def test_qwen_direct_blocks_wrong_app_shortcut_and_preserves_kv_cache(monk
     await agent.close()
 
 
-@pytest.mark.asyncio
+@_async_test
 async def test_qwen_direct_focus_mismatch_retry_cap_fails_cleanly_windows(monkeypatch) -> None:
     from test_qwen_direct_session import _FakeWS, _StubAdapter, _jpeg
 
@@ -567,7 +575,7 @@ async def test_qwen_direct_focus_mismatch_retry_cap_fails_cleanly_windows(monkey
     await agent.close()
 
 
-@pytest.mark.asyncio
+@_async_test
 async def test_qwen_direct_blocks_held_modifier_type_and_confirm_replay_after_focus_drift(monkeypatch) -> None:
     """Verify state['held'] + type q and confirm-replay after focus drift are both hard-blocked."""
     from test_qwen_direct_session import _FakeWS, _StubAdapter, _jpeg
@@ -645,7 +653,7 @@ async def test_qwen_direct_blocks_held_modifier_type_and_confirm_replay_after_fo
     await agent.close()
 
 
-@pytest.mark.asyncio
+@_async_test
 async def test_qwen_direct_native_vad_late_transcript_and_steering_no_stale_goal(monkeypatch) -> None:
     """Verify: (1) Native VAD Step 0 with late-arriving transcript blocks wrong-app shortcut;
     (2) explicit empty goal_text='' on a steering voice turn does NOT fall back to stale active_primary_goal_text."""
@@ -770,7 +778,7 @@ def test_matches_windows_uwp_aumid_and_hyphenated_bundle_ids() -> None:
     assert extract_lifecycle_target_apps("关闭飞书和再打开计算器") == ("飞书",)
 
 
-@pytest.mark.asyncio
+@_async_test
 async def test_steering_confirm_pending_does_not_capture_stale_primary_goal(monkeypatch) -> None:
     """When a steering voice turn (explicit goal_text='') triggers local_ax_guard_confirm while
     stale active_primary_goal_text='关闭飞书' exists, _PendingConfirm.goal_text must stay ''
