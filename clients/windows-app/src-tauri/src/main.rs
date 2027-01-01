@@ -2522,6 +2522,48 @@ fn open_external(window: WebviewWindow, url: String) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UpdatePromptShowResult {
+    shown: bool,
+    revealed_from_hidden: bool,
+}
+
+fn plan_update_prompt_show(
+    shutting_down: bool,
+    was_visible: bool,
+    show_allowed: bool,
+) -> UpdatePromptShowResult {
+    if shutting_down {
+        return UpdatePromptShowResult {
+            shown: false,
+            revealed_from_hidden: false,
+        };
+    }
+    UpdatePromptShowResult {
+        shown: true,
+        revealed_from_hidden: !(was_visible && show_allowed),
+    }
+}
+
+#[tauri::command]
+fn show_update_prompt(app: AppHandle, window: WebviewWindow) -> Result<Value, String> {
+    if window.label() != "main" {
+        return Err("拒绝请求".into());
+    }
+    let plan = plan_update_prompt_show(
+        is_shutting_down(),
+        island::is_hwnd_visible(&window),
+        island::main_show_allowed(),
+    );
+    if plan.shown {
+        show(&app, "main");
+    }
+    Ok(json!({
+        "shown": plan.shown,
+        "revealedFromHidden": plan.revealed_from_hidden,
+    }))
+}
+
 #[tauri::command]
 async fn install_update(app: AppHandle, window: WebviewWindow, version: String) -> Result<(), String> {
     if window.label() != "main" {
@@ -2794,6 +2836,7 @@ fn main() {
             copy_clipboard_text,
             launch_at_login,
             open_external,
+            show_update_prompt,
             install_update,
             live_pcm,
             live_audio,
@@ -3037,6 +3080,7 @@ fn main() {
                 } else if window.label() == "main" {
                     voice_shortcut::set_suspended(false);
                     let _ = window.emit("cancel-recording", ());
+                    let _ = window.emit("main-hidden", ());
                     if let Some(main_wv) = window.app_handle().get_webview_window("main") {
                         island::hide_main_window(&main_wv);
                     } else {
@@ -3324,6 +3368,51 @@ mod shell_tests {
             );
         }
         assert!(ensure_upgrade_version(env!("CARGO_PKG_VERSION"), env!("CARGO_PKG_VERSION")).is_err());
+    }
+
+    #[test]
+    fn show_update_prompt_plan_surfaces_main_and_tracks_hidden_origin_while_blocking_shutdown() {
+        // Hidden main window on normal launch -> show and report revealed_from_hidden=true so "Later" re-hides it.
+        assert_eq!(
+            plan_update_prompt_show(false, false, false),
+            UpdatePromptShowResult {
+                shown: true,
+                revealed_from_hidden: true,
+            }
+        );
+        assert_eq!(
+            plan_update_prompt_show(false, true, false),
+            UpdatePromptShowResult {
+                shown: true,
+                revealed_from_hidden: true,
+            }
+        );
+        assert_eq!(
+            plan_update_prompt_show(false, false, true),
+            UpdatePromptShowResult {
+                shown: true,
+                revealed_from_hidden: true,
+            }
+        );
+        // Already open (including minimized/occluded) -> still surface foreground (shown=true),
+        // but report revealed_from_hidden=false so "Later" never hides the user's Settings window.
+        assert_eq!(
+            plan_update_prompt_show(false, true, true),
+            UpdatePromptShowResult {
+                shown: true,
+                revealed_from_hidden: false,
+            }
+        );
+        // Never resurrect or surface main during app shutdown.
+        for (vis, allowed) in [(false, false), (true, true)] {
+            assert_eq!(
+                plan_update_prompt_show(true, vis, allowed),
+                UpdatePromptShowResult {
+                    shown: false,
+                    revealed_from_hidden: false,
+                }
+            );
+        }
     }
 
     #[test]

@@ -44,7 +44,7 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
     window.__TAURI__={event:{listen(name,fn){window.handlers[name]=fn;if(name==="voice-model-progress")window.modelProgress=fn;}},core:{invoke:async(name,args={})=>{
       const {req}=args||{};
       if(name==="panel"&&args.action==="setup-complete"){window.setupWakes++;return;}
-      if(name==="island_activity")return window.islandActive===true;
+      if(name==="island_activity")return window.islandActive===true||sessionStorage.getItem("islandActiveFixture")==="1";
       if(name==="official_build")return localStorage.edition!=="opensource";
       if(name==="panel"){
         const act=String(args.action??"");
@@ -72,6 +72,13 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
         return null;
       }
       if(name==="install_update"){(window.installCalls??=[]).push(args);return null;}
+      if(name==="show_update_prompt"){
+        window.updatePromptShows=(window.updatePromptShows||0)+1;
+        if(sessionStorage.getItem("shuttingDownForUpdate")==="1"){
+          return {shown:false,revealedFromHidden:false};
+        }
+        return {shown:true,revealedFromHidden:sessionStorage.getItem("mainHiddenForUpdate")==="1"};
+      }
       if(name==="verify_endpoints"){
         (window.endpointVerifyCalls??=[]).push(args);
         const clean=m=>{
@@ -226,9 +233,23 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
       if(req.op==="apps")return window.apps||[{key:"one",label:"记事本"}];
       if(req.op==="screens")return window.screens||[{key:"one",label:"显示器 1"}];
       if(req.op==="version_info")return window.versionInfo||{version:"0.0.25",bundled_version:"0.0.25",patch_version:null,patch_healthy:false};
-      if(req.op==="update_check")return window.updateCheckResp||{status:"available",kind:"brain_patch",current:"0.0.25",version:"0.0.25.1",size:1048576};
-      if(req.op==="update_download")return {status:"downloaded",version:req.version||"0.0.30",path:"C:\\Temp\\StarDive-windows-x64.exe",sha256:"0".repeat(64)};
+      if(req.op==="update_check"){
+        if(window.updateCheckResp)return window.updateCheckResp;
+        const raw=sessionStorage.getItem("updateCheckFixture");
+        if(raw)return JSON.parse(raw);
+        return {status:"up_to_date",kind:"installer",current:"0.0.25"};
+      }
+      if(req.op==="update_download"){
+        if(window.deferUpdateDownload){
+          return new Promise((resolve,reject)=>{window.deferUpdateDownload={resolve,reject,version:req.version||"0.0.30"};});
+        }
+        window.handlers["update-progress"]?.({payload:{percent:45,got:36*1048576,total:80*1048576}});
+        return {status:"downloaded",version:req.version||"0.0.30",path:"C:\\Temp\\StarDive-windows-x64.exe",sha256:"0".repeat(64)};
+      }
       if(req.op==="update_apply"){
+        if(window.deferUpdateApply){
+          return new Promise((resolve,reject)=>{window.deferUpdateApply={resolve,reject};});
+        }
         window.versionInfo={version:"0.0.25.1",bundled_version:"0.0.25",patch_version:"0.0.25.1",patch_healthy:false};
         return {status:"applied",version:"0.0.25.1",current:"0.0.25",files:42};
       }
@@ -837,6 +858,9 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.keyboard.press("Escape");
   assert.equal(await page.isVisible("#feedbackQrModal"),false);
   await page.setViewportSize({width:750,height:550});
+  await page.evaluate(()=>{
+    window.updateCheckResp={status:"available",kind:"brain_patch",current:"0.0.25",version:"0.0.25.1",size:1048576};
+  });
   await page.click("#checkUpdate");
   assert.equal(await page.isVisible("#applyUpdate"),true);
   assert.equal(await page.isVisible("#updateNotesLink"),true);
@@ -844,9 +868,12 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   assert.equal(await page.evaluate(()=>window.externalUrls.at(-1)),"https://github.com/starixs/StarDive/releases/tag/v0.0.25.1");
   await page.click("#applyUpdate");
   assert.equal(await page.textContent("#appVersion"),"0.0.25.1（热更新）");
-  // Implemented UI language switcher is visible; dailyUpdates triggers silent check after >=24h without auto-applying.
+  // Auto-update check is ON by default; unchecking persists explicit opt-out and re-checking respects >=24h periodic cooldown without auto-applying.
   await page.click('[data-page="0"]');
   assert.equal(await page.isVisible("#uiLanguage"),true);
+  assert.equal(await page.isChecked("#dailyUpdates"),true,"auto-update check must be enabled by default");
+  await page.uncheck("#dailyUpdates");
+  assert.equal(await page.evaluate(()=>{const p=JSON.parse(localStorage.prefs||"{}");return p.dailyUpdates===false&&p.dailyUpdatesExplicit===true;}),true,"unchecking must persist explicit opt-out");
   const checksBeforeDaily=await page.evaluate(()=>{
     localStorage.setItem("updateLastCheck",String(Date.now()-25*3600*1000));
     return calls.filter(x=>x==="update_check").length;
@@ -854,6 +881,9 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.check("#dailyUpdates");
   await page.waitForFunction(n=>calls.filter(x=>x==="update_check").length===n+1,checksBeforeDaily);
   assert.equal(await page.evaluate(()=>calls.filter(x=>x==="update_apply").length),1,"daily check must never auto-apply");
+  await page.waitForSelector("#updatePromptModal:not([hidden])");
+  await page.click("#upLater");
+  await page.waitForSelector("#updatePromptModal[hidden]",{state:"attached"});
   await page.uncheck("#dailyUpdates");
   await page.check("#dailyUpdates");
   await page.waitForTimeout(100);
@@ -867,7 +897,6 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   });
   await page.check("#dailyUpdates");
   await page.waitForFunction(()=>localStorage.getItem("prefs-update-note")===null);
-  await page.uncheck("#dailyUpdates");
   await page.evaluate(()=>{delete window.updateCheckResp;});
   assert.equal(await page.evaluate(()=>calls.filter(x=>x==="update_check").length),checksBeforeDaily+2);
   assert.equal(await page.evaluate(()=>calls.filter(x=>x==="update_apply").length),1);
@@ -1430,7 +1459,190 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.click("#installUpdate");
   await page.waitForFunction(()=>(window.installCalls||[]).length===1);
   assert.equal(await page.evaluate(()=>window.installCalls[0]?.version),"0.0.30");
+  // 5) CAP-UX-08 Startup automatic update check & foreground prompt modal:
+  //    a) sessionOptions strips dailyUpdatesExplicit; legacy implicit `dailyUpdates:false` migrates to ON and prompts on launch even with fresh updateLastCheck.
+  assert.equal(await page.evaluate(()=>"dailyUpdatesExplicit" in sessionOptions({dailyUpdates:false,dailyUpdatesExplicit:true,mode:"drive",scope:"screen",target:"pointer"},"task")),false);
+  await page.evaluate(()=>{
+    const saved=JSON.parse(localStorage.prefs||"{}");
+    delete saved.dailyUpdatesExplicit;
+    saved.dailyUpdates=false;
+    localStorage.prefs=JSON.stringify(saved);
+    localStorage.setItem("updateLastCheck",String(Date.now()));
+    sessionStorage.setItem("mainHiddenForUpdate","1");
+    sessionStorage.setItem("updateCheckFixture",JSON.stringify({
+      status:"available",kind:"installer",current:"0.0.29",version:"0.0.35",size:80*1048576,
+      notes_url:"https://github.com/starixs/StarDive/releases/tag/v0.0.35"
+    }));
+  });
+  await page.reload();
+  await page.waitForSelector("#updatePromptModal:not([hidden])");
+  assert.equal(await page.isChecked("#dailyUpdates"),true,"legacy implicit dailyUpdates:false must migrate to ON");
+  assert.equal(await page.evaluate(()=>window.updatePromptShows),1,"must reveal hidden main window for startup update prompt");
+  assert.equal(await page.evaluate(()=>document.activeElement?.id),"upLater","safeDefault focus must land on Later button");
+  assert.match(await page.textContent("#upHeading"),/0\.0\.35/);
+  assert.equal(await page.isVisible("#upNotes"),true);
+  await page.click("#upNotes");
+  assert.equal(await page.evaluate(()=>window.externalUrls.at(-1)),"https://github.com/starixs/StarDive/releases/tag/v0.0.35");
+  // Pressing Escape dismisses modal without leaking dismiss-ink/stop to island and re-hides auto-revealed main.
+  await page.keyboard.press("Escape");
+  await page.waitForSelector("#updatePromptModal[hidden]",{state:"attached"});
+  assert.equal(await page.evaluate(()=>(window.panelCalls||[]).includes("hide")),true,"dismissing auto-revealed update prompt must re-hide main");
+  assert.equal(await page.evaluate(()=>(window.panelCalls||[]).some(a=>a==="dismiss-ink"||a==="stop")),false,"Escape inside update modal must not leak to dismiss-ink/stop");
+  assert.equal(await page.evaluate(()=>localStorage.getItem("prefs-update-note")),"0.0.35");
+  //    b) main-hidden clears stale updatePromptOpenedMain so a later prompt when main is already visible does NOT hide Settings on Later.
+  await page.evaluate(()=>{
+    sessionStorage.setItem("mainHiddenForUpdate","1");
+    sessionStorage.setItem("updateCheckFixture",JSON.stringify({
+      status:"available",kind:"installer",current:"0.0.29",version:"0.0.35",size:80*1048576
+    }));
+  });
+  await page.reload();
+  await page.waitForSelector("#updatePromptModal:not([hidden])");
+  await page.evaluate(()=>{
+    window.handlers["main-hidden"]?.({payload:null});
+    window.panelCalls=[];
+    sessionStorage.setItem("mainHiddenForUpdate","0");
+    localStorage.setItem("updateLastCheck",String(Date.now()-25*3600*1000));
+    window.updateCheckResp={status:"available",kind:"installer",current:"0.0.29",version:"0.0.36",size:80*1048576};
+  });
+  await page.click('[data-page="0"]');
+  await page.uncheck("#dailyUpdates");
+  await page.check("#dailyUpdates");
+  await page.waitForSelector("#updatePromptModal:not([hidden])");
+  await page.click("#upLater");
+  await page.waitForSelector("#updatePromptModal[hidden]",{state:"attached"});
+  assert.equal(await page.evaluate(()=>(window.panelCalls||[]).includes("hide")),false,"must not hide already-open Settings after main-hidden reset");
+  await page.evaluate(()=>{delete window.updateCheckResp;});
+  //    c) Live 45% progress inside modal, background download via #upLater, re-open on ready, busy-gate on install, and English i18n.
+  await page.evaluate(()=>{
+    sessionStorage.setItem("mainHiddenForUpdate","1");
+    sessionStorage.setItem("updateCheckFixture",JSON.stringify({
+      status:"available",kind:"installer",current:"0.0.29",version:"0.0.35",size:80*1048576,
+      notes_url:"https://github.com/starixs/StarDive/releases/tag/v0.0.35"
+    }));
+  });
+  await page.reload();
+  await page.waitForSelector("#updatePromptModal:not([hidden])");
+  await page.evaluate(()=>{window.deferUpdateDownload=true;});
+  await page.click("#upAction");
+  await page.waitForFunction(()=>typeof window.deferUpdateDownload==="object"&&typeof window.deferUpdateDownload.resolve==="function");
+  await page.evaluate(()=>{window.handlers["update-progress"]?.({payload:{percent:45,got:36*1048576,total:80*1048576}});});
+  assert.equal(await page.evaluate(()=>document.querySelector("#upProgress")?.value),45);
+  assert.match(await page.textContent("#upProgressText"),/45%/);
+  assert.equal(await page.textContent("#upLater"),"后台下载");
+  await page.click("#upLater");
+  await page.waitForSelector("#updatePromptModal[hidden]",{state:"attached"});
+  assert.equal(await page.evaluate(()=>(window.panelCalls||[]).includes("hide")),true,"background download should re-hide auto-revealed main");
+  await page.evaluate(()=>{
+    window.panelCalls=[];
+    window.deferUpdateDownload.resolve({status:"downloaded",version:"0.0.35",path:"C:\\Temp\\StarDive-windows-x64.exe",sha256:"0".repeat(64)});
+  });
+  await page.waitForSelector("#updatePromptModal:not([hidden])");
+  assert.match(await page.textContent("#upAction"),/退出并安装/);
+  assert.equal(await page.evaluate(()=>document.activeElement?.id),"upLater","safeDefault focus must return to Later before install");
+  assert.equal(await page.evaluate(()=>document.querySelector("#upProgress")?.value),100);
+  // Active task gate blocks install inside modal cleanly.
+  await page.evaluate(()=>{window.islandActive=true;});
+  await page.click("#upAction");
+  await page.waitForFunction(()=>document.querySelector("#upStatus")?.textContent?.includes("请先停止当前任务"));
+  assert.equal(await page.evaluate(()=>(window.installCalls||[]).length),0);
+  await page.evaluate(()=>{window.islandActive=false;});
+  await page.click("#upAction");
+  await page.waitForFunction(()=>(window.installCalls||[]).length===1);
+  assert.equal(await page.evaluate(()=>window.installCalls[0]?.version),"0.0.35");
+  //    d) Background download failure re-opens modal with error instead of silently swallowing it.
+  await page.evaluate(()=>{sessionStorage.setItem("mainHiddenForUpdate","1");});
+  await page.reload();
+  await page.waitForSelector("#updatePromptModal:not([hidden])");
+  await page.evaluate(()=>{window.deferUpdateDownload=true;});
+  await page.click("#upAction");
+  await page.waitForFunction(()=>typeof window.deferUpdateDownload==="object"&&typeof window.deferUpdateDownload.reject==="function");
+  await page.click("#upLater");
+  await page.waitForSelector("#updatePromptModal[hidden]",{state:"attached"});
+  await page.evaluate(()=>{window.deferUpdateDownload.reject(new Error("网络中断"));});
+  await page.waitForSelector("#updatePromptModal:not([hidden])");
+  assert.match(await page.textContent("#upStatus"),/网络中断/);
+  assert.equal(await page.textContent("#upAction"),"立即更新");
+  //    e) Hotfix startup prompt locks dismissal while applying and completes cleanly; English UI translates modal cleanly.
+  await page.evaluate(()=>{
+    sessionStorage.setItem("mainHiddenForUpdate","0");
+    sessionStorage.setItem("updateCheckFixture",JSON.stringify({
+      status:"available",kind:"brain_patch",current:"0.0.25",version:"0.0.25.1",size:1048576
+    }));
+    const saved=JSON.parse(localStorage.prefs||"{}");
+    localStorage.prefs=JSON.stringify({...saved,uiLanguage:"en"});
+  });
+  await page.reload();
+  await page.waitForSelector("#updatePromptModal:not([hidden])");
+  assert.doesNotMatch(await page.innerText("#updatePromptModal"),/[\u4e00-\u9fff]/,"English update modal must have no untranslated Chinese");
+  await page.evaluate(()=>{window.deferUpdateApply=true;});
+  await page.click("#upAction");
+  await page.waitForFunction(()=>typeof window.deferUpdateApply==="object"&&typeof window.deferUpdateApply.resolve==="function");
+  assert.equal(await page.isDisabled("#upCloseX"),true,"close button disabled during applying");
+  await page.keyboard.press("Escape");
+  assert.equal(await page.isVisible("#updatePromptModal"),true,"Escape must not dismiss modal during applying");
+  await page.evaluate(()=>{
+    window.versionInfo={version:"0.0.25.1",bundled_version:"0.0.25",patch_version:"0.0.25.1",patch_healthy:false};
+    window.deferUpdateApply.resolve({status:"applied",version:"0.0.25.1",current:"0.0.25",files:42});
+  });
+  await page.waitForFunction(()=>document.querySelector("#upStatus")?.textContent?.includes("0.0.25.1"));
+  assert.doesNotMatch(await page.innerText("#updatePromptModal"),/[\u4e00-\u9fff]/,"English done update modal must have no untranslated Chinese");
+  // Silent up_to_date in English UI must clear stale translated offer note via state flag (no Chinese substring sniffing).
+  await page.click("#upAction");
+  await page.evaluate(()=>{
+    localStorage.setItem("updateLastCheck",String(Date.now()-25*3600*1000));
+    window.updateCheckResp={status:"available",kind:"installer",current:"0.0.25",version:"0.0.37",size:80*1048576};
+  });
+  await page.click('[data-page="0"]');
+  await page.uncheck("#dailyUpdates");
+  await page.check("#dailyUpdates");
+  await page.waitForSelector("#updatePromptModal:not([hidden])");
+  await page.click("#upLater");
+  assert.match(await page.textContent("#startupUpdateNote"),/New version available: 0\.0\.37/);
+  await page.evaluate(()=>{
+    localStorage.setItem("updateLastCheck",String(Date.now()-25*3600*1000));
+    window.updateCheckResp={status:"up_to_date",kind:"installer",current:"0.0.37"};
+  });
+  await page.uncheck("#dailyUpdates");
+  await page.check("#dailyUpdates");
+  await page.waitForFunction(()=>document.querySelector("#startupUpdateNote")?.textContent==="");
+  await page.evaluate(()=>{
+    delete window.updateCheckResp;
+    const saved=JSON.parse(localStorage.prefs||"{}");
+    localStorage.prefs=JSON.stringify({...saved,uiLanguage:"zh-Hans"});
+  });
+  //    f) Explicit opt-out persists across reload and skips automatic launch check completely.
+  await page.click('[data-page="0"]');
+  await page.uncheck("#dailyUpdates");
+  await page.reload();
+  await page.waitForTimeout(2800);
+  assert.equal(await page.isChecked("#dailyUpdates"),false);
+  assert.equal(await page.isVisible("#updatePromptModal"),false);
+  assert.equal(await page.evaluate(()=>calls.includes("update_check")),false,"explicit opt-out must skip launch update_check");
+  //    g) Active task / island activity suppresses automatic popup while silent no_key/up_to_date stay quiet.
+  await page.click('[data-page="0"]');
+  await page.check("#dailyUpdates");
+  await page.evaluate(()=>{
+    sessionStorage.setItem("islandActiveFixture","1");
+    sessionStorage.setItem("updateCheckFixture",JSON.stringify({
+      status:"available",kind:"installer",current:"0.0.29",version:"0.0.36",size:80*1048576
+    }));
+  });
+  await page.reload();
+  await page.waitForFunction(()=>calls.includes("update_check"));
+  await page.waitForTimeout(150);
+  assert.equal(await page.isVisible("#updatePromptModal"),false,"active task/island must suppress automatic update prompt");
+  assert.equal(await page.evaluate(()=>localStorage.getItem("prefs-update-note")),"0.0.36");
+  await page.evaluate(()=>{
+    sessionStorage.removeItem("islandActiveFixture");
+    sessionStorage.setItem("updateCheckFixture",JSON.stringify({status:"no_key",message:"unsigned"}));
+  });
+  await page.reload();
+  await page.waitForFunction(()=>calls.includes("update_check"));
+  await page.waitForTimeout(150);
+  assert.equal(await page.isVisible("#updatePromptModal"),false,"no_key must stay silent on automatic launch check");
+  await page.evaluate(()=>{sessionStorage.removeItem("updateCheckFixture");sessionStorage.removeItem("mainHiddenForUpdate");});
   assert.deepEqual(errors,[]);
-  console.log("PASS Wave 5+8 bilingual i18n, Quick Guide, tolerance segments, annotations, official feedback, history trace, #702 & #750 installer UI");
+  console.log("PASS Wave 5+8 bilingual i18n, Quick Guide, tolerance segments, annotations, official feedback, history trace, #702, #750 & CAP-UX-08 startup update prompt");
  }finally{await browser.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});

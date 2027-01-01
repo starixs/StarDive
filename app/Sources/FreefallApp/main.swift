@@ -112,6 +112,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         PeriodSubstitutionGuard.shared.recoverIfNeeded()
         let u = UpdateController(state: state)
         u.changed = { [weak self] in self?.refreshUpdateItem() }
+        u.isOnboardingActive = { [weak self] in
+            guard let self else { return false }
+            let guideVisible = Thread.isMainThread
+                ? MainActor.assumeIsolated { self.permissionGuide?.isVisible == true }
+                : false
+            return !self.state.onboarded
+                || self.windows["onboarding"]?.isVisible == true
+                || self.windows["disclosure"]?.isVisible == true
+                || guideVisible
+        }
         state.openUpdate = { [weak self, weak u] in
             self?.island.send(.dismiss)
             u?.menuAction()

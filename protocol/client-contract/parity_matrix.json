@@ -567,6 +567,40 @@
           "clients/windows-app/tests/gateway_live.cjs"
         ]
       }
+    },
+    {
+      "id": "CAP-UX-08",
+      "area": "ux",
+      "rule": "R-PROD-22",
+      "summary": "Default-on startup automatic update check (2.5s settle delay, bypassing 24h periodic throttle on fresh launch while preserving 24h periodic checks and explicit opt-out) with silent up_to_date/no_key/error handling, onboarding/busy/per-run-Later suppression guards, foreground Update now / Later / Release notes prompt with safeDefault focus on Later, and live download progress preserving Ed25519/SHA-256/OS-signature and active-task install gates.",
+      "macos": {
+        "status": "implemented",
+        "code": [
+          "app/Sources/FreefallCore/UpdateCheck.swift",
+          "app/Sources/FreefallApp/AppState.swift",
+          "app/Sources/FreefallApp/SettingsPanels.swift",
+          "app/Sources/FreefallApp/UpdateController.swift",
+          "app/Sources/FreefallApp/main.swift"
+        ],
+        "tests": [
+          "app/Tests/FreefallCoreTests/UpdateCheckTests.swift",
+          "app/Tests/FreefallAppTests/UpdateSettingsTests.swift"
+        ]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": [
+          "clients/windows-app/src-tauri/src/main.rs",
+          "clients/windows-app/ui/app.js",
+          "clients/windows-app/ui/index.html",
+          "clients/windows-app/ui/style.css",
+          "clients/windows-app/ui/i18n.js"
+        ],
+        "tests": [
+          "clients/windows-app/src-tauri/src/main.rs",
+          "clients/windows-app/tests/settings.cjs"
+        ]
+      }
     }
   ]
 }

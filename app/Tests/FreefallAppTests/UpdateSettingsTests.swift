@@ -6,25 +6,31 @@ import SwiftUI
 import Testing
 @testable import FreefallApp
 
-/// A default install makes no update request: the daily check is off until
-/// turned on, and with it off the daily tick never starts a check.
+/// Automatic update checking is on by default so launching StarDive detects
+/// newer signed releases, while respecting an explicit user opt-out.
 @MainActor
-@Test func dailyUpdateCheckIsOffByDefaultAndTickDoesNothing() {
+@Test func autoUpdateCheckIsOnByDefaultAndRespectsExplicitOptOut() {
     let suite = "com.starixs.StarDive.update-default-tests"
     guard let store = UserDefaults(suiteName: suite) else { return }
     store.removePersistentDomain(forName: suite)
     defer { store.removePersistentDomain(forName: suite) }
     let state = AppState(store: store)
-    #expect(!state.updateDaily)
+    #expect(state.updateDaily)
+
+    state.updateDaily = false
+    #expect(store.object(forKey: "updateDailyCheck") as? Bool == false)
+    #expect(!AppState(store: store).updateDaily)
+
     let u = UpdateController(state: state, appURL: URL(fileURLWithPath: "/nonexistent/StarDive.app"), current: "0.2.0")
+    u.launchTick()
     u.dailyTick()
     #expect(u.phase == .idle)
-    #expect(store.object(forKey: "updateLastCheck") == nil)  // nothing was asked
+    #expect(store.object(forKey: "updateLastCheck") == nil)  // nothing was asked when opted out
 
     state.updateDaily = true
     #expect(store.bool(forKey: "updateDailyCheck"))
     #expect(AppState(store: store).updateDaily)
-    // Checked within the last day: the tick still waits.
+    // Checked within the last day: the daily tick still waits (while launchTick is gated by onboarding/phase).
     store.set(Date(), forKey: "updateLastCheck")
     u.dailyTick()
     #expect(u.phase == .idle)
@@ -538,4 +544,206 @@ private let restingStates: [(ConnectionStatus, BuddyState)] = [
     try AppInstallLifecycle.installStagedBundle(from: dmgV2, to: target)
     #expect(UpdateInstaller.bundleInfo(target).version == "0.0.27")
     #expect(try FileManager.default.contentsOfDirectory(atPath: apps.path) == ["StarDive.app"])
+}
+
+private func sampleUpdateOffer(version: String = "0.3.0", current: String = "0.2.0", kind: String = "installer") -> UpdateCheck.Offer {
+    UpdateCheck.Offer(
+        current: current,
+        version: version,
+        tag: "v" + version,
+        notesURL: URL(string: "https://github.com/starixs/StarDive/releases/tag/v\(version)"),
+        releasesURL: URL(string: "https://github.com/starixs/StarDive/releases"),
+        asset: UpdateCheck.Asset(name: "StarDive-macOS.dmg", size: 52_428_800, sha256: String(repeating: "a", count: 64), teamID: nil),
+        path: nil,
+        source: "starixs-oss",
+        kind: kind
+    )
+}
+
+@MainActor
+@Test func launchAvailablePromptsSafeDefaultAndLaterSuppressesSameVersionUntilManualOrNewer() throws {
+    let suite = "com.starixs.StarDive.update-launch-prompt-tests"
+    let (state, u) = try #require(restingUpdate(suite))
+    defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+    state.onboarded = true
+    u.isOnboardingActive = { false }
+
+    var prompts: [(title: String, buttons: [String], safeDefault: Int?)] = []
+    u.alertRunner = { title, _, buttons, safeDefault in
+        prompts.append((title, buttons, safeDefault))
+        return .alertSecondButtonReturn  // Click "Later"
+    }
+
+    let offer = sampleUpdateOffer(version: "0.3.0", current: "0.2.0", kind: "installer")
+    u.handle(.available(offer), trigger: .launch)
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1))
+
+    #expect(u.phase == .available(offer))
+    #expect(prompts.count == 1)
+    #expect(prompts[0].buttons == [tr("立即更新", "Update now"), tr("稍后", "Later"), tr("更新说明", "Release notes")])
+    #expect(prompts[0].safeDefault == 1)
+    #expect(u.dismissedPromptVersion == "0.3.0")
+    #expect(state.updateNote != nil)
+
+    // Same version on a later automatic tick must not re-pop during this app run.
+    u.handle(.available(offer), trigger: .daily)
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1))
+    #expect(prompts.count == 1)
+
+    // A strictly newer version arriving while running prompts again with safeDefault on Later.
+    let newer = sampleUpdateOffer(version: "0.3.1", current: "0.2.0", kind: "brain_patch")
+    u.handle(.available(newer), trigger: .daily)
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1))
+    #expect(prompts.count == 2)
+    #expect(prompts[1].safeDefault == 1)
+    #expect(u.dismissedPromptVersion == "0.3.1")
+
+    // Manual menu action always opens the prompt even after "Later", without safeDefault suppression.
+    u.menuAction()
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1))
+    #expect(prompts.count == 3)
+    #expect(prompts[2].safeDefault == nil)
+}
+
+@MainActor
+@Test func automaticUpdatePromptSuppressedDuringOnboardingBusyOrOptOutAndSilentWhenUpToDate() throws {
+    let suite = "com.starixs.StarDive.update-launch-guards-tests"
+    let (state, u) = try #require(restingUpdate(suite))
+    defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+
+    var presented = 0
+    u.alertRunner = { _, _, _, _ in
+        presented += 1
+        return .alertSecondButtonReturn
+    }
+
+    let offer = sampleUpdateOffer(version: "0.3.0", current: "0.2.0")
+
+    // 1) Active onboarding suppresses automatic popup while keeping menu/note discoverable.
+    u.isOnboardingActive = { true }
+    u.handle(.available(offer), trigger: .launch)
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1))
+    #expect(presented == 0)
+    #expect(u.phase == .available(offer))
+    #expect(state.updateNote != nil)
+
+    // 2) Active task suppresses automatic popup so focus is never stolen mid-task.
+    u.isOnboardingActive = { false }
+    state.status = .connected
+    state.label = .working
+    #expect(u.taskRunning)
+    u.handle(.available(offer), trigger: .launch)
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1))
+    #expect(presented == 0)
+
+    // 3) Turning auto-check off before check returns suppresses automatic popup.
+    state.label = .listening
+    state.updateDaily = false
+    u.handle(.available(offer), trigger: .launch)
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1))
+    #expect(presented == 0)
+
+    // 4) Non-available outcomes stay completely silent on automatic triggers and upToDate clears stale note.
+    state.updateDaily = true
+    u.handle(.noKey("no key", releasesURL: nil), trigger: .launch)
+    u.handle(.failed("offline", releases: nil), trigger: .launch)
+    u.handle(.upToDate("up to date"), trigger: .launch)
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1))
+    #expect(presented == 0)
+    #expect(state.updateNote == nil)
+    #expect(u.dismissedPromptVersion == nil)
+}
+
+@MainActor
+@Test func queuedDuplicateAlertCannotReenterDownloadOncePhaseLeavesAvailable() throws {
+    let suite = "com.starixs.StarDive.update-reentry-alert-tests"
+    let (state, u) = try #require(restingUpdate(suite))
+    defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+    state.onboarded = true
+    u.isOnboardingActive = { false }
+
+    var presented = 0
+    u.runnerFactory = { UpdateCheck.Runner(executable: "/bin/sh", prefix: ["-c", "sleep 0.5"]) }
+    u.alertRunner = { _, _, _, _ in
+        presented += 1
+        return .alertFirstButtonReturn
+    }
+
+    let offer = sampleUpdateOffer(version: "0.3.0", current: "0.2.0", kind: "installer")
+    u.handle(.available(offer), trigger: .launch)
+    // Queue a second manual prompt on the same RunLoop turn before the first alert runs.
+    u.menuAction()
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.05))
+    // First alert started download (transitioning out of .available), so the queued duplicate was skipped.
+    #expect(presented == 1)
+    #expect(u.phase == .downloading(offer, percent: 0))
+
+    // Calling download/applyHotfix directly while already downloading is a no-op.
+    u.download(offer)
+    u.applyHotfix(offer)
+    #expect(u.phase == .downloading(offer, percent: 0))
+}
+
+@MainActor
+@Test func failedDailyRecheckRestoresExistingAvailableOfferSilently() async throws {
+    let suite = "com.starixs.StarDive.update-daily-restore-tests"
+    let (state, u) = try #require(restingUpdate(suite))
+    defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+    state.onboarded = true
+    u.isOnboardingActive = { false }
+    u.runnerFactory = { UpdateCheck.Runner(executable: "/usr/bin/false", prefix: []) }
+
+    var alerts = 0
+    u.alertRunner = { _, _, _, _ in
+        alerts += 1
+        return .alertSecondButtonReturn
+    }
+
+    let offer = sampleUpdateOffer(version: "0.3.0", current: "0.2.0", kind: "installer")
+    u.handle(.available(offer), trigger: .user)
+    try await Task.sleep(for: .milliseconds(80))
+    #expect(u.phase == .available(offer))
+
+    state.defaults.set(Date(timeIntervalSinceNow: -25 * 3600), forKey: "updateLastCheck")
+    let restoredPhase = await withCheckedContinuation { (cont: CheckedContinuation<UpdateController.Phase, Never>) in
+        var resumed = false
+        u.changed = {
+            if !resumed && u.phase != .checking {
+                resumed = true
+                cont.resume(returning: u.phase)
+            }
+        }
+        u.dailyTick()
+        #expect(u.phase == .checking)
+    }
+    #expect(restoredPhase == .available(offer))
+    #expect(alerts <= 1)
+}
+
+@MainActor
+@Test func updateProgressPanelAnimatesIndeterminateHotfixAndFitsTwoLineDetail() {
+    _ = NSApplication.shared
+    let panel = UpdateProgressPanel {}
+    #expect(!panel.indicator.isIndeterminate)
+    #expect(!panel.animatingIndeterminate)
+    #expect(panel.detailLabel.frame.height >= 34)
+
+    panel.update(
+        title: "Updating StarDive 0.3.1…",
+        detail: "Supports resuming; StarDive will prompt to restart once verified.",
+        percent: 0,
+        indeterminate: true
+    )
+    #expect(panel.indicator.isIndeterminate)
+    #expect(panel.animatingIndeterminate)
+
+    panel.update(
+        title: "Downloading StarDive 0.3.1… 45%",
+        detail: "Supports resuming; StarDive will prompt to restart once verified.",
+        percent: 45,
+        indeterminate: false
+    )
+    #expect(!panel.indicator.isIndeterminate)
+    #expect(!panel.animatingIndeterminate)
+    #expect(panel.indicator.doubleValue == 45)
 }

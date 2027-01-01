@@ -57,8 +57,8 @@
 <h3>启动与更新</h3><div class="prefCard">
 <label>登录时打开 StarDive<input id="launchAtLogin" type="checkbox"></label>
 <p id="launchNote" role="status"></p>
-<label>每天检查一次更新<input id="dailyUpdates" type="checkbox"></label>
-<p>仅检查新版本，下载前会先询问。</p>
+<label>启动时自动检查更新<input id="dailyUpdates" type="checkbox"></label>
+<p>打开应用时检查新版本并弹窗提醒，下载前会先确认。</p>
 <div class="rowRow"><label>软件更新</label><div class="inlineActions" style="margin-top:0"><span class="mono" id="startupVersionBadge">v—</span><button class="regular" id="startupCheckUpdate" type="button">检查更新</button></div></div>
 <p id="startupUpdateNote" class="mutedNote" role="status"></p>
 </div>
@@ -470,6 +470,18 @@
 <p id="feedbackQrModalStatus" class="feedbackQrStatus" role="status"></p>
 </div>
 <div class="modalFoot"><button class="regular" id="refreshFeedbackQrModal" type="button">刷新群码</button></div>
+</div>
+</div>
+<div id="updatePromptModal" class="modalBackdrop" hidden>
+<div class="modalCard updateModalCard" role="dialog" aria-modal="true" aria-labelledby="upHeading">
+<div class="modalTop"><span class="updateModalHead"><img src="mark.png" alt=""><strong id="upHeading">发现新版本</strong></span><button class="regular" id="upCloseX" type="button" aria-label="关闭" data-i18n-en="Close">关闭</button></div>
+<div class="updateModalBody">
+<p id="upVersionLine" class="updateModalMeta"></p>
+<p id="upDesc" class="updateModalDesc"></p>
+<div id="upProgressWrap" class="progressRow" hidden><progress id="upProgress" max="100" value="0"></progress><span id="upProgressText">0%</span></div>
+<p id="upStatus" class="updateModalStatus" role="status" hidden></p>
+</div>
+<div class="modalFoot updateModalFoot"><button class="linkBtn" id="upNotes" type="button" hidden>查看更新说明</button><div class="updateModalActions"><button class="regular" id="upLater" type="button">稍后</button><button class="btnPrimary" id="upAction" type="button">立即更新</button></div></div>
 </div>
 </div>
 </body></html>

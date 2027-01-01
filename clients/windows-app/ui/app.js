@@ -5,7 +5,7 @@ const panel = action => invoke("panel", {action});
 const request = (op, options = {}) => invoke("request", {req: sessionOptions(options,op)});
 const continuous=p=>p.speech==="raixis-live";
 // Only the playback switch crosses into the native live player. Voice names and rates stay local.
-function sessionOptions({voiceLocal,voiceName,voiceRate,read,micDevice,uiLanguage,dailyUpdates,confirmReviewed,reviewPending,confirmTimeout,overlayVisible,voiceShortcut,taskShortcut,idlePauseMinutes,taskTokenLimit,taskTokenLimitExplicit,externalControl,endpointIntegrityHMAC,pointer,pointer_visual,...options},op) {
+function sessionOptions({voiceLocal,voiceName,voiceRate,read,micDevice,uiLanguage,dailyUpdates,dailyUpdatesExplicit,confirmReviewed,reviewPending,confirmTimeout,overlayVisible,voiceShortcut,taskShortcut,idlePauseMinutes,taskTokenLimit,taskTokenLimitExplicit,externalControl,endpointIntegrityHMAC,pointer,pointer_visual,...options},op) {
   if(op==="task")options.confirmTimeout=confirmTimeout;
   if(op==="live")options.read=!official&&read===true;
   if(externalControl===true)options.externalControl=true;
@@ -176,7 +176,7 @@ let official=true;
 const voiceSectionTitle=()=>official?"账号与语音":"模型与语音";
 const prefKey=()=>official?"prefs":"prefs-oss";
 const defaults = {mode:"drive",scope:"screen",target:"pointer",label:"开始共享时鼠标所在屏幕",
-  confirmRisky:true,confirmTimeout:3,externalControl:false,pace:1,tolerance:"standard",pointer:false,drawingOn:true,read:false,speaker:"off",speech:"raixis-live",provider:"raixis",providerModels:{},providerBaseUrls:{},endpointIntegrityHMAC:"",uiLanguage:"system",dailyUpdates:false,overlayVisible:false,voiceShortcut:DEFAULT_VOICE_SHORTCUT,taskShortcut:DEFAULT_TASK_SHORTCUT,idlePauseMinutes:DEFAULT_IDLE_PAUSE_MINUTES,taskTokenLimit:DEFAULT_TASK_TOKEN_LIMIT,taskTokenLimitExplicit:false};
+  confirmRisky:true,confirmTimeout:3,externalControl:false,pace:1,tolerance:"standard",pointer:false,drawingOn:true,read:false,speaker:"off",speech:"raixis-live",provider:"raixis",providerModels:{},providerBaseUrls:{},endpointIntegrityHMAC:"",uiLanguage:"system",dailyUpdates:true,dailyUpdatesExplicit:false,overlayVisible:false,voiceShortcut:DEFAULT_VOICE_SHORTCUT,taskShortcut:DEFAULT_TASK_SHORTCUT,idlePauseMinutes:DEFAULT_IDLE_PAUSE_MINUTES,taskTokenLimit:DEFAULT_TASK_TOKEN_LIMIT,taskTokenLimitExplicit:false};
 let endpointTamperNotice=false;
 let endpointSealError="";
 let endpointSealChain=Promise.resolve();
@@ -269,7 +269,10 @@ function prefs(raw) {
   delete p.pointer_visual;
   p.read=p.read===true;
   p.externalControl=saved.externalControl===true;
-  p.dailyUpdates=p.dailyUpdates===true;
+  // Legacy builds persisted implicit `dailyUpdates: false` alongside unrelated preferences.
+  // Default ON unless explicitly opted out via `dailyUpdatesExplicit: true`.
+  p.dailyUpdatesExplicit=saved.dailyUpdatesExplicit===true;
+  p.dailyUpdates=p.dailyUpdatesExplicit?saved.dailyUpdates===true:true;
   p.overlayVisible=p.overlayVisible===true;
   p.voiceShortcut=normalizeVoiceShortcut(p.voiceShortcut, DEFAULT_VOICE_SHORTCUT);
   p.taskShortcut=normalizeVoiceShortcut(p.taskShortcut, DEFAULT_TASK_SHORTCUT);
@@ -350,7 +353,7 @@ addEventListener("keydown", e=>{
   if(e.key!=="Escape" || e.repeat) return;
   stopSpeech();
   // Do not leak Escape to global stop/dismiss-ink while an in-window modal is open.
-  if(document.querySelector("dialog[open]")||($("feedbackQrModal")&&!$("feedbackQrModal").hidden)) return;
+  if(document.querySelector("dialog[open]")||($("feedbackQrModal")&&!$("feedbackQrModal").hidden)||($("updatePromptModal")&&!$("updatePromptModal").hidden)) return;
   const now=performance.now();
   const stop=now-escapeAt<1000;
   // Consume the pair. The second press cannot start the next task's pair.
@@ -1561,6 +1564,7 @@ function settings(){
   $("countdownPlus").onclick=()=>{if(p.confirmTimeout<10)saveConfirmation({confirmTimeout:p.confirmTimeout+1});};
   $("dailyUpdates").onchange=()=>{
     p.dailyUpdates=$("dailyUpdates").checked;
+    p.dailyUpdatesExplicit=true;
     save(p);
     if(p.dailyUpdates)maybeRunDailyUpdateCheck();
   };
@@ -2333,6 +2337,13 @@ function settings(){
     return "https://github.com/starixs/StarDive/releases";
   }
   let updateBusy=false, pendingInstaller=null, downloadedInstaller=null, updateNotesUrl=null;
+  let latestUpdateOffer=null, dismissedUpdatePromptVersion=null, updateNoteShowsOffer=false;
+  let modalUpdateOffer=null, modalUpdateStage="offer", updatePromptOpenedMain=false, modalBackgroundDownloading=false;
+  let updatePromptWindowGen=0;
+  const LAUNCH_UPDATE_DELAY_MS=2500;
+  function currentAppVersionClean(){
+    return ($("appVersion")?.textContent||"").replace(/（热更新）$/,"").trim();
+  }
   async function loadVersion(){
     try{
       const info=await request("version_info");
@@ -2342,6 +2353,150 @@ function settings(){
       }
     }catch{}
   }
+  function isUpdatePromptVisible(){
+    return Boolean($("updatePromptModal")&&!$("updatePromptModal").hidden);
+  }
+  function isUpdatePromptLocked(){
+    return modalUpdateStage==="applying"||modalUpdateStage==="installing";
+  }
+  function isUpdatePromptBlockedByModal(){
+    return Boolean(
+      setup.open
+      ||$("onboardingModal")?.open
+      ||$("quickGuideModal")?.open
+      ||$("voiceWizardModal")?.open
+      ||($("feedbackQrModal")&&!$("feedbackQrModal").hidden)
+    );
+  }
+  async function isUpdateTaskBusy(){
+    if(localStorage.getItem("state")==="处理中")return true;
+    const active=await Promise.resolve(invoke("island_activity",{})).catch(()=>false);
+    return active===true;
+  }
+  function syncUpdateModalStatus(text){
+    const el=$("upStatus");
+    if(!el)return;
+    el.textContent=text||"";
+    el.hidden=!text;
+    globalThis.StarDiveI18n?.applyElement?.(el,p.uiLanguage);
+  }
+  function renderUpdatePromptModal(offer,stage=modalUpdateStage){
+    if(!$("updatePromptModal")||!offer)return;
+    modalUpdateOffer=offer;
+    modalUpdateStage=stage;
+    const mb=offer.size?(offer.size/1048576).toFixed(1):"";
+    const cur=offer.current||currentAppVersionClean()||"—";
+    $("upHeading").textContent="发现新版本 StarDive "+offer.version;
+    $("upVersionLine").textContent="当前版本 v"+cur+" → 新版本 v"+offer.version+(mb?" · 约 "+mb+" MB":"");
+    $("upDesc").textContent=offer.kind==="brain_patch"
+      ?"仅更新本机核心服务，无需重装应用，几秒即可生效。"
+      :(official?"支持断点续传下载，安装前会验证数字签名与 SHA-256。":"官方安装包需要登录锐识账号；如需继续使用自备密钥或本机模型，请更新源码后重新构建。");
+    const hasNotes=Boolean(offer.notesUrl);
+    $("upNotes").hidden=!hasNotes;
+    if($("upCloseX"))$("upCloseX").disabled=stage==="applying"||stage==="installing";
+    if(stage==="offer"){
+      $("upProgressWrap").hidden=true;
+      $("upAction").textContent="立即更新";
+      $("upAction").disabled=false;
+      $("upLater").textContent="稍后";
+      $("upLater").hidden=false;
+      $("upLater").disabled=false;
+      syncUpdateModalStatus("");
+    }else if(stage==="applying"){
+      $("upProgressWrap").hidden=true;
+      $("upAction").textContent="立即更新";
+      $("upAction").disabled=true;
+      $("upLater").textContent="稍后";
+      $("upLater").hidden=false;
+      $("upLater").disabled=true;
+      syncUpdateModalStatus("正在下载并验证签名…");
+    }else if(stage==="downloading"){
+      $("upProgressWrap").hidden=false;
+      $("upAction").textContent="立即更新";
+      $("upAction").disabled=true;
+      $("upLater").textContent="后台下载";
+      $("upLater").hidden=false;
+      $("upLater").disabled=false;
+      syncUpdateModalStatus("正在下载并验证安装包 "+offer.version+"…");
+    }else if(stage==="ready"){
+      $("upProgressWrap").hidden=false;
+      $("upProgress").value=100;
+      $("upProgressText").textContent="100%";
+      $("upAction").textContent="退出并安装";
+      $("upAction").disabled=false;
+      $("upLater").textContent="稍后";
+      $("upLater").hidden=false;
+      $("upLater").disabled=false;
+      syncUpdateModalStatus("StarDive "+offer.version+" 已下载并通过签名与 SHA-256 校验。点击「退出并安装」将退出助手并打开安装向导。");
+    }else if(stage==="installing"){
+      $("upProgressWrap").hidden=false;
+      $("upProgress").value=100;
+      $("upProgressText").textContent="100%";
+      $("upAction").textContent="退出并安装";
+      $("upAction").disabled=true;
+      $("upLater").textContent="稍后";
+      $("upLater").hidden=false;
+      $("upLater").disabled=true;
+      syncUpdateModalStatus("正在复验签名并启动安装向导…");
+    }else if(stage==="done"){
+      $("upProgressWrap").hidden=true;
+      $("upAction").textContent="完成";
+      $("upAction").disabled=false;
+      $("upLater").hidden=true;
+    }
+    globalThis.StarDiveI18n?.applyElement?.($("updatePromptModal"),p.uiLanguage);
+  }
+  async function openUpdatePromptModal(offer,stage="offer",{statusText=""}={}){
+    if(!$("updatePromptModal")||!offer)return false;
+    if(stage==="offer"&&(!p.dailyUpdates||isUpdatePromptBlockedByModal()||updateBusy||downloadedInstaller||(await isUpdateTaskBusy())))return false;
+    if(stage==="ready"&&(isUpdatePromptBlockedByModal()||updateBusy||(await isUpdateTaskBusy())))return false;
+    const startGen=updatePromptWindowGen;
+    const res=await Promise.resolve(invoke("show_update_prompt")).catch(()=>null);
+    const shown=res===true||res?.shown===true;
+    const revealed=res===true||res?.revealedFromHidden===true;
+    if(!shown)return false;
+    const aborted=(stage==="offer"&&(!p.dailyUpdates||isUpdatePromptBlockedByModal()||updateBusy||downloadedInstaller||(await isUpdateTaskBusy())))
+      ||(stage==="ready"&&(isUpdatePromptBlockedByModal()||updateBusy||(await isUpdateTaskBusy())));
+    if(aborted){
+      if(revealed&&updatePromptWindowGen===startGen)panel("hide").catch(()=>{});
+      return false;
+    }
+    updatePromptOpenedMain=revealed&&updatePromptWindowGen===startGen;
+    modalBackgroundDownloading=false;
+    renderUpdatePromptModal(offer,stage);
+    if(statusText)syncUpdateModalStatus(statusText);
+    $("updatePromptModal").hidden=false;
+    if(stage==="offer"||stage==="ready")$("upLater")?.focus();
+    else $("upAction")?.focus();
+    return true;
+  }
+  function dismissUpdatePromptModal({hideMainIfOpened=true,markDismissed=true,force=false}={}){
+    const modal=$("updatePromptModal");
+    if(!modal||modal.hidden)return;
+    if(!force&&isUpdatePromptLocked())return;
+    const fromDownloading=modalUpdateStage==="downloading";
+    if(fromDownloading)modalBackgroundDownloading=true;
+    if(markDismissed&&!fromDownloading&&modalUpdateOffer?.version&&modalUpdateStage!=="done"){
+      dismissedUpdatePromptVersion=modalUpdateOffer.version;
+    }
+    modal.hidden=true;
+    if(hideMainIfOpened&&updatePromptOpenedMain){
+      updatePromptOpenedMain=false;
+      panel("hide").catch(()=>{});
+    }
+  }
+  function markMainWindowUserControlled(){
+    updatePromptWindowGen++;
+    updatePromptOpenedMain=false;
+    if(!isUpdatePromptLocked())dismissUpdatePromptModal({hideMainIfOpened:false,markDismissed:false,force:true});
+  }
+  async function canPresentAutoUpdatePrompt(offer){
+    if(!p.dailyUpdates||!offer?.version||updateBusy||downloadedInstaller)return false;
+    if(dismissedUpdatePromptVersion===offer.version)return false;
+    if(isUpdatePromptBlockedByModal()||isUpdatePromptVisible())return false;
+    if(await isUpdateTaskBusy())return false;
+    return true;
+  }
   listen("update-progress",({payload})=>{
     if(!updateBusy||!payload)return;
     const pct=Math.max(0,Math.min(100,Number(payload.percent)||0));
@@ -2349,8 +2504,16 @@ function settings(){
     $("updateProgress").value=pct;
     const gotMb=payload.got?(payload.got/1048576).toFixed(1):"0.0";
     const totalMb=payload.total?(payload.total/1048576).toFixed(1):"?";
-    $("updateProgressText").textContent=pct+"% ("+gotMb+" / "+totalMb+" MB)";
-    $("updateNote").textContent="正在下载并校验安装包 "+pendingInstaller?.version+"（支持断点续传）…";
+    const progressText=pct+"% ("+gotMb+" / "+totalMb+" MB)";
+    $("updateProgressText").textContent=progressText;
+    const note="正在下载并校验安装包 "+pendingInstaller?.version+"（支持断点续传）…";
+    $("updateNote").textContent=note;
+    if($("upProgressWrap")&&modalUpdateStage==="downloading"){
+      $("upProgressWrap").hidden=false;
+      $("upProgress").value=pct;
+      $("upProgressText").textContent=progressText;
+      syncUpdateModalStatus(note);
+    }
   });
   function syncUpdateNotesUI(text,busy=updateBusy){
     if($("startupUpdateNote"))$("startupUpdateNote").textContent=text||"";
@@ -2358,13 +2521,19 @@ function settings(){
     if($("startupCheckUpdate"))$("startupCheckUpdate").disabled=busy;
     globalThis.StarDiveI18n?.applyDocument?.(document,p.uiLanguage);
   }
-  async function runUpdateCheck({silent=false}={}){
+  async function runUpdateCheck({silent=false,trigger}={}){
+    const effectiveTrigger=trigger||(silent?"daily":"user");
+    const isSilent=effectiveTrigger!=="user";
     if(updateBusy)return;
+    const priorPendingInstaller=pendingInstaller;
     updateBusy=true;
-    if(!silent){
+    let promptOffer=null;
+    if(!isSilent){
       pendingInstaller=null;
       downloadedInstaller=null;
       updateNotesUrl=null;
+      latestUpdateOffer=null;
+      updateNoteShowsOffer=false;
       $("checkUpdate").disabled=true;
       $("applyUpdate").hidden=$("downloadUpdate").hidden=$("installUpdate").hidden=$("updateProgressWrap").hidden=true;
       if($("updateNotesLink"))$("updateNotesLink").hidden=true;
@@ -2384,8 +2553,11 @@ function settings(){
         updateNotesUrl=resolveUpdateNotesUrl(r);
         if($("updateNotesLink"))$("updateNotesLink").hidden=!updateNotesUrl;
         $("updateNote").textContent="发现小版本更新 "+r.version+"（约 "+mb+" MB），无需重装，下次任务立即生效。";
+        updateNoteShowsOffer=true;
         try{localStorage.setItem(prefKey()+"-update-note",r.version);}catch{}
         syncUpdateNotesUI("发现新版本 "+r.version,false);
+        latestUpdateOffer={kind:"brain_patch",version:r.version,current:r.current||currentAppVersionClean(),size:r.size||0,notesUrl:updateNotesUrl};
+        if(isSilent)promptOffer=latestUpdateOffer;
       }else if(r.status==="available"){
         const mb=r.size?(r.size/1048576).toFixed(1):"";
         pendingInstaller={version:r.version,size:r.size};
@@ -2397,75 +2569,120 @@ function settings(){
         if($("updateNotesLink"))$("updateNotesLink").hidden=!updateNotesUrl;
         $("updateNote").textContent="发现新版本 "+r.version+"（包含底层组件升级）。"+
           (official?"支持在客户端内断点续传下载，安装前验证数字签名。":"官方安装包需要登录锐识账号；如需继续使用自备密钥或本机模型，请更新源码后重新构建。");
+        updateNoteShowsOffer=true;
         try{localStorage.setItem(prefKey()+"-update-note",r.version);}catch{}
         syncUpdateNotesUI("发现新版本 "+r.version,false);
+        latestUpdateOffer={kind:"installer",version:r.version,current:r.current||currentAppVersionClean(),size:r.size||0,notesUrl:updateNotesUrl};
+        if(isSilent)promptOffer=latestUpdateOffer;
       }else if(r.status==="up_to_date"){
+        const hadOfferNote=updateNoteShowsOffer;
+        pendingInstaller=null;
+        latestUpdateOffer=null;
+        dismissedUpdatePromptVersion=null;
+        updateNotesUrl=null;
+        updateNoteShowsOffer=false;
+        $("applyUpdate").hidden=$("downloadUpdate").hidden=$("installUpdate").hidden=true;
+        if($("updateNotesLink"))$("updateNotesLink").hidden=true;
         try{localStorage.removeItem(prefKey()+"-update-note");}catch{}
-        if(silent)return;
+        if(isSilent){
+          if(hadOfferNote){
+            $("updateNote").textContent="";
+            syncUpdateNotesUI("",false);
+          }
+          return;
+        }
         const msg="已是最新版本（"+(r.current||$("appVersion").textContent)+"）。";
         $("updateNote").textContent=msg;
         syncUpdateNotesUI(msg,false);
-      }else if(!silent){
+      }else if(!isSilent){
+        updateNoteShowsOffer=false;
         const msg=r.message||"暂时没有可用更新。";
         $("updateNote").textContent=msg;
         syncUpdateNotesUI(msg,false);
       }
     }catch(e){
-      if(!silent){$("updateNote").textContent=String(e);syncUpdateNotesUI(String(e),false);}
+      if(isSilent&&priorPendingInstaller)pendingInstaller=priorPendingInstaller;
+      if(!isSilent){updateNoteShowsOffer=false;$("updateNote").textContent=String(e);syncUpdateNotesUI(String(e),false);}
     }finally{
       updateBusy=false;
-      if(!silent)$("checkUpdate").disabled=false;
+      if(!isSilent)$("checkUpdate").disabled=false;
       syncUpdateNotesUI($("startupUpdateNote")?.textContent||"",false);
     }
+    if(promptOffer&&(await canPresentAutoUpdatePrompt(promptOffer))){
+      await openUpdatePromptModal(promptOffer,"offer");
+    }
+  }
+  function shouldRunLaunchUpdateCheck(){
+    return Boolean(p.dailyUpdates&&!updateBusy&&!downloadedInstaller&&!isUpdatePromptBlockedByModal()&&!isUpdatePromptVisible());
+  }
+  function maybeRunLaunchUpdateCheck(){
+    if(shouldRunLaunchUpdateCheck())runUpdateCheck({trigger:"launch"});
   }
   function shouldRunDailyUpdateCheck(now=Date.now()){
-    if(!p.dailyUpdates||updateBusy||pendingInstaller||downloadedInstaller)return false;
+    if(!p.dailyUpdates||updateBusy||downloadedInstaller||isUpdatePromptBlockedByModal()||isUpdatePromptVisible())return false;
     let last=0;
     try{last=Number(localStorage.getItem(UPDATE_LAST_CHECK_KEY)||0);}catch{return false;}
     if(!last||!Number.isFinite(last))return true;
     return now-last>=DAILY_UPDATE_INTERVAL_MS||now<last;
   }
   function maybeRunDailyUpdateCheck(){
-    if(shouldRunDailyUpdateCheck())runUpdateCheck({silent:true});
+    if(shouldRunDailyUpdateCheck())runUpdateCheck({trigger:"daily"});
   }
-  $("checkUpdate").onclick=()=>runUpdateCheck({silent:false});
-  if($("brandCheckUpdate"))$("brandCheckUpdate").onclick=()=>runUpdateCheck({silent:false});
-  if($("startupCheckUpdate"))$("startupCheckUpdate").onclick=()=>{page(6);runUpdateCheck({silent:false});};
+  $("checkUpdate").onclick=()=>runUpdateCheck({trigger:"user"});
+  if($("brandCheckUpdate"))$("brandCheckUpdate").onclick=()=>runUpdateCheck({trigger:"user"});
+  if($("startupCheckUpdate"))$("startupCheckUpdate").onclick=()=>{page(6);runUpdateCheck({trigger:"user"});};
   if($("updateNotesLink")){
     $("updateNotesLink").onclick=()=>{
       if(updateNotesUrl)invoke("open_external",{url:updateNotesUrl}).catch(()=>{});
     };
   }
-  $("applyUpdate").onclick=async()=>{
+  async function applyHotfixUpdate({fromModal=false}={}){
     if(updateBusy)return;
-    if(localStorage.getItem("state")==="处理中"){
-      $("updateNote").textContent="请先停止当前任务或通话后再更新。";
+    if(await isUpdateTaskBusy()){
+      const msg="请先停止当前任务或通话后再更新。";
+      $("updateNote").textContent=msg;
+      if(fromModal)syncUpdateModalStatus(msg);
       return;
     }
     updateBusy=true;
     $("checkUpdate").disabled=$("applyUpdate").disabled=true;
     $("updateNote").textContent="正在下载并验证签名…";
     syncUpdateNotesUI("正在应用热更新…",true);
+    if(fromModal&&modalUpdateOffer)renderUpdatePromptModal(modalUpdateOffer,"applying");
     try{
       const r=await request("update_apply");
       $("applyUpdate").hidden=true;
+      latestUpdateOffer=null;
+      dismissedUpdatePromptVersion=null;
+      updateNoteShowsOffer=false;
       try{localStorage.removeItem(prefKey()+"-update-note");}catch{}
       const msg="已更新到 "+r.version+"，下一次任务将直接使用新版本。";
       $("updateNote").textContent=msg;
       syncUpdateNotesUI(msg,false);
       await loadVersion();
+      if(fromModal&&modalUpdateOffer){
+        renderUpdatePromptModal({...modalUpdateOffer,version:r.version},"done");
+        syncUpdateModalStatus(msg);
+        $("upAction")?.focus();
+      }
     }catch(e){
-      $("updateNote").textContent=String(e);
-      syncUpdateNotesUI(String(e),false);
+      const msg=String(e);
+      $("updateNote").textContent=msg;
+      syncUpdateNotesUI(msg,false);
+      if(fromModal&&modalUpdateOffer){
+        renderUpdatePromptModal(modalUpdateOffer,"offer");
+        syncUpdateModalStatus(msg);
+      }
     }finally{
       updateBusy=false;
       $("checkUpdate").disabled=$("applyUpdate").disabled=false;
       syncUpdateNotesUI($("startupUpdateNote")?.textContent||"",false);
     }
-  };
-  $("downloadUpdate").onclick=async()=>{
+  }
+  async function downloadInstallerUpdate({fromModal=false}={}){
     if(updateBusy||!pendingInstaller)return;
     updateBusy=true;
+    modalBackgroundDownloading=false;
     $("checkUpdate").disabled=$("downloadUpdate").disabled=true;
     $("installUpdate").hidden=true;
     $("updateProgressWrap").hidden=false;
@@ -2473,42 +2690,111 @@ function settings(){
     $("updateProgressText").textContent="0%";
     $("updateNote").textContent="正在下载并验证安装包 "+pendingInstaller.version+"…";
     syncUpdateNotesUI("正在下载安装包 "+pendingInstaller.version+"…",true);
+    if(fromModal&&modalUpdateOffer){
+      $("upProgress").value=0;
+      $("upProgressText").textContent="0%";
+      renderUpdatePromptModal(modalUpdateOffer,"downloading");
+    }
+    let postModalAction=null;
     try{
       const r=await request("update_download",{version:pendingInstaller.version});
+      const wasBg=modalBackgroundDownloading;
+      modalBackgroundDownloading=false;
       downloadedInstaller=r.version;
       $("updateProgress").value=100;
       $("updateProgressText").textContent="100%";
       $("downloadUpdate").hidden=true;
       $("installUpdate").hidden=false;
-      $("updateNote").textContent="StarDive "+r.version+" 已下载并通过签名与 SHA-256 校验。点击「退出并安装」将退出助手并打开安装向导。";
+      const readyMsg="StarDive "+r.version+" 已下载并通过签名与 SHA-256 校验。点击「退出并安装」将退出助手并打开安装向导。";
+      $("updateNote").textContent=readyMsg;
       syncUpdateNotesUI("已下载 StarDive "+r.version+"，待安装。",false);
+      if(fromModal&&modalUpdateOffer){
+        const readyOffer={...modalUpdateOffer,version:r.version};
+        modalUpdateOffer=readyOffer;
+        modalUpdateStage="ready";
+        if(wasBg){
+          postModalAction={offer:readyOffer,stage:"ready",statusText:""};
+        }else if(isUpdatePromptVisible()){
+          renderUpdatePromptModal(readyOffer,"ready");
+          $("upLater")?.focus();
+        }
+      }
     }catch(e){
+      const wasBg=modalBackgroundDownloading;
+      modalBackgroundDownloading=false;
+      const msg=String(e);
       $("updateProgressWrap").hidden=true;
-      $("updateNote").textContent=String(e);
-      syncUpdateNotesUI(String(e),false);
+      $("updateNote").textContent=msg;
+      syncUpdateNotesUI(msg,false);
+      if(fromModal&&modalUpdateOffer){
+        dismissedUpdatePromptVersion=null;
+        modalUpdateStage="offer";
+        if(wasBg){
+          postModalAction={offer:modalUpdateOffer,stage:"offer",statusText:msg};
+        }else if(isUpdatePromptVisible()){
+          renderUpdatePromptModal(modalUpdateOffer,"offer");
+          syncUpdateModalStatus(msg);
+        }
+      }
     }finally{
+      modalBackgroundDownloading=false;
       updateBusy=false;
       $("checkUpdate").disabled=$("downloadUpdate").disabled=false;
       syncUpdateNotesUI($("startupUpdateNote")?.textContent||"",false);
     }
-  };
-  $("installUpdate").onclick=async()=>{
+    if(postModalAction){
+      await openUpdatePromptModal(postModalAction.offer,postModalAction.stage,{statusText:postModalAction.statusText});
+    }
+  }
+  async function installDownloadedUpdate({fromModal=false}={}){
     if(updateBusy||!downloadedInstaller)return;
-    if(localStorage.getItem("state")==="处理中"){
-      $("updateNote").textContent="请先停止当前任务或通话后再安装更新。";
+    if(await isUpdateTaskBusy()){
+      const msg="请先停止当前任务或通话后再安装更新。";
+      $("updateNote").textContent=msg;
+      if(fromModal)syncUpdateModalStatus(msg);
       return;
     }
     updateBusy=true;
     $("installUpdate").disabled=true;
-    $("updateNote").textContent="正在复验签名并启动安装向导…";
+    const msg="正在复验签名并启动安装向导…";
+    $("updateNote").textContent=msg;
+    if(fromModal&&modalUpdateOffer)renderUpdatePromptModal(modalUpdateOffer,"installing");
     try{
       await invoke("install_update",{version:downloadedInstaller});
     }catch(e){
-      $("updateNote").textContent=String(e);
+      const err=String(e);
+      $("updateNote").textContent=err;
       updateBusy=false;
       $("installUpdate").disabled=false;
+      if(fromModal&&modalUpdateOffer){
+        renderUpdatePromptModal(modalUpdateOffer,"ready");
+        syncUpdateModalStatus(err);
+      }
     }
+  }
+  $("applyUpdate").onclick=()=>applyHotfixUpdate({fromModal:false});
+  $("downloadUpdate").onclick=()=>downloadInstallerUpdate({fromModal:false});
+  $("installUpdate").onclick=()=>installDownloadedUpdate({fromModal:false});
+  if($("upCloseX"))$("upCloseX").onclick=()=>dismissUpdatePromptModal();
+  if($("upLater"))$("upLater").onclick=()=>dismissUpdatePromptModal();
+  if($("updatePromptModal"))$("updatePromptModal").onclick=e=>{if(e.target===$("updatePromptModal"))dismissUpdatePromptModal();};
+  if($("upNotes"))$("upNotes").onclick=()=>{
+    const url=modalUpdateOffer?.notesUrl||updateNotesUrl;
+    if(url)invoke("open_external",{url}).catch(()=>{});
   };
+  if($("upAction"))$("upAction").onclick=()=>{
+    if(modalUpdateStage==="done"){dismissUpdatePromptModal({markDismissed:false});return;}
+    if(modalUpdateStage==="ready"){installDownloadedUpdate({fromModal:true});return;}
+    if(modalUpdateOffer?.kind==="brain_patch"){applyHotfixUpdate({fromModal:true});return;}
+    downloadInstallerUpdate({fromModal:true});
+  };
+  document.addEventListener("keydown",e=>{
+    if(e.key==="Escape"&&$("updatePromptModal")&&!$("updatePromptModal").hidden){
+      e.preventDefault();
+      e.stopPropagation();
+      dismissUpdatePromptModal();
+    }
+  });
   $("linkProject").onclick=()=>invoke("open_external",{url:"https://github.com/starixs/StarDive"}).catch(()=>{});
   $("linkLicense").onclick=()=>invoke("open_external",{url:"https://github.com/starixs/StarDive/blob/main/NOTICE.md"}).catch(()=>{});
   $("linkOfficialSite").onclick=()=>invoke("open_external",{url:"https://www.raixis.com"}).catch(()=>{});
@@ -3092,13 +3378,13 @@ function settings(){
     $("feedbackHeading").focus({preventScroll:true});
     $("feedbackHeading").scrollIntoView({block:"start"});
   };
-  listen("feedback",()=>$("sideFeedback").click());
-  listen("voice-settings",()=>{closeQuickGuide();page(3);});
-  listen("privacy-settings",()=>{closeQuickGuide();page(4);});
-  listen("account-settings",()=>{closeQuickGuide();page(2);});
-  listen("login-account",()=>{closeQuickGuide();page(2);accountAction("login");});
-  listen("refresh-account",()=>{closeQuickGuide();page(2);accountAction("whoami");});
-  listen("open-guide",openQuickGuide);
+  listen("feedback",()=>{markMainWindowUserControlled();$("sideFeedback").click();});
+  listen("voice-settings",()=>{markMainWindowUserControlled();closeQuickGuide();page(3);});
+  listen("privacy-settings",()=>{markMainWindowUserControlled();closeQuickGuide();page(4);});
+  listen("account-settings",()=>{markMainWindowUserControlled();closeQuickGuide();page(2);});
+  listen("login-account",()=>{markMainWindowUserControlled();closeQuickGuide();page(2);accountAction("login");});
+  listen("refresh-account",()=>{markMainWindowUserControlled();closeQuickGuide();page(2);accountAction("whoami");});
+  listen("open-guide",()=>{markMainWindowUserControlled();openQuickGuide();});
   let busyStorageGeneration=0;
   async function reconcileTaskTokenLimitBusy(){
     const gen=busyStorageGeneration;
@@ -3131,10 +3417,15 @@ function settings(){
     el.dataset.tone=inferred;
     globalThis.StarDiveI18n?.applyDocument?.(document,p.uiLanguage);
   }
-  listen("open-settings",()=>{if(setup.open)return;closeQuickGuide();page(0);});
-  listen("general-settings",()=>{closeQuickGuide();page(0);});
-  listen("open-history",()=>{closeQuickGuide();page(7);});
-  listen("open-update",()=>{closeQuickGuide();page(6);$("checkUpdate").click();});
+  listen("main-hidden",()=>{
+    updatePromptWindowGen++;
+    updatePromptOpenedMain=false;
+    dismissUpdatePromptModal({hideMainIfOpened:false,markDismissed:true,force:true});
+  });
+  listen("open-settings",()=>{markMainWindowUserControlled();if(setup.open)return;closeQuickGuide();page(0);});
+  listen("general-settings",()=>{markMainWindowUserControlled();closeQuickGuide();page(0);});
+  listen("open-history",()=>{markMainWindowUserControlled();closeQuickGuide();page(7);});
+  listen("open-update",()=>{markMainWindowUserControlled();closeQuickGuide();page(6);$("checkUpdate").click();});
   listen("progress",({payload:m})=>{setServiceBadge(m.event==="status"?m.text:"处理中");});
   listen("cancel",()=>{
     resetEscape();
@@ -3151,7 +3442,7 @@ function settings(){
   inputsReady.finally(()=>voiceCtrl.refresh(true));
   if(official&&p.provider==="raixis")accountAction("whoami");
   if(firstRun){openSetup(false);panel("settings").catch(()=>{});}
-  if(p.dailyUpdates)setTimeout(maybeRunDailyUpdateCheck,3000);
+  if(p.dailyUpdates&&!firstRun)setTimeout(maybeRunLaunchUpdateCheck,LAUNCH_UPDATE_DELAY_MS);
   setInterval(maybeRunDailyUpdateCheck,60*60*1000);
 }
 

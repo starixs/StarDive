@@ -3,13 +3,13 @@ import CoreServices
 import FreefallClient
 import FreefallCore
 
-/// "Check for Updates..." and the opt-in daily check (design: src/freefall/update.py).
+/// "Check for Updates..." and automatic launch / daily checks (design: src/freefall/update.py).
 ///
-/// Flow: check (one GET, in the brain), then "StarDive X is available (you
-/// have Y). Download?", download with progress in the menu (the brain checks
-/// the signed manifest and SHA-256), stage and check the code signature, then
-/// tr("重启并安装更新？", "Ready. Restart and install?"). Two confirmations; never during a task.
-/// Nothing runs until the user clicks or turns the daily check on.
+/// Flow: check (one GET, in the brain), then prompt "StarDive X is available
+/// (you have Y)" with "Update now / Later / Release notes", download with live
+/// progress (the brain verifies the signed manifest and SHA-256), stage and
+/// verify the code signature, then tr("重启并安装更新？", "Ready. Restart and install?").
+/// Never downloads without user click and never restarts during an active task.
 final class UpdateController: NSObject {
     enum Phase: Equatable {
         case idle
@@ -21,6 +21,8 @@ final class UpdateController: NSObject {
         case installing
     }
 
+    static let launchCheckDelay: TimeInterval = 2.5
+
     let state: AppState
     let installer: UpdateInstaller
     let appURL: URL
@@ -29,6 +31,7 @@ final class UpdateController: NSObject {
         didSet {
             let update = {
                 self.syncState()
+                self.syncProgressPanel()
                 self.changed()
             }
             if Thread.isMainThread { update() } else { DispatchQueue.main.async(execute: update) }
@@ -36,10 +39,28 @@ final class UpdateController: NSObject {
     }
     /// The menu item to keep current (title and action), set by the app delegate.
     var changed: () -> Void = {}
+    /// Returns true while first-run or re-run onboarding is active so automatic update prompts do not interrupt setup.
+    var isOnboardingActive: () -> Bool = { false }
+    /// Version dismissed via "Later" / "Release notes" during this app run; reset on next launch.
+    private(set) var dismissedPromptVersion: String?
     /// Currently visible update alert window, if any; clicking the menu item brings it back to front.
     weak var activeAlertWindow: NSWindow?
     /// Injectable modal runner for tests; production builds run a floating NSAlert on the main RunLoop.
     var alertRunner: ((String, String, [String], Int?) -> NSApplication.ModalResponse)?
+    /// Injectable update check runner factory for offline unit tests.
+    var runnerFactory: (() -> UpdateCheck.Runner?)?
+    private var progressPanel: UpdateProgressPanel?
+    private var progressPanelHiddenByUser = false
+
+    static var isRunningUnderTests: Bool {
+        let env = ProcessInfo.processInfo.environment
+        let name = ProcessInfo.processInfo.processName.lowercased()
+        return env["XCTestConfigurationFilePath"] != nil
+            || env["XCTestBundlePath"] != nil
+            || env[AppInstallGuard.skipEnvKey] == "1"
+            || name == "swiftpm-testing-helper"
+            || name.contains("xctest")
+    }
     /// True only when running inside a real `.app` host outside XCTest / Swift Testing,
     /// so unit tests never leak throwaway bundle paths into the Mac's LaunchServices DB.
     static func shouldRegisterBundle(
@@ -108,21 +129,46 @@ final class UpdateController: NSObject {
     }
 
     /// On launch: count the launch of a just-installed build, watch its brain,
-    /// and start the daily timer (which does nothing while the setting is off).
+    /// run a launch update check after a short settle delay, and keep the hourly
+    /// timer for 24-hour background checks while the app stays open.
     func start() {
         installer.recordLaunch(version: current)
         syncState()
         state.brainHealth = { [weak self] ok in self?.brainResult(ok: ok) }
         timer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in self?.dailyTick() }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in self?.dailyTick() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.launchCheckDelay) { [weak self] in self?.launchTick() }
     }
 
     var lastCheck: Date? { state.defaults.object(forKey: "updateLastCheck") as? Date }
 
-    func dailyTick() {
+    func launchTick() {
         guard phase == .idle,
+              !isOnboardingActive(),
+              UpdateCheck.shouldCheck(.launch, dailyOptIn: state.updateDaily, lastCheck: lastCheck) else { return }
+        check(.launch)
+    }
+
+    func dailyTick() {
+        let canRecheck: Bool
+        switch phase {
+        case .idle, .available: canRecheck = true
+        default: canRecheck = false
+        }
+        guard canRecheck,
+              activeAlertWindow?.isVisible != true,
+              !isOnboardingActive(),
               UpdateCheck.shouldCheck(.daily, dailyOptIn: state.updateDaily, lastCheck: lastCheck) else { return }
         check(.daily)
+    }
+
+    func canPresentAutomaticPrompt(for offer: UpdateCheck.Offer) -> Bool {
+        guard case .available(let current) = phase, current.version == offer.version,
+              state.updateDaily,
+              !isOnboardingActive(),
+              !taskRunning,
+              dismissedPromptVersion != offer.version,
+              activeAlertWindow?.isVisible != true else { return false }
+        return true
     }
 
     /// Restart (an update or a rollback) waits while anything is under way.
@@ -145,6 +191,7 @@ final class UpdateController: NSObject {
     }
 
     func runner() -> UpdateCheck.Runner? {
+        if let runnerFactory { return runnerFactory() }
         guard let cmd = try? BrainLaunch.pythonCommand(
             UpdateCheck.module, install: BrainProcess.readInstall(), bundlePath: appURL.path,
             uvCandidates: BrainProcess.uvCandidates, useBoot: false,
@@ -203,7 +250,16 @@ final class UpdateController: NSObject {
     // MARK: - Steps
 
     func check(_ trigger: UpdateCheck.Trigger) {
-        guard phase == .idle, UpdateCheck.shouldCheck(trigger, dailyOptIn: state.updateDaily, lastCheck: lastCheck) else { return }
+        let priorOffer: UpdateCheck.Offer?
+        switch phase {
+        case .idle:
+            priorOffer = nil
+        case .available(let existing) where trigger == .daily:
+            priorOffer = existing
+        default:
+            return
+        }
+        guard UpdateCheck.shouldCheck(trigger, dailyOptIn: state.updateDaily, lastCheck: lastCheck) else { return }
         guard let r = runner() else {
             if trigger == .user { fail(BrainLaunch.notInstalledMessage, releases: nil) }
             return
@@ -221,8 +277,12 @@ final class UpdateController: NSObject {
             }
             let outcome = r.checkWithHotfix(current: effectiveCurrent, shellVersion: shellVersion, patchRoot: patchRoot)
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, self.phase == .checking else { return }
                 self.state.defaults.set(Date(), forKey: "updateLastCheck")
+                if trigger != .user, case .failed = outcome, let prior = priorOffer {
+                    self.phase = .available(prior)
+                    return
+                }
                 self.phase = .idle
                 self.handle(outcome, trigger: trigger)
             }
@@ -230,16 +290,23 @@ final class UpdateController: NSObject {
     }
 
     func handle(_ outcome: UpdateCheck.Outcome, trigger: UpdateCheck.Trigger) {
+        if case .upToDate = outcome {
+            state.updateNote = nil
+            dismissedPromptVersion = nil
+        }
         switch UpdateCheck.next(after: outcome, trigger: trigger) {
         case .askToDownload:
             if case .available(let o) = outcome {
                 phase = .available(o)
-                askToDownload(o)
+                state.updateNote = tr("发现 StarDive \(o.version)，当前版本为 \(o.current)。", "StarDive \(o.version) is available (you have \(o.current)).")
+                askToDownload(o, automatic: false)
             }
-        case .notifyOnly:
+        case .promptUpdate:
             if case .available(let o) = outcome {
                 phase = .available(o)
                 state.updateNote = tr("发现 StarDive \(o.version)，当前版本为 \(o.current)。", "StarDive \(o.version) is available (you have \(o.current)).")
+                guard canPresentAutomaticPrompt(for: o) else { return }
+                askToDownload(o, automatic: true)
             }
         case .tellUser(let words):
             switch outcome {
@@ -252,8 +319,7 @@ final class UpdateController: NSObject {
         }
     }
 
-    func askToDownload(_ o: UpdateCheck.Offer) {
-        state.updateNote = nil
+    func askToDownload(_ o: UpdateCheck.Offer, automatic: Bool = false) {
         let sizeText = ByteCountFormatter.string(fromByteCount: o.asset.size, countStyle: .file)
         let sourceText: String
         switch o.source {
@@ -264,11 +330,21 @@ final class UpdateController: NSObject {
         default:
             sourceText = tr("将下载 \(sizeText)。", "\(sizeText) download. ")
         }
+        let safeDefault: Int? = automatic ? 1 : nil
+        let shouldPresent: () -> Bool = { [weak self] in
+            guard let self else { return false }
+            guard case .available(let current) = self.phase, current.version == o.version else { return false }
+            return !automatic || self.canPresentAutomaticPrompt(for: o)
+        }
         if o.isHotfix {
-            presentAlert(tr("快速更新到 StarDive \(o.version)？当前版本为 \(o.current)。", "Quick update to StarDive \(o.version)? (You have \(o.current).)"),
-                         sourceText
-                         + tr("仅更新本机核心服务，无需重装应用或重新授权，几秒即可生效。", "Updates the local service only — no reinstall or permission re-prompt needed."),
-                         buttons: [tr("立即更新", "Update now"), tr("稍后", "Later"), tr("更新说明", "Release notes")]) { [weak self] a in
+            presentConditionalAlert(
+                tr("发现新版本 StarDive \(o.version)（当前 \(o.current)）", "StarDive \(o.version) is available (you have \(o.current))"),
+                sourceText
+                + tr("仅更新本机核心服务，无需重装应用或重新授权，几秒即可生效。", "Updates the local service only — no reinstall or permission re-prompt needed."),
+                buttons: [tr("立即更新", "Update now"), tr("稍后", "Later"), tr("更新说明", "Release notes")],
+                safeDefault: safeDefault,
+                shouldPresent: shouldPresent
+            ) { [weak self] a in
                 guard let self else { return }
                 switch a {
                 case .alertFirstButtonReturn:
@@ -276,12 +352,17 @@ final class UpdateController: NSObject {
                         self.tell(why, releases: nil)
                         return
                     }
+                    self.state.updateNote = nil
+                    self.dismissedPromptVersion = nil
+                    self.progressPanelHiddenByUser = false
                     self.applyHotfix(o)
                 case .alertThirdButtonReturn:
+                    self.dismissedPromptVersion = o.version
                     if let u = o.notesURL.flatMap({ UpdateCheck.validatedURL($0.absoluteString) }) {
                         NSWorkspace.shared.open(u)
                     }
-                default: break
+                default:
+                    self.dismissedPromptVersion = o.version
                 }
             }
             return
@@ -290,23 +371,35 @@ final class UpdateController: NSObject {
             ? tr("安装后将切换到需要锐识账号的官方版。要继续使用自有密钥或本地模型，请从源码重新构建。",
                  "The official release requires Raixis sign-in. Rebuild from source to keep using your own keys or local models.")
             : ""
-        presentAlert(tr("下载 StarDive \(o.version)？当前版本为 \(o.current)。", "StarDive \(o.version) is available (you have \(o.current)). Download?"),
-                     sourceText
-                     + tr("支持断点续传，安装前会验证更新签名。", "Supports resuming. StarDive verifies the signature before installation. ")
-                     + editionNote,
-                     buttons: [tr("下载", "Download"), tr("稍后", "Later"), tr("更新说明", "Release notes")]) { [weak self] a in
+        presentConditionalAlert(
+            tr("发现新版本 StarDive \(o.version)（当前 \(o.current)）", "StarDive \(o.version) is available (you have \(o.current))"),
+            sourceText
+            + tr("支持断点续传，下载并验证签名后将提示重启安装。", "Supports resuming. StarDive verifies the signature and prompts to restart when ready. ")
+            + editionNote,
+            buttons: [tr("立即更新", "Update now"), tr("稍后", "Later"), tr("更新说明", "Release notes")],
+            safeDefault: safeDefault,
+            shouldPresent: shouldPresent
+        ) { [weak self] a in
+            guard let self else { return }
             switch a {
-            case .alertFirstButtonReturn: self?.download(o)
+            case .alertFirstButtonReturn:
+                self.state.updateNote = nil
+                self.dismissedPromptVersion = nil
+                self.progressPanelHiddenByUser = false
+                self.download(o)
             case .alertThirdButtonReturn:
+                self.dismissedPromptVersion = o.version
                 if let u = o.notesURL.flatMap({ UpdateCheck.validatedURL($0.absoluteString) }) {
                     NSWorkspace.shared.open(u)
                 }
-            default: break  // Later: stays in the menu as "Download StarDive X…"
+            default:
+                self.dismissedPromptVersion = o.version  // Later: stays in the menu as "Download StarDive X…"
             }
         }
     }
 
     func applyHotfix(_ o: UpdateCheck.Offer) {
+        guard case .available(let current) = phase, current.version == o.version else { return }
         guard let r = runner() else { return fail(BrainLaunch.notInstalledMessage, releases: nil) }
         phase = .downloading(o, percent: 0)
         let shellVersion = self.current
@@ -351,6 +444,7 @@ final class UpdateController: NSObject {
     }
 
     func download(_ o: UpdateCheck.Offer) {
+        guard case .available(let pending) = phase, pending.version == o.version else { return }
         guard let r = runner() else { return fail(BrainLaunch.notInstalledMessage, releases: nil) }
         phase = .downloading(o, percent: 0)
         let dir = installer.updatesDir.path, current = self.current, app = appURL, installer = self.installer
@@ -577,14 +671,69 @@ final class UpdateController: NSObject {
     /// later update checks) if the dialog sits behind another window.
     func presentAlert(_ title: String, _ info: String, buttons: [String], safeDefault: Int? = nil,
                       completion: @escaping (NSApplication.ModalResponse) -> Void = { _ in }) {
+        presentConditionalAlert(title, info, buttons: buttons, safeDefault: safeDefault, shouldPresent: nil, completion: completion)
+    }
+
+    private func presentConditionalAlert(_ title: String, _ info: String, buttons: [String], safeDefault: Int? = nil,
+                                         shouldPresent: (() -> Bool)?,
+                                         completion: @escaping (NSApplication.ModalResponse) -> Void) {
         CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue) { [weak self] in
             guard let self else { return }
+            if let shouldPresent, !shouldPresent() { return }
             if self.focusActiveAlert() { return }
             let response = self.alertRunner?(title, info, buttons, safeDefault)
                 ?? self.runFloatingAlert(title, info, buttons: buttons, safeDefault: safeDefault)
             completion(response)
         }
         CFRunLoopWakeUp(CFRunLoopGetMain())
+    }
+
+    private func syncProgressPanel() {
+        guard alertRunner == nil, !Self.isRunningUnderTests else { return }
+        switch phase {
+        case .downloading(let offer, let percent):
+            guard !progressPanelHiddenByUser else { return }
+            let panel = ensureProgressPanel()
+            let title = offer.isHotfix
+                ? tr("正在快速更新 StarDive \(offer.version)…", "Updating StarDive \(offer.version)…")
+                : tr("正在下载 StarDive \(offer.version)… \(percent)%", "Downloading StarDive \(offer.version)… \(percent)%")
+            let detail = offer.isHotfix
+                ? tr("正在下载并校验本机核心更新…", "Downloading and verifying the local update…")
+                : tr("支持断点续传，下载并验证签名后将提示重启安装。", "Supports resuming; StarDive will prompt to restart once verified.")
+            panel.update(title: title, detail: detail, percent: Double(percent), indeterminate: offer.isHotfix && percent == 0)
+            if !panel.isVisible {
+                panel.center()
+                panel.orderFrontRegardless()
+            }
+        case .staging(let offer):
+            guard !progressPanelHiddenByUser else { return }
+            let panel = ensureProgressPanel()
+            panel.update(
+                title: tr("正在验证 StarDive \(offer.version)…", "Verifying StarDive \(offer.version)…"),
+                detail: tr("正在校验安装包完整性与签名，请稍候。", "Verifying package integrity and code signature…"),
+                percent: 100,
+                indeterminate: true
+            )
+            if !panel.isVisible {
+                panel.center()
+                panel.orderFrontRegardless()
+            }
+        default:
+            progressPanelHiddenByUser = false
+            progressPanel?.orderOut(nil)
+            progressPanel = nil
+        }
+    }
+
+    private func ensureProgressPanel() -> UpdateProgressPanel {
+        if let existing = progressPanel { return existing }
+        let panel = UpdateProgressPanel { [weak self] in
+            self?.progressPanelHiddenByUser = true
+            self?.progressPanel?.orderOut(nil)
+        }
+        UpdateController.configureAlertWindow(panel)
+        progressPanel = panel
+        return panel
     }
 
     @discardableResult
@@ -608,5 +757,77 @@ final class UpdateController: NSObject {
         activeAlertWindow = a.window
         defer { activeAlertWindow = nil }
         return a.runModal()
+    }
+}
+
+/// Compact floating progress window shown while an installer/hotfix downloads and verifies
+/// so clicking "Update now" gives immediate visual feedback without blocking background work.
+final class UpdateProgressPanel: NSPanel {
+    let titleLabel = NSTextField(labelWithString: "")
+    let detailLabel = NSTextField(wrappingLabelWithString: "")
+    let indicator = NSProgressIndicator()
+    private(set) var animatingIndeterminate = false
+    private let onHide: () -> Void
+
+    init(onHide: @escaping () -> Void) {
+        self.onHide = onHide
+        super.init(
+            contentRect: NSRect(x: 0, y: 0, width: 380, height: 146),
+            styleMask: [.titled, .utilityWindow],
+            backing: .buffered,
+            defer: false
+        )
+        title = tr("StarDive 更新", "StarDive Update")
+        isFloatingPanel = true
+        hidesOnDeactivate = false
+        isReleasedWhenClosed = false
+
+        let content = NSView(frame: NSRect(x: 0, y: 0, width: 380, height: 146))
+        titleLabel.font = .systemFont(ofSize: 13.5, weight: .semibold)
+        titleLabel.frame = NSRect(x: 20, y: 108, width: 340, height: 20)
+
+        indicator.style = .bar
+        indicator.isIndeterminate = false
+        indicator.minValue = 0
+        indicator.maxValue = 100
+        indicator.frame = NSRect(x: 20, y: 82, width: 340, height: 16)
+
+        detailLabel.font = .systemFont(ofSize: 11.5)
+        detailLabel.textColor = .secondaryLabelColor
+        detailLabel.maximumNumberOfLines = 2
+        detailLabel.frame = NSRect(x: 20, y: 42, width: 340, height: 34)
+
+        let hideButton = NSButton(title: tr("后台继续", "Hide"), target: self, action: #selector(hideClicked))
+        hideButton.bezelStyle = .rounded
+        hideButton.sizeToFit()
+        hideButton.frame = NSRect(x: 360 - hideButton.frame.width, y: 10, width: hideButton.frame.width, height: 26)
+
+        content.addSubview(titleLabel)
+        content.addSubview(indicator)
+        content.addSubview(detailLabel)
+        content.addSubview(hideButton)
+        contentView = content
+    }
+
+    @objc private func hideClicked() {
+        onHide()
+    }
+
+    func update(title: String, detail: String, percent: Double, indeterminate: Bool) {
+        titleLabel.stringValue = title
+        detailLabel.stringValue = detail
+        indicator.isIndeterminate = indeterminate
+        if indeterminate {
+            if !animatingIndeterminate {
+                indicator.startAnimation(nil)
+                animatingIndeterminate = true
+            }
+        } else {
+            if animatingIndeterminate {
+                indicator.stopAnimation(nil)
+                animatingIndeterminate = false
+            }
+            indicator.doubleValue = max(0, min(100, percent))
+        }
     }
 }

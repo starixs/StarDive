@@ -96,6 +96,10 @@
     "设置向导": "Onboarding",
     "重新打开": "Run Again",
     "检查更新": "Check for Updates",
+    "发现新版本": "Update Available",
+    "立即更新": "Update Now",
+    "稍后": "Later",
+    "后台下载": "Download in Background",
     "立即热更新": "Apply Hotfix Now",
     "下载安装包": "Download Installer",
     "退出并安装": "Quit & Install",
@@ -274,8 +278,15 @@
     "允许屏幕标注": "Draw on screen",
     "按 Esc 清除，点击单个标注可关闭。": "Press Esc to clear all. Click a mark to dismiss.",
     "登录时打开 StarDive": "Launch StarDive at login",
+    "启动时自动检查更新": "Check for updates automatically",
+    "打开应用时检查新版本并弹窗提醒，下载前会先确认。": "Checks on launch and daily, prompting before downloading.",
     "每天检查一次更新": "Check for updates daily",
     "仅检查新版本，下载前会先询问。": "Checks for updates only; always asks before downloading.",
+    "仅更新本机核心服务，无需重装应用，几秒即可生效。": "Updates the local service only — no reinstall needed; takes effect in seconds.",
+    "支持断点续传下载，安装前会验证数字签名与 SHA-256。": "Supports resuming. StarDive verifies the digital signature and SHA-256 before installation.",
+    "官方安装包需要登录锐识账号；如需继续使用自备密钥或本机模型，请更新源码后重新构建。": "The official installer requires Raixis sign-in. Rebuild from source to keep using your own keys or local models.",
+    "正在下载并验证签名…": "Downloading and verifying signature…",
+    "正在复验签名并启动安装向导…": "Re-verifying signature and launching installer…",
     "稳妥模式会在每一步后等待画面稳定。": "Careful mode waits for the screen to settle after each step.",
     "开启本机记忆时，摘要会发给所选模型。可在「隐私与共享」中关闭。": "When local memory is on, summaries are sent to the selected model. Turn it off in Privacy & Sharing.",
     "当前声纹不可用，请重新录制。": "Your voiceprint is unavailable. Please record again.",
@@ -603,6 +614,12 @@
     [/^已拒绝：(.*)$/, (_, s) => `Declined: ${s}`],
     [/^已校准 · SNR\s*(.+)\s*dB$/, (_, v) => `Calibrated · SNR ${v} dB`],
     [/^当前服务 · (.*)$/, (_, s) => `Current Service · ${ZH_TO_EN[s] || s}`],
+    [/^发现新版本 StarDive\s*(.+)$/, (_, v) => `StarDive ${v} is available`],
+    [/^当前版本 v(.+) → 新版本 v([^\s·]+)(?:\s*·\s*约\s*(.+?)\s*MB)?$/, (_, cur, ver, mb) => mb ? `Current v${cur} → New v${ver} · ~${mb} MB` : `Current v${cur} → New v${ver}`],
+    [/^已更新到\s*([^\s，]+)，下一次任务将直接使用新版本。$/, (_, v) => `Updated to ${v}. Your next task will use the new version.`],
+    [/^StarDive\s*([^\s]+)\s*已下载并通过签名与 SHA-256 校验。点击「退出并安装」将退出助手并打开安装向导。$/, (_, v) => `StarDive ${v} is downloaded and verified (signature & SHA-256). Click "Quit & Install" to close StarDive and launch the installer.`],
+    [/^正在下载并验证安装包\s*([^\s…]+)…$/, (_, v) => `Downloading and verifying installer ${v}…`],
+    [/^正在下载并校验安装包\s*([^\s（]+)（支持断点续传）…$/, (_, v) => `Downloading and verifying installer ${v} (resumable)…`],
     [/^发现新版本\s*(.+)$/, (_, v) => `New version available: ${v}`],
     [/^已是最新版本（(.+)）。$/, (_, v) => `Up to date (${v}).`],
     [/^反馈已提交（编号\s*(.+)），感谢你的反馈！$/, (_, id) => `Feedback submitted (Ref ${id}) — thank you!`],
@@ -681,10 +698,18 @@
     return lang;
   }
 
+  function applyElement(el, pref) {
+    if (!el) return "zh-Hans";
+    const lang = resolveLang(pref);
+    applyNode(el, lang);
+    return lang;
+  }
+
   globalThis.StarDiveI18n = {
     ZH_TO_EN,
     resolveLang,
     translateText,
+    applyElement,
     applyDocument,
     t(zh, en, pref) {
       return resolveLang(pref) === "en" ? en : zh;

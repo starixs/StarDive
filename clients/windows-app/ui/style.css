@@ -242,6 +242,16 @@ kbd{border:1px solid var(--strong);border-radius:5px;padding:4px 7px;color:var(-
 .feedbackModalQrBox{padding:14px;border-radius:14px;border:1px solid var(--line);background:#ffffff;box-shadow:0 4px 16px var(--shadow-paper)}
 .feedbackModalQrBox img{width:220px;height:220px;display:block;border-radius:4px;object-fit:contain}
 .feedbackModalCaption{margin-top:12px;font-size:13px;color:var(--note);font-weight:500}
+.modalCard.updateModalCard{width:min(440px,100%)}
+.updateModalHead{display:inline-flex;align-items:center;gap:8px}
+.updateModalHead img{width:20px;height:20px;border-radius:5px}
+.updateModalHead strong{font-size:15px;color:var(--ink)}
+.updateModalBody{display:flex;flex-direction:column;gap:10px;padding:14px 0}
+.updateModalMeta{margin:0;font-size:13px;font-weight:500;color:var(--ink)}
+.updateModalDesc{margin:0;font-size:13px;line-height:1.55;color:var(--note)}
+.updateModalStatus{margin:0;font-size:12.5px;line-height:1.5;color:var(--accent)}
+.updateModalFoot{justify-content:space-between;align-items:center}
+.updateModalActions{display:inline-flex;align-items:center;gap:8px;margin-left:auto}
 .mono{font-family:Consolas,monospace;font-size:12px;color:var(--note)}
 .progressRow{display:flex;align-items:center;gap:10px;margin-top:10px;font-size:12px;color:var(--note)}
 .progressRow progress{flex:1;height:10px;accent-color:var(--brand)}
