@@ -135,7 +135,9 @@ def test_oss_v1_signature_matches_spec():
     assert auth == f"OSS LTAI_TEST_ID:{expected_sig}"
 
 
-def test_publish_dir_verifies_and_uploads_manifest_last(tmp_path):
+def test_publish_dir_verifies_and_uploads_manifest_last(tmp_path, monkeypatch):
+    from benchmark_approval_fixture import allow_fixture
+
     signer = _load_module("sign_for_upload", "scripts/sign_update_manifest.py")
     upload_oss = _load_module("upload_oss_run", "scripts/upload_oss.py")
     priv_path, keys_file = _make_keypair(tmp_path)
@@ -154,6 +156,7 @@ def test_publish_dir_verifies_and_uploads_manifest_last(tmp_path):
     manifest = signer.build_manifest(version="0.0.2", macos_dmg=dmg, windows_msi=msi, team_id="2AR7MGAGB6")
     signer.sign_manifest(manifest, priv_path, dist, keys_file=keys_file)
 
+    allow_fixture(monkeypatch, dist, "0.0.2", [dmg.name, msi.name])
     with _MockOSS() as srv:
         res = upload_oss.publish_dir(
             dist,
@@ -195,7 +198,9 @@ def test_publish_dir_verifies_and_uploads_manifest_last(tmp_path):
         assert "x-oss-object-acl" not in req["headers"]
 
 
-def test_public_windows_objects_only(tmp_path):
+def test_public_windows_objects_only(tmp_path, monkeypatch):
+    from benchmark_approval_fixture import allow_fixture
+
     signer = _load_module("sign_windows", "scripts/sign_update_manifest.py")
     uploader = _load_module("upload_windows", "scripts/upload_oss.py")
     priv, keys = _make_keypair(tmp_path)
@@ -205,6 +210,7 @@ def test_public_windows_objects_only(tmp_path):
     signer.sign_manifest(manifest, priv, tmp_path, keys_file=keys)
     checksum = tmp_path / "SHA256SUMS"
     checksum.write_text(f"{hashlib.sha256(exe.read_bytes()).hexdigest()}  {exe.name}\n", encoding="ascii")
+    allow_fixture(monkeypatch, tmp_path, "0.0.5", [exe.name])
     with _MockOSS() as server:
         kwargs = dict(
             access_key_id="test",
@@ -259,7 +265,9 @@ def test_publish_dir_refuses_tampered_binary(tmp_path):
         )
 
 
-def test_public_read_upload_and_post_publish_verification(tmp_path):
+def test_public_read_upload_and_post_publish_verification(tmp_path, monkeypatch):
+    from benchmark_approval_fixture import allow_fixture
+
     signer = _load_module("sign_for_public_verify", "scripts/sign_update_manifest.py")
     upload_oss = _load_module("upload_oss_public_verify", "scripts/upload_oss.py")
     priv_path, keys_file = _make_keypair(tmp_path)
@@ -275,6 +283,7 @@ def test_public_read_upload_and_post_publish_verification(tmp_path):
     manifest = signer.build_manifest(version="0.0.13", macos_dmg=dmg, team_id="2AR7MGAGB6")
     signer.sign_manifest(manifest, priv_path, dist, keys_file=keys_file)
 
+    allow_fixture(monkeypatch, dist, "0.0.13", [dmg.name])
     with _MockOSS() as srv:
         # Uploading without public_read fails public verification (HTTP 403).
         with pytest.raises(SystemExit, match="HTTP 403"):
@@ -317,7 +326,7 @@ def test_release_workflow_has_guarded_publish_oss_job():
     assert "workflow_dispatch:" in wf
     assert "allow_non_tag_oss:" in wf
     assert "publish-oss:" in wf
-    assert "needs: [version, dmg, msi]" in wf
+    assert "needs: [version, dmg, msi, benchmark-acceptance]" in wf
     assert "scripts/upload_oss.py --dir dist --public-read --verify-public" in wf
     assert "refusing to publish an unnotarized macOS DMG" in wf
     # Both hotfix and publish-oss require a v* tag or explicit allow_non_tag_oss opt-in.
@@ -325,7 +334,8 @@ def test_release_workflow_has_guarded_publish_oss_job():
     assert wf.count("inputs.allow_non_tag_oss == true") >= 2
 
 
-def test_macos_only_publish_preserves_other_platform_channels_and_client_fallback(tmp_path):
+def test_macos_only_publish_preserves_other_platform_channels_and_client_fallback(tmp_path, monkeypatch):
+    from benchmark_approval_fixture import allow_fixture
     from freefall import update
 
     signer = _load_module("sign_for_channel_preserve", "scripts/sign_update_manifest.py")
@@ -359,6 +369,7 @@ def test_macos_only_publish_preserves_other_platform_channels_and_client_fallbac
     m26 = signer.build_manifest(version="0.0.26", macos_dmg=dmg26, team_id="2AR7MGAGB6")
     signer.sign_manifest(m26, priv_path, dist26, keys_file=keys_file)
 
+    allow_fixture(monkeypatch, dist14, "0.0.14", [dmg14.name, msi14.name])
     with _MockOSS() as srv:
         upload_oss.publish_dir(
             dist14,
@@ -374,6 +385,7 @@ def test_macos_only_publish_preserves_other_platform_channels_and_client_fallbac
             verify_public=True,
         )
 
+        allow_fixture(monkeypatch, dist26, "0.0.26", [dmg26.name])
         # Without preserve_channels and without allow_platform_drop, dropping windows-x64 is refused.
         with pytest.raises(SystemExit, match="drop platform\\(s\\) windows-x64"):
             upload_oss.publish_dir(
