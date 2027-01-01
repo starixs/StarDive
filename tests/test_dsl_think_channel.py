@@ -101,6 +101,31 @@ def test_stream_parser_splits_embedded_action_merged_onto_think_line() -> None:
         assert evs4 == [], prose
 
 
+def test_bracketed_coordinate_tolerance_for_click_and_inspect() -> None:
+    c1 = parse_dsl_line("click [684, 632]")
+    assert c1 is not None and c1.verb == "click" and c1.args == {"x": 684, "y": 632}
+
+    c2 = parse_dsl_line("click (478, 756)")
+    assert c2 is not None and c2.verb == "click" and c2.args == {"x": 478, "y": 756}
+
+    c3 = parse_dsl_line("inspect [765, 478]")
+    assert c3 is not None and c3.verb == "inspect" and c3.args == {"x": 765, "y": 478}
+
+    c4 = parse_dsl_line("inspect [649, 173, 852, 764]")
+    assert c4 is not None and c4.verb == "inspect" and c4.args == {"x": 649, "y": 173, "w": 203, "h": 591}
+
+    # Unbalanced or out-of-range bracketed coordinates must still be rejected.
+    assert parse_dsl_line("click [684, 632") is None
+    assert parse_dsl_line("click [1200, 500]") is None
+
+    p = DSLStreamParser()
+    evs = p.feed("think 点1 click [684, 632]\n") + p.finish()
+    assert p.thoughts == ["点1"]
+    assert evs[-1].command is not None
+    assert evs[-1].command.verb == "click"
+    assert evs[-1].command.args == {"x": 684, "y": 632}
+
+
 def test_plain_reply_blocks_think_leak_but_keeps_english_prose() -> None:
     assert plain_reply("think 聚计算器") == ""
     assert plain_reply("think: 点1") == ""

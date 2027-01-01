@@ -161,6 +161,14 @@ class StreamActionEvent:
     reason: str = ""
 
 
+def _unwrap_coord_brackets(rest: str) -> str:
+    """Strip a single matching `[...]` or `(...)` wrapper around coordinate arguments."""
+    s = rest.strip()
+    if len(s) >= 3 and ((s[0] == "[" and s[-1] == "]") or (s[0] == "(" and s[-1] == ")")):
+        return s[1:-1].strip()
+    return s
+
+
 def _coordinates(fields: list[str], count: int) -> list[int] | None:
     if len(fields) != count or not all(re.fullmatch(r"[0-9]{1,4}", field) for field in fields):
         return None
@@ -376,8 +384,8 @@ _FENCE_LANG_RE = re.compile(r"^```[A-Za-z0-9_.+-]{0,24}$")
 _THINK_LINE_RE = re.compile(r"^(?:think(?:\s*[:：]\s*|\s+|$)|THINK\s*[:：]\s*)(.*)$")
 _EMBEDDED_ACTION_AFTER_THINK_RE = re.compile(
     r"(?:^|\s+)("
-    r"(?:click|double_click|right_click|move|drag|scroll)\s+-?\d+(?:\s+-?\d+)+|"
-    r"inspect(?:\s+\d+\s+\d+(?:\s+\d+\s+\d+)?)?|"
+    r"(?:click|double_click|right_click|move|drag|scroll)\s+(?:[\[\(]\s*-?\d+(?:[\s,]+-?\d+)+\s*[\]\)]|-?\d+(?:[\s,]+-?\d+)+)|"
+    r"inspect(?:\s+(?:[\[\(]\s*\d+(?:[\s,]+\d+){1,3}\s*[\]\)]|\d+(?:[\s,]+\d+){1,3}))?|"
     r"wait\s+\d+|"
     r"key\s+[A-Za-z0-9_+.-]+"
     r")$"
@@ -545,7 +553,7 @@ def parse_dsl_line(line: str) -> ActionCommand | None:
 
     if verb in ("click", "double_click", "right_click", "move", "draw_line"):
         keys = ("x1", "y1", "x2", "y2") if verb == "draw_line" else ("x", "y")
-        nums = _coordinates(_SEPARATOR.split(rest), len(keys))
+        nums = _coordinates(_SEPARATOR.split(_unwrap_coord_brackets(rest)), len(keys))
         if nums is None:
             return None
         return ActionCommand(verb, dict(zip(keys, nums, strict=True)), raw=raw)
@@ -590,7 +598,7 @@ def parse_dsl_line(line: str) -> ActionCommand | None:
         return ActionCommand(verb, {"text": name}, raw=raw)
 
     if verb == "copy":
-        nums = _coordinates(_SEPARATOR.split(rest), 4)
+        nums = _coordinates(_SEPARATOR.split(_unwrap_coord_brackets(rest)), 4)
         if nums is None:
             return None
         x, y, w, h = nums
@@ -656,7 +664,7 @@ def parse_dsl_line(line: str) -> ActionCommand | None:
     if verb == "inspect":
         if not rest:
             return ActionCommand("inspect", {}, raw=raw)
-        fields = _SEPARATOR.split(rest)
+        fields = _SEPARATOR.split(_unwrap_coord_brackets(rest))
         if len(fields) == 2 and (coords := _coordinates(fields, 2)) is not None:
             return ActionCommand("inspect", {"x": coords[0], "y": coords[1]}, raw=raw)
         if len(fields) == 4 and (coords := _coordinates(fields, 4)) is not None:
