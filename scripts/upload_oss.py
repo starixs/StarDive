@@ -1,7 +1,7 @@
 """Upload verified StarDive release artifacts to Starixs's Aliyun OSS mirror.
 
-Zero third-party dependencies (Python stdlib only) so CI runners do not need
-unpinned external CLIs. Credentials are read strictly from environment
+Live publishing uses the hash-pinned signing dependencies to verify the
+independent real-device acceptance record before any network writes. Credentials are read strictly from environment
 variables (`OSS_ACCESS_KEY_ID` and `OSS_ACCESS_KEY_SECRET`) and never logged.
 
 Upload order is intentional:
@@ -49,6 +49,17 @@ CONTENT_TYPES = {
     ".json": "application/json; charset=utf-8",
     ".sig": "text/plain; charset=utf-8",
 }
+
+
+def _require_benchmark(dist_dir: Path, version: str, names: list[str]) -> None:
+    # Callers that import the uploader must pass the same independent gate as the CLI.
+    sys.path.insert(0, str(ROOT))
+    try:
+        from scripts.ci.benchmark_release import require_publication
+
+        require_publication(dist_dir, version, names)
+    finally:
+        sys.path.pop(0)
 
 
 def _load_signer():
@@ -400,6 +411,8 @@ def publish_hotfix_dir(
     signer = _load_signer()
     verified = signer.verify_hotfix_dir(dist_dir, keys_file=keys_file)
     tag, plan = hotfix_upload_plan(dist_dir, prefix=prefix)
+    if not dry_run:
+        _require_benchmark(dist_dir, verified["version"], [verified["asset"]])
     host = host_override or f"{bucket}.{endpoint}"
     uploaded: list[str] = []
     for local_path, key, ct, cc in plan:
@@ -506,6 +519,8 @@ def publish_dir(
         if (dist_dir / "SHA256SUMS").read_text(encoding="ascii").split() != [expected, verified["assets"][0]]:
             raise SystemExit("public Windows checksum file does not match the EXE")
 
+    if not dry_run:
+        _require_benchmark(dist_dir, verified["version"], verified["assets"])
     grant_public_read = public_windows or public_read
     uploaded: list[str] = []
     preserved_channels: dict[str, str] = {}

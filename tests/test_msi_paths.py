@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from benchmark_checkout import stage_benchmark_checkout
 from test_check_msi import pe
 
 REPO = Path(__file__).resolve().parents[1]
@@ -24,6 +25,7 @@ def test_msi_uses_literal_checkout_paths(tmp_path, checkout):
     shutil.copyfile(REPO / SCRIPT, script)
     (root / CHECK_MSI).parent.mkdir(parents=True)
     shutil.copyfile(REPO / CHECK_MSI, root / CHECK_MSI)
+    stage_benchmark_checkout(root)
     exe = root / "clients/target/release/stardive-windows.exe"
     exe.parent.mkdir(parents=True)
     client = pe(["KERNEL32.dll"])  # a client the import check passes

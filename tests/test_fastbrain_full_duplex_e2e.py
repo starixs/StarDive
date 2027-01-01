@@ -526,7 +526,12 @@ def test_verified_long_prompt_survives_pause_and_correction(monkeypatch):
         lock = make_lock(lambda _: OWNER, upload_policy="strict_zero_upload")
         async with live(monkeypatch, [peer], lock) as (a, client, mic, dial):
             mic.text = "帮我打开第二张，不对"
-            await mic.feed(2250)
+            # The clock advances 20 ms per packet while speaker verification
+            # runs in a real worker. Join that first verdict before replaying
+            # the rest of the 45 s recording at full simulator speed.
+            await mic.feed(50)
+            assert lock.state.verified
+            await mic.feed(2200)
             await mic.feed(40, SILENCE)
             assert lock.state.verified and uploaded(peer)
             assert not any(e["type"] == "input_audio_buffer.commit" for e in peer.sent)
@@ -540,5 +545,25 @@ def test_verified_long_prompt_survives_pause_and_correction(monkeypatch):
             assert uploaded(peer) == voice * 2250 + bytes(640 * 40) + voice * 50 + bytes(640 * 55)
             assert sum(e["type"] == "input_audio_buffer.commit" for e in peer.sent) == 1
             assert dial.call_count == 1 and not client.commands
+
+    asyncio.run(run())
+
+
+def test_unverified_speech_still_stops_at_the_strict_buffer_limit():
+    async def run():
+        lock = make_lock(lambda _: OWNER, upload_policy="strict_zero_upload")
+        key = (1, "unverified")
+        lock.begin_utterance(*key)
+        frame = resample_pcm16(VOICE, 24000, 16000)
+        # Keep the background verdict pending until after the overflow.
+        verdict = await lock.feed_16k(*key, frame * 50, voiced=True, background=True)
+        assert isinstance(verdict, asyncio.Task)
+        for _ in range(34):
+            assert await lock.feed_16k(*key, frame * 50, voiced=True, background=True) == "pending"
+        assert not lock.can_upload(*key)
+        assert await lock.feed_16k(*key, frame, voiced=True, background=True) == "cancel_to_closed"
+        assert await verdict == "cancel_to_closed"
+        assert lock.state.reason == "buffer_limit"
+        assert not lock.can_dispatch_action(*key) and lock.take_buffered_audio(*key) == b""
 
     asyncio.run(run())

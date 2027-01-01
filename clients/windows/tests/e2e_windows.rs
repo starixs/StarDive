@@ -11,9 +11,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::{AxAction, CAPTURE_FRAME_HELD, Capture, Frame};
+use freefall_client_core::backend::{Accessibility, AxAction, CAPTURE_FRAME_HELD, Capture, Frame};
 use freefall_client_core::privacy::{self, CaptureScope, TargetBinding};
-use freefall_client_core::protocol::Mode;
+use freefall_client_core::protocol::{AxElement, Mode};
 use freefall_client_core::safety::{Decision, InputArbiter};
 use freefall_windows::win;
 
@@ -155,6 +155,71 @@ fn fixture_frame(capture: &mut dyn Capture, plan: &privacy::CapturePlan) -> Resu
     }
 }
 
+// A Win32 focus check and a successful screen grab do not establish that
+// the UIA provider has published the fixture's controls. Both handles must
+// belong to the same read: each call to tree replaces the action cache.
+fn fixture_pair(table: &[AxElement]) -> Option<(&AxElement, &AxElement)> {
+    let field = table.iter().find(|e| e.role == "field" && e.enabled != Some(false))?;
+    let button = table
+        .iter()
+        .find(|e| e.role == "button" && e.title.as_deref() == Some("Press me") && e.enabled != Some(false))?;
+    Some((field, button))
+}
+
+fn fixture_controls(
+    ax: &mut dyn Accessibility,
+    target: TargetBinding,
+    region: [f64; 4],
+    size: [u32; 2],
+    guard: &win::desktop_guard::DesktopGuard,
+) -> (AxElement, AxElement) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut reads = 0;
+    loop {
+        // Wait only for fixture readiness, before simulating desktop loss.
+        // A real guard or target error ends the test immediately. No input
+        // is repeated, and the negative checks below still run exactly once.
+        guard.check().expect("desktop lost before reading fixture controls");
+        let tree = ax.tree(target, region, size).expect("cannot read fixture controls");
+        guard.check().expect("desktop lost while reading fixture controls");
+        reads += 1;
+        let (table, truncated) = privacy::element_table(&tree, target, size);
+        assert!(!truncated, "incomplete fixture control table");
+        if let Some((field, button)) = fixture_pair(&table) {
+            eprintln!("fixture controls ready after {reads} UIA read(s)");
+            return (field.clone(), button.clone());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "fixture UIA controls not ready after {reads} reads (elements={}, fields={}, buttons={})",
+            table.len(),
+            table.iter().filter(|e| e.role == "field").count(),
+            table.iter().filter(|e| e.role == "button").count(),
+        );
+        std::thread::sleep(remaining.min(Duration::from_millis(16)));
+    }
+}
+
+#[test]
+fn fixture_requires_both_enabled_controls_from_one_snapshot() {
+    let field = AxElement {
+        role: "field".into(),
+        ..Default::default()
+    };
+    let mut button = AxElement {
+        role: "button".into(),
+        title: Some("Press me".into()),
+        ..Default::default()
+    };
+    assert!(fixture_pair(&[]).is_none());
+    assert!(fixture_pair(std::slice::from_ref(&field)).is_none());
+    assert!(fixture_pair(std::slice::from_ref(&button)).is_none());
+    assert!(fixture_pair(&[field.clone(), button.clone()]).is_some());
+    button.enabled = Some(false);
+    assert!(fixture_pair(&[field, button]).is_none());
+}
+
 fn check_desktop_loss(background: bool) {
     if !enabled() {
         return;
@@ -181,20 +246,14 @@ fn check_desktop_loss(background: bool) {
     let frame = fixture_frame(b.capture.as_mut(), &plan).unwrap();
     assert_eq!(&frame.jpeg[..2], &[0xFF, 0xD8]);
     let size = [frame.width, frame.height];
-    let tree = b.ax.tree(target, plan.region, size).unwrap();
-    let (table, _) = privacy::element_table(&tree, target, size);
-    let field = table.iter().find(|e| e.role == "field").unwrap();
-    let button = table.iter().find(|e| e.title.as_deref() == Some("Press me")).unwrap();
+    let (ref field, ref button) = fixture_controls(b.ax.as_mut(), target, plan.region, size, &guard);
     let receive = || fx.out.recv_timeout(Duration::from_secs(5)).unwrap();
     b.ax.act(target, field, &AxAction::Insert("safe".into())).unwrap();
     b.ax.act(target, button, &AxAction::Press).unwrap();
     assert_eq!(receive(), "pressed name=safe");
 
     // Refresh the cached value so a stale-target fence cannot mask a missing stop.
-    let tree = b.ax.tree(target, plan.region, size).unwrap();
-    let (table, _) = privacy::element_table(&tree, target, size);
-    let field = table.iter().find(|e| e.role == "field").unwrap();
-    let button = table.iter().find(|e| e.title.as_deref() == Some("Press me")).unwrap();
+    let (ref field, ref button) = fixture_controls(b.ax.as_mut(), target, plan.region, size, &guard);
     lose_input_desktop(guard.clone());
     // Already back on the normal desktop. The old run must stay stopped.
     assert_eq!(guard.check(), Err(Reason::Desktop));
