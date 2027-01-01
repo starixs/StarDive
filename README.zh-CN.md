@@ -220,7 +220,7 @@ StarDive 提供两种执行模式，默认 **前台（Drive）** 模式直接操
 brew install --cask starixs/tap/stardive
 ```
 
-- **一键安装脚本**（自动优先国内阿里云 OSS 镜像并校验 SHA-256，安装至 `/Applications`）：
+- **一键安装脚本**　脚本优先使用阿里云 OSS 镜像并校验 SHA-256。默认安装到 `/Applications`，无写入权限时改用 `~/Applications`。
 
 ```sh
 curl -fsSL https://cdn.jsdelivr.net/gh/starixs/StarDive@main/docs/install.sh | sh
@@ -237,7 +237,9 @@ make app && make open
 # 国内镜像加速：make app-cn && make open
 ```
 
-- **单屏隔离与快捷键**：可用 `open -g app/build/FixtureApp.app` 在所选共享屏幕中打开独立测试窗试用；按 `⇧⌘Space` 唤起 Agent Island 直接打字或说话，单句提问按住 `^Space`（可在「设置 → 快捷键」修改）。
+- **首次设置（当前 `main`）**　官方版先登录锐识账号，自编译版先选择模型与接入方式。在「权限与共享范围」核对所选屏幕和接收方，按需开启 macOS 权限。第三步查看「使用指南」，权限就绪后点「开始使用」。如显示「稍后授权」，可先完成设置，使用前再补齐权限。以后可右键点击菜单栏中的 StarDive 图标，选择「使用指南…」重看。
+- **首次试用**　只共享一块屏幕。先移开这块屏幕上的敏感内容，再打开测试窗口。用 `make app` 从源码构建后，可在仓库根目录运行 `open -g app/build/FixtureApp.app`，把 FixtureApp 移到所选屏幕，用演示数据试操作。要按自己的指令练习搜索，请先选好能执行任务的模型。
+- **唤起与语音**　首次设置后，点击程序坞里的 StarDive 即可唤起小岛。官方版默认用左 Shift + Z 切换收音。自编译版启用按住说话时，默认按 `⇧⌘Space` 唤起、按住 `⌃Space` 说话。若系统已用它切换输入法，默认按键可能改为 `⌃⇧Space`。实际按键以「设置 → 通用与快捷键 → 快捷键」为准。
 - **旧版迁移与 Intel 适配计划**：由原名 `SeedDive` / `0.5.x` / `base` 升级时，应用标识与目录已更换为 `com.starixs.StarDive`，请先退出旧服务并重新授权；**Intel Mac（macOS 14+）适配计划**将于 2027 年 1 月启动，欢迎熟悉 `x86_64` 打包的开发者参与 [Issues](https://github.com/starixs/StarDive/issues) 或 [PR](https://github.com/starixs/StarDive/compare)。完整步骤见 [DOUBAO.zh-CN.md](DOUBAO.zh-CN.md)。
 
 </blockquote>
@@ -249,9 +251,9 @@ make app && make open
 
 <blockquote>
 
-1. **选择模型**：确保已安装 WebView2。官方版在「模型与语音」登录锐识账号；[开源自编译桌面版](clients/windows-app/README.md)纯走「自有密钥 / 本地模型 / 自定义」，支持本机或远程 Ollama、自定义 OpenAI 兼容接口（API Key 可选）及主流云端自有密钥，不含锐识登录入口。
+1. **选择模型**　确保已安装 WebView2。官方版先登录锐识账号，设置完成后可在「账号与语音 → 账号与积分」查看账号。[自编译桌面版](clients/windows-app/README.md)在「模型与语音 → 模型与服务」选择自有密钥、Ollama、自定义 OpenAI 兼容接口或本地演示，未提供锐识登录入口。
 2. **选择共享屏幕**：在「隐私与安全」中选定一块要共享的屏幕（默认跟随开始共享时鼠标所在屏幕），核对共享范围与接收方（默认「前台」模式，移动鼠标可随时接管，也可按需切换「后台」模式）。
-3. **开始说话**：完成 3 步引导与 10 秒声纹录入后，点小岛麦克风录音（再点结束、核对后回车）或开启连续语音（支持后台与前台模式）。
+3. **完成设置**　在「使用指南」页点「开始使用」。官方版登录锐识后可使用连续语音，声纹录入可跳过。自编译版可以打字或在本机转写单次录音。点小岛麦克风开始录音，再点结束，最长 30 秒。**已选好模型和共享屏幕、相关设置未变时，非空转写结果会自动提交，无需按回车。** 要丢弃录音，请在录音中点小岛右侧的「停止任务」。
 
 *注：[旧版 0.0.6](windows-ui/README.md) 设置与当前不同；[命令行版 MSI](clients/windows/README.md) 仅提供终端入口。*
 

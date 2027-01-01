@@ -220,7 +220,7 @@ Designed around real-time streaming desktop interaction and evolved from **Freef
 brew install --cask starixs/tap/stardive
 ```
 
-- **One-line install** (downloads `StarDive-macOS.dmg`, verifies `SHA256SUMS`, installs to `/Applications`):
+- **One-line install.** The script verifies `StarDive-macOS.dmg` against `SHA256SUMS` and installs the app in `/Applications`. If that folder is not writable, it uses `~/Applications`.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/starixs/StarDive/main/docs/install.sh | sh
@@ -236,7 +236,9 @@ git clone https://github.com/starixs/StarDive.git && cd StarDive
 make app && make open
 ```
 
-- **Safe sandbox &amp; shortcuts**: run `open -g app/build/FixtureApp.app` to test in an isolated fixture window; press `⇧⌘Space` to invoke Agent Island (`^Space` for push-to-talk).
+- **First launch on `main`.** Sign in to Raixis in the official edition or choose a model and connection in a source build. Under **Permissions &amp; sharing**, check the selected screen and recipient. On the **Quick guide** screen (step 3), click **Start using StarDive** once permissions are ready. If you see **Set up later**, you can finish setup and grant the missing permissions before use. To reopen the guide, right-click the StarDive menu bar icon and choose **Quick Guide…**.
+- **Try it out.** Share one screen. Move sensitive content off that screen before opening a test window. If you built from source with `make app`, run `open -g app/build/FixtureApp.app` from the repository root, move FixtureApp to the shared screen and practice with its sample data. To try a search of your own, select a configured task model.
+- **Open the island and use voice.** After setup, click StarDive in the Dock. In the official edition, Left Shift + Z toggles the microphone by default. In source builds with push-to-talk enabled, press `⇧⌘Space` to open the island and hold `⌃Space` while speaking. If macOS reserves that shortcut for switching input sources, the default can change to `⌃⇧Space`. Check Settings → General &amp; Shortcuts → Shortcuts for your current bindings.
 - **Migration &amp; Intel Mac plan**: upgrading from `SeedDive` / `0.5.x` / `base` moves app ID and storage to `com.starixs.StarDive`; quit older services and re-authorize. **Intel Mac (macOS 14+)** adaptation begins January 2027—join via [Issues](https://github.com/starixs/StarDive/issues) or [PRs](https://github.com/starixs/StarDive/compare). Detailed Chinese setup &amp; diagnostics guide: [DOUBAO.zh-CN.md](DOUBAO.zh-CN.md).
 
 </blockquote>
@@ -248,9 +250,9 @@ make app && make open
 
 <blockquote>
 
-1. **Choose a model**: verify WebView2 is installed. Official builds sign in to Raixis; [source-built desktop apps](clients/windows-app/README.md) use BYOK / Ollama / custom OpenAI-compatible endpoints only, with no Raixis sign-in entry.
+1. **Choose a model.** Check that WebView2 is installed. In the official edition, sign in to Raixis. After setup, find your account under **Account &amp; Voice → Account &amp; Credits**. In a [source build](clients/windows-app/README.md), choose your own API key, Ollama, a custom OpenAI-compatible endpoint or Local Demo under **Models &amp; Voice → Models &amp; Services**. Source builds have no Raixis sign-in.
 2. **Select one shared screen**: pick which display to share under Privacy &amp; Safety (defaults to the display under your pointer at start) and verify the recipient (defaults to **Drive** mode, or switch to **Background** mode to keep your cursor free).
-3. **Speak**: finish the 3-step wizard and 10s voiceprint enrollment, then record from the floating island or enable continuous voice.
+3. **Finish setup.** On the **Quick Guide** page, click **Start Using StarDive**. In the official edition, sign in to Raixis to use continuous voice. Voiceprint enrollment is optional. In a source build, type a command or use on-device transcription for one recording at a time. Click the island microphone to record. Click again to finish, or wait for the 30-second limit. **With a model and shared screen selected and the relevant settings unchanged, a nonempty transcript is submitted automatically without waiting for Enter.** To discard the recording, click **Stop task** on the right of the island while recording.
 
 *Note: [older 0.0.6 builds](windows-ui/README.md) differ in settings; the [MSI CLI](clients/windows/README.md) has no voice panel.*
 
