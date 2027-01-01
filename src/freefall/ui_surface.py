@@ -144,6 +144,13 @@ def _clean_id(value: Any, *, field_name: str) -> str:
     return value
 
 
+def _enum_value(value: Any, allowed: frozenset[str], *, field_name: str) -> str:
+    """Accept only a string in `allowed`; unhashable model values are a schema error, not a TypeError."""
+    if not isinstance(value, str) or value not in allowed:
+        raise SurfaceValidationError(f"{field_name} must be one of {sorted(allowed)}")
+    return value
+
+
 def _validate_text_or_path(value: Any, *, max_len: int, field_name: str) -> str | dict[str, str]:
     if isinstance(value, str):
         return _clean_text(value, max_len=max_len, field_name=field_name)
@@ -339,27 +346,19 @@ def _validate_components(raw_components: Any) -> tuple[list[dict[str, Any]], fro
             node["children"] = child_ids
             children_map[comp_id] = child_ids
             if "gap" in item:
-                if item["gap"] not in ALLOWED_GAPS:
-                    raise SurfaceValidationError(f"{comp_id}.gap must be one of {sorted(ALLOWED_GAPS)}")
-                node["gap"] = item["gap"]
+                node["gap"] = _enum_value(item["gap"], ALLOWED_GAPS, field_name=f"{comp_id}.gap")
             if comp_type == "Row" and "justify" in item:
-                if item["justify"] not in ALLOWED_JUSTIFY:
-                    raise SurfaceValidationError(f"{comp_id}.justify must be one of {sorted(ALLOWED_JUSTIFY)}")
-                node["justify"] = item["justify"]
+                node["justify"] = _enum_value(item["justify"], ALLOWED_JUSTIFY, field_name=f"{comp_id}.justify")
 
         elif comp_type == "Text":
             node["text"] = _validate_text_or_path(item.get("text"), max_len=MAX_TEXT_LEN, field_name=f"{comp_id}.text")
             if "style" in item:
-                if item["style"] not in ALLOWED_TEXT_STYLES:
-                    raise SurfaceValidationError(f"{comp_id}.style invalid")
-                node["style"] = item["style"]
+                node["style"] = _enum_value(item["style"], ALLOWED_TEXT_STYLES, field_name=f"{comp_id}.style")
 
         elif comp_type == "Badge":
             node["text"] = _validate_text_or_path(item.get("text"), max_len=MAX_LABEL_LEN, field_name=f"{comp_id}.text")
             if "tone" in item:
-                if item["tone"] not in ALLOWED_BADGE_TONES:
-                    raise SurfaceValidationError(f"{comp_id}.tone invalid")
-                node["tone"] = item["tone"]
+                node["tone"] = _enum_value(item["tone"], ALLOWED_BADGE_TONES, field_name=f"{comp_id}.tone")
 
         elif comp_type == "Countdown":
             has_dur = "duration_ms" in item and item["duration_ms"] is not None
@@ -422,9 +421,7 @@ def _validate_components(raw_components: Any) -> tuple[list[dict[str, Any]], fro
         elif comp_type == "Button":
             node["label"] = _clean_text(item.get("label"), max_len=48, field_name=f"{comp_id}.label")
             if "tone" in item:
-                if item["tone"] not in ALLOWED_BUTTON_TONES:
-                    raise SurfaceValidationError(f"{comp_id}.tone invalid")
-                node["tone"] = item["tone"]
+                node["tone"] = _enum_value(item["tone"], ALLOWED_BUTTON_TONES, field_name=f"{comp_id}.tone")
             has_local = "local_op" in item and item["local_op"] is not None
             has_action = "action" in item and item["action"] is not None
             if has_local == has_action:
@@ -434,9 +431,7 @@ def _validate_components(raw_components: Any) -> tuple[list[dict[str, Any]], fro
                 if not isinstance(lop, dict) or set(lop.keys()) != {"target", "op"}:
                     raise SurfaceValidationError(f"{comp_id}.local_op requires exact keys target and op")
                 target = _clean_id(lop["target"], field_name=f"{comp_id}.local_op.target")
-                op_name = lop["op"]
-                if op_name not in ALLOWED_LOCAL_OPS:
-                    raise SurfaceValidationError(f"{comp_id}.local_op.op invalid")
+                op_name = _enum_value(lop["op"], ALLOWED_LOCAL_OPS, field_name=f"{comp_id}.local_op.op")
                 node["local_op"] = {"target": target, "op": op_name}
             else:
                 spec, action_name = _validate_action_spec(item["action"], field_name=f"{comp_id}.action")
@@ -498,17 +493,9 @@ def validate_surface_payload(
     raw_id = raw.get("surface_id")
     surface_id = _clean_id(raw_id, field_name="surface_id") if raw_id is not None else f"ui_{uuid.uuid4().hex[:10]}"
 
-    op = raw.get("op", "upsert")
-    if op not in ALLOWED_OPS:
-        raise SurfaceValidationError(f"op must be one of {sorted(ALLOWED_OPS)}")
-
-    placement = raw.get("placement", "island")
-    if placement not in ALLOWED_PLACEMENTS:
-        raise SurfaceValidationError(f"placement must be one of {sorted(ALLOWED_PLACEMENTS)}")
-
-    lifecycle = raw.get("lifecycle", "ephemeral")
-    if lifecycle not in ALLOWED_LIFECYCLES:
-        raise SurfaceValidationError(f"lifecycle must be one of {sorted(ALLOWED_LIFECYCLES)}")
+    op = _enum_value(raw.get("op", "upsert"), ALLOWED_OPS, field_name="op")
+    placement = _enum_value(raw.get("placement", "island"), ALLOWED_PLACEMENTS, field_name="placement")
+    lifecycle = _enum_value(raw.get("lifecycle", "ephemeral"), ALLOWED_LIFECYCLES, field_name="lifecycle")
 
     # Downgrade pinned/corner_pill cleanly when client only advertises ui.surface.v1.
     if CAP_UI_PINNED not in capabilities and (placement == "corner_pill" or lifecycle == "pinned"):

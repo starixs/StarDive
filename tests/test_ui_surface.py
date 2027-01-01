@@ -214,6 +214,101 @@ def test_session_dispatch_rejects_non_finite_surface_without_emitting():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"op": ["upsert"], "fallback_text": "f", "components": [{"id": "t", "type": "Text", "text": "hi"}]},
+        {"placement": [], "fallback_text": "f", "components": [{"id": "t", "type": "Text", "text": "hi"}]},
+        {"lifecycle": {}, "fallback_text": "f", "components": [{"id": "t", "type": "Text", "text": "hi"}]},
+        {
+            "fallback_text": "f",
+            "components": [
+                {"id": "r", "type": "Row", "gap": [], "children": ["t"]},
+                {"id": "t", "type": "Text", "text": "hi"},
+            ],
+        },
+        {
+            "fallback_text": "f",
+            "components": [
+                {"id": "r", "type": "Row", "justify": [], "children": ["t"]},
+                {"id": "t", "type": "Text", "text": "hi"},
+            ],
+        },
+        {"fallback_text": "f", "components": [{"id": "t", "type": "Text", "text": "hi", "style": []}]},
+        {"fallback_text": "f", "components": [{"id": "t", "type": "Badge", "text": "hi", "tone": {}}]},
+        {
+            "fallback_text": "f",
+            "components": [{"id": "t", "type": "Button", "label": "hi", "tone": [], "action": {"name": "go"}}],
+        },
+        {
+            "fallback_text": "f",
+            "components": [
+                {"id": "t", "type": "Button", "label": "hi", "local_op": {"target": "c", "op": []}},
+                {"id": "c", "type": "Countdown", "duration_ms": 5_000},
+            ],
+        },
+    ],
+)
+def test_unhashable_enum_values_are_rejected_as_validation_errors(payload):
+    # A list/dict where an enum string belongs must raise the schema error, not TypeError.
+    with pytest.raises(SurfaceValidationError):
+        validate_surface_payload(payload, capabilities={CAP_UI_SURFACE, CAP_UI_PINNED})
+
+
+def test_valid_enum_values_are_preserved_in_wire_payload():
+    payload = {
+        "fallback_text": "f",
+        "components": [
+            {"id": "r", "type": "Row", "gap": "sm", "justify": "between", "children": ["t", "b", "badge", "btn"]},
+            {"id": "t", "type": "Text", "text": "hi", "style": "mono"},
+            {"id": "badge", "type": "Badge", "text": "ok", "tone": "success"},
+            {"id": "b", "type": "Button", "label": "go", "tone": "primary", "action": {"name": "go"}},
+            {
+                "id": "btn",
+                "type": "Button",
+                "label": "pause",
+                "tone": "secondary",
+                "local_op": {"target": "c", "op": "toggle_pause"},
+            },
+            {"id": "c", "type": "Countdown", "duration_ms": 5_000},
+        ],
+    }
+    validated = validate_surface_payload(payload, capabilities={CAP_UI_SURFACE, CAP_UI_PINNED})
+    by_id = {c["id"]: c for c in validated.wire["components"]}
+    assert by_id["r"]["gap"] == "sm" and by_id["r"]["justify"] == "between"
+    assert by_id["t"]["style"] == "mono"
+    assert by_id["badge"]["tone"] == "success"
+    assert by_id["b"]["tone"] == "primary"
+    assert by_id["btn"]["local_op"] == {"target": "c", "op": "toggle_pause"}
+
+
+def test_session_dispatch_rejects_unhashable_enum_without_emitting():
+    async def run():
+        ws = FakeWS()
+        s = Session(Config(provider="fake:demo", decider="fake", stt="fake:ok"), ws)
+        await s.create({"mode": "drive", "modes": ["drive"], "capabilities": [CAP_UI_SURFACE, CAP_UI_PINNED]})
+        for payload in [
+            {"op": ["upsert"], "fallback_text": "f", "components": [{"id": "t", "type": "Text", "text": "hi"}]},
+            {"placement": {}, "fallback_text": "f", "components": [{"id": "t", "type": "Text", "text": "hi"}]},
+            {
+                "fallback_text": "f",
+                "surface_id": "bad_gap",
+                "components": [
+                    {"id": "r", "type": "Row", "gap": [], "children": ["t"]},
+                    {"id": "t", "type": "Text", "text": "hi"},
+                ],
+            },
+        ]:
+            res = await s.dispatch_ui_tool(payload)
+            assert res["ok"] is False
+            assert "must be one of" in res["error"]
+        assert not any(f["type"] == "ui.surface" for f in ws.frames)
+        assert s.active_surfaces == {}
+        await s.close()
+
+    asyncio.run(run())
+
+
 def test_stardive_dsl_parses_ui_verb():
     cmd = parse_dsl_line('ui {"preset":"countdown","duration_s":10,"label":"泡茶"}')
     assert cmd is not None
