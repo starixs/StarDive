@@ -231,8 +231,8 @@ import Testing
         #expect(byCategory.short == tr("锐识积分不足", "Insufficient Raixis credits"))
         #expect(byCategory.full == "Model call failed (raixis:doubao-seed-2-2-turbo): Raixis HTTP 402 payment required")
 
-        let zhAlready = CompanionNotice.error(code: "insufficient_credits", message: "锐识积分不足，请充值后恢复监听。", category: "credits")
-        #expect(zhAlready.full == "锐识积分不足，请充值后恢复监听。")
+        let zhAlready = CompanionNotice.error(code: "insufficient_credits", message: "锐识积分不足，请充值后恢复聆听。", category: "credits")
+        #expect(zhAlready.full == "锐识积分不足，请充值后恢复聆听。")
     }
 
     @Test func accountCodesWithoutAMessageUseTheLocalizedTitleAndStep() {

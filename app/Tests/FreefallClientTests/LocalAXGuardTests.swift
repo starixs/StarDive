@@ -109,22 +109,55 @@ struct LocalAXGuardTests {
         #expect(LocalAXGuard.matchRiskKeyword(in: tradeCancel) == nil)
     }
 
-    @Test("Chinese clear, reset and dissolve labels confirm while search clear stays safe")
+    @Test("Chinese clear, reset and dissolve labels confirm while benign bare clear/reset/remove stay safe")
     func chineseClearResetAndDissolveKeywords() {
-        for name in ["清除全部数据", "清除浏览数据", "恢复出厂重置", "重置所有设置", "重置密码", "解散群聊", "作废发票", "注销账户", "註銷帳號", "永久清除搜索记录"] {
+        for name in [
+            "清除全部数据", "清除缓存和数据", "清除浏览数据", "清除数据", "清除历史记录", "清除聊天记录", "清除网站数据",
+            "恢复出厂重置", "重置此电脑", "重置所有内容和设置", "重設此電腦", "重設密碼",
+            "重置所有设置", "重置设置", "重置密码",
+            "移除账号", "移除成员", "移除密钥", "移除银行卡", "Remove Account", "Remove payment method", "Permanently Remove",
+            "解散群聊", "作废发票", "注销账户", "註銷帳號", "永久清除搜索记录",
+            "退出登录", "退出登入", "登出", "Sign Out", "Logout",
+            "关机", "關機", "重启", "重啟", "重新启动", "Shut Down", "Reboot", "Reset this PC",
+        ] {
             let button = AXTargetSnapshot(role: "AXButton", title: name)
             #expect(LocalAXGuard.matchRiskKeyword(in: button) != nil, "expected match for \(name)")
         }
         for name in [
-            "清空搜索", "清除搜索", "清除筛选", "清除缓存", "清除搜尋", "清除篩選", "清除過濾", "清除快取",
+            "清除", "全部清除", "重置", "移除", "Remove", "Clear", "Reset",
+            "清空搜索", "清除搜索", "清除搜索记录", "清除筛选", "清除缓存", "清除搜尋", "清除篩選", "清除過濾", "清除快取",
+            "清除输入框内容", "清除单元格内容", "清除当前内容", "清除后继续浏览", "点击清除按钮不会影响你的数据",
             "重置筛选", "重置过滤", "重置搜索", "重置缩放", "重置视图", "重置排序", "重置篩選", "重置搜尋", "重置縮放", "重置視圖",
-            "打开设置",
+            "重置字体设置", "重置页面设置", "Clear Contents", "Clear selected content",
+            "重启应用", "自动重启", "定时关机", "重置密码说明", "Auto-reboot", "Shutdown timer", "Sign out settings",
+            "SendGrid", "打开设置",
         ] {
             let button = AXTargetSnapshot(role: "AXButton", title: name)
             #expect(LocalAXGuard.matchRiskKeyword(in: button) == nil, "unexpected match for \(name)")
         }
-        let clearConfirm = AXTargetSnapshot(role: "AXButton", title: "确定", dialog: "要清除所有内容吗？")
-        #expect(LocalAXGuard.matchRiskKeyword(in: clearConfirm) != nil)
+        for (dialog, expectedLabel) in [
+            ("要清除所有内容吗？", "清除所有内容"),
+            ("确定要移除此设备吗？", "移除设备"),
+            ("确定要重置所有内容和设置吗？", "重置所有内容和设置"),
+            ("Are you sure you want to remove this account?", "remove account"),
+            ("Are you sure you want to reset your password?", "reset password"),
+            ("Remove this payment method", "remove payment method"),
+        ] {
+            let confirm = AXTargetSnapshot(role: "AXButton", title: "确定", dialog: dialog)
+            #expect(LocalAXGuard.matchRiskKeyword(in: confirm) == expectedLabel, "expected \(expectedLabel) for \(dialog)")
+        }
+        // Custom/empty riskKeywords must NOT bypass caller configuration via structured fallback.
+        #expect(LocalAXGuard.matchRiskKeyword(in: AXTargetSnapshot(role: "AXButton", title: "重置此电脑"), riskKeywords: []) == nil)
+        #expect(LocalAXGuard.matchRiskKeyword(in: AXTargetSnapshot(role: "AXButton", title: "Remove this account"), riskKeywords: []) == nil)
+        #expect(LocalAXGuard.matchRiskKeyword(in: AXTargetSnapshot(role: "AXButton", title: "Remove this account"), riskKeywords: ["支付"]) == nil)
+        let deferReboot = AXTargetSnapshot(role: "AXButton", title: "稍后重启", dialog: "更新已完成，是否立即重新启动？")
+        #expect(LocalAXGuard.matchRiskKeyword(in: deferReboot) == nil)
+        let exitFullscreen = AXTargetSnapshot(role: "AXButton", title: "退出全屏", dialog: "确认删除该文件？")
+        #expect(LocalAXGuard.matchRiskKeyword(in: exitFullscreen) == nil)
+        for id in ["factoryReset", "resetPassword", "removeAccount", "btn-remove-account", "signOutButton"] {
+            let btn = AXTargetSnapshot(role: "AXButton", identifier: id)
+            #expect(LocalAXGuard.matchRiskKeyword(in: btn) != nil, "expected identifier match for \(id)")
+        }
     }
 
     @Test("safe controls pass immediately without ClickPacing prompt")

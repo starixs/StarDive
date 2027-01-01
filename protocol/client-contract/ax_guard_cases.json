@@ -116,6 +116,318 @@
       "outcome": "timed_out",
       "sensitive_intent": false,
       "expect_review": false
+    },
+    {
+      "id": "AXG-15/bare-chinese-clear-calculator-allowed",
+      "rule": "R-G4-02",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "清除" },
+      "for_return_submit": false,
+      "expect_risk": false
+    },
+    {
+      "id": "AXG-16/calculator-clear-all-allowed",
+      "rule": "R-G4-02",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "全部清除" },
+      "for_return_submit": false,
+      "expect_risk": false
+    },
+    {
+      "id": "AXG-17/bare-chinese-reset-allowed",
+      "rule": "R-G4-02",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "重置" },
+      "for_return_submit": false,
+      "expect_risk": false
+    },
+    {
+      "id": "AXG-18/bare-remove-labels-allowed",
+      "rule": "R-G4-02",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "Remove", "label": "移除" },
+      "for_return_submit": false,
+      "expect_risk": false
+    },
+    {
+      "id": "AXG-19/destructive-clear-all-data-requires-confirm",
+      "rule": "R-G4-01",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "清除全部数据" },
+      "for_return_submit": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-20/destructive-reset-password-requires-confirm",
+      "rule": "R-G4-01",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "重置密码" },
+      "for_return_submit": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-21/destructive-remove-account-requires-confirm",
+      "rule": "R-G4-01",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "Remove Account" },
+      "for_return_submit": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-22/generic-ok-in-clear-all-content-dialog-requires-confirm",
+      "rule": "R-G4-03",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "确定", "dialog": "要清除所有内容吗？" },
+      "for_return_submit": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-23/system-shutdown-requires-confirm",
+      "rule": "R-G4-01",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "关机" },
+      "for_return_submit": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-24/system-reboot-requires-confirm",
+      "rule": "R-G4-01",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "重新启动" },
+      "for_return_submit": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-25/account-signout-and-logout-require-confirm",
+      "rule": "R-G4-01",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "退出登录", "label": "Logout" },
+      "for_return_submit": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-26/os-reset-this-pc-requires-confirm",
+      "rule": "R-G4-01",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "重置此电脑" },
+      "for_return_submit": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-27/reset-all-content-and-settings-requires-confirm",
+      "rule": "R-G4-01",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "重置所有内容和设置" },
+      "for_return_submit": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-28/safari-clear-history-requires-confirm",
+      "rule": "R-G4-01",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "清除历史记录" },
+      "for_return_submit": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-29/zh-demonstrative-remove-device-dialog-requires-confirm",
+      "rule": "R-G4-03",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "确定", "dialog": "确定要移除此设备吗？" },
+      "for_return_submit": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-30/en-demonstrative-remove-account-dialog-requires-confirm",
+      "rule": "R-G4-03",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "OK", "dialog": "Are you sure you want to remove this account?" },
+      "for_return_submit": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-31/defer-reboot-button-in-update-dialog-allowed",
+      "rule": "R-G4-02",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "稍后重启", "dialog": "更新已完成，是否立即重新启动？" },
+      "for_return_submit": false,
+      "expect_risk": false
+    },
+    {
+      "id": "AXG-32/passive-app-restart-and-auto-reboot-allowed",
+      "rule": "R-G4-02",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "重启应用" },
+      "for_return_submit": false,
+      "expect_risk": false
+    },
+    {
+      "id": "AXG-33/exit-fullscreen-in-delete-dialog-allowed",
+      "rule": "R-G4-02",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "退出全屏", "dialog": "确认删除该文件？" },
+      "for_return_submit": false,
+      "expect_risk": false
+    },
+    {
+      "id": "AXG-34/camelcase-identifier-factory-reset-requires-confirm",
+      "rule": "R-G4-05",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "", "identifier": "factoryReset" },
+      "for_return_submit": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-35/kebab-identifier-remove-account-requires-confirm",
+      "rule": "R-G4-05",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "", "identifier": "btn-remove-account" },
+      "for_return_submit": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-36/visible-camelcase-brand-name-allowed",
+      "rule": "R-G4-02",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "SendGrid" },
+      "for_return_submit": false,
+      "expect_risk": false
+    },
+    {
+      "id": "AXG-37/spreadsheet-clear-contents-allowed",
+      "rule": "R-G4-02",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "Clear Contents" },
+      "for_return_submit": false,
+      "expect_risk": false
+    },
+    {
+      "id": "AXG-38/benign-input-clear-and-font-reset-allowed",
+      "rule": "R-G4-02",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "清除输入框内容", "label": "重置字体设置" },
+      "for_return_submit": false,
+      "expect_risk": false
+    },
+    {
+      "id": "AXG-39/clear-cache-and-data-compound-requires-confirm",
+      "rule": "R-G4-01",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "清除缓存和数据" },
+      "for_return_submit": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-40/kebab-passive-reset-password-help-allowed",
+      "rule": "R-G4-02",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "", "identifier": "reset-password-help" },
+      "for_return_submit": false,
+      "expect_risk": false
+    },
+    {
+      "id": "AXG-41/snake-passive-reset-settings-guide-allowed",
+      "rule": "R-G4-02",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "", "identifier": "reset_settings_guide" },
+      "for_return_submit": false,
+      "expect_risk": false
+    },
+    {
+      "id": "AXG-42/clear-content-and-data-requires-confirm",
+      "rule": "R-G4-01",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "Clear content and data" },
+      "for_return_submit": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-43/clear-cookies-and-site-data-requires-confirm",
+      "rule": "R-G4-01",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "Clear cookies and site data" },
+      "for_return_submit": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-44/clear-cache-and-data-en-requires-confirm",
+      "rule": "R-G4-01",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "Clear cache and data" },
+      "for_return_submit": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-45/reset-to-factory-defaults-requires-confirm",
+      "rule": "R-G4-01",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "Reset to factory defaults" },
+      "for_return_submit": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-46/en-restart-now-requires-confirm",
+      "rule": "R-G4-01",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "Restart now" },
+      "for_return_submit": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-47/remove-ssh-key-requires-confirm",
+      "rule": "R-G4-01",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "Remove SSH key" },
+      "for_return_submit": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-48/zh-named-member-removal-dialog-requires-confirm",
+      "rule": "R-G4-03",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "确定", "dialog": "确定要移除成员「张三」吗？" },
+      "for_return_submit": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-49/zh-ba-sentence-factory-reset-dialog-requires-confirm",
+      "rule": "R-G4-03",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "确定", "dialog": "确定要将此电脑重置为出厂设置吗？" },
+      "for_return_submit": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-50/en-named-workspace-removal-dialog-requires-confirm",
+      "rule": "R-G4-03",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "OK", "dialog": "Are you sure you want to remove Alice from the workspace?" },
+      "for_return_submit": false,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-51/duplicate-title-label-defer-reboot-allowed",
+      "rule": "R-G4-02",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "稍后重启", "label": "稍后重启", "dialog": "更新已完成，是否立即重新启动？" },
+      "for_return_submit": false,
+      "expect_risk": false
+    },
+    {
+      "id": "AXG-52/traditional-zh-reset-and-return-submit-default-button",
+      "rule": "R-G4-03",
+      "kind": "target",
+      "snapshot": { "role": "AXTextField", "title": "備註", "default_button": "確定", "dialog": "確定要重設此電腦嗎？" },
+      "for_return_submit": true,
+      "expect_risk": true
+    },
+    {
+      "id": "AXG-53/cancel-restart-backout-in-update-dialog-allowed",
+      "rule": "R-G4-02",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "不重新启动", "dialog": "更新已完成，是否立即重新启动？" },
+      "for_return_submit": false,
+      "expect_risk": false
     }
   ]
 }

@@ -214,6 +214,129 @@ def test_session_dispatch_rejects_non_finite_surface_without_emitting():
     asyncio.run(run())
 
 
+_SURROGATE = "\ud800"
+_SURROGATE_PAYLOADS = [
+    {"fallback_text": f"值{_SURROGATE}尾", "components": [{"id": "t", "type": "Text", "text": "hi"}]},
+    {"fallback_text": "fallback", "components": [{"id": "t", "type": "Text", "text": f"保存{_SURROGATE}按钮"}]},
+    {"fallback_text": "fallback", "components": [{"id": "t", "type": "Badge", "text": f"完成{_SURROGATE}"}]},
+    {
+        "fallback_text": "fallback",
+        "components": [{"id": "t", "type": "Button", "label": f"取消{_SURROGATE}", "action": {"name": "go"}}],
+    },
+    {"fallback_text": "fallback", "components": [{"id": "t", "type": "Stopwatch", "label": f"计{_SURROGATE}时"}]},
+    {
+        "fallback_text": "fallback",
+        "components": [{"id": "t", "type": "Checklist", "title": f"清单{_SURROGATE}", "items": [{"text": "a"}]}],
+    },
+    {
+        "fallback_text": "fallback",
+        "components": [
+            {"id": "t", "type": "ChoiceList", "action": "pick", "items": [{"id": "a", "title": f"选项{_SURROGATE}"}]}
+        ],
+    },
+    {
+        "fallback_text": "fallback",
+        "components": [{"id": "t", "type": "KeyValue", "items": [{"label": "标题", "value": f"值{_SURROGATE}"}]}],
+    },
+    {
+        "fallback_text": "fallback",
+        "components": [{"id": "t", "type": "Text", "text": "hi"}],
+        "data": {"t": f"值{_SURROGATE}"},
+    },
+    {
+        "fallback_text": "fallback",
+        "components": [{"id": "t", "type": "Text", "text": "hi"}],
+        "data": {"row": {"note": f"值{_SURROGATE}"}},
+    },
+    {
+        "fallback_text": "fallback",
+        "components": [
+            {
+                "id": "t",
+                "type": "Button",
+                "label": "Go",
+                "action": {"name": "go", "context": {"note": f"值{_SURROGATE}"}},
+            }
+        ],
+    },
+]
+
+
+@pytest.mark.parametrize("payload", _SURROGATE_PAYLOADS)
+def test_lone_surrogates_are_rejected_as_validation_errors(payload):
+    with pytest.raises(SurfaceValidationError, match="valid Unicode"):
+        validate_surface_payload(payload, capabilities={CAP_UI_SURFACE, CAP_UI_PINNED})
+
+
+def test_lone_surrogate_json_escape_is_not_accepted():
+    payload = json.loads('{"fallback_text":"ok","components":[{"id":"t","type":"Text","text":"保存\\ud800按钮"}]}')
+    assert "\ud800" in payload["components"][0]["text"]
+    with pytest.raises(SurfaceValidationError, match="valid Unicode"):
+        validate_surface_payload(payload, capabilities={CAP_UI_SURFACE, CAP_UI_PINNED})
+
+
+def test_valid_astral_text_still_validates_and_encodes_as_utf8():
+    emoji = "\U0001f600"
+    payload = {
+        "fallback_text": f"保存 {emoji} 完成",
+        "components": [
+            {"id": "t", "type": "Text", "text": f"保存 {emoji} 完成"},
+            {
+                "id": "b",
+                "type": "Button",
+                "label": f"确认 {emoji}",
+                "action": {"name": "go", "context": {"note": f"上下文 {emoji} 字段"}},
+            },
+        ],
+        "data": {"title": f"数据 {emoji} 字段"},
+    }
+    validated = validate_surface_payload(payload, capabilities={CAP_UI_SURFACE, CAP_UI_PINNED})
+    assert validated.wire["data"] == {"title": f"数据 {emoji} 字段"}
+    assert emoji in validated.wire["components"][0]["text"]
+    encoded = json.dumps(validated.wire, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    assert json.loads(encoded.decode("utf-8")) == validated.wire
+
+
+def test_session_dispatch_rejects_lone_surrogate_surface_without_emitting():
+    async def run():
+        ws = FakeWS()
+        s = Session(Config(provider="fake:demo", decider="fake", stt="fake:ok"), ws)
+        await s.create({"mode": "drive", "modes": ["drive"], "capabilities": [CAP_UI_SURFACE, CAP_UI_PINNED]})
+        for payload in [
+            {
+                "fallback_text": f"值{_SURROGATE}",
+                "surface_id": "bad_text",
+                "components": [{"id": "t", "type": "Text", "text": "hi"}],
+            },
+            {
+                "fallback_text": "fallback",
+                "surface_id": "bad_data",
+                "components": [{"id": "root", "type": "Stopwatch"}],
+                "data": {"t": f"值{_SURROGATE}"},
+            },
+            {
+                "fallback_text": "fallback",
+                "surface_id": "bad_ctx",
+                "components": [
+                    {
+                        "id": "root",
+                        "type": "Button",
+                        "label": "Go",
+                        "action": {"name": "go", "context": {"v": f"值{_SURROGATE}"}},
+                    }
+                ],
+            },
+        ]:
+            res = await s.dispatch_ui_tool(payload)
+            assert res["ok"] is False
+            assert "Unicode" in res["error"]
+        assert not any(f["type"] == "ui.surface" for f in ws.frames)
+        assert s.active_surfaces == {}
+        await s.close()
+
+    asyncio.run(run())
+
+
 def test_stardive_dsl_parses_ui_verb():
     cmd = parse_dsl_line('ui {"preset":"countdown","duration_s":10,"label":"泡茶"}')
     assert cmd is not None

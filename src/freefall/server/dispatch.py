@@ -87,6 +87,8 @@ def input_diagnostics(observed: object) -> dict:
             result[key] = int(raw)
     if observed.get("menu_state") in ("enabled", "disabled", "unknown"):
         result["menu_state"] = observed["menu_state"]
+    if observed.get("quit") in ("exited", "dialog_shown", "unverified"):
+        result["quit"] = observed["quit"]
     action = observed.get("ax_action")
     if action in ("AXOpenFinderItem", "AXOpen", "AXPressMenu"):
         result["ax_action"] = action
