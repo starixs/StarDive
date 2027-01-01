@@ -222,6 +222,16 @@ def test_linux_bad_hash_installs_nothing(tmp_path, linux_release):
     assert not (dest / "stardive").exists() and not leftovers(tmp_path)
 
 
+def test_missing_local_appimage_reports_download_failure(tmp_path):
+    release = tmp_path / "release"
+    release.mkdir()
+    write_sums(release, {APPIMAGE: "0" * 64})
+    dest = tmp_path / "bin"
+    r = run(tmp_path, release, dest, FREEFALL_OS="Linux", FREEFALL_ARCH="x86_64")
+    assert r.returncode != 0 and f"could not download {release.as_uri()}/{APPIMAGE}" in r.stderr
+    assert not (dest / "stardive").exists() and not leftovers(tmp_path)
+
+
 def test_linux_other_arch_is_refused(tmp_path, linux_release):
     r = run(tmp_path, linux_release, tmp_path / "bin", FREEFALL_OS="Linux", FREEFALL_ARCH="aarch64")
     assert r.returncode != 0 and "x86_64" in r.stderr
