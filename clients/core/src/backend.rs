@@ -14,6 +14,17 @@ use crate::tile_diff::TileDiffSummary;
 /// (1:1 with macOS `SecureFieldMask` hold-frame) without ending the session.
 pub const CAPTURE_FRAME_HELD: &str = "capture: frame_held";
 
+/// Structural `observed.reason` value emitted when a foreground Drive pointer
+/// command hits a blocking StarDive window (non-pass-through own UI such as
+/// Settings, an actively user-dragged Agent Island, or failed overlay
+/// pass-through), aligned 1:1 with macOS `ClientSession.swift` / `Executor.swift`.
+pub const OWN_FLOATING_WINDOW_REASON: &str = "own_floating_window";
+
+/// Internal error sentinel returned by Windows Drive pointer checks so
+/// [`crate::session`] normalizes zero-delivery wire receipts to
+/// `error: "off_target_window"` with `observed.reason = "own_floating_window"`.
+pub const OFF_TARGET_OWN_FLOATING_WINDOW: &str = "off_target_window: own_floating_window";
+
 /// Conservative capture timestamp reported by a backend for its last
 /// single-window frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -362,6 +373,15 @@ pub trait Input {
     /// Background mode dispatch (executable basename / AUMID, never field text).
     fn last_background_target(&self) -> Option<(String, String)> {
         None
+    }
+    /// True when a foreground Drive pointer command hits a blocking StarDive
+    /// window that cannot be passed through (a non-pass-through own window such
+    /// as Settings, an actively user-dragged Agent Island, or an overlay whose
+    /// pass-through dispatcher is unavailable), aligned 1:1 with macOS
+    /// `Executor.driveHitsBlockingOwnWindow`. Registered non-dragging floating
+    /// overlays (`island`, `answer`, `confirm`, `pinned`) are NOT blocking.
+    fn hits_blocking_own_window(&self, _events: &[PlannedEvent]) -> bool {
+        false
     }
 }
 
