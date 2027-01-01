@@ -305,3 +305,26 @@ def test_china_mirror_mode_selection_without_network(tmp_path):
     )
     assert gh.returncode == 0
     assert "https://github.com/starixs/StarDive/releases/latest/download/StarDive-windows-x64.msi" in gh.stdout
+
+
+def test_the_website_command_runs_the_installer_not_the_source_build():
+    page = ROOT / "website" / "download" / "index.html"
+    if not page.exists():
+        pytest.skip("website not present")
+    html = page.read_text(encoding="utf-8")
+    assert "/main/docs/install.sh | sh" in html
+    assert "/scripts/install.sh | sh" not in html
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell")
+def test_the_source_build_piped_into_sh_leaves_the_parent_folder_alone(tmp_path):
+    venv = tmp_path / ".venv"
+    venv.mkdir()
+    (venv / "keep").write_text("mine", encoding="utf-8")
+    cwd = tmp_path / "project"
+    cwd.mkdir()
+    script = (ROOT / "scripts" / "install.sh").read_text(encoding="utf-8")
+    result = subprocess.run(["sh"], input=script, cwd=cwd, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 1
+    assert "StarDive checkout" in result.stderr
+    assert (venv / "keep").read_text(encoding="utf-8") == "mine"
