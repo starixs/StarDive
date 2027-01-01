@@ -551,8 +551,9 @@ QWEN_RUN_DSL_TOOL: dict[str, object] = {
     "type": "function",
     "name": "run_dsl",
     "description": (
-        "执行 StarDive 桌面操控、视觉聚焦、屏幕标注、多选确认或高危确认命令。"
-        "把一行或多行原有 DSL 指令填入 dsl 字段（每行一条命令，如 'open 飞书' 或 'click 500 500'）。"
+        "执行 StarDive 桌面操控、视觉聚焦、屏幕标注、多选/高危确认，或在桌面操作任务全部核实完成后静默标记结束。"
+        "把一行或多行原有 DSL 指令填入 dsl 字段（每行一条命令，如 'open 浏览器'、'click 500 500'、'type 核废水论文'，"
+        "或任务全部核实完成时的 'done 已打开两篇论文'）。"
     ),
     "parameters": {
         "type": "object",
@@ -704,6 +705,40 @@ def _ws_is_closed(ws: object | None) -> bool:
     return False
 
 
+_TOOL_UNEXECUTED_TOKENS = (
+    "scheduled_inspect",
+    "pre_click_not_executed",
+    "hollow_done_retry",
+    "no_change_done_retry",
+    "done_needs_hires_verify",
+    "overlay_draw_in_canvas_task",
+    "roi_coord_echo",
+    "own_floating_window",
+    "not_executed",
+    "effect_unknown",
+    "no_command",
+    "error:",
+    "failed",
+    "blocked",
+    "denied",
+    "cancelled",
+    "unavailable",
+    "timeout",
+    "_veto",
+    "_guard",
+)
+
+
+def _classify_tool_receipt(receipt: str) -> tuple[bool, bool]:
+    """Return (ok, executed) for a `run_dsl` tool receipt so intercepted steps never report ok=true."""
+    low = (receipt or "").strip().lower()
+    if not low:
+        return False, False
+    if any(tok in low for tok in _TOOL_UNEXECUTED_TOKENS):
+        return False, False
+    return True, True
+
+
 class QwenRealtimeAdapter(ModelSessionAdapter):
     arch = "realtime_ws"
     _ws_observed_image_tokens: int = 0
@@ -736,6 +771,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         self.voice = (voice or "Tina").strip() or "Tina"
         self.on_audio_delta: Callable[[bytes], Awaitable[None] | None] | None = None
         self.last_tool_calls: list[tuple[str, str]] = []
+        self.last_spoken_text: str = ""
         self._ws_active_call_ids: set[str] = set()
         if prune_high_water is not None and not (max_hot_ws_turns and 0 < max_hot_ws_turns < prune_high_water):
             raise ValueError("prune_high_water requires a smaller positive max_hot_ws_turns")
@@ -1803,6 +1839,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         turn_tool_calls: list[tuple[str, str]] = []
         emitted_call_ids: set[str] = set()
         self.last_tool_calls = []
+        self.last_spoken_text = ""
         audio_cb = on_audio_delta or self.on_audio_delta
         cur_item_ids: list[str] = []
         seen_item_ids: set[str] = set()
@@ -2099,6 +2136,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                                             if pending_cb is not None:
                                                 await pending_cb
                     self.last_tool_calls = list(turn_tool_calls)
+                    self.last_spoken_text = "".join(spoken_acc).strip()
                     if status in ("cancelled", "canceled"):
                         tel.cancelled = True
                         tel.error = "response_cancelled"
@@ -2846,11 +2884,18 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     if cid and str(cid) in self._ws_active_call_ids
                 ]
                 if valid_tool_outputs:
-                    for idx_out, (cid, out_text) in enumerate(valid_tool_outputs):
+                    for cid, out_text in valid_tool_outputs:
                         self._ws_active_call_ids.discard(cid)
-                        payload_obj: dict[str, object] = {"ok": True, "receipt": out_text}
-                        if idx_out == len(valid_tool_outputs) - 1 and turn_text and turn_text != out_text:
-                            payload_obj["context"] = turn_text
+                        tool_ok, tool_executed = _classify_tool_receipt(out_text)
+                        payload_obj: dict[str, object] = {
+                            "ok": tool_ok,
+                            "executed": tool_executed,
+                            "receipt": out_text,
+                        }
+                        if not tool_executed:
+                            payload_obj["note"] = (
+                                "上一步桌面操作尚未真正执行或被护栏拦截，请严格按下方最新画面与系统提示继续调用 run_dsl 执行下一步，切勿提前声明已完成。"
+                            )
                         await self._ws_send(
                             ws,
                             json.dumps(
@@ -2877,7 +2922,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     await _send_image(recalled_frame)
                 if frame is not None:
                     await _send_image(frame)
-                if not valid_tool_outputs:
+                if turn_text:
                     await self._ws_send(
                         ws,
                         json.dumps(
@@ -2919,6 +2964,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         turn_tool_calls: list[tuple[str, str]] = []
         emitted_call_ids: set[str] = set()
         self.last_tool_calls = []
+        self.last_spoken_text = ""
         audio_cb = on_audio_delta or self.on_audio_delta
         cur_item_ids: list[str] = []
         seen_item_ids: set[str] = set()
@@ -3123,6 +3169,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                                     acc.append(chunk)
                                     yield chunk
                 self.last_tool_calls = list(turn_tool_calls)
+                self.last_spoken_text = "".join(spoken_acc).strip()
                 if status in ("cancelled", "canceled"):
                     tel.cancelled = True
                     tel.error = "response_cancelled"

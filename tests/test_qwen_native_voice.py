@@ -18,15 +18,16 @@ from freefall.live.qwen_native_vad import NativeVoiceTurn, QwenNativeVadDuplex, 
 from freefall.live.speaker_lock import SpeakerExecutionLock
 from freefall.server.session import HEADER, Session
 from freefall.stardive.adapters import qwen_realtime
-from freefall.stardive.adapters.qwen_realtime import QwenRealtimeAdapter
+from freefall.stardive.adapters.qwen_realtime import QwenRealtimeAdapter, _classify_tool_receipt
 from freefall.stardive.audio import CHUNK_BYTES
 from freefall.stardive.audio_gate import GateEvent
 from freefall.stardive.context import ContextManager, DEFAULT_SYSTEM_PROMPT
+from freefall.stardive.focus_policy import looks_like_hollow_promise_done
 
 
-def _jpeg(w: int = 640, h: int = 400) -> bytes:
+def _jpeg(w: int = 640, h: int = 400, color: tuple[int, int, int] = (220, 230, 240)) -> bytes:
     buf = BytesIO()
-    Image.new("RGB", (w, h), (220, 230, 240)).save(buf, format="JPEG", quality=80)
+    Image.new("RGB", (w, h), color).save(buf, format="JPEG", quality=80)
     return buf.getvalue()
 
 
@@ -43,12 +44,43 @@ class _FakeClientWS:
             return
         msg = json.loads(raw)
         self.events.append(msg)
+        if msg.get("type") == "frame.request" and self._holder and self._holder[0] is not None:
+            s = self._holder[0]
+            loop = asyncio.get_running_loop()
+            seq = max(s.ring.seq, s.roi_ring.seq) + 1
+            ts = s.clock.now() + 0.01
+            data = msg.get("data") or {}
+            w, h = (960, 540) if "region" in data else (1152, 640)
+            img = _jpeg(w, h)
+            meta_data: dict = {"seq": seq, "width": w, "height": h, "display": 1, "scale": 2, "captured": ts}
+            if "region" in data:
+                meta_data["crop_region"] = [float(v) for v in data["region"]]
+            if "inspect_id" in data:
+                meta_data["inspect_id"] = data["inspect_id"]
+            loop.call_soon(s.media, HEADER.pack(1, ts, seq) + img)
+            meta = json.dumps(
+                {"type": "media.frame.meta", "id": f"m_{seq}", "session": s.id, "ts": ts, "data": meta_data}
+            )
+            loop.call_soon(lambda: asyncio.create_task(s.receive(meta)))
+            return
         if msg.get("type") == "computer.commands" and self._holder and self._holder[0] is not None:
             s = self._holder[0]
             for item in (msg.get("data") or {}).get("cmds") or []:
                 s.resolve(item["cmd_id"], {"ok": True, "at": 10.1, "observed": {"via": "workspace"}})
-                seq = s.ring.seq + 1
-                asyncio.get_running_loop().call_soon(s.media, HEADER.pack(1, float(seq), seq) + _jpeg())
+                seq = max(s.ring.seq, s.roi_ring.seq) + 1
+                img = _jpeg(1152, 640, color=(20, 200, 90))
+                asyncio.get_running_loop().call_soon(s.media, HEADER.pack(1, float(seq), seq) + img)
+                if "frame.inspect.region" in getattr(s, "capabilities", ()):
+                    meta = json.dumps(
+                        {
+                            "type": "media.frame.meta",
+                            "id": f"mc_{seq}",
+                            "session": s.id,
+                            "ts": float(seq),
+                            "data": {"seq": seq, "width": 1152, "height": 640, "display": 1, "scale": 2},
+                        }
+                    )
+                    asyncio.get_running_loop().call_soon(lambda m=meta: asyncio.create_task(s.receive(m)))
 
 
 class _StubQwenToolSocket:
@@ -105,7 +137,8 @@ def test_qwen_native_voice_prompt_appends_5_rules_only_when_speak_enabled(monkey
     assert "原生语音输出模式补充规则" in voiced_prompt
     assert "run_dsl" in voiced_prompt
     assert "好的，这就为您打开" in voiced_prompt
-    assert "不再输出 done 前缀" in voiced_prompt
+    assert "done 简短结果" in voiced_prompt
+    assert "严禁把命令名、done 或坐标直接念出来" in voiced_prompt
 
 
 def test_qwen_native_voice_ack_plus_run_dsl_and_spoken_completion(monkeypatch):
@@ -690,6 +723,260 @@ def test_reference_rerun_suppresses_and_flushes_prior_native_audio(monkeypatch):
             ]
             assert any(f.get("cancel_actions") is False for f in flushes)
             assert pcm_ref in [chunk for kind, chunk in ws.media if kind == 3]
+        finally:
+            await s.live_stop()
+
+    asyncio.run(run())
+
+
+def test_classify_tool_receipt_marks_intercepted_steps_not_executed():
+    for bad in (
+        "click->scheduled_inspect",
+        "type->pre_click_not_executed",
+        "done->hollow_done_retry",
+        "open->effect_unknown",
+        "error:timeout",
+        "",
+    ):
+        assert _classify_tool_receipt(bad) == (False, False)
+    for good in ("click->dispatched", "type->field_value_verified", "open->already_open_foreground"):
+        assert _classify_tool_receipt(good) == (True, True)
+
+
+def test_hollow_promise_matches_mid_sentence_searching_reply():
+    assert looks_like_hollow_promise_done("已点开搜索框，正在帮您搜索核废水相关论文。") is True
+    assert looks_like_hollow_promise_done("好的，已打开浏览器，接下来帮您搜索论文。") is True
+    assert looks_like_hollow_promise_done("已经帮您打开两篇核废水相关论文了。") is False
+    assert looks_like_hollow_promise_done("搜索完成，已经打开了两篇论文。") is False
+
+
+def test_qwen_native_voice_scheduled_inspect_recovers_from_spoken_promise_and_closes_with_silent_done(monkeypatch):
+    pcm_step = b"\x21\x22" * 240
+    turns = [
+        # Step 0 (cruise): click search box -> intercepted into scheduled_inspect (not executed!).
+        [
+            {"type": "response.created", "response": {"id": "r0"}},
+            {"type": "response.audio.delta", "delta": base64.b64encode(pcm_step).decode("ascii")},
+            {"type": "response.audio_transcript.delta", "delta": "好的，帮您搜索核废水论文。"},
+            {
+                "type": "response.output_item.added",
+                "item": {"id": "fc0", "type": "function_call", "call_id": "call_zoom", "name": "run_dsl"},
+            },
+            {
+                "type": "response.function_call_arguments.done",
+                "call_id": "call_zoom",
+                "arguments": '{"dsl": "click 500 200"}',
+            },
+            {"type": "response.done", "response": {"status": "completed", "output": [{"id": "fc0"}]}},
+        ],
+        # Step 1 (hires ROI): model slips and speaks "已点开搜索框，正在帮您搜索..." without run_dsl.
+        # Guard must intercept and continue the loop instead of marking done!
+        [
+            {"type": "response.created", "response": {"id": "r1"}},
+            {"type": "response.audio.delta", "delta": base64.b64encode(pcm_step).decode("ascii")},
+            {"type": "response.audio_transcript.delta", "delta": "已点开搜索框，正在帮您搜索核废水相关论文。"},
+            {"type": "response.done", "response": {"status": "completed", "output": [{"id": "msg1"}]}},
+        ],
+        # Step 2 (hires ROI): model obeys corrective hint and actually clicks the search box.
+        [
+            {"type": "response.created", "response": {"id": "r2"}},
+            {
+                "type": "response.output_item.added",
+                "item": {"id": "fc2", "type": "function_call", "call_id": "call_real_click", "name": "run_dsl"},
+            },
+            {
+                "type": "response.function_call_arguments.done",
+                "call_id": "call_real_click",
+                "arguments": '{"dsl": "click 500 500"}',
+            },
+            {"type": "response.done", "response": {"status": "completed", "output": [{"id": "fc2"}]}},
+        ],
+        # Step 3: model calls silent done on cruise frame -> intercepted by done_needs_hires_verify.
+        [
+            {"type": "response.created", "response": {"id": "r3"}},
+            {
+                "type": "response.output_item.added",
+                "item": {"id": "fc3", "type": "function_call", "call_id": "call_done_1", "name": "run_dsl"},
+            },
+            {
+                "type": "response.function_call_arguments.done",
+                "call_id": "call_done_1",
+                "arguments": '{"dsl": "done 已帮您搜索并打开两篇核废水相关论文"}',
+            },
+            {"type": "response.done", "response": {"status": "completed", "output": [{"id": "fc3"}]}},
+        ],
+        # Step 4 (post hires verify): model speaks final summary AND closes silently via run_dsl("done ...").
+        [
+            {"type": "response.created", "response": {"id": "r4"}},
+            {"type": "response.audio.delta", "delta": base64.b64encode(pcm_step).decode("ascii")},
+            {"type": "response.audio_transcript.delta", "delta": "已经帮您搜索并打开两篇核废水相关论文了。"},
+            {
+                "type": "response.output_item.added",
+                "item": {"id": "fc4", "type": "function_call", "call_id": "call_done_2", "name": "run_dsl"},
+            },
+            {
+                "type": "response.function_call_arguments.done",
+                "call_id": "call_done_2",
+                "arguments": '{"dsl": "done 已帮您搜索并打开两篇核废水相关论文"}',
+            },
+            {"type": "response.done", "response": {"status": "completed", "output": [{"id": "fc4"}]}},
+        ],
+    ]
+    peer = _StubQwenToolSocket(turns)
+    peer.incoming.put_nowait(json.dumps({"type": "session.created"}))
+
+    monkeypatch.setattr(raixis_auth, "is_official_build", lambda: False)
+    monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(return_value=peer))
+    monkeypatch.setattr(Config, "api_key", lambda self, vendor: "test-key" if vendor == "dashscope" else "")
+    monkeypatch.setenv("STARDIVE_QWEN_NATIVE_AUDIO", "1")
+
+    async def run() -> None:
+        holder: list[Session | None] = [None]
+        ws = _FakeClientWS(holder)
+        s = holder[0] = Session(Config(provider="fake:scripted", decider="local", stt="none"), ws)
+        s.owner = True
+        s.modes = {"drive"}
+        s.mode = "drive"
+        s.capture_mode = "screen"
+        s.capabilities.update({"frame.inspect", "frame.inspect.region"})
+        s.displays = {1: {"id": 1, "width_pt": 1440, "height_pt": 900, "scale": 2, "origin": [0, 0]}}
+        await s.live_start("qwen-direct:qwen3.8-omni-flash-realtime", speak=True)
+        try:
+            assert isinstance(s.live, QwenDirectLiveAgent)
+            s.live.enable_roi_guard = False
+            s.live.heartbeat_s = 0.05
+            # Supply a hi-DPI cruise frame (2880x1800 physical > 1152x640 logical) so Step 0 triggers scheduled_inspect.
+            s.media(HEADER.pack(1, 1.0, 1) + _jpeg(1152, 640))
+            await s.receive(
+                json.dumps(
+                    {
+                        "type": "media.frame.meta",
+                        "id": "m_init",
+                        "session": s.id,
+                        "ts": 1.0,
+                        "data": {"seq": 1, "width": 1152, "height": 640, "display": 1, "scale": 2},
+                    }
+                )
+            )
+            await s.live._run_utterance(None, "帮我搜索核废水相关论文并打开两篇", text_input=True)
+
+            # 1. Tool output for scheduled_inspect MUST report ok=False, executed=False.
+            fc_outputs = [
+                json.loads(ev["item"]["output"])
+                for ev in peer.sent
+                if ev.get("type") == "conversation.item.create"
+                and (ev.get("item") or {}).get("type") == "function_call_output"
+            ]
+            assert fc_outputs, "expected function_call_output items"
+            assert fc_outputs[0]["ok"] is False
+            assert fc_outputs[0]["executed"] is False
+            assert "scheduled_inspect" in fc_outputs[0]["receipt"]
+
+            # 2. Explicit user corrective hint message MUST be sent alongside function_call_output.
+            user_msgs = [
+                ev["item"]["content"][0]["text"]
+                for ev in peer.sent
+                if ev.get("type") == "conversation.item.create"
+                and (ev.get("item") or {}).get("type") == "message"
+                and (ev.get("item") or {}).get("role") == "user"
+            ]
+            assert any("尚未真正点击" in msg or "尚未执行" in msg for msg in user_msgs)
+
+            # 3. Real click in Step 2 WAS dispatched after Step 1's spoken promise was intercepted.
+            assert s.live.stats["commands_dispatched"] == 1
+            replies = [
+                ev["data"]["text"]
+                for ev in ws.events
+                if ev.get("type") in ("live.transcript", "say") and (ev.get("data") or {}).get("text")
+            ]
+            assert any("已帮您搜索并打开两篇核废水相关论文" in r for r in replies)
+        finally:
+            await s.live_stop()
+
+    asyncio.run(run())
+
+
+def test_qwen_native_voice_silent_done_tool_blocked_when_spoken_text_is_hollow_promise(monkeypatch):
+    pcm_step = b"\x31\x32" * 240
+    turns = [
+        # Step 0: model speaks hollow promise AND calls run_dsl("done 完成") prematurely.
+        [
+            {"type": "response.created", "response": {"id": "rh0"}},
+            {"type": "response.audio.delta", "delta": base64.b64encode(pcm_step).decode("ascii")},
+            {"type": "response.audio_transcript.delta", "delta": "已点开搜索框，正在帮您搜索核废水相关论文。"},
+            {
+                "type": "response.output_item.added",
+                "item": {"id": "fch0", "type": "function_call", "call_id": "call_bad_done", "name": "run_dsl"},
+            },
+            {
+                "type": "response.function_call_arguments.done",
+                "call_id": "call_bad_done",
+                "arguments": '{"dsl": "done 搜索中"}',
+            },
+            {"type": "response.done", "response": {"status": "completed", "output": [{"id": "fch0"}]}},
+        ],
+        # Step 1: after hollow_done_retry (ok=False, executed=False), model executes real click.
+        [
+            {"type": "response.created", "response": {"id": "rh1"}},
+            {
+                "type": "response.output_item.added",
+                "item": {"id": "fch1", "type": "function_call", "call_id": "call_act", "name": "run_dsl"},
+            },
+            {
+                "type": "response.function_call_arguments.done",
+                "call_id": "call_act",
+                "arguments": '{"dsl": "click 500 500"}',
+            },
+            {"type": "response.done", "response": {"status": "completed", "output": [{"id": "fch1"}]}},
+        ],
+        # Step 2: real completion via silent run_dsl("done ...").
+        [
+            {"type": "response.created", "response": {"id": "rh2"}},
+            {"type": "response.audio.delta", "delta": base64.b64encode(pcm_step).decode("ascii")},
+            {"type": "response.audio_transcript.delta", "delta": "已经帮您处理好了。"},
+            {
+                "type": "response.output_item.added",
+                "item": {"id": "fch2", "type": "function_call", "call_id": "call_ok_done", "name": "run_dsl"},
+            },
+            {
+                "type": "response.function_call_arguments.done",
+                "call_id": "call_ok_done",
+                "arguments": '{"dsl": "done 已经帮您处理好了"}',
+            },
+            {"type": "response.done", "response": {"status": "completed", "output": [{"id": "fch2"}]}},
+        ],
+    ]
+    peer = _StubQwenToolSocket(turns)
+    peer.incoming.put_nowait(json.dumps({"type": "session.created"}))
+
+    monkeypatch.setattr(raixis_auth, "is_official_build", lambda: False)
+    monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(return_value=peer))
+    monkeypatch.setattr(Config, "api_key", lambda self, vendor: "test-key" if vendor == "dashscope" else "")
+    monkeypatch.setenv("STARDIVE_QWEN_NATIVE_AUDIO", "1")
+
+    async def run() -> None:
+        holder: list[Session | None] = [None]
+        ws = _FakeClientWS(holder)
+        s = holder[0] = Session(Config(provider="fake:scripted", decider="local", stt="none"), ws)
+        s.owner = True
+        s.modes = {"drive"}
+        s.mode = "drive"
+        await s.live_start("qwen-direct:qwen3.8-omni-flash-realtime", speak=True)
+        try:
+            assert isinstance(s.live, QwenDirectLiveAgent)
+            s.media(HEADER.pack(1, 1.0, 1) + _jpeg())
+            await s.live._run_utterance(None, "帮我搜索核废水论文", text_input=True)
+
+            fc_outputs = [
+                json.loads(ev["item"]["output"])
+                for ev in peer.sent
+                if ev.get("type") == "conversation.item.create"
+                and (ev.get("item") or {}).get("type") == "function_call_output"
+            ]
+            assert fc_outputs[0]["ok"] is False
+            assert fc_outputs[0]["executed"] is False
+            assert "hollow_done_retry" in fc_outputs[0]["receipt"]
+            assert s.live.stats["commands_dispatched"] == 1
         finally:
             await s.live_stop()
 
