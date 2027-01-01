@@ -12,10 +12,11 @@ import math
 import threading
 import time
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from io import BytesIO
 from typing import TYPE_CHECKING, Any, Sequence
 
-from PIL import Image, ImageFile
+from PIL import Image, ImageChops, ImageFile
 
 from ..config import Config
 
@@ -62,6 +63,12 @@ ROI_FUNNEL_L1_FRACTION = 0.50
 ROI_FUNNEL_DRILL_MAX_PARENT_FRAC = 0.65
 _WS_IMAGE_JSON_OVERHEAD = len('{"type": "input_image_buffer.append", "image": ""}')
 MIN_LIFT_RATIO = 0.41
+
+
+@lru_cache(maxsize=256)
+def _threshold_lut(threshold: int) -> bytes:
+    """256-entry L-mode table marking a channel delta as changed at `threshold`."""
+    return bytes(255 if delta >= threshold else 0 for delta in range(256))
 
 
 def validate_diff_tiles(raw: Any) -> list[tuple[int, int, int, int, int]] | None:
@@ -1549,7 +1556,17 @@ class TileDiffDetector:
         return raw.convert("RGB").resize(size, Image.Resampling.BILINEAR).tobytes()
 
     def _change_ratio(self, before: bytes, after: bytes) -> float:
-        changed = sum(abs(a - b) >= self.pixel_threshold for a, b in zip(before, after))
+        thresh = self.pixel_threshold
+        total = self.grid_cols * self.grid_rows
+        if type(thresh) is int and 1 <= thresh <= 255 and len(before) == total and len(after) == total:
+            size = (self.grid_cols, self.grid_rows)
+            diff = ImageChops.difference(
+                Image.frombytes("L", size, before),
+                Image.frombytes("L", size, after),
+            )
+            changed = sum(diff.histogram()[thresh:])
+            return changed / max(1, len(after))
+        changed = sum(abs(a - b) >= thresh for a, b in zip(before, after))
         return changed / max(1, len(after))
 
     def frame_change_ratio(self, before: Any, after: Any, *, interior_only: bool = False) -> float:
@@ -1607,6 +1624,19 @@ class TileDiffDetector:
     def _rgb_ratio(self, ga: bytes, gb: bytes, *, interior_only: bool = False) -> float:
         thresh = max(8, self.pixel_threshold)
         total = self.grid_cols * self.grid_rows
+        if type(thresh) is int and 1 <= thresh <= 255 and len(ga) == total * 3 and len(gb) == total * 3:
+            size = (self.grid_cols, self.grid_rows)
+            diff = ImageChops.difference(
+                Image.frombytes("RGB", size, ga),
+                Image.frombytes("RGB", size, gb),
+            )
+            red, green, blue = diff.split()
+            mask = ImageChops.lighter(ImageChops.lighter(red, green), blue).point(_threshold_lut(thresh))
+            if interior_only:
+                if self.grid_cols <= 4 or self.grid_rows <= 4:
+                    return 0.0
+                mask = mask.crop((2, 2, self.grid_cols - 2, self.grid_rows - 2))
+            return mask.histogram()[255] / max(1, total)
         changed = sum(
             max(abs(ga[i] - gb[i]), abs(ga[i + 1] - gb[i + 1]), abs(ga[i + 2] - gb[i + 2])) >= thresh
             for i in range(0, len(ga), 3)

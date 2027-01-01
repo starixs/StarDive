@@ -118,7 +118,9 @@ def test_qwen_direct_vision_tile_grid_runs_with_zero_pil_jpeg_decodes():
             raise AssertionError("PIL.Image.open must not run when client provides 32x32 Metal tile_grid")
 
         try:
-            forbid_vision_pil = SimpleNamespace(open=_forbid_pil, Resampling=Image.Resampling)
+            forbid_vision_pil = SimpleNamespace(
+                open=_forbid_pil, frombytes=Image.frombytes, Resampling=Image.Resampling
+            )
             with patch("freefall.stardive.vision.Image", new=forbid_vision_pil):
                 # 1. Baseline frame establishes silent baseline (0 wakes, 0 PIL decodes).
                 s.media(HEADER.pack(1, 1.0, 1) + jpg_a)
