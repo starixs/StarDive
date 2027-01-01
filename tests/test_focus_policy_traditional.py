@@ -178,3 +178,35 @@ def test_traditional_info_gathering_and_document_audit_goals():
     for text in ("幫我看一下發票金額對不對", "審核這幾張報銷單的費用明細", "核對單據的總額有無問題"):
         assert is_document_audit_or_review_goal(text) is True, text
     assert is_document_audit_or_review_goal("建立一張新的發票") is False
+
+
+def test_traditional_delegation_regexes_stay_scoped():
+    """Bare Traditional verbs must not turn ordinary prose into delegation/literal typing."""
+    from freefall.stardive import focus_policy
+
+    for text in (
+        "這份文件說明了配置步驟",
+        "我沒說要發送",
+        "說明書",
+        "這段話怎么回复比较合适",
+        "告诉我为什么报错",
+    ):
+        assert focus_policy._EXPLICIT_DELEGATED_MESSAGE_RE.search(text) is None, text
+    # Traditional/simplified delegation still matches when the recipient or subject is present.
+    for text in ("幫我回覆他這句", "發給他說你好", "告訴她明天見", "轉告他明天見", "幫我回覆他"):
+        assert focus_policy._EXPLICIT_DELEGATED_MESSAGE_RE.search(text) is not None, text
+
+    for text in ("我說：不要亂發", "你說：這對嗎", "告诉：今天开会取消"):
+        assert focus_policy._EXPLICIT_LITERAL_INPUT_GOAL_RE.search(text) is None, text
+    assert is_explicit_literal_or_delegated_body("不要亂發", "我說：不要亂發") is False
+    assert is_explicit_literal_or_delegated_body("今天開會取消", "告诉：今天开会取消") is False
+    for text in ("回覆他：明天見", "告訴她：明天見", "跟他说：你好", "回复他：明天見"):
+        assert focus_policy._EXPLICIT_LITERAL_INPUT_GOAL_RE.search(text) is not None, text
+    assert is_explicit_literal_or_delegated_body("明天見", "回覆他：明天見") is True
+
+    # Complaint guard accepts exact Simplified/Traditional software words, not hybrid characters.
+    assert is_user_meta_complaint_to_ai("這軟體太垃圾了") is True
+    assert is_user_meta_complaint_to_ai("这软件太垃圾了") is True
+    assert is_user_meta_complaint_to_ai("这软體太垃圾了") is False
+    assert is_user_meta_complaint_to_ai("這軟件太垃圾了") is False
+    assert is_user_meta_complaint_to_ai("這軟體太垃圾了，幫我回覆他") is False

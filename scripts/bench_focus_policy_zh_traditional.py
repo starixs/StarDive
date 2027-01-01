@@ -12,6 +12,14 @@ def classify(role: str, title: str) -> str:
     return fp.classify_ax_focus({"role": role, "title": title}).kind
 
 
+def delegated(text: str) -> bool:
+    return bool(fp._EXPLICIT_DELEGATED_MESSAGE_RE.search(text))
+
+
+def literal_goal(text: str) -> bool:
+    return bool(fp._EXPLICIT_LITERAL_INPUT_GOAL_RE.search(text))
+
+
 def case(cid: str, category: str, fn, args: tuple = (), kwargs: dict | None = None, expected=True) -> dict:
     return dict(id=cid, category=category, fn=fn, args=args, kwargs=kwargs or {}, expected=expected)
 
@@ -459,6 +467,41 @@ def cases() -> list[dict]:
             "info_doc",
             fp.is_document_audit_or_review_goal,
             ("建立一張新的發票",),
+            expected=False,
+        ),
+        # --- delegation / literal-goal regex scoping ---
+        case("delegate-guard-prose-doc", "delegation_scope", delegated, ("這份文件說明了配置步驟",), expected=False),
+        case("delegate-guard-prose-send", "delegation_scope", delegated, ("我沒說要發送",), expected=False),
+        case("delegate-guard-manual", "delegation_scope", delegated, ("說明書",), expected=False),
+        case(
+            "delegate-guard-prose-reply",
+            "delegation_scope",
+            delegated,
+            ("這段話怎么回复比较合适",),
+            expected=False,
+        ),
+        case("delegate-guard-tell-why", "delegation_scope", delegated, ("告诉我为什么报错",), expected=False),
+        case("delegate-pos-reply", "delegation_scope", delegated, ("幫我回覆他這句",), expected=True),
+        case("delegate-pos-tell", "delegation_scope", delegated, ("告訴她明天見",), expected=True),
+        case("delegate-pos-reply-simplified", "delegation_scope", delegated, ("幫我回覆他",), expected=True),
+        case("literal-guard-say", "delegation_scope", literal_goal, ("我說：不要亂發",), expected=False),
+        case("literal-guard-you-say", "delegation_scope", literal_goal, ("你說：這對嗎",), expected=False),
+        case("literal-guard-tell", "delegation_scope", literal_goal, ("告诉：今天开会取消",), expected=False),
+        case("literal-pos-reply", "delegation_scope", literal_goal, ("回覆他：明天見",), expected=True),
+        case("literal-pos-tell", "delegation_scope", literal_goal, ("告訴她：明天見",), expected=True),
+        case("literal-pos-tell-simplified", "delegation_scope", literal_goal, ("跟他说：你好",), expected=True),
+        case(
+            "complaint-guard-hybrid-soft",
+            "delegation_scope",
+            fp.is_user_meta_complaint_to_ai,
+            ("这软體太垃圾了",),
+            expected=False,
+        ),
+        case(
+            "complaint-guard-hybrid-hard",
+            "delegation_scope",
+            fp.is_user_meta_complaint_to_ai,
+            ("這軟件太垃圾了",),
             expected=False,
         ),
     ]
