@@ -21,6 +21,8 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   });
   await page.addInitScript(()=>{
     window.calls=[];
+    window.historyCopies=[];
+    Object.defineProperty(navigator,"clipboard",{value:{writeText:async text=>{window.historyCopies.push(text);}}});
     window.funnel=[];window.setupWakes=0;
     window.owner=JSON.parse(sessionStorage.getItem("ownerFixture")||"null");
     window.micRequests=0;
@@ -44,6 +46,7 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
     window.__TAURI__={event:{listen(name,fn){window.handlers[name]=fn;if(name==="voice-model-progress")window.modelProgress=fn;}},core:{invoke:async(name,args={})=>{
       const {req}=args||{};
       if(name==="panel"&&args.action==="setup-complete"){window.setupWakes++;return;}
+      if(name==="copy_clipboard_text"){window.historyCopies.push(args.text);return;}
       if(name==="island_activity")return window.islandActive===true;
       if(name==="official_build")return localStorage.edition!=="opensource";
       if(name==="panel"){
@@ -234,7 +237,7 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
       }
       if(req.op==="history")return {items:[
         {id:"a",title:"整理今天的会议纪要",status:"done",mode:"drive",scope:"记事本",startedAt:Date.now(),durationMs:8600,result:"已整理出三项待办，并按截止日期排序。",provider:"raixis",steps:["click 120 80","type \"待办清单\""],approvals:[{summary:"发送会议纪要",approved:true}]},
-        {id:"b",title:"查找上周的项目周报",status:"stopped",mode:"background",scope:"文件资源管理器",startedAt:Date.now()-120000,result:"已停止",provider:"raixis"}
+        {id:"b",title:"查找上周的项目周报",status:"stopped",mode:"background",scope:"文件资源管理器",startedAt:Date.now()-120000,result:"",provider:"raixis"}
       ]};
       if(req.op==="feedback_qr")return window.feedbackQrResp||{ok:true,source:"remote",dataUrl:""};
       if(req.op==="feedback_submit"){
@@ -1322,6 +1325,16 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
     if(group===3)await page.waitForSelector("#feedbackQrStatus:not(:empty)");
     if(group===4){
       await page.waitForSelector(".historyItem");
+      // A task without a reply must never copy the user's command as its result.
+      const detail=page.locator("#historyDetail");
+      await page.locator(".historyItem").nth(1).click();
+      assert.equal(await detail.locator(".historyResult").textContent(),"（无文本回复）");
+      assert.equal(await detail.getByRole("button",{name:"复制结果"}).count(),0);
+      assert.equal(await detail.getByRole("button",{name:"反馈此任务"}).isVisible(),true);
+      await page.locator(".historyItem").first().click();
+      const reply=await detail.locator(".historyResult").textContent();
+      await detail.getByRole("button",{name:"复制结果"}).click();
+      assert.deepEqual(await page.evaluate(()=>window.historyCopies),[reply]);
       const old=await page.innerText("#historyList");
       await page.evaluate(()=>{window.denyStorage=true;});
       await page.click("#historyRefresh");

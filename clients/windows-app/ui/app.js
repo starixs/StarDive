@@ -2763,12 +2763,14 @@ function settings(){
     const tm=document.createElement("span");tm.className="mono";tm.textContent=new Date(sel.startedAt||Date.now()).toLocaleString()+" · 耗时 "+dur;
     head.append(b1,b2,tm);
     const title=document.createElement("strong");title.textContent=sel.title;title.dataset.i18nSkip="1";
-    const resBox=document.createElement("div");resBox.className="historyResult";resBox.textContent=sel.result||"（无文本回复）";
-    if(sel.result)resBox.dataset.i18nSkip="1";
+    const payload=typeof sel.result==="string"&&sel.result.trim()?sel.result:"";
+    const resBox=document.createElement("div");resBox.className="historyResult";resBox.textContent=payload||"（无文本回复）";
+    if(payload)resBox.dataset.i18nSkip="1";
     const foot=document.createElement("div");foot.className="inlineActions";
     const copyBtn=document.createElement("button");copyBtn.type="button";copyBtn.className="regular";copyBtn.textContent="复制结果";
+    copyBtn.hidden=!payload;
     copyBtn.onclick=async()=>{
-      const payload=sel.result||sel.title;
+      if(!payload)return;
       try{
         let copied=false;
         if(navigator.clipboard?.writeText){
