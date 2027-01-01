@@ -380,16 +380,16 @@
       "id": "CAP-UX-04",
       "area": "ux",
       "rule": "R-PROD-19",
-      "summary": "Draggable Agent Island with per-display persistence, center-top anchoring, live clamp, 8pt snap-back, double-click/menu reset, and symmetric Drive own-window safety.",
+      "summary": "Draggable Agent Island with per-display persistence, center-top anchoring, live clamp, 8pt snap-back, double-click/menu reset, and symmetric Drive mouse click-through underneath floating Agent Island & Corner Answer (preserving Gate 4 underlying-control review, active user-drag guard, takeover exemption, and non-pass-through own-window safety).",
       "macos": {
         "status": "implemented",
-        "code": ["app/Sources/FreefallApp/IslandPanel.swift", "app/Sources/FreefallClient/ClientSession.swift", "app/Sources/FreefallClient/Executor.swift"],
-        "tests": ["app/Tests/FreefallAppTests/IslandDragRepositionTests.swift", "app/Tests/FreefallClientTests/Phase2PrimitivesAndSafetyTests.swift"]
+        "code": ["app/Sources/FreefallApp/IslandPanel.swift", "app/Sources/FreefallApp/Surface/PinnedSurfacePanel.swift", "app/Sources/FreefallClient/OwnWindows.swift", "app/Sources/FreefallClient/AX.swift", "app/Sources/FreefallClient/LocalAXGuard.swift", "app/Sources/FreefallClient/ClientSession.swift", "app/Sources/FreefallClient/Executor.swift"],
+        "tests": ["app/Tests/FreefallAppTests/IslandDragRepositionTests.swift", "app/Tests/FreefallAppTests/FloatingScreenRecordingTests.swift", "app/Tests/FreefallClientTests/IslandClickThroughTests.swift", "app/Tests/FreefallClientTests/Phase2PrimitivesAndSafetyTests.swift"]
       },
       "windows": {
         "status": "implemented",
-        "code": ["clients/windows-app/src-tauri/src/main.rs", "clients/windows-app/src-tauri/src/island.rs", "clients/windows-app/ui/island.js"],
-        "tests": ["clients/windows-app/tests/answer.cjs", "tests/test_windows_parity_frontend_ux.py"]
+        "code": ["clients/windows/src/win/monitor.rs", "clients/windows/src/win/input.rs", "clients/windows/src/win/ax_guard.rs", "clients/windows/src/win/ax.rs", "clients/windows-app/src-tauri/src/main.rs", "clients/windows-app/src-tauri/src/island.rs", "clients/windows-app/src-tauri/src/answer.rs", "clients/windows-app/ui/island.js"],
+        "tests": ["clients/windows/src/win/monitor.rs", "clients/windows-app/tests/answer.cjs", "tests/test_windows_parity_frontend_ux.py"]
       }
     },
     {
@@ -437,6 +437,36 @@
           "tests/test_windows_parity_frontend_ux.py",
           "tests/test_client_contract.py"
         ]
+      }
+    },
+    {
+      "id": "CAP-UX-07",
+      "area": "ux",
+      "rule": "R-PROD-21",
+      "summary": "Persisted screen-recording visibility toggle (default ON) for floating Agent Island and top-right Corner Answer while keeping StarDive's own vision capture excluded from seeing them by default.",
+      "macos": {
+        "status": "implemented",
+        "code": [
+          "app/Sources/FreefallApp/AppState.swift",
+          "app/Sources/FreefallApp/SettingsPanels.swift",
+          "app/Sources/FreefallApp/IslandPanel.swift",
+          "app/Sources/FreefallClient/Capture.swift"
+        ],
+        "tests": [
+          "app/Tests/FreefallAppTests/FloatingScreenRecordingTests.swift",
+          "app/Tests/FreefallAppTests/PopoverLayoutTests.swift"
+        ]
+      },
+      "windows": {
+        "status": "platform_na",
+        "code": [
+          "clients/windows-app/src-tauri/src/main.rs",
+          "clients/windows/src/win/capture.rs"
+        ],
+        "tests": [
+          "clients/windows-app/src-tauri/src/main.rs"
+        ],
+        "reason": "Permanent platform scope decision (2026-12-31): Windows.Graphics.Capture CreateForMonitor lacks a per-stream application/window exclusion API (unlike macOS ScreenCaptureKit), and SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) is window-global across all capturers. Because Island and Corner Answer content is already recorded in logs, Windows permanently retains WDA_EXCLUDEFROMCAPTURE with no screen-recording visibility toggle so StarDive remains blind to its own floating UI and continues seeing real underlying controls; macOS retains its persisted toggle."
       }
     },
     {
