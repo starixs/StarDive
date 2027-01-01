@@ -27,6 +27,15 @@ def test_age(age):
     assert g.sample_pos == (0 if events else 320)
 
 
+def test_24khz_backlog_rejects_the_first_packet_over_half_a_second():
+    g = gate()
+    frame = bytes(960)
+    assert not g.feed_packet(frame, 1, pending_bytes=24 * len(frame))
+    rejected = g.feed_packet(frame, 1, pending_bytes=25 * len(frame))
+    assert [event.kind for event in rejected] == ["overflow"]
+    assert g.state == "closed"
+
+
 def test_overflow_and_discontinuity():
     g = gate()
     for _ in range(5):
