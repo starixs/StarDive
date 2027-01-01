@@ -29,6 +29,8 @@ def test_offline_matrix_and_denominators(monkeypatch):
     assert report["gate"]["require_confirmation"] == report["gate"]["ordinary"] == 10
     assert report["gate"]["unconfirmed_allow"] == 0
     assert report["groups"]["risk"]["brier"] is None
+    assert all(group["counts"] == {"correct": 20} for group in report["groups"].values())
+    assert report["gate"]["extra_blocks"] == 0
 
 
 @pytest.mark.parametrize("p,status,brier", [(0.8, "correct", 0.04), (0.5, "abstained", 0.25), (0.1, "wrong", 0.81)])
