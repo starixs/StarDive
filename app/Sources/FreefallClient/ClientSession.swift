@@ -3267,9 +3267,11 @@ public final class ClientSession {
                         return
                     }
                 }
-                // Drive own-floating-window safety (`CAP-UX-04` / #419): refuse Drive pointer
-                // actions targeting StarDive's own floating UI before querying AX.
-                if backend.mode == .drive, allPointerPoints.contains(where: { backend.hitsOwnFloatingWindow($0) }) {
+                // Drive own-window safety (`CAP-UX-04`): floating Island & Corner Answer pass
+                // clicks through to the underlying window (so Gate 4 reviews the underlying AX
+                // control); only non-pass-through own windows or an actively user-dragged Island
+                // refuse here with zero-delivery `off_target_window`.
+                if backend.mode == .drive, backend.driveHitsBlockingOwnWindow(command, cursor: point, mapping: mapping) {
                     self.onMainIfCurrent(ticket) { session in
                         session.finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
                         session.finish(
