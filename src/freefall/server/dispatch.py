@@ -952,6 +952,25 @@ def _drive_text_verified(observed: object) -> bool:
     )
 
 
+_ALLOWED_LIVE_VIAS = frozenset(
+    {
+        "ax-press",
+        "ax-focus",
+        "ax-insert",
+        "ax-value",
+        "ax-menu",
+        "ax-open",
+        "hid-events",
+        "pid-events",
+        "workspace",
+        "windows-app",
+        "clipboard",
+        "none",
+    }
+)
+_ALLOWED_QUIT_OUTCOMES = frozenset({"dialog_shown", "exited", "unverified"})
+
+
 @dataclass
 class LiveStep:
     """One model frame, one client dispatch. An ACK alone cannot verify the effect."""
@@ -966,6 +985,8 @@ class LiveStep:
     sensitive_intent: bool | None = None
     confirm_handoff: bool | None = None
     confirm_token: str | None = None
+    elements: ElementTable | None = None
+    prefer_hid: bool = False
     confirm_pending: tuple[str, str] | None = None
     text_target: str | None = None
     text_verified: bool = False
@@ -976,6 +997,8 @@ class LiveStep:
     client_at: float | None = None
     posted_client_at: float | None = None
     readback_at: float | None = None
+    via: str = ""
+    quit_outcome: str = ""
     error: str = "not_dispatched"
     trace: Callable[..., None] | None = None
 
@@ -1398,6 +1421,12 @@ class WireSink(Executor):
                     item["confirm_handoff"] = step.confirm_handoff
                 if step.confirm_token is not None:
                     item["confirm_token"] = step.confirm_token
+                if (
+                    step.prefer_hid is True
+                    and cmd.verb in {"click", "double", "type", "press", "drag"}
+                    and not (item.keys() & {"element", "ax_only", "after_click", "open_folder"})
+                ):
+                    item["prefer_hid"] = True
             step.sent = True
             step.error = "no_ack"
             if self.gate is not None:
@@ -1439,6 +1468,15 @@ class WireSink(Executor):
         pre_open_bundle = raw_pre_bundle if isinstance(raw_pre_bundle, str) and raw_pre_bundle else None
         ack_timeout = command_ack_timeout_s(cmd.verb, wait_ms=cmd.args.get("ms") if cmd.verb == "wait" else None)
         reply = await s.request(s.cmd_id, "computer.commands", ack_timeout, cmds=[item])
+        if step and isinstance(reply, dict):
+            obs = reply.get("observed")
+            if isinstance(obs, dict):
+                raw_via = obs.get("via")
+                if isinstance(raw_via, str) and raw_via in _ALLOWED_LIVE_VIAS:
+                    step.via = raw_via
+                raw_quit = obs.get("quit")
+                if reply.get("ok") is True and isinstance(raw_quit, str) and raw_quit in _ALLOWED_QUIT_OUTCOMES:
+                    step.quit_outcome = raw_quit
         if step and step.record_command:
             step.record_command(None, reply)
             step.record_confirmation(item, reply)
@@ -2665,9 +2703,15 @@ class SessionBrain(Brain):
         # A batch of spoken text has no element references or input targets.
         # Keep the initial table and each per-line refresh for mixed batches.
         table = None
-        commands = parse()
+        live_step_obj = self.executor.live_step
+        if live_step_obj is not None and live_step_obj.elements is not None:
+            table = live_step_obj.elements
+            commands = parse(table)
+            self.table = table
+        else:
+            commands = parse()
         spoken = all(isinstance(cmd, Command) and cmd.verb == "say" for cmd in commands)
-        live_batch = self.executor.live_action is not None or self.executor.live_step is not None
+        live_batch = self.executor.live_action is not None or live_step_obj is not None
         if self.elements and not live_batch and not spoken:
             table = await self.elements.wait_for(frame.seq, frame.width, frame.height)
             if table is not None:
