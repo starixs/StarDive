@@ -103,6 +103,177 @@ pub fn is_dialog(e: &UiaElement) -> bool {
 /// Longest field value put in an element table.
 pub const MAX_VALUE_CHARS: usize = 200;
 
+/// Maximum verified controls emitted in an `ax.controls` v2 snapshot
+/// (symmetric with macOS `VisibleControls.maxControls`).
+pub const MAX_VISIBLE_CONTROLS: usize = 40;
+
+fn sanitize_dialog_text(raw: Option<&str>) -> Option<String> {
+    let text = raw?;
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    Some(
+        collapsed
+            .chars()
+            .take(freefall_client_core::privacy::DIALOG_LIMIT)
+            .collect(),
+    )
+}
+
+/// Strip a raw UIA element row down to the privacy-safe `ax.controls` v2 wire
+/// representation (`ui_<uuid>`), matching macOS `VisibleControls.label` 1:1:
+/// - Includes actionable leaf roles across both the focused window AND open
+///   foreground dialogs/sheets/popovers/menus (`layer` in `dialog|sheet|popover|menu`),
+///   preserving sanitized `dialog` and `layer` context so safety gates still see them.
+/// - Requires non-empty bounds, `enabled != Some(false)`, a single-line human-readable
+///   name (`<= 100` chars), and `automation_id` within `<= 140` UTF-8 bytes.
+/// - Unconditionally strips raw field `value` (`None`) and `ancestor` (`None`);
+///   `id` carries `"<ref_uuid>|<automation_id>"`.
+pub fn visible_control_label(el: &AxElement, ref_uuid: &str) -> Option<AxElement> {
+    if !matches!(
+        el.role.as_str(),
+        "button" | "link" | "tab" | "menuitem" | "checkbox" | "radio" | "combobox" | "field"
+    ) {
+        return None;
+    }
+    if el.w <= 0 || el.h <= 0 || el.enabled == Some(false) {
+        return None;
+    }
+    let layer = match el.layer.as_deref() {
+        None => None,
+        Some(l @ ("dialog" | "sheet" | "popover" | "menu")) => Some(l.to_string()),
+        Some(_) => return None,
+    };
+    let raw_id = el.id.as_deref().unwrap_or("");
+    if raw_id.len() > 140 {
+        return None;
+    }
+    let is_newline = |c: char| {
+        matches!(
+            c,
+            '\n' | '\r' | '\u{000b}' | '\u{000c}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+        )
+    };
+    let name = [
+        el.title.as_deref(),
+        el.label.as_deref(),
+        el.placeholder.as_deref(),
+        el.help.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|s| !s.trim().is_empty() && s.chars().count() <= 100 && !s.chars().any(is_newline))?;
+    Some(AxElement {
+        local_row: el.local_row.clone(),
+        n: el.n,
+        role: el.role.clone(),
+        title: Some(name.to_string()),
+        label: el.label.clone(),
+        placeholder: el.placeholder.clone(),
+        id: Some(format!("{ref_uuid}|{raw_id}")),
+        value: None,
+        help: el.help.clone(),
+        ancestor: None,
+        dialog: sanitize_dialog_text(el.dialog.as_deref()),
+        layer,
+        enabled: None,
+        can_type: el.can_type,
+        window: el.window,
+        x: el.x,
+        y: el.y,
+        w: el.w,
+        h: el.h,
+    })
+}
+
+/// Select up to `max_controls` verified visible controls (`ax.controls` v2):
+/// - Prioritizes modal/dialog/sheet/popover/menu controls ahead of main-window controls
+///   so confirmation dialogs are never evicted by background controls.
+/// - Never drops the whole table when input rows were truncated or when `budget` elapses;
+///   breaks cleanly on budget expiration and returns the verified controls collected so far.
+/// - Preserves stable `<ref_uuid>` across refreshes for unchanged controls and renumbers
+///   kept items densely `1..=out.len()`.
+pub fn select_visible_controls<F, N, U>(
+    rows: &[AxElement],
+    previous: &[AxElement],
+    max_controls: usize,
+    budget: std::time::Duration,
+    mut now: N,
+    mut is_visible: F,
+    mut make_uuid: U,
+) -> Vec<AxElement>
+where
+    F: FnMut(&AxElement) -> bool,
+    N: FnMut() -> std::time::Instant,
+    U: FnMut() -> String,
+{
+    if max_controls == 0 {
+        return Vec::new();
+    }
+    let start = now();
+    let mut prioritized: Vec<&AxElement> = Vec::with_capacity(rows.len());
+    for row in rows {
+        if row.layer.is_some() || row.dialog.is_some() {
+            prioritized.push(row);
+        }
+    }
+    for row in rows {
+        if row.layer.is_none() && row.dialog.is_none() {
+            prioritized.push(row);
+        }
+    }
+    let mut out = Vec::with_capacity(max_controls.min(prioritized.len()));
+    let mut used_uuids = std::collections::HashSet::with_capacity(max_controls.min(prioritized.len()));
+    for row in prioritized {
+        if out.len() >= max_controls || now().saturating_duration_since(start) >= budget {
+            break;
+        }
+        let Some(mut labeled) = visible_control_label(row, "") else {
+            continue;
+        };
+        if !is_visible(row) {
+            continue;
+        }
+        let raw_id = row.id.as_deref().unwrap_or("");
+        let prior_uuid = previous.iter().find_map(|prev| {
+            let (uuid, prev_native) = prev.id.as_deref()?.split_once('|')?;
+            if !uuid.is_empty()
+                && !used_uuids.contains(uuid)
+                && prev.local_row == row.local_row
+                && prev.role == row.role
+                && prev.title == labeled.title
+                && prev.label == row.label
+                && prev.placeholder == row.placeholder
+                && prev.help == row.help
+                && prev.dialog == labeled.dialog
+                && prev.layer == labeled.layer
+                && prev.window == row.window
+                && prev_native == raw_id
+            {
+                Some(uuid.to_string())
+            } else {
+                None
+            }
+        });
+        let ref_uuid = match prior_uuid {
+            Some(existing) => existing,
+            None => {
+                let candidate = make_uuid();
+                if candidate.is_empty() || candidate.contains('|') || used_uuids.contains(&candidate) {
+                    continue;
+                }
+                candidate
+            }
+        };
+        used_uuids.insert(ref_uuid.clone());
+        labeled.id = Some(format!("{ref_uuid}|{raw_id}"));
+        labeled.n = Some((out.len() + 1) as u32);
+        out.push(labeled);
+    }
+    out
+}
+
 /// Is the value of this element read for the table? Text fields and combo
 /// boxes only, never a password field, never anything under one.
 pub fn reads_value(control_type: i32, is_password: bool, under_password: bool) -> bool {
@@ -832,5 +1003,249 @@ mod tests {
         let unnamed = table.iter().find(|e| e.title.is_none() && e.role == "button").unwrap();
         assert_eq!(unnamed.layer.as_deref(), Some("dialog"));
         assert!(unnamed.ancestor.is_some());
+    }
+
+    #[test]
+    fn visible_controls_v2_includes_dialogs_prioritizes_them_caps_at_40_and_keeps_partial_on_budget() {
+        use std::time::{Duration, Instant};
+
+        let make =
+            |n: u32, role: &str, title: &str, id: Option<&str>, dialog: Option<&str>, layer: Option<&str>| AxElement {
+                local_row: Some(freefall_client_core::protocol::LocalRowId::from(
+                    format!("row_{n}").as_str(),
+                )),
+                n: Some(n),
+                role: role.into(),
+                title: Some(title.into()),
+                id: id.map(str::to_string),
+                value: Some(format!("secret-{n}")),
+                dialog: dialog.map(str::to_string),
+                layer: layer.map(str::to_string),
+                x: (n as i64) * 10,
+                y: 40,
+                w: 60,
+                h: 24,
+                ..Default::default()
+            };
+
+        // 1. Dialog/sheet/menu controls are accepted with sanitized dialog & layer preserved; value stripped.
+        let dlg_btn = make(
+            1,
+            "button",
+            "退出",
+            Some("quit_ok"),
+            Some("  确认退出飞书？\n未保存内容  "),
+            Some("dialog"),
+        );
+        let labeled = visible_control_label(&dlg_btn, "u1").expect("dialog control allowed in v2");
+        assert_eq!(labeled.title.as_deref(), Some("退出"));
+        assert_eq!(labeled.dialog.as_deref(), Some("确认退出飞书？ 未保存内容"));
+        assert_eq!(labeled.layer.as_deref(), Some("dialog"));
+        assert_eq!(labeled.value, None);
+        assert_eq!(labeled.id.as_deref(), Some("u1|quit_ok"));
+
+        // Unknown layers, disabled controls, unreachable/unsupported roles, and multiline names are rejected.
+        assert!(visible_control_label(&make(2, "button", "Bad", None, None, Some("tooltip")), "u2").is_none());
+        let mut disabled = make(3, "button", "Off", None, None, None);
+        disabled.enabled = Some(false);
+        assert!(visible_control_label(&disabled, "u3").is_none());
+        assert!(visible_control_label(&make(4, "checkbox", "自动启动", None, None, None), "u4").is_some());
+        assert!(visible_control_label(&make(4, "switch", "自动启动", None, None, None), "u4").is_none());
+        assert!(visible_control_label(&make(5, "button", "line1\nline2", None, None, None), "u5").is_none());
+
+        // 2. Prioritization & cap at MAX_VISIBLE_CONTROLS (40), skipping oversized IDs without dropping table.
+        let mut rows: Vec<AxElement> = (1..=45)
+            .map(|i| {
+                make(
+                    i,
+                    "button",
+                    &format!("主按钮{i}"),
+                    Some(&format!("btn_{i}")),
+                    None,
+                    None,
+                )
+            })
+            .collect();
+        let huge_id = "x".repeat(141);
+        rows.push(make(90, "button", "超大ID", Some(&huge_id), None, None));
+        rows.push(make(
+            91,
+            "button",
+            "退出",
+            Some("quit_ok"),
+            Some("确认退出飞书？"),
+            Some("dialog"),
+        ));
+        rows.push(make(
+            92,
+            "button",
+            "取消",
+            Some("quit_cancel"),
+            Some("确认退出飞书？"),
+            Some("sheet"),
+        ));
+
+        let t0 = Instant::now();
+        let mut seq = 0u32;
+        let selected = select_visible_controls(
+            &rows,
+            &[],
+            MAX_VISIBLE_CONTROLS,
+            Duration::from_secs(1),
+            || t0,
+            |_| true,
+            || {
+                seq += 1;
+                format!("uuid_{seq}")
+            },
+        );
+        assert_eq!(selected.len(), MAX_VISIBLE_CONTROLS);
+        assert_eq!(selected.len(), 40);
+        assert_eq!(selected[0].n, Some(1));
+        assert_eq!(selected[0].title.as_deref(), Some("退出"));
+        assert_eq!(selected[0].layer.as_deref(), Some("dialog"));
+        assert_eq!(selected[1].n, Some(2));
+        assert_eq!(selected[1].title.as_deref(), Some("取消"));
+        assert_eq!(selected[1].layer.as_deref(), Some("sheet"));
+        assert_eq!(selected.last().unwrap().n, Some(40));
+        assert!(!selected.iter().any(|e| e.title.as_deref() == Some("超大ID")));
+
+        // 3a. Standalone refresh with ONLY changed dialog proves dialog mutation invalidates UUID (unmasked).
+        let changed_dialog_only = select_visible_controls(
+            &[make(
+                91,
+                "button",
+                "退出",
+                Some("quit_ok"),
+                Some("确认清空数据？"),
+                Some("dialog"),
+            )],
+            &selected,
+            MAX_VISIBLE_CONTROLS,
+            Duration::from_secs(1),
+            || t0,
+            |_| true,
+            || {
+                seq += 1;
+                format!("uuid_chg_{seq}")
+            },
+        );
+        assert_eq!(changed_dialog_only.len(), 1);
+        assert_ne!(changed_dialog_only[0].id, selected[0].id);
+
+        // 3b. Stable ref UUID preserved across refreshes, never duplicated across identical siblings.
+        let refreshed = select_visible_controls(
+            &[
+                make(
+                    91,
+                    "button",
+                    "退出",
+                    Some("quit_ok"),
+                    Some("确认退出飞书？"),
+                    Some("dialog"),
+                ),
+                make(
+                    91,
+                    "button",
+                    "退出",
+                    Some("quit_ok"),
+                    Some("确认退出飞书？"),
+                    Some("dialog"),
+                ),
+            ],
+            &selected,
+            MAX_VISIBLE_CONTROLS,
+            Duration::from_secs(1),
+            || t0,
+            |_| true,
+            || {
+                seq += 1;
+                format!("uuid_new_{seq}")
+            },
+        );
+        assert_eq!(refreshed.len(), 2);
+        assert_eq!(refreshed[0].id, selected[0].id);
+        assert_ne!(refreshed[1].id, refreshed[0].id);
+
+        // 3c. Controls whose name is promoted from `help`/`label` (`title: None`) keep stable UUIDs,
+        // and mutating `help` invalidates UUID reuse; UUIDs containing `|` are rejected.
+        let icon_btn = AxElement {
+            local_row: Some(freefall_client_core::protocol::LocalRowId::from("icon_row")),
+            role: "button".into(),
+            title: None,
+            help: Some("Search".into()),
+            id: Some("icon_1".into()),
+            x: 10,
+            y: 10,
+            w: 24,
+            h: 24,
+            ..Default::default()
+        };
+        let first_icon = select_visible_controls(
+            std::slice::from_ref(&icon_btn),
+            &[],
+            MAX_VISIBLE_CONTROLS,
+            Duration::from_secs(1),
+            || t0,
+            |_| true,
+            || "uuid_icon_1".into(),
+        );
+        assert_eq!(first_icon.len(), 1);
+        assert_eq!(first_icon[0].id.as_deref(), Some("uuid_icon_1|icon_1"));
+        let second_icon = select_visible_controls(
+            std::slice::from_ref(&icon_btn),
+            &first_icon,
+            MAX_VISIBLE_CONTROLS,
+            Duration::from_secs(1),
+            || t0,
+            |_| true,
+            || "uuid_icon_new".into(),
+        );
+        assert_eq!(second_icon[0].id, first_icon[0].id);
+        let mut mutated_help = icon_btn.clone();
+        mutated_help.help = Some("Delete permanently".into());
+        let third_icon = select_visible_controls(
+            &[mutated_help],
+            &first_icon,
+            MAX_VISIBLE_CONTROLS,
+            Duration::from_secs(1),
+            || t0,
+            |_| true,
+            || "uuid_icon_mutated".into(),
+        );
+        assert_ne!(third_icon[0].id, first_icon[0].id);
+        let rejected_pipe = select_visible_controls(
+            &[icon_btn],
+            &[],
+            MAX_VISIBLE_CONTROLS,
+            Duration::from_secs(1),
+            || t0,
+            |_| true,
+            || "bad|uuid".into(),
+        );
+        assert!(rejected_pipe.is_empty());
+
+        // 4. Budget exhaustion breaks cleanly and keeps verified controls collected so far.
+        let mut tick = 0u64;
+        let mut bseq = 0u32;
+        let partial = select_visible_controls(
+            &rows,
+            &[],
+            MAX_VISIBLE_CONTROLS,
+            Duration::from_millis(120),
+            || {
+                let current = t0 + Duration::from_millis(tick);
+                tick += 40;
+                current
+            },
+            |_| true,
+            || {
+                bseq += 1;
+                format!("uuid_b_{bseq}")
+            },
+        );
+        assert_eq!(partial.len(), 2);
+        assert_eq!(partial[0].title.as_deref(), Some("退出"));
+        assert_eq!(partial[1].title.as_deref(), Some("取消"));
     }
 }

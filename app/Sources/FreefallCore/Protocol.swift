@@ -713,13 +713,17 @@ public struct WireCommand: Codable, Equatable, Sendable {
     /// refuse with `ax_focus_failed` rather than click or type at the
     /// element's centre when AX focus fails.
     public var ax_only: Bool?
+    /// True when the brain explicitly requests physical HID pixel/keyboard
+    /// dispatch (bypassing automatic AX/UIA execution interception while
+    /// preserving Gate 1-4 safety inspection).
+    public var prefer_hid: Bool?
     /// Require this specific click's text element, never the current keyboard destination alone.
     public var after_click: String?
     /// A verified folder row. Drive always double-clicks. Background binds only result-only requests.
     public var open_folder: ElementRef?
     public init(cmdID: String, line: String, frameSeq: UInt32? = nil, mode: String? = nil, element: ElementRef? = nil,
-                axOnly: Bool? = nil, frameTs: Double? = nil, epoch: Int? = nil, elapsedCreditMs: Double? = nil,
-                readonlyMode: Bool? = nil, sensitiveIntent: Bool? = nil,
+                axOnly: Bool? = nil, preferHid: Bool? = nil, frameTs: Double? = nil, epoch: Int? = nil,
+                elapsedCreditMs: Double? = nil, readonlyMode: Bool? = nil, sensitiveIntent: Bool? = nil,
                 confirmHandoff: Bool? = nil, confirmToken: String? = nil) {
         self.cmd_id = cmdID
         self.line = line
@@ -734,6 +738,7 @@ public struct WireCommand: Codable, Equatable, Sendable {
         self.mode = mode
         self.element = element
         self.ax_only = axOnly
+        self.prefer_hid = preferHid
     }
 }
 

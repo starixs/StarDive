@@ -165,6 +165,16 @@ public struct AXNode: CustomStringConvertible {
         AXUIElementSetAttributeValue(element, name as CFString, value) == .success
     }
 
+    /// Temporarily applies a per-element AX messaging timeout and unconditionally
+    /// restores the default global timeout (`0`) on exit so retained `AXNode`
+    /// handles never carry a lingering short timeout into later `AXPress`/`AXSet`.
+    func withMessagingTimeout<T>(_ seconds: Float, _ body: () -> T) -> T {
+        guard !CFEqual(element, AXNode.systemWide.element) else { return body() }
+        AXUIElementSetMessagingTimeout(element, seconds)
+        defer { AXUIElementSetMessagingTimeout(element, 0) }
+        return body()
+    }
+
     /// Hit test. On an application element the app itself answers, so this
     /// works even when other windows cover the point.
     public func element(at point: CGPoint) -> AXNode? {
@@ -218,7 +228,7 @@ public struct AXNode: CustomStringConvertible {
 
     public static let textRoles: Set<String> = ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"]
     public static let pressRoles: Set<String> = [
-        "AXButton", "AXCheckBox", "AXRadioButton", "AXMenuItem", "AXMenuButton", "AXPopUpButton",
+        "AXButton", "AXCheckBox", "AXSwitch", "AXRadioButton", "AXMenuItem", "AXMenuButton", "AXPopUpButton",
         "AXLink", "AXDisclosureTriangle", "AXMenuBarItem", "AXTab",
     ]
 

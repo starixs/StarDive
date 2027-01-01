@@ -181,6 +181,10 @@ def test_ephemeral_number_is_not_a_field_name_and_real_sensitive_names_remain():
     assert SafetyGate.fast_field(control(""))
     assert not SafetyGate.fast_field(control("verification-code"))
     assert not SafetyGate.fast_field(control("OTP1"))
+    for layer in ("dialog", "sheet", "popover", "menu"):
+        layered = row(1, "Search", "AXSearchField", layer=layer)
+        layered["id"] = "42fd52fb-11a0-471e-9979-24fbbcb7ab03|"
+        assert not SafetyGate.fast_field(table(layered).get(1)), layer
 
 
 @pytest.mark.parametrize(

@@ -140,5 +140,13 @@ import Testing
         #expect(try keys(LiveStop()).isSubset(of: known("LiveStop")))
         #expect(try keys(LiveStop(keepTask: true)).isSubset(of: known("LiveStop")))
         #expect(try keys(UIAction(surfaceID: "countdown_1", action: "timer_done", epoch: 3, context: ["ok": .bool(true)])).isSubset(of: known("UIAction")))
+        let preferHidCmd = WireCommand(cmdID: "c_hid", line: "click 120 80", frameSeq: 4, mode: "drive", preferHid: true)
+        #expect(preferHidCmd.prefer_hid == true)
+        #expect(try keys(preferHidCmd).isSubset(of: known("WireCommand")))
+        let decodedHid = try JSONDecoder().decode(
+            WireCommand.self,
+            from: Data(#"{"cmd_id":"c_hid2","line":"click 10 20","mode":"drive","prefer_hid":true}"#.utf8)
+        )
+        #expect(decodedHid.prefer_hid == true)
     }
 }

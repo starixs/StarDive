@@ -172,8 +172,10 @@ def test_fastbrain_command_and_ink_control_fields_validate():
         elapsed_credit_ms=120.5,
         readonly_mode=False,
         sensitive_intent=True,
+        prefer_hid=True,
     )
     assert not errors(envelope("computer.commands", {"cmds": [cmd], "frame_seq": 12, "frame_ts": 12.5, "epoch": 3}))
+    assert not errors(envelope("computer.commands", {"cmds": [cmd | {"prefer_hid": False}]}))
     for bad in (
         {"frame_ts": -0.1},
         {"epoch": -1},
@@ -181,6 +183,9 @@ def test_fastbrain_command_and_ink_control_fields_validate():
         {"elapsed_credit_ms": -1},
         {"readonly_mode": "yes"},
         {"sensitive_intent": "yes"},
+        {"prefer_hid": "yes"},
+        {"prefer_hid": 1},
+        {"prefer_hid": None},
     ):
         assert errors(envelope("computer.commands", {"cmds": [cmd | bad]})), bad
     ink = dict(
