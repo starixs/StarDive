@@ -123,6 +123,7 @@ from ..stardive.memory_policy import (
     resolve_managed_memory_policy,
     upgrade_context_to_managed_disk,
 )
+from freefall.stardive.eou import is_abort_phrase
 from freefall.stardive.focus_policy import (
     classify_ax_focus,
     describe_crop_region_zh,
@@ -197,7 +198,7 @@ from ..types import Frame
 from ..audio.mic_calibration import AudioEvalLog
 from ..stardive.audio_gate import AudioGate
 from .qwen_duplex import QwenDuplex
-from .qwen_native_vad import NativeVoiceTurn, QwenNativeVadDuplex
+from freefall.live.qwen_native_vad import NativeVoiceTurn, QwenNativeVadDuplex, analyze_fragment_safety
 from .speaker_lock import SpeakerExecutionLock
 from . import spoken_decision
 from .agent import live_platform, offers_open, windows_desktop_open
@@ -216,11 +217,16 @@ _SPEECH_SKIP_REASONS = frozenset(
 # and any new actions behind the input gate until explicitly classified.
 _VFS_VERBS = frozenset({"vfs_list", "vfs_read", "vfs_search", "vfs_patch"})
 _VFS_READ_VERBS = frozenset({"vfs_list", "vfs_read", "vfs_search"})
-_SPEECH_SAFE_VERBS = (
-    OVERLAY_VERBS
-    | _VFS_VERBS
-    | {"done", "answer", "ask", "note", "inspect", "load_history", "wait", "confirm_deny", "ui"}
-)
+_SPEECH_SAFE_VERBS = _VFS_READ_VERBS | {
+    "done",
+    "answer",
+    "ask",
+    "note",
+    "inspect",
+    "load_history",
+    "wait",
+    "confirm_deny",
+}
 _VFS_HINT_MAX_CHARS = 2400
 _VFS_READ_HINT_CONTENT_CHARS = 2000
 
@@ -971,6 +977,11 @@ class _LiveContext(ContextManager):
         self._pre_floor_steering_ids: set[int] = set()
         self._pre_floor_action_count = 0
         self._dialogue_enabled = True
+        self._turn_sensitive = False
+        self._turn_sensitive_secret = False
+
+    def _current_turn_sensitive(self, turn: TurnRecord | None = None) -> bool:
+        return bool(self._turn_sensitive or super()._current_turn_sensitive(turn))
 
     def _fail_pending_vfs_futures(self, error: str = "memory_disabled") -> None:
         for fut in list(self._pending_vfs_futures):
@@ -1311,7 +1322,10 @@ class _LiveContext(ContextManager):
             return
         sensitive = self._current_turn_sensitive(turn)
         scrub = batch_redactor()
-        turn.user_text = sanitize_memory_text(turn.user_text, scrub=scrub)
+        if self._turn_sensitive_secret and turn.user_text:
+            turn.user_text = "[REDACTED]"
+        else:
+            turn.user_text = sanitize_memory_text(turn.user_text, scrub=scrub)
         turn.assistant_text = sanitize_memory_text(text, redact_type_lines=sensitive, scrub=scrub)
         turn.receipt = sanitize_memory_text(receipt, scrub=scrub)
         self._record_step_summary(turn, scrub=scrub)
@@ -1762,6 +1776,10 @@ class QwenDirectLiveAgent:
         # both `speak=True` and explicit native-audio opt-in are set.
         self.speak = bool(speak) and (bool(native_audio_out) or os.environ.get("STARDIVE_QWEN_NATIVE_AUDIO") == "1")
         self._playback_until: float = 0.0
+        self._active_spoken_text: str = ""
+        self._spoken_text_at: float = 0.0
+        self._dispatch_pending_count: int = 0
+        self._unconfirmed_dispatch_seq: int = 0
         self.bypass_gate = bypass_gate
         cfg = getattr(session, "cfg", None)
         cfg_steps = getattr(cfg, "live_max_steps", LIVE_DEFAULT_MAX_STEPS)
@@ -2059,6 +2077,9 @@ class QwenDirectLiveAgent:
             "async_writes_completed": 0,
             "write_failures": 0,
             "barge_ins": 0,
+            "barge_coalesced": 0,
+            "barge_absorbed": 0,
+            "barge_aborts": 0,
             "takeovers": 0,
             "ttfts_ms": deque(maxlen=200),
             "stage_timings": deque(maxlen=200),
@@ -2461,12 +2482,23 @@ class QwenDirectLiveAgent:
             prompt += "\n" + QWEN_NATIVE_VOICE_RULES + "\n"
         return prompt
 
+    def _note_spoken_text(self, text: str) -> None:
+        if not self.speak or not text:
+            return
+        now = time.monotonic()
+        if now >= self._playback_until and (now - self._spoken_text_at) > 2.5:
+            self._active_spoken_text = ""
+        self._spoken_text_at = now
+        self._active_spoken_text = (self._active_spoken_text + text)[-400:]
+
     @property
     def is_voice_playing(self) -> bool:
         return bool(self.speak and time.monotonic() < self._playback_until)
 
     def _flush_voice_playback(self, *, cancel_actions: bool) -> None:
         self._playback_until = 0.0
+        self._active_spoken_text = ""
+        self._spoken_text_at = 0.0
         if not self.speak or self._closed:
             return
         with suppress(RuntimeError):
@@ -4151,9 +4183,26 @@ class QwenDirectLiveAgent:
             return False
         if self._has_active_or_queued_task():
             self._audio_paused = True
+            keep_busy_probe = False
             if self.native_vad:
-                self.native_vad.reset_gate()
-                self.native_vad.reset_candidate("cancelled")
+                cur_nv = self.native_vad.current
+                keep_busy_probe = bool(
+                    cur_nv is not None
+                    and not cur_nv.upload_started
+                    and (
+                        cur_nv.busy_probe_pending
+                        or (cur_nv.busy_probe_task is not None and not cur_nv.busy_probe_task.done())
+                        or (cur_nv.holding_dispatch and cur_nv.barge_in_ready())
+                        or (cur_nv.holding_dispatch and cur_nv.verification is not None)
+                    )
+                )
+                if keep_busy_probe:
+                    # Preserve an active stop/correction probe or speaker verification while muting
+                    # so "停" still aborts cleanly instead of prematurely releasing HOLD.
+                    self.native_vad.flush_for_pause()
+                else:
+                    self.native_vad.reset_gate()
+                    self.native_vad.reset_candidate("cancelled")
             if self.duplex:
                 self.duplex.reset_gate()
                 self.duplex.reset_candidate("cancelled", include_finishing=True)
@@ -4164,7 +4213,13 @@ class QwenDirectLiveAgent:
             if has_active:
                 if self.duplex:
                     self.duplex.mailbox.clear_all()
-                self._clear_audio_input(speech_reason="cancelled", cancel_tx=False, keep_text_turns=True)
+                if keep_busy_probe:
+                    # Keep HOLD armed while the flushed busy utterance finishes speaker/probe verdict.
+                    self._wake_when_settled = False
+                    self._pcm16_buf.clear()
+                    self._speech_authority = None
+                else:
+                    self._clear_audio_input(speech_reason="cancelled", cancel_tx=False, keep_text_turns=True)
             else:
                 # A complete utterance or text turn is already queued for `_loop`:
                 # stop accepting new audio without discarding that queued task.
@@ -4908,6 +4963,8 @@ class QwenDirectLiveAgent:
     ) -> None:
         if not text:
             return
+        if self.speak and not text_input:
+            self._note_spoken_text(text)
         extra: dict[str, Any] = {}
         if kind == "question":
             extra["kind"] = "question"
@@ -5477,7 +5534,16 @@ class QwenDirectLiveAgent:
                     )
                 )
             )
-            if not is_confirm_cont:
+            keep_unconfirmed_lock = bool(
+                native_vad_turn is not None
+                and (
+                    getattr(native_vad_turn, "inherited_unconfirmed_dispatch", False)
+                    or self._dispatch_pending_count > 0
+                    or self._unconfirmed_dispatch_seq
+                    > int(getattr(native_vad_turn, "onset_unconfirmed_dispatch_seq", self._unconfirmed_dispatch_seq))
+                )
+            )
+            if not is_confirm_cont and not keep_unconfirmed_lock:
                 self._reset_replay_state()
         if audio_pcm:
             await self.s.emit("live.activity", who="user", active=False)
@@ -5630,13 +5696,26 @@ class QwenDirectLiveAgent:
             else:
                 self.context.retire_previous_items = False
             self._voice_question = ""
-            readonly_intent = is_readonly_intent(user_note) or is_user_meta_complaint_to_ai(user_note)
-            sensitive_intent = is_sensitive_intent(user_note)
+            text_ro, text_sens, turn_has_secret = analyze_fragment_safety(user_note)
+            readonly_intent = bool(text_ro or is_user_meta_complaint_to_ai(user_note))
+            sensitive_intent = text_sens
         else:
-            readonly_intent = (
-                is_readonly_intent(voice_text) or is_user_meta_complaint_to_ai(voice_text) if voice_text else False
+            frag_prefix = (
+                (getattr(native_vad_turn, "preempted_fragment", "") or "").strip()
+                if native_vad_turn is not None
+                else ""
             )
-            sensitive_intent = is_sensitive_intent(voice_text) if voice_text else False
+            frag_ro, frag_sens, turn_has_secret = analyze_fragment_safety(frag_prefix, (voice_text or "").strip())
+            readonly_intent = bool(frag_ro or (voice_text and is_user_meta_complaint_to_ai(voice_text)))
+            sensitive_intent = frag_sens
+            if native_vad_turn is not None:
+                if getattr(native_vad_turn, "inherited_readonly", False):
+                    readonly_intent = True
+                if getattr(native_vad_turn, "inherited_sensitive", False):
+                    sensitive_intent = True
+                    turn_has_secret = True
+        self.context._turn_sensitive = sensitive_intent
+        self.context._turn_sensitive_secret = turn_has_secret
 
         if (
             audio_pcm
@@ -5716,6 +5795,67 @@ class QwenDirectLiveAgent:
             )
         fast_lane_text = user_note if text_input else local_transcript
         native_quit_text = (native_vad_turn.transcript or "").strip() if native_vad_turn is not None else ""
+        # Deterministic stop enforcement for native VAD voice turns when final ASR is already known:
+        # never rely purely on `_BARGE_IN_ANCHOR` prompt compliance when the user explicitly said "停/别动/取消任务".
+        if (
+            pending_confirm_for_turn is None
+            and native_vad_turn is not None
+            and native_quit_text
+            and is_abort_phrase(native_quit_text)
+        ):
+            try:
+                if self.speak:
+                    native_vad_turn.suppress_voice_audio = True
+                    if native_vad_turn.voice_audio_emitted:
+                        self._flush_voice_playback(cancel_actions=False)
+                if self.native_vad is not None:
+                    await self.native_vad.abort_turn(native_vad_turn, "barge_in_abort", preserve_goal=False)
+                else:
+                    native_vad_turn.cancel_event.set()
+                    native_vad_turn.stop_tx()
+                    if native_vad_turn.output_ids and isinstance(self.adapter, QwenRealtimeAdapter):
+                        with suppress(Exception):
+                            await self.adapter.discard_native_output(set(native_vad_turn.output_ids))
+                self._checkpoint_paused = False
+                self._takeover_paused = False
+                self._inspect_next_turn = None
+                self._pending_ask_options.clear()
+                self._awaiting_ask_reply = False
+                self._paused_voice_ask_goal = ""
+                self.context.clear_primary_goal(generation=_turn_write_gen())
+                if isinstance(self.adapter, QwenRealtimeAdapter):
+                    self.adapter.retire_active_goal()
+                self.stats["barge_aborts"] = int(self.stats.get("barge_aborts", 0)) + 1
+                native_vad_turn.reply_emitted = True
+                await self._emit_reply("已停止", text_input=False)
+                if not self._closed and not self.s.stopping and not self._has_queued_task():
+                    await self.s.label("Listening")
+                self._emit_diag_trace(
+                    turn=self.stats["turns"],
+                    ev="turn_end",
+                    **{"in": "voice"},
+                    mode=self.s.mode,
+                    steps=0,
+                    outcome="done",
+                    cruise=0,
+                    inspect=0,
+                    model_inspect=0,
+                    auto_inspect=0,
+                    hires_ok=0,
+                    hires_miss=0,
+                    verbs=["done"],
+                    dur_ms=round((time.monotonic() - turn_t0) * 1000),
+                )
+                return
+            finally:
+                self.context._turn_sensitive = False
+                self.context._turn_sensitive_secret = False
+                self._busy = False
+                if not self._closed and not self.s.stopping:
+                    if self.native_vad is not None:
+                        self.native_vad.arm_idle_disconnect()
+                    else:
+                        self._arm_idle_disconnect()
         if (
             pending_confirm_for_turn is None
             and native_vad_turn is not None
@@ -5763,6 +5903,8 @@ class QwenDirectLiveAgent:
                 self._trace("local_fast_lane", intent_kind="quit_self", match_ms=0.0, sent=False, ack=False)
                 return
             finally:
+                self.context._turn_sensitive = False
+                self.context._turn_sensitive_secret = False
                 self._busy = False
                 if not self._closed and not self.s.stopping:
                     if self.native_vad is not None:
@@ -5803,7 +5945,13 @@ class QwenDirectLiveAgent:
         unverified_typing = False
         pending_drive_visual_type_seq: int | None = None
         ws_retry_count = 0
+        turn_start_interrupt_seq = self._interrupt_seq
         turn_ws = getattr(self.adapter, "_ws", None)
+        owned_ws_ids: set[int] = set()
+        if turn_ws is not None:
+            owned_ws_ids.add(id(turn_ws))
+        if native_vad_turn is not None and getattr(native_vad_turn, "session_ws", None) is not None:
+            owned_ws_ids.add(id(native_vad_turn.session_ws))
         dispatched_at_turn_start = self.stats["commands_dispatched"]
         draws_at_turn_start = self.stats["draws_emitted"]
         zero_action_plain_reply = False
@@ -5817,6 +5965,8 @@ class QwenDirectLiveAgent:
             if unverified_typing or pending_drive_visual_type_seq is not None:
                 text = "未能核实文字是否写入目标输入框。" + (f"\n模型回复「{text}」" if text else "")
             if text:
+                if native_vad_turn is not None:
+                    native_vad_turn.reply_emitted = True
                 turn_replies.append(text)
                 await self._emit_reply(text, text_input=text_input)
 
@@ -5945,7 +6095,8 @@ class QwenDirectLiveAgent:
                 self._checkpoint_paused = False
                 self._takeover_paused = False
                 self._paused_voice_ask_goal = ""
-                self.context.queue_goal(voice_goal, "active", source="text", generation=_turn_write_gen())
+                if not sensitive_intent:
+                    self.context.queue_goal(voice_goal, "active", source="text", generation=_turn_write_gen())
             new_task = (had_failures and not self.context.failures) or (
                 bool(prev_goal_text) and self.context.active_primary_goal_text != prev_goal_text
             )
@@ -7189,6 +7340,14 @@ class QwenDirectLiveAgent:
                 ):
                     pending_drive_visual_type_seq = None
 
+                step_ws_cur = getattr(self.adapter, "_ws", None)
+                if step_ws_cur is not None:
+                    owned_ws_ids.add(id(step_ws_cur))
+                step_hs_cur = getattr(self.adapter, "_handshake_ws", None)
+                if step_hs_cur is not None:
+                    owned_ws_ids.add(id(step_hs_cur))
+                if step_native_turn is not None and getattr(step_native_turn, "session_ws", None) is not None:
+                    owned_ws_ids.add(id(step_native_turn.session_ws))
                 parser = DSLStreamParser()
                 raw_chunks: list[str] = []
                 executed: list[str] = []
@@ -7494,6 +7653,10 @@ class QwenDirectLiveAgent:
                             replied_this_step = True
                             return
                         if ev.kind != "ready" or ev.command is None:
+                            if ev.verb not in _SPEECH_SAFE_VERBS and self.holding_input():
+                                await self.wait_for_speech()
+                                if control != "continue" or self._cancel_event.is_set() or _step_frame_discarded():
+                                    return
                             await self._handle_stream_event(
                                 ev,
                                 raw_frame,
@@ -8796,8 +8959,12 @@ class QwenDirectLiveAgent:
                         break
 
                     if reference and step_native_turn is not None:
-                        # The first prediction lacked explicitly requested context. Drain it
-                        # without dispatch, then use the ordinary follow-up on the same socket.
+                        # The first prediction lacked explicitly requested context. Suppress any further
+                        # native voice audio and flush already-emitted audio before draining and re-running.
+                        if self.speak:
+                            step_native_turn.suppress_voice_audio = True
+                            if step_native_turn.voice_audio_emitted:
+                                self._flush_voice_playback(cancel_actions=False)
                         async for _ in step_native_turn.iter_deltas(cancel_event=self._cancel_event):
                             pass
                         if _step_frame_discarded():
@@ -8963,11 +9130,22 @@ class QwenDirectLiveAgent:
                                 elif self.replay:
                                     self.replay.detail("drained", delta=delta, control=control)
                     finally:
-                        keep_record = step_native_turn is None and not self._cancel_event.is_set()
-                        if keep_record:
-                            cur_ws = getattr(self.adapter, "_ws", None)
+                        cur_ws = getattr(self.adapter, "_ws", None)
+                        cur_hs = getattr(self.adapter, "_handshake_ws", None)
+                        # Only claim sockets observed during stream exit when no newer native-VAD
+                        # interruption has superseded this turn (prevents claiming a successor's WS
+                        # after a 1.5s drain timeout while preserving duplex mid-stream dial ownership).
+                        can_claim_ws = self.native_vad is None or (
+                            not self._cancel_event.is_set() and self._interrupt_seq == turn_start_interrupt_seq
+                        )
+                        if can_claim_ws:
                             if cur_ws is not None:
-                                turn_ws = cur_ws
+                                owned_ws_ids.add(id(cur_ws))
+                            if cur_hs is not None:
+                                owned_ws_ids.add(id(cur_hs))
+                        keep_record = step_native_turn is None and not self._cancel_event.is_set()
+                        if keep_record and cur_ws is not None:
+                            turn_ws = cur_ws
                         self._end_frame_upload(tracked_step_frames, record=keep_record)
                         self._last_step_upload_frames = ()
                     if self._cancel_event.is_set():
@@ -9032,6 +9210,10 @@ class QwenDirectLiveAgent:
                             and not _matches_pending_option(native_quit_post, pending_options)
                             and is_self_quit_intent(native_quit_post)
                         ):
+                            if step_native_turn is not None and self.speak:
+                                step_native_turn.suppress_voice_audio = True
+                                if step_native_turn.voice_audio_emitted:
+                                    self._flush_voice_playback(cancel_actions=False)
                             if (
                                 step_native_turn is not None
                                 and step_native_turn.output_ids
@@ -9063,6 +9245,37 @@ class QwenDirectLiveAgent:
                                     turn_verbs.append("quit_self")
                                     control = "asked"
                                 replied_this_step = True
+                        elif (
+                            step_native_turn is not None
+                            and index == 0
+                            and not executed
+                            and pending_confirm_for_turn is None
+                            and native_quit_post
+                            and is_abort_phrase(native_quit_post)
+                        ):
+                            if self.speak:
+                                step_native_turn.suppress_voice_audio = True
+                                if step_native_turn.voice_audio_emitted:
+                                    self._flush_voice_playback(cancel_actions=False)
+                            if step_native_turn.output_ids and isinstance(self.adapter, QwenRealtimeAdapter):
+                                with suppress(Exception):
+                                    await self.adapter.discard_native_output(set(step_native_turn.output_ids))
+                            self._checkpoint_paused = False
+                            self._takeover_paused = False
+                            self._inspect_next_turn = None
+                            self._pending_ask_options.clear()
+                            self._awaiting_ask_reply = False
+                            self._paused_voice_ask_goal = ""
+                            self.context.clear_primary_goal(generation=_turn_write_gen())
+                            if isinstance(self.adapter, QwenRealtimeAdapter):
+                                self.adapter.retire_active_goal()
+                            self.stats["barge_aborts"] = int(self.stats.get("barge_aborts", 0)) + 1
+                            await answer("已停止")
+                            executed.append("done")
+                            step_verbs.append("done")
+                            turn_verbs.append("done")
+                            control = "done"
+                            replied_this_step = True
                         else:
                             native_slow_reply: str | None = None
                             native_slow_status = "none"
@@ -9076,11 +9289,24 @@ class QwenDirectLiveAgent:
                                 and step_native_turn.transcript
                             ):
                                 native_tx = step_native_turn.transcript.strip()
+                                post_frag = (getattr(step_native_turn, "preempted_fragment", "") or "").strip()
+                                post_ro, post_sens, post_sec = analyze_fragment_safety(post_frag, native_tx)
+                                if post_sens:
+                                    sensitive_intent = True
+                                    self.context._turn_sensitive = True
+                                    if post_sec:
+                                        self.context._turn_sensitive_secret = True
+                                    if isinstance(self.adapter, QwenRealtimeAdapter):
+                                        self.adapter._pinned_voice_transcript = ""
+                                        self.adapter._active_voice_goal = ""
                                 native_slow_readonly = bool(
                                     readonly_intent
-                                    or is_readonly_intent(native_tx)
+                                    or getattr(step_native_turn, "inherited_readonly", False)
+                                    or post_ro
                                     or is_user_meta_complaint_to_ai(native_tx)
                                 )
+                                if native_slow_readonly:
+                                    readonly_intent = True
                                 native_slow_reply, native_slow_status = await self._try_slow_brain_qa(
                                     native_tx,
                                     authority=turn_authority,
@@ -9092,6 +9318,10 @@ class QwenDirectLiveAgent:
                                     turn_action_summaries=turn_action_summaries,
                                 )
                             if native_slow_status in ("done", "confirm_handoff"):
+                                if step_native_turn is not None and self.speak:
+                                    step_native_turn.suppress_voice_audio = True
+                                    if step_native_turn.voice_audio_emitted:
+                                        self._flush_voice_playback(cancel_actions=False)
                                 if (
                                     step_native_turn is not None
                                     and step_native_turn.output_ids
@@ -9991,9 +10221,12 @@ class QwenDirectLiveAgent:
                     safe_paused_tx = _sanitize_internal_voice_goal(paused_voice_tx or "")
                     if safe_paused_tx and not self.adapter._pinned_voice_transcript:
                         self.adapter._pinned_voice_transcript = safe_paused_tx
-            if self_quit_emitted:
+            if self_quit_emitted or sensitive_intent:
                 voice_goal = ""
-            if voice_goal and not revoked_mid_turn and not self_quit_emitted:
+                if sensitive_intent and isinstance(self.adapter, QwenRealtimeAdapter):
+                    self.adapter._active_voice_goal = ""
+                    self.adapter._pinned_voice_transcript = ""
+            if voice_goal and not revoked_mid_turn and not self_quit_emitted and not sensitive_intent:
                 self.context.queue_goal(
                     voice_goal,
                     goal_status,
@@ -10086,7 +10319,14 @@ class QwenDirectLiveAgent:
                         else (local_transcript or "").strip()
                     )
                 )
-                if not contains_sensitive_secret(recorded_user):
+                rec_frag = (
+                    (getattr(native_vad_turn, "preempted_fragment", "") or "").strip()
+                    if (not text_input and native_vad_turn is not None)
+                    else ""
+                )
+                _, rec_sens, rec_sec = analyze_fragment_safety(rec_frag, recorded_user)
+                rec_is_secret = bool(rec_sens or rec_sec)
+                if not rec_is_secret:
                     combined_reply = "\n".join(turn_replies)
                     turn_gen = _turn_write_gen()
                     self.context.queue_dialogue_turn(
@@ -10210,6 +10450,8 @@ class QwenDirectLiveAgent:
                 if self._cancel_event.is_set() and self._streaming_ink_active:
                     await self.s.emit("ink.draw", shape="clear", params={})
             finally:
+                self.context._turn_sensitive = False
+                self.context._turn_sensitive_secret = False
                 self._active_self_quit_confirm_authority = None
                 self._busy = False
                 self._ink_payload = ""
@@ -10243,12 +10485,27 @@ class QwenDirectLiveAgent:
                                 if getattr(self.duplex, "draining", None) is draining:
                                     self.duplex.draining = None
                 if self._cancel_event.is_set() and isinstance(self.adapter, QwenRealtimeAdapter):
+                    cur_ws_end = getattr(self.adapter, "_ws", None)
+                    cur_hs_end = getattr(self.adapter, "_handshake_ws", None)
+                    ws_foreign = cur_ws_end is not None and (
+                        id(cur_ws_end) not in owned_ws_ids
+                        and (turn_native_ref is None or cur_ws_end is not turn_native_ref.session_ws)
+                    )
+                    hs_foreign = cur_hs_end is not None and id(cur_hs_end) not in owned_ws_ids
                     if keep_live:
                         pass
+                    elif (ws_foreign or hs_foreign) and not self._closed:
+                        # A newer turn already opened or is handshaking a successor socket after drain timeout;
+                        # never close or retire the successor turn's WebSocket.
+                        if (is_steering_barge or preserve_takeover_goal) and not revoked_mid_turn:
+                            self.adapter._recovery_allowed = not self._memory_revoked
+                    elif cur_ws_end is None and cur_hs_end is None:
+                        if (is_steering_barge or preserve_takeover_goal) and not revoked_mid_turn and not self._closed:
+                            self.adapter._recovery_allowed = not self._memory_revoked
                     elif (is_steering_barge or preserve_takeover_goal) and not revoked_mid_turn and not self._closed:
-                        if not discarded_poisoned or getattr(self.adapter, "_ws", None) is not None:
+                        if not discarded_poisoned or cur_ws_end is not None:
                             await self.adapter.retire_socket(abort=True, preserve_goal=not self._memory_revoked)
-                    elif self._interrupt_reason != "memory_revoked" or self.adapter._ws is turn_ws:
+                    elif self._interrupt_reason != "memory_revoked" or cur_ws_end is turn_ws:
                         await self.adapter.close(abort=True)
                 elif discarded_poisoned and not turn_discard_retired and _should_retire_for_discard():
                     await self.adapter.retire_socket(
@@ -11189,9 +11446,22 @@ class QwenDirectLiveAgent:
             try:
                 began_ai = self._begin_ai_pointer_move(parsed.verb, parsed.args, raw_frame)
                 dispatch_t = self.s.clock.now()
+                owner_native_turn = self.native_vad.active if self.native_vad is not None else None
+                self._dispatch_pending_count += 1
+                if owner_native_turn is not None:
+                    owner_native_turn.dispatch_pending = True
                 try:
                     await self.s.live_act([line], step=step)
                 finally:
+                    self._dispatch_pending_count = max(0, self._dispatch_pending_count - 1)
+                    if step.sent and not getattr(step, "not_executed", False) and step.acknowledged_at is None:
+                        self._unconfirmed_dispatch_seq += 1
+                    if owner_native_turn is not None:
+                        owner_native_turn.dispatch_pending = False
+                        if step.sent and not getattr(step, "not_executed", False):
+                            owner_native_turn.dispatch_sent_count += 1
+                        if step.acknowledged_at is not None:
+                            owner_native_turn.dispatch_acked += 1
                     if dispatch_clock is not None and step.acknowledged_at is not None:
                         dispatch_clock.record(
                             dispatch_t=dispatch_t,
