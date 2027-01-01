@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "rule": "R-PROD-12",
+  "onset_packets": 5,
+  "clock": "same_tick",
+  "description": "Offline shared brain checks for both native clients. An existing question may be answered only by a reply that began while it was current. Packet counts precede installing or replacing the question.",
+  "cases": [
+    {"id": "reply_after_prompt", "initial_prompt": true, "new_prompt_after": null, "reply": "确认", "clicks": 1, "pending": false},
+    {"id": "reply_before_prompt", "initial_prompt": false, "new_prompt_after": 30, "reply": "确认", "clicks": 0, "pending": true},
+    {"id": "prompt_during_onset", "initial_prompt": false, "new_prompt_after": 3, "reply": "确认", "clicks": 0, "pending": true},
+    {"id": "replacement_during_onset", "initial_prompt": true, "new_prompt_after": 4, "reply": "确认", "clicks": 0, "pending": true},
+    {"id": "replacement_before_flush", "initial_prompt": true, "new_prompt_after": 30, "reply": "确认", "clicks": 0, "pending": true},
+    {"id": "deny_current_prompt", "initial_prompt": true, "new_prompt_after": null, "reply": "拒绝", "clicks": 0, "pending": false},
+    {"id": "early_denial", "initial_prompt": false, "new_prompt_after": 30, "reply": "拒绝", "clicks": 0, "pending": true}
+  ],
+  "upload": {
+    "close_code": 4400,
+    "diagnostics": 1,
+    "allow_raw_reason": false
+  }
+}
