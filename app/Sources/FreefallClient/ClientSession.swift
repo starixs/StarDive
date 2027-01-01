@@ -400,6 +400,9 @@ public final class ClientSession {
         let isClick: Bool
         let isFocusKey: Bool
         let createdAt: Double
+        var controlTable: String? = nil
+        var controlID: String? = nil
+        var controlSnapshot: ElementSnapshot? = nil
     }
     private struct Gate3AnimatedTargetMemo: Sendable {
         let point: CGPoint
@@ -624,6 +627,9 @@ public final class ClientSession {
         overlay?.model.onLog = { [weak self] line in self?.events.log(line) }
         overlay?.model.onConfirm = { [weak self] id, ok in
             self?.decisionAudio.removeAll()
+            if let cmdID = self?.pendingConfirmCmdIDs.removeValue(forKey: id), ok {
+                self?.approvedConfirmCmdIDs.insert(cmdID)
+            }
             self?.events.confirmationAnswered(id, ok)
             self?.send(EventType.confirmReply, ConfirmReply(confirmID: id, approved: ok))
         }
@@ -783,6 +789,8 @@ public final class ClientSession {
         lastFocus = nil
         lastFocusAfter = nil
         sharedFocusPID = nil
+        pendingConfirmCmdIDs.removeAll()
+        approvedConfirmCmdIDs.removeAll()
         reports.discardRead()
         invalidThrough = history.latest?.seq
         generationLock.withLock {
@@ -1205,6 +1213,8 @@ public final class ClientSession {
         directoryOptions.removeAll()
         visibleControls = nil
         controlToken = nil
+        pendingConfirmCmdIDs.removeAll()
+        approvedConfirmCmdIDs.removeAll()
         tableEpoch = UUID()
         tables.removeAll()
     }
@@ -1604,8 +1614,59 @@ public final class ClientSession {
         }
     }
 
-    private var visibleControls: VisibleControls?
-    private var controlToken: String?
+    var visibleControls: VisibleControls?
+    var controlToken: String?
+    /// Tracks explicit user approvals of server `confirm.request` cards by `cmd_id`
+    /// so user-approved `ax.controls.confirm` commands are not dead-ended by local Gate 4.
+    private var pendingConfirmCmdIDs: [String: String] = [:]
+    private var approvedConfirmCmdIDs: Set<String> = []
+
+    /// Gate 4 semantic check for `ui_*` visible controls (`ax.controls` v2).
+    /// Returns a non-nil reason when local Gate 4 requires confirmation/refusal.
+    static func visibleControlGate4Reason(
+        row: AXElementInfo,
+        sensitiveIntent: Bool,
+        confirmRequestApproved: Bool,
+        needsDirectReview: Bool,
+        confirmationsEnabled: Bool = true
+    ) -> String? {
+        if confirmRequestApproved || !confirmationsEnabled { return nil }
+        let isLayeredOrDialog = row.dialog != nil || row.layer != nil
+        guard isLayeredOrDialog || needsDirectReview else { return nil }
+        let nativeID: String = {
+            guard let id = row.id, let sep = id.firstIndex(of: "|") else { return row.id ?? "" }
+            return String(id[id.index(after: sep)...])
+        }()
+        var label = row.label ?? ""
+        var help = row.help ?? ""
+        let placeholder = row.placeholder ?? ""
+        if label.isEmpty, !placeholder.isEmpty {
+            label = placeholder
+        } else if !placeholder.isEmpty, placeholder != label, !help.contains(placeholder) {
+            help = help.isEmpty ? placeholder : "\(help) \(placeholder)"
+        }
+        let snap = AXTargetSnapshot(
+            role: row.role,
+            title: row.title ?? "",
+            label: label,
+            help: help,
+            identifier: nativeID,
+            dialog: row.dialog ?? ""
+        )
+        if let keyword = LocalAXGuard.matchRiskKeyword(in: snap, forReturnSubmit: false) {
+            return keyword
+        }
+        if sensitiveIntent, LocalAXGuard.isGenericOrEmpty(snap, forReturnSubmit: false) {
+            return "sensitive_intent_generic"
+        }
+        if (row.layer == "dialog" || row.layer == "sheet"),
+           (row.dialog == nil || row.dialog!.isEmpty),
+           LocalAXGuard.isGenericOrEmpty(snap, forReturnSubmit: false)
+        {
+            return "unlabeled_modal_generic"
+        }
+        return nil
+    }
 
     private func queryControls(_ q: AXQuery, seq: UInt32) {
         func reply(_ rows: VisibleControls? = nil) {
@@ -2421,6 +2482,9 @@ public final class ClientSession {
         // A new question supersedes the previous action, including a pending direct handoff.
         pendingConfirmApproval = nil
         gate3AnimatedMemo = nil
+        if let cmdID = r.cmd_id, !cmdID.isEmpty {
+            pendingConfirmCmdIDs[r.confirm_id] = cmdID
+        }
         if let previous = overlay?.model.confirm, previous.id != r.confirm_id {
             overlay?.model.answerConfirm(false)
         }
@@ -2441,6 +2505,9 @@ public final class ClientSession {
                                    requestWindow: r.countdown_s)
         } else {
             let ok = config.autoConfirm ?? false
+            if let cmdID = pendingConfirmCmdIDs.removeValue(forKey: r.confirm_id), ok {
+                approvedConfirmCmdIDs.insert(cmdID)
+            }
             events.log("confirmation \(ok ? "approved" : "denied") by --confirm policy")
             send(EventType.confirmReply, ConfirmReply(confirmID: r.confirm_id, approved: ok))
         }
@@ -2932,6 +2999,24 @@ public final class ClientSession {
             finish(cmd, ExecOutcome(ok: false, error: error, via: "none"))
             return
         }
+        if cmd.prefer_hid == true,
+           cmd.ax_only == true || cmd.element != nil || command.element != nil
+            || cmd.after_click != nil || cmd.open_folder != nil
+        {
+            if cmd.confirm_token != nil {
+                pendingConfirmApproval = nil
+            } else {
+                switch command {
+                case .release, .releaseMouse, .wait, .say, .done, .note, .taskAdd, .taskActivate, .taskDone, .inspect:
+                    break
+                default:
+                    pendingConfirmApproval = nil
+                }
+            }
+            finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
+            finish(cmd, ExecOutcome(ok: false, error: "bad_command: prefer_hid conflicts with ax_only, element, after_click, or open_folder", via: "none"))
+            return
+        }
         // Single-screen isolation (`R-G2-03` / `ERR-PROBE-03`): validate explicit
         // `cmd.target.display` against the shared display across ALL acting modes
         // (both directPixels and non-direct Drive/Background commands).
@@ -3152,6 +3237,7 @@ public final class ClientSession {
                 return p
             }
             guard let claimed,
+                  claimed.controlTable == nil,
                   clock.now() - claimed.createdAt <= 300.0,
                   claimed.surface == surface else {
                 finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
@@ -3627,6 +3713,7 @@ public final class ClientSession {
                     }
                 } else {
                     out = backend.execute(command, mapping: mapping, directPixels: directPixels,
+                                      preferHID: cmd.prefer_hid == true,
                                       commandID: liveID, afterClick: cmd.after_click,
                                       afterClickMaxAgeMs: afterClickMaxAgeMs,
                                       folder: folder, reviewedProcess: owner,
@@ -3665,8 +3752,29 @@ public final class ClientSession {
                 frameTs: cmd.frame_ts, capturedTs: frameCapturedTs, epoch: cmd.epoch, recordEpoch: false
             ).errorCode
         }
+        if cmd.confirm_token == nil && command.isMutating {
+            pendingConfirmApproval = nil
+        }
         if let ref = cmd.element, ref.table.hasPrefix("ui_") {
-            defer { controlToken = nil }
+            var keepControlToken = false
+            defer { if !keepControlToken { controlToken = nil } }
+            let confirmedByRequest = approvedConfirmCmdIDs.remove(cmd.cmd_id) != nil
+            let surface = surfaceEpoch
+            let claimedToken: PendingConfirmApproval?
+            if let incomingToken = cmd.confirm_token {
+                claimedToken = generationLock.withLock {
+                    guard let p = _pendingConfirmApproval, p.token == incomingToken else { return nil }
+                    _pendingConfirmApproval = nil
+                    return p
+                }
+                guard claimedToken != nil else {
+                    finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
+                    finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+                    return
+                }
+            } else {
+                claimedToken = nil
+            }
             guard ref.n == command.element, controlToken == ref.table, userDirectoryTask, activeTaskID != nil,
                   let rows = visibleControls, rows.token == ref.table, !takeoverPending, !seedActions,
                   let row = rows.entries.first(where: { $0.info.n == ref.n }),
@@ -3674,7 +3782,71 @@ public final class ClientSession {
                 finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
                 return
             }
-            let surface = surfaceEpoch
+            var confirmedByToken = false
+            if let claimed = claimedToken {
+                guard !claimed.isClick, !claimed.isFocusKey,
+                      clock.now() - claimed.createdAt <= 300.0,
+                      claimed.surface == surface,
+                      claimed.line == cmd.line,
+                      claimed.controlTable == ref.table,
+                      claimed.controlID == row.info.id,
+                      claimed.controlSnapshot == row.snapshot else {
+                    finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
+                    finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+                    return
+                }
+                confirmedByToken = true
+            }
+            let directReview = needsDirectReview(cmd)
+            let gate4Reason = (command.isMutating && !confirmedByToken)
+                ? Self.visibleControlGate4Reason(
+                    row: row.info,
+                    sensitiveIntent: cmd.sensitive_intent == true,
+                    confirmRequestApproved: confirmedByRequest,
+                    needsDirectReview: directReview,
+                    confirmationsEnabled: config.confirmations
+                )
+                : nil
+            if let gate4Reason {
+                if cmd.confirm_handoff == true, cmd.confirm_token == nil {
+                    let token = "cfm_" + UUID().uuidString.replacingOccurrences(of: "-", with: "")
+                    let label = row.info.title ?? row.info.label ?? gate4Reason
+                    let summary = tr("操作控件「\(label)」", "Act on control \"\(label)\"")
+                    pendingConfirmApproval = PendingConfirmApproval(
+                        token: token,
+                        verb: command.verb,
+                        line: cmd.line,
+                        globalPoint: nil,
+                        dropPoint: nil,
+                        waypoints: [],
+                        surface: surface,
+                        recipient: nil,
+                        snapshot: nil,
+                        isClick: false,
+                        isFocusKey: false,
+                        createdAt: clock.now(),
+                        controlTable: ref.table,
+                        controlID: row.info.id,
+                        controlSnapshot: row.snapshot
+                    )
+                    keepControlToken = true
+                    finalReviewGate.recordVeto(.gate4HighRiskSemantic)
+                    finish(cmd, ExecOutcome(
+                        ok: false,
+                        error: "local_ax_guard_confirm",
+                        via: "none",
+                        observed: [
+                            "posted": "0",
+                            "confirm_token": token,
+                            "confirm_summary": summary,
+                        ]
+                    ))
+                    return
+                }
+                finalReviewGate.recordVeto(.gate4HighRiskSemantic)
+                finish(cmd, ExecOutcome(ok: false, error: "local_ax_guard_cancelled", via: "none", observed: ["posted": "0"]))
+                return
+            }
             work.async { [weak self] in
                 guard let self, self.generation == ticket, !self.hasPendingTakeoverStop else { return }
                 let outcome: ExecOutcome

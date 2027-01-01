@@ -292,6 +292,18 @@ fn every_brain_example_parses() {
     );
     let bad_env = json!({"type": "frame.request", "id": "e", "session": "s", "ts": 1.0, "data": {}});
     assert!(BrainEvent::parse(&bad_env.to_string()).is_err());
+
+    let prefer_hid_env = json!({
+        "type": "computer.commands",
+        "id": "e",
+        "session": "s",
+        "ts": 1.0,
+        "data": {"cmds": [{"cmd_id": "c_hid", "line": "click 10 20", "mode": "drive", "prefer_hid": true}]}
+    });
+    let BrainEvent::Commands(batch) = BrainEvent::parse(&prefer_hid_env.to_string()).unwrap() else {
+        panic!("expected commands")
+    };
+    assert_eq!(batch.cmds[0].prefer_hid, Some(true));
 }
 
 /// A window with a "Delete report?" dialog, as the Windows and Linux

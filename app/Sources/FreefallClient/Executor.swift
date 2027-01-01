@@ -808,6 +808,7 @@ public final class Executor {
     }
 
     public func execute(_ cmd: Command, mapping: Mapping?, directPixels: Bool = false,
+                        preferHID: Bool = false,
                         commandID: String? = nil, afterClick: String? = nil,
                         afterClickMaxAgeMs: Double = 5000,
                         folder: ElementEntry<AXNode>? = nil, reviewedProcess: ProcessIdentity? = nil,
@@ -875,13 +876,14 @@ public final class Executor {
         if case .type = cmd, shortcutModifierHeld {
             return ExecOutcome(ok: false, error: Self.modifiedTypeRefused, via: "none")
         }
+        let allowAX = preferAX && !preferHID
         if folder != nil && !((mode == .background || mode == .drive) &&
-            preferAX && held.isEmpty && !directPixels &&
+            allowAX && held.isEmpty && !directPixels &&
             commandID == nil && afterClick == nil && Self.isFolderGesture(cmd)) {
             return ExecOutcome(ok: false, error: "stale_target", via: "none")
         }
         if let afterClick {
-            guard case .type(let text) = cmd, mode == .background, preferAX, held.isEmpty,
+            guard case .type(let text) = cmd, mode == .background, allowAX, held.isEmpty,
                   let binding, binding.id == afterClick, binding.target.pid == lastPID,
                   targetAlive(binding.target), matchesLiveOpen(binding.target.pid, commandID: commandID),
                   acceptsSharedDisplayKey(binding.target.pid), clock.ms(since: binding.time) <= afterClickMaxAgeMs,
@@ -1164,7 +1166,8 @@ public final class Executor {
             return ExecOutcome(ok: true, via: via, postedAt: t, observed: observed, planned: planned, cursor: cursor)
         case .background:
             return background(cmd, planned: planned, planHeld: planHeld, cursor: cursor, selection: selection,
-                              directPixels: directPixels && cursor != nil, commandID: commandID, directory: directory,
+                              directPixels: directPixels && cursor != nil, allowAX: allowAX,
+                              commandID: commandID, directory: directory,
                               folder: folder, reviewedProcess: reviewedProcess)
         }
     }
@@ -1347,7 +1350,7 @@ public final class Executor {
     }
 
     func background(_ cmd: Command, planned: [OSEvent], planHeld: HeldState, cursor: CGPoint?, selection: SelectedAll?,
-                    directPixels: Bool, commandID: String? = nil, directory: FileRowSelection? = nil,
+                    directPixels: Bool, allowAX: Bool = true, commandID: String? = nil, directory: FileRowSelection? = nil,
                     folder: ElementEntry<AXNode>? = nil, reviewedProcess: ProcessIdentity? = nil) -> ExecOutcome {
         func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none", planned: planned, cursor: cursor) }
 
@@ -1412,7 +1415,7 @@ public final class Executor {
         }
         lastPID = pid
         launchingPath = nil  // a click on another app names where keys go now
-        if let selection, case .type(let text) = cmd {
+        if allowAX, let selection, case .type(let text) = cmd {
             return replaceSelection(selection, text: text, pid: pid, requested: nil, planned: planned)
         }
         if let folder {
@@ -1427,7 +1430,7 @@ public final class Executor {
         switch cmd {
         // A double click is a gesture. AXOpen can change selection and
         // return an error both when it opens and when it does nothing.
-        case .click(_, _, .left, 1) where preferAX && held.isEmpty:
+        case .click(_, _, .left, 1) where allowAX && held.isEmpty:
             guard let p = cursor else { return fail("no_frame_mapping") }
             if directPixels || reviewedProcess != nil, let capture {
                 let hit = pixelHit(capture.pid, p)
@@ -1439,9 +1442,9 @@ public final class Executor {
                       let out = axClick(hit, planned: planned, cursor: p) {
                 return out
             }
-        case .type(let text) where preferAX:
+        case .type(let text) where allowAX:
             if let out = axType(text, app: app, planned: planned) { return out }
-        case .press(let keys) where preferAX && Self.isSelectAll(keys, held: planHeld):
+        case .press(let keys) where allowAX && Self.isSelectAll(keys, held: planHeld):
             if let node = app.focused, node.pid == pid, node.isText, !node.isSecure {
                 guard let process = ProcessIdentity.of(pid) else { return fail("stale_target") }
                 return selectAll(field: AXTextField(node), pid: pid, planned: planned) { requested in
@@ -1451,7 +1454,7 @@ public final class Executor {
                     return requested.map { CFEqual($0.element, focused.element) } ?? true
                 }
             }
-        case .press(let keys) where preferAX && keys.count == 1:
+        case .press(let keys) where allowAX && keys.count == 1:
             if let out = axPress(keys[0], app: app, planned: planned) { return out }
         default:
             break
@@ -1767,6 +1770,14 @@ public final class Executor {
         let matchesFocus: (AXNode?) -> Bool
         let range: NSRange
         let valueHash: Int  // detect edits without retaining the field's text
+    }
+
+    func seedSelectedAllForTest(pid: pid_t, field: AXTextField) {
+        lastPID = pid
+        stateLock.withLock {
+            _selectedAll = SelectedAll(pid: pid, field: field, matchesFocus: { _ in true },
+                                       range: NSRange(location: 0, length: 3), valueHash: "old".hashValue)
+        }
     }
 
     static func isSelectAll(_ keys: [String], held: HeldState) -> Bool {
@@ -2256,6 +2267,8 @@ public final class Executor {
         var dialogMatches = true
         if let text = expected.dialog, expected.rowID == nil {
             dialogMatches = ElementContext.currentDialogText(from: node.parent) { isCurrent() && !cancelled && $0.pid == pid } == text
+        } else if expected.dialog == nil, expected.layer != nil, expected.rowID == nil {
+            dialogMatches = ElementContext.currentDialogText(from: node.parent) { isCurrent() && !cancelled && $0.pid == pid } == nil
         }
         let now = ElementReader.snapshot(node)
         if let why = ElementCheck.changed(expected, now) { return fail("stale_target", why) }
@@ -2296,7 +2309,8 @@ public final class Executor {
         let t = clock.now()
 
         func focus() -> Bool {
-            isCurrent() && !cancelled && node.set(kAXFocusedAttribute, kCFBooleanTrue)
+            AXUIElementSetMessagingTimeout(node.element, 0)
+            return isCurrent() && !cancelled && node.set(kAXFocusedAttribute, kCFBooleanTrue)
         }
         // The pixel path at the element's centre, for elements without the AX action.
         func atCenter(_ c: Command) -> ExecOutcome {
@@ -2317,6 +2331,7 @@ public final class Executor {
                 if focus() { return ExecOutcome(ok: true, via: "ax-focus", postedAt: t, observed: node.summary, cursor: center) }
             } else if node.actions.contains(kAXPressAction) {
                 guard isCurrent(), !cancelled else { return fail("stale_target") }
+                AXUIElementSetMessagingTimeout(node.element, 0)
                 guard node.perform(kAXPressAction) else {
                     return ExecOutcome(ok: false, error: "press_unverified", via: "ax-press", postedAt: t,
                                        observed: ["posted": "1"], cursor: center)

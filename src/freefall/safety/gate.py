@@ -2419,8 +2419,8 @@ class SafetyGate:
         eligible = role == "field" if windows_edit else role in FAST_INPUT_ROLES
         if not eligible or "secure" in f"{role} {el.get('subrole') or ''}".lower():
             return False
-        if not element_name(el) or element_dialog(el):
-            return False  # unnamed, or in a dialog: the screen decides
+        if not element_name(el) or element_dialog(el) or el.get("layer"):
+            return False  # unnamed, or in a dialog/sheet/popover/menu layer: the screen decides
         names = element_names(el)
         return bool(names) and all(fast_name_ok(n) for n in names)
 

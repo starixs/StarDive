@@ -43,7 +43,9 @@ public enum AXSearch {
     /// Return there search without asking, and never trusts a field's label
     /// for that ("Email address" is a form field).
     public static func reportedRole(role: String, subrole: String) -> String {
-        role == "AXTextField" && subrole == "AXSearchField" ? "AXSearchField" : role
+        if role == "AXTextField" && subrole == "AXSearchField" { return "AXSearchField" }
+        if role == "AXCheckBox" && subrole == "AXSwitch" { return "AXSwitch" }
+        return role
     }
 
     public static func elements(of a: NSRunningApplication?, mapping: Mapping?, limit: Int = 300, maxNodes: Int = 4000) -> (String?, [AXElementInfo]) {
@@ -54,31 +56,104 @@ public enum AXSearch {
     /// The walk behind `elements` and the element table (`ElementReader`):
     /// each listed element with its AX handle.
     static func collect(of a: NSRunningApplication?, mapping: Mapping?, limit: Int, maxNodes: Int,
-                        trackRows: Bool = false) -> (String?, [(AXNode, AXElementInfo, String?)]) {
+                        trackRows: Bool = false, deadline: TimeInterval? = nil,
+                        allowedRoles: Set<String>? = nil,
+                        now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) -> (String?, [(AXNode, AXElementInfo, String?)]) {
         guard let a, let m = mapping else { return (nil, []) }
         let root = AXNode.application(pid: a.processIdentifier)
+        let bounded = deadline != nil
+        func timed<T>(_ node: AXNode, _ body: () -> T) -> T {
+            guard let deadline else { return body() }
+            let timeout = Float(min(0.05, max(0.005, deadline - now())))
+            return node.withMessagingTimeout(timeout, body)
+        }
         func inheritedContext(_ node: AXNode) -> (dialog: String, row: String?) {
             var row: String?
-            let dialog = ElementContext.inheritedDialogText(node) { parent in
-                if trackRows, row == nil, parent.pid == a.processIdentifier { row = parent.identifier.nilIfEmpty }
+            if let deadline, now() >= deadline { return ("", nil) }
+            if !bounded {
+                let dialog = ElementContext.inheritedDialogText(node) { parent in
+                    if trackRows, row == nil, parent.pid == a.processIdentifier {
+                        row = parent.identifier.nilIfEmpty
+                    }
+                }
+                return (dialog, row)
+            }
+            var dialog = ""
+            var p = timed(node) { node.parent }
+            for _ in 0..<32 {
+                if let deadline, now() >= deadline { break }
+                guard let cur = p else { break }
+                let attrs = timed(cur) { cur.attributes([kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXIdentifierAttribute]) }
+                let role = attrs.string(kAXRoleAttribute) ?? ""
+                let subrole = attrs.string(kAXSubroleAttribute) ?? ""
+                if isSecure(role: role, subrole: subrole) { break }
+                if trackRows, row == nil, role == "AXRow", timed(cur, { cur.pid == a.processIdentifier }) {
+                    row = attrs.string(kAXIdentifierAttribute)?.nilIfEmpty
+                }
+                if dialog.isEmpty {
+                    let title = attrs.string(kAXTitleAttribute) ?? ""
+                    let own = title.isEmpty ? (attrs.string(kAXDescriptionAttribute) ?? "") : title
+                    if ElementContext.isDialog(role: role, subrole: subrole, title: own) {
+                        let kids = timed(cur) { cur.children }
+                        dialog = dialogText(
+                            roots: kids,
+                            title: own,
+                            deadline: deadline,
+                            now: now,
+                            read: { n, names in timed(n) { n.attributes(names) } },
+                            children: { n in
+                                if let deadline, now() >= deadline { return [] }
+                                return timed(n) { n.children }
+                            }
+                        )
+                    }
+                }
+                if (!trackRows || row != nil) && !dialog.isEmpty { break }
+                if role == "AXWindow" || role == "AXApplication" { break }
+                p = timed(cur) { cur.parent }
             }
             return (dialog, row)
         }
         let sharedArea = CGRect(x: m.display.x, y: m.display.y, width: m.display.widthPt, height: m.display.heightPt)
-        let windows = root.allWindows.filter { win in
-            guard let f = win.frame, !f.isEmpty, !f.isNull, !f.isInfinite else { return true }
+        var windows = timed(root) { root.allWindows }.filter { win in
+            if let deadline, now() >= deadline { return false }
+            guard let f = timed(win, { win.frame }), !f.isEmpty, !f.isNull, !f.isInfinite else { return true }
             return f.intersects(sharedArea)
         }
-        let transient = transientRoots(root, windows: windows).map {
+        // Keep `orderedWindows` strictly front-to-back (focused -> main -> remaining)
+        // for `transientRoots`, then pass `roots` reversed to LIFO `collect` so
+        // focused-window sheets/dialogs and the focused window pop first.
+        let orderedWindows: [AXNode]
+        if bounded, windows.count > 1 {
+            var prioritized: [AXNode] = []
+            let preferred = timed(root) {
+                [root.node(kAXFocusedWindowAttribute), root.node(kAXMainWindowAttribute)].compactMap { $0 }
+            }
+            for pref in preferred {
+                if let idx = windows.firstIndex(where: { CFEqual($0.element, pref.element) }) {
+                    prioritized.append(windows.remove(at: idx))
+                }
+            }
+            orderedWindows = prioritized + windows
+        } else {
+            orderedWindows = windows
+        }
+        let transient = transientRoots(root, windows: orderedWindows, deadline: deadline, now: now).map {
             let context = inheritedContext($0.node)
             return (node: $0.node, layer: $0.layer, dialog: context.dialog, row: context.row)
         }
-        let found = collect(roots: windows, transient: transient, mapping: m, limit: limit, maxNodes: maxNodes,
-                            read: { $0.attributes($1) }, children: { $0.children },
+        let walkRoots = bounded ? Array(orderedWindows.reversed()) : orderedWindows
+        let found = collect(roots: walkRoots, transient: transient, mapping: m, limit: limit, maxNodes: maxNodes,
+                            deadline: deadline, allowedRoles: allowedRoles, now: now,
+                            read: { node, names in timed(node) { node.attributes(names) } },
+                            children: { node in
+                                if let deadline, now() >= deadline { return [] }
+                                return timed(node) { node.children }
+                            },
                             isSame: { CFEqual($0.element, $1.element) },
                             rowIdentifier: { node, listed in
-                                guard trackRows, node.pid == a.processIdentifier else { return nil }
-                                return (listed ?? node.identifier).nilIfEmpty
+                                guard trackRows, timed(node, { node.pid == a.processIdentifier }) else { return nil }
+                                return (listed ?? timed(node, { node.identifier })).nilIfEmpty
                             })
         return (a.localizedName, found)
     }
@@ -86,6 +161,9 @@ public enum AXSearch {
     /// The same bounded walk for native AX handles and offline fixture nodes.
     static func collect<Node>(roots: [Node], transient: [(node: Node, layer: String, dialog: String, row: String?)] = [],
                               mapping m: Mapping, limit: Int, maxNodes: Int,
+                              deadline: TimeInterval? = nil,
+                              allowedRoles: Set<String>? = nil,
+                              now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
                               read: (Node, [String]) -> AXAttributes, children: (Node) -> [Node],
                               isSame: (Node, Node) -> Bool = { _, _ in false },
                               rowIdentifier: (Node, String?) -> String? = { _, _ in nil }) -> [(Node, AXElementInfo, String?)] {
@@ -96,18 +174,21 @@ public enum AXSearch {
         stack += transient.reversed().map { ($0.node, "", $0.dialog, $0.layer, true, $0.row) }
         var seen = 0
         while let (n, ancestor, dialog, inherited, isRoot, rowID) = stack.popLast(), seen < maxNodes, out.count < limit {
+            if let deadline, now() >= deadline { break }
             seen += 1
             if !isRoot, transient.contains(where: { isSame($0.node, n) }) { continue }
             let identity = read(n, [kAXRoleAttribute, kAXSubroleAttribute])
             let role = identity.string(kAXRoleAttribute) ?? "", subrole = identity.string(kAXSubroleAttribute) ?? ""
             if isSecure(role: role, subrole: subrole) { continue }  // and nothing under it
             let layer = ElementContext.layer(role: role, subrole: subrole) ?? inherited
-            let names = roles.contains(role) ? [kAXTitleAttribute, kAXDescriptionAttribute, kAXPositionAttribute, kAXSizeAttribute]
-                                            : [kAXTitleAttribute, kAXDescriptionAttribute]
+            let normalizedRole = reportedRole(role: role, subrole: subrole)
+            let matchesRole = roles.contains(role) && (allowedRoles?.contains(normalizedRole) ?? true)
+            let names = matchesRole ? [kAXTitleAttribute, kAXDescriptionAttribute, kAXPositionAttribute, kAXSizeAttribute]
+                                    : [kAXTitleAttribute, kAXDescriptionAttribute]
             let display = read(n, names)
             let title = display.string(kAXTitleAttribute) ?? "", label = display.string(kAXDescriptionAttribute) ?? ""
             var listedID: String?
-            if roles.contains(role), let f = display.frame, f.width > 1, f.height > 1,
+            if matchesRole, let f = display.frame, f.width > 1, f.height > 1,
                let p0 = m.toShot(f.minX, f.minY), let p1 = m.toShot(min(f.maxX, m.display.x + m.display.widthPt - 0.5),
                                                                      min(f.maxY, m.display.y + m.display.heightPt - 0.5))
             {
@@ -118,9 +199,9 @@ public enum AXSearch {
                 let help = String((detail.string(kAXHelpAttribute) ?? "").prefix(ElementContext.nameLimit))
                 let value = String((detail.string(kAXValueAttribute) ?? "").prefix(120))
                 let named = !(title.isEmpty && label.isEmpty && id.isEmpty && placeholder.isEmpty && value.isEmpty)
-                if named || ElementContext.listsUnnamed(pressable: AXNode.pressRoles.contains(role), help: help, ancestor: ancestor) {
+                if named || ElementContext.listsUnnamed(pressable: AXNode.pressRoles.contains(normalizedRole), help: help, ancestor: ancestor) {
                     let unnamed = title.isEmpty && label.isEmpty && placeholder.isEmpty && help.isEmpty && id.isEmpty
-                    out.append((n, AXElementInfo(role: reportedRole(role: role, subrole: subrole), title: title.nilIfEmpty, label: label.nilIfEmpty, placeholder: placeholder.nilIfEmpty,
+                    out.append((n, AXElementInfo(role: normalizedRole, title: title.nilIfEmpty, label: label.nilIfEmpty, placeholder: placeholder.nilIfEmpty,
                                                  id: id.nilIfEmpty, value: value.nilIfEmpty,
                                                  x: p0.x, y: p0.y, w: max(1, p1.x - p0.x), h: max(1, p1.y - p0.y),
                                                  help: help.nilIfEmpty, ancestor: unnamed ? ancestor.nilIfEmpty : nil,
@@ -129,12 +210,13 @@ public enum AXSearch {
             }
             // Text fields and buttons rarely hold more actionable children.
             if !AXNode.textRoles.contains(role) {
+                if let deadline, now() >= deadline { break }
+                let descendants = children(n)
+                guard !descendants.isEmpty else { continue }
                 let own = title.isEmpty ? label : title
                 let childAncestor = ElementContext.ancestor(role: role, ownName: own, inherited: ancestor)
                 let childDialog = ElementContext.isDialog(role: role, subrole: subrole, title: own)
-                    ? dialogText(roots: children(n), title: own, read: read, children: children) : dialog
-                let descendants = children(n)
-                guard !descendants.isEmpty else { continue }
+                    ? dialogText(roots: descendants, title: own, deadline: deadline, now: now, read: read, children: children) : dialog
                 let childRow = role == "AXRow" ? rowIdentifier(n, listedID) ?? rowID : rowID
                 stack.append(contentsOf: descendants.reversed().map { ($0, childAncestor, childDialog, layer, false, childRow) })
             }
@@ -148,34 +230,52 @@ public enum AXSearch {
     /// app (context and pop-up menus), the open menu of the menu bar, and
     /// the container the focused element sits in. Closed menus have no
     /// frame and are left out. Never another app: everything comes from `root`.
-    static func transientRoots(_ root: AXNode, windows: [AXNode]) -> [(node: AXNode, layer: String)] {
+    static func transientRoots(_ root: AXNode, windows: [AXNode], deadline: TimeInterval? = nil,
+                               now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) -> [(node: AXNode, layer: String)] {
+        func timed<T>(_ node: AXNode, _ body: () -> T) -> T {
+            guard let deadline else { return body() }
+            let timeout = Float(min(0.05, max(0.005, deadline - now())))
+            return node.withMessagingTimeout(timeout, body)
+        }
+        func expired() -> Bool { deadline.map { now() >= $0 } ?? false }
         var out: [(node: AXNode, layer: String)] = []
         func add(_ n: AXNode) {
-            guard let layer = ElementContext.layer(role: n.role, subrole: n.subrole) else { return }
-            guard let f = n.frame, f.width > 1, f.height > 1 else { return }
+            guard !expired() else { return }
+            let attrs = timed(n) { n.attributes([kAXRoleAttribute, kAXSubroleAttribute, kAXPositionAttribute, kAXSizeAttribute]) }
+            let role = attrs.string(kAXRoleAttribute) ?? ""
+            let subrole = attrs.string(kAXSubroleAttribute) ?? ""
+            guard let layer = ElementContext.layer(role: role, subrole: subrole) else { return }
+            guard let f = attrs.frame, f.width > 1, f.height > 1 else { return }
             if out.contains(where: { CFEqual($0.node.element, n.element) }) { return }
             out.append((n, layer))
         }
-        root.children.forEach(add)  // context and pop-up menus
+        guard !expired() else { return out }
+        timed(root) { root.children }.forEach(add)  // context and pop-up menus
         for w in windows {
+            if expired() { return out }
             add(w)  // a dialog or alert window
-            w.children.forEach(add)  // its sheet or popover
+            timed(w) { w.children }.forEach(add)  // its sheet or popover
         }
         // An open menu bar menu hangs off its selected item.
-        if let bar = root.node(kAXMenuBarAttribute) {
-            for item in bar.children where (item.attr(kAXSelectedAttribute) as? Bool) == true { item.children.forEach(add) }
+        if !expired(), let bar = timed(root, { root.node(kAXMenuBarAttribute) }) {
+            for item in timed(bar, { bar.children }) {
+                if expired() { return out }
+                if timed(item, { (item.attr(kAXSelectedAttribute) as? Bool) == true }) {
+                    timed(item) { item.children }.forEach(add)
+                }
+            }
         }
         // Focus sits in what just opened (a menu item, a popover's field).
-        var p = root.focused
+        var p = expired() ? nil : timed(root) { root.focused }
         for _ in 0..<16 {
-            guard let n = p else { break }
-            let role = n.role
-            if ElementContext.layer(role: role, subrole: n.subrole) != nil {
+            guard !expired(), let n = p else { break }
+            let info = timed(n) { (n.role, n.subrole, n.parent) }
+            if ElementContext.layer(role: info.0, subrole: info.1) != nil {
                 add(n)
                 break
             }
-            if role == "AXApplication" || role == "AXWindow" { break }
-            p = n.parent
+            if info.0 == "AXApplication" || info.0 == "AXWindow" { break }
+            p = info.2
         }
         return out
     }
@@ -188,11 +288,14 @@ public enum AXSearch {
     }
 
     static func dialogText<Node>(roots: [Node], title: String, maxNodes: Int = 80,
+                                 deadline: TimeInterval? = nil,
+                                 now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
                                  read: (Node, [String]) -> AXAttributes, children: (Node) -> [Node]) -> String {
         var texts: [String] = []
         var stack = Array(roots.reversed())
         var seen = 0
         while let n = stack.popLast(), seen < maxNodes {
+            if let deadline, now() >= deadline { break }
             seen += 1
             let identity = read(n, [kAXRoleAttribute, kAXSubroleAttribute])
             let role = identity.string(kAXRoleAttribute) ?? ""

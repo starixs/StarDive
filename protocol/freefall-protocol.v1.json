@@ -534,6 +534,8 @@
                     "properties": {"table": {"type": "string"}, "n": {"type": "integer", "minimum": 1}}},
         "ax_only": {"description": "Only with an element line that took the safety gate's fast path: act through AX only. If the element refuses AX focus, refuse the line with `ax_focus_failed` instead of clicking or typing at its centre; the brain checks it the normal way and sends it again without this flag.",
                     "type": "boolean"},
+        "prefer_hid": {"description": "True when the brain explicitly requests physical HID pixel/keyboard dispatch (bypassing automatic AX/UIA click or text-insertion interception) after an earlier AX/UIA action had no observable effect or for canvas/non-native targets. Gate 1-4 safety checks (including Gate 4 AX/UIA inspection) still run unchanged. Must not be combined with ax_only=true, element, after_click, or open_folder.",
+                       "type": "boolean"},
         "open_folder": {"description": "macOS. With ax.directory a dir_ token binds one scoped row (n=1) to the negotiated gesture. With ax.directory.local, an authenticated user request can use a verified local directory in Finder. Background may open it without activation; Drive can activate the matched window and must verify focus before double-click. Otherwise retain the original gesture and checks. No replay.",
                         "type": "object", "required": ["table", "n"], "additionalProperties": false,
                         "properties": {"table": {"type": "string"}, "n": {"type": "integer", "minimum": 1}}},
@@ -550,7 +552,8 @@
                    {"cmd_id": "c_9", "line": "wait 500", "seq": 26, "frame_seq": 26, "mode": "drive", "frame_ts": 12.5, "epoch": 3, "elapsed_credit_ms": 140.5},
                    {"cmd_id": "c_10", "line": "click 120 80", "seq": 26, "frame_seq": 26, "mode": "drive", "frame_ts": 12.5, "epoch": 3, "readonly_mode": true},
                    {"cmd_id": "c_11", "line": "click 120 80", "seq": 27, "frame_seq": 27, "mode": "drive", "frame_ts": 13.0, "epoch": 3, "sensitive_intent": true},
-                   {"cmd_id": "c_12", "line": "click 120 80", "seq": 28, "frame_seq": 28, "mode": "drive", "frame_ts": 13.5, "epoch": 3, "confirm_handoff": true, "confirm_token": "cfm_123456"}]
+                   {"cmd_id": "c_12", "line": "click 120 80", "seq": 28, "frame_seq": 28, "mode": "drive", "frame_ts": 13.5, "epoch": 3, "confirm_handoff": true, "confirm_token": "cfm_123456"},
+                   {"cmd_id": "c_13", "line": "click 120 80", "seq": 29, "frame_seq": 29, "mode": "drive", "frame_ts": 14.0, "epoch": 3, "prefer_hid": true}]
     },
     "SafetyEvent": {
       "x-events": ["computer.safety.started", "computer.safety.finished"], "x-direction": "brain-to-client", "x-swift": "SafetyEvent",

@@ -115,6 +115,44 @@
       }
     },
     {
+      "id": "CAP-PRIM-06",
+      "area": "primitives",
+      "rule": "R-ACT-02",
+      "summary": "Explicit WireCommand.prefer_hid HID fallback bypass (bypassing automatic AX/UIA execution interception including Background replaceSelection while keeping Gate 1-4 safety inspection and confirm_handoff/confirm_token intact, and failing closed with zero-delivery bad_command on conflicting ax_only/element/after_click/open_folder/#N lines).",
+      "macos": {
+        "status": "implemented",
+        "code": ["protocol/freefall-protocol.v1.json", "app/Sources/FreefallCore/Protocol.swift", "app/Sources/FreefallClient/ClientSession.swift", "app/Sources/FreefallClient/Executor.swift"],
+        "tests": ["tests/test_protocol_spec.py", "app/Tests/FreefallCoreTests/ProtocolSpecTests.swift", "app/Tests/FreefallClientTests/ControlTests.swift"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["protocol/freefall-protocol.v1.json", "clients/protocol/src/lib.rs", "clients/core/src/session.rs"],
+        "tests": ["tests/test_protocol_spec.py", "clients/protocol/src/lib.rs", "clients/core/tests/spec.rs", "clients/core/tests/session_fake.rs"]
+      }
+    },
+    {
+      "id": "CAP-PRIM-07",
+      "area": "primitives",
+      "rule": "R-ACT-03",
+      "summary": "Bounded dialog/sheet/popover/menu-inclusive ax.controls v2 selection (split walk/snapshot/hit-test budgets, modal-first prioritization, non-dropping truncation/time-budget cutoff, <= 40 verified controls, sanitized dialog/layer preservation, value stripping, unique stable UUID reuse, and Gate 4 + SafetyGate.fast_field layer protection).",
+      "brain": {
+        "code": ["src/freefall/safety/gate.py"],
+        "tests": ["tests/test_control_choices.py"]
+      },
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallCore/ElementTable.swift", "app/Sources/FreefallClient/AX.swift", "app/Sources/FreefallClient/Elements.swift", "app/Sources/FreefallClient/LiveSupport.swift", "app/Sources/FreefallClient/VisibleControls.swift", "app/Sources/FreefallClient/ClientSession.swift"],
+        "tests": ["app/Tests/FreefallClientTests/ControlTests.swift"]
+      },
+      "windows": {
+        "status": "pending",
+        "code": ["clients/windows/src/uia.rs"],
+        "tests": ["clients/windows/src/uia.rs"],
+        "reason": "Windows uia.rs implements the pure v2 visible_control_label and select_visible_controls selection rules and unit tests; live ax.query(controls_frame), ui_* session token management, and ax.controls capability advertisement are deferred to the stacked Windows AX-first integration.",
+        "tracking": "windows-ax-controls-v2-session-wiring"
+      }
+    },
+    {
       "id": "CAP-OPEN-01",
       "area": "primitives",
       "rule": "R-OPEN-01",
