@@ -58,6 +58,7 @@ from freefall.stardive.adapters.qwen_realtime import (
     fatal_telemetry_status,
     hosted_error,
     hosted_error_event_code,
+    is_transient_hosted_error,
     normalize_native_vad,
     realtime_error_message,
 )
@@ -1865,6 +1866,7 @@ class QwenDirectLiveAgent:
             resolved_scope = self._compute_scope_key(resolved_db)
         self._opened: tuple[str, str | None] | None = None
         self._opened_windows_wire: dict[str, Any] | None = None
+        self._min_fresh_seq: int | None = None
         self._held_keys: list[str] = []
         self._custom_system_prompt = system_prompt
         self._memory_revoked = False
@@ -3927,6 +3929,7 @@ class QwenDirectLiveAgent:
         self._last_takeover_scope = ""
         self._opened = None
         self._opened_windows_wire = None
+        self._min_fresh_seq = None
         self._clicked_field = None
         self._inspect_next_turn = None
         self._last_vfs_hint = ""
@@ -4337,8 +4340,14 @@ class QwenDirectLiveAgent:
         if intent is None:
             return False
 
+        from freefall.server.dispatch import MAX_LIVE_FRAME_AGE_S
+
         raw_frame = self.s.ring.newest() or self._latest_frame
-        if raw_frame is None or raw_frame.meta.get("discarded") or self.s.frame_hold(raw_frame) is not None:
+        if not self._frame_is_fresh(raw_frame, max_age_s=MAX_LIVE_FRAME_AGE_S):
+            if raw_frame is not None:
+                self._min_fresh_seq = (
+                    raw_frame.seq if self._min_fresh_seq is None else max(self._min_fresh_seq, raw_frame.seq)
+                )
             return False
         displays = getattr(self.s, "displays", None)
         has_displays = isinstance(displays, dict) and bool(displays)
@@ -4349,11 +4358,12 @@ class QwenDirectLiveAgent:
             and hasattr(self.s, "wait_for_frame_meta")
         ):
             await self.s.wait_for_frame_meta(raw_frame)
-        if (
-            raw_frame.meta.get("discarded")
-            or (has_displays and raw_frame.meta.get("meta_received") and raw_frame.meta.get("display") not in displays)
-            or self.s.frame_hold(raw_frame) is not None
+        if not self._frame_is_fresh(raw_frame, max_age_s=MAX_LIVE_FRAME_AGE_S) or (
+            has_displays and raw_frame.meta.get("meta_received") and raw_frame.meta.get("display") not in displays
         ):
+            self._min_fresh_seq = (
+                raw_frame.seq if self._min_fresh_seq is None else max(self._min_fresh_seq, raw_frame.seq)
+            )
             return False
 
         turn_authority = self._capture_authority() if authority is None else authority
@@ -4504,6 +4514,17 @@ class QwenDirectLiveAgent:
             # Zero-delivery `open_not_found` (e.g. a web game or uninstalled tool): hand back to the
             # cloud model so it can retry a localized name or fall back to `open 浏览器` instead of dead-ending.
             return False
+        elif (
+            (not step.sent or getattr(step, "not_executed", False))
+            and step.error == "stale_target"
+            and not acknowledged
+            and not prestreamed_audio
+        ):
+            # Zero-delivery stale refusal: retire this frame and let the cloud loop wait for a newer one.
+            self._min_fresh_seq = (
+                raw_frame.seq if self._min_fresh_seq is None else max(self._min_fresh_seq, raw_frame.seq)
+            )
+            return False
         elif step.sent and not getattr(step, "not_executed", False) and not acknowledged:
             self.stats["last_error"] = step.error or "effect_unknown"
             await self._emit_action_failure(
@@ -4514,14 +4535,26 @@ class QwenDirectLiveAgent:
             # Denied by SafetyGate or explicitly zero-delivery vetoed by client FinalReviewGate:
             # never poison replay state and report the exact refusal cleanly.
             self.stats["last_error"] = step.error or "denied"
-            if step.error in (
+            err_base = (step.error or "").partition(":")[0].strip()
+            if err_base in (
                 "local_ax_guard_cancelled",
                 "local_ax_guard_timeout",
                 "stale_context",
+                "stale_target",
+                "stale_view",
                 "no_frame",
                 "frame_held",
                 "post_permission_denied",
                 "user_modifier_held",
+                "own_floating_window",
+                "off_target_window",
+                "off_target_app",
+                "no_target_app",
+                "focus_unverified",
+                "type_target_mismatch",
+                "mode_unavailable",
+                "element_disabled",
+                "bad_command",
                 "ambiguous_app",
                 "unsupported_app",
                 "background_focus",
@@ -4710,6 +4743,8 @@ class QwenDirectLiveAgent:
 
     @staticmethod
     def _is_transient_ws_exception(exc: Exception) -> bool:
+        if is_transient_hosted_error(exc):
+            return True
         if isinstance(exc, (ConnectionResetError, BrokenPipeError, TimeoutError)):
             return True
         if type(exc).__name__.startswith("ConnectionClosed"):
@@ -4754,6 +4789,7 @@ class QwenDirectLiveAgent:
         # BEFORE fast-lane runs, preventing spurious cloud WS dials on `open <App>`.
         self._opened = None
         self._opened_windows_wire = None
+        self._min_fresh_seq = None
         pending = self._pending_confirm
         if _is_pending_confirm_expired(pending):
             self._pending_confirm = None
@@ -5069,6 +5105,23 @@ class QwenDirectLiveAgent:
             await self.s.emit("ink.draw", shape="clear", params={})
         await self._emit_reply(messages.get(reason, "未收到屏幕画面"), text_input=text_input)
 
+    # Cloud Step-0 observation rejects genuinely idle/paused frames (>10 s; active clients
+    # heartbeat at 1 Hz) while allowing slow first turns / slow-brain fallback to reach
+    # `frame.request` or `dispatch._approval_mismatch` (2.5 s) cleanly.
+    _MAX_CLOUD_FRAME_AGE_S = 10.0
+
+    def _frame_is_fresh(self, frame: Frame | None, *, max_age_s: float | None = None) -> bool:
+        if frame is None or frame.meta.get("discarded") or self.s.frame_hold(frame) is not None:
+            return False
+        if self._min_fresh_seq is not None and frame.seq <= self._min_fresh_seq:
+            return False
+        clock = getattr(self.s, "clock", None)
+        if clock is not None:
+            limit = self._MAX_CLOUD_FRAME_AGE_S if max_age_s is None else max_age_s
+            if clock.now() - frame.t > limit:
+                return False
+        return True
+
     async def _get_latest_frame(
         self,
         timeout_s: float | None = None,
@@ -5084,10 +5137,11 @@ class QwenDirectLiveAgent:
         fresh_wait_deadline: float | None = None
         while True:
             if reason := self._turn_block_reason(turn_authority):
+                self._min_fresh_seq = None
                 self._no_frame_reason = reason
                 return None
             frame = self.s.ring.newest() or self._latest_frame
-            if frame is not None and not frame.meta.get("discarded") and self.s.frame_hold(frame) is None:
+            if self._frame_is_fresh(frame):
                 if barrier is not None and barrier.needs_fresh_wait(frame):
                     now = loop.time()
                     if fresh_wait_deadline is None:
@@ -5097,39 +5151,33 @@ class QwenDirectLiveAgent:
                         post = await self.s.ring.wait_for(
                             lambda f: (
                                 self._turn_block_reason(turn_authority) is not None
-                                or (
-                                    not f.meta.get("discarded")
-                                    and self.s.frame_hold(f) is None
-                                    and barrier.is_post_action(f)
-                                )
+                                or (self._frame_is_fresh(f) and barrier.is_post_action(f))
                             ),
                             min(wait_rem, 0.05),
                         )
                         if post is not None and self._turn_block_reason(turn_authority) is None:
+                            self._min_fresh_seq = None
                             return next(
                                 (
                                     f
                                     for f in reversed(self.s.ring.latest(8))
-                                    if not f.meta.get("discarded")
-                                    and self.s.frame_hold(f) is None
-                                    and barrier.is_post_action(f)
+                                    if self._frame_is_fresh(f) and barrier.is_post_action(f)
                                 ),
                                 post,
                             )
                         continue
+                self._min_fresh_seq = None
                 return frame
             remaining = deadline - loop.time()
             if remaining <= 0:
+                self._min_fresh_seq = None
                 self._no_frame_reason = "frame_held" if self.s.frame_hold() is not None else "no_frame"
                 return None
             step = min(remaining, 0.05)
             # Clearing a hold alone does not make the preceding view current.
             if self.s.ring.newest() is not None:
                 await self.s.ring.wait_for(
-                    lambda f: (
-                        self._turn_block_reason(turn_authority) is not None
-                        or (not f.meta.get("discarded") and self.s.frame_hold(f) is None)
-                    ),
+                    lambda f: self._turn_block_reason(turn_authority) is not None or self._frame_is_fresh(f),
                     step,
                 )
             else:
@@ -5707,6 +5755,8 @@ class QwenDirectLiveAgent:
                         self.native_vad.arm_idle_disconnect()
                     else:
                         self._arm_idle_disconnect()
+        if not skip_fast_lane:
+            self._min_fresh_seq = None
         if pending_confirm_for_turn is not None or native_vad_turn is not None:
             skip_fast_lane = True
         if not skip_fast_lane and fast_lane_text:
@@ -6006,7 +6056,7 @@ class QwenDirectLiveAgent:
         self._current_consecutive_waits = 0
         barrier = PostActionBarrier()
         initial_frame = self.s.ring.newest() or self._latest_frame
-        if initial_frame is not None:
+        if initial_frame is not None and self._frame_is_fresh(initial_frame):
             progress.seed_initial_state(
                 initial_frame.jpeg,
                 frame_luma=frame_tile_grid_luma(initial_frame),
