@@ -25,6 +25,7 @@ from pathlib import Path
 import jsonschema
 import pytest
 from PIL import Image
+from write_waits import LoopWaits
 
 from freefall.config import RAIXIS_STARDIVE, Config
 from freefall.live.qwen_direct import QwenDirectLiveAgent
@@ -653,17 +654,19 @@ def _exercise_25_frame_writes(tmp_path, monkeypatch) -> tuple[float, float]:
         enqueue_max_ms = 0.0
 
         callbacks = 0
-        slowest = ("none", 0, 0.0)
+        slowest = ("none", 0, 0.0, 0.0, 0.0)
+        waits = LoopWaits()
         slowest_enqueue = 0
 
         def probe(scheduled: float, cpu: float, phase: str, index: int) -> None:
             # Record every scheduled callback at entry, before the awaiter
             # resumes. Never drop an outlier or retry a slow measurement.
             nonlocal max_callback_jitter_ms, callbacks, slowest
-            elapsed_ms = (time.perf_counter() - scheduled) * 1000.0
+            arrival = time.perf_counter()
+            elapsed_ms = (arrival - scheduled) * 1000.0
             if elapsed_ms > max_callback_jitter_ms:
                 max_callback_jitter_ms = elapsed_ms
-                slowest = phase, index, (time.thread_time() - cpu) * 1000.0
+                slowest = phase, index, (time.thread_time() - cpu) * 1000.0, scheduled, arrival
             callbacks += 1
 
         # Cover the producer and both sides of every real write handoff.
@@ -687,22 +690,23 @@ def _exercise_25_frame_writes(tmp_path, monkeypatch) -> tuple[float, float]:
             gc.collect()
             writes_before = agent.stats["async_writes_completed"]
             monkeypatch.setattr(agent.context, "persist", measured_persist)
-            for idx, sf in enumerate(frames, 1):
-                t0 = time.perf_counter()
-                loop.call_soon(probe, t0, time.thread_time(), "producer", idx)
-                rec = agent.context.start_turn(
-                    user_text=f"步骤 {idx} {key} {password}", frame=sf, cursor_norm=(500, 500)
-                )
-                agent.context.queue_turn(rec, f"click {400 + idx} 500", "click->ok")
-                agent.context.queue_note(f"第 {idx} 步状态摘要")
-                dt_ms = (time.perf_counter() - t0) * 1000.0
-                if dt_ms > enqueue_max_ms:
-                    enqueue_max_ms = dt_ms
-                    slowest_enqueue = idx
-                await asyncio.sleep(0)
+            with waits.observe(loop):
+                for idx, sf in enumerate(frames, 1):
+                    t0 = time.perf_counter()
+                    loop.call_soon(probe, t0, time.thread_time(), "producer", idx)
+                    rec = agent.context.start_turn(
+                        user_text=f"步骤 {idx} {key} {password}", frame=sf, cursor_norm=(500, 500)
+                    )
+                    agent.context.queue_turn(rec, f"click {400 + idx} 500", "click->ok")
+                    agent.context.queue_note(f"第 {idx} 步状态摘要")
+                    dt_ms = (time.perf_counter() - t0) * 1000.0
+                    if dt_ms > enqueue_max_ms:
+                        enqueue_max_ms = dt_ms
+                        slowest_enqueue = idx
+                    await asyncio.sleep(0)
 
-            await agent.context.writes.join()
-            await asyncio.sleep(0)  # drain the final scheduled callback
+                await agent.context.writes.join()
+                await asyncio.sleep(0)  # drain the final scheduled callback
             writes = agent.stats["async_writes_completed"] - writes_before
         finally:
             await agent.close()
@@ -716,7 +720,8 @@ def _exercise_25_frame_writes(tmp_path, monkeypatch) -> tuple[float, float]:
         print(
             f"writes={writes} callbacks={callbacks} max_enqueue_frame={slowest_enqueue} "
             f"peak={slowest[0]} #{slowest[1]} wall_ms={max_callback_jitter_ms:.3f} "
-            f"loop_cpu_ms={slowest[2]:.3f}"
+            f"loop_cpu_ms={slowest[2]:.3f} enqueue_ms={enqueue_max_ms:.3f} "
+            f"{waits.describe(slowest[3], slowest[4])}"
         )
         counts = _table_counts(tmp_path / "stardive-memory.sqlite")
         assert counts["history_items"] >= 25

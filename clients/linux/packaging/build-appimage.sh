@@ -13,6 +13,8 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
+# Run before the first download or generated file, even when called outside make.
+python3 -I -B -S "$ROOT/scripts/ci/benchmark_gate.py" smoke
 OUT="$ROOT/.scratch/appimage"
 CACHE="$OUT/cache"
 APPDIR="$OUT/StarDive.AppDir"

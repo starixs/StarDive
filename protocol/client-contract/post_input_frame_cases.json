@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "rule": "R-TIME-12",
+  "grace_ms": 50,
+  "posted_ms": 1500,
+  "cases": [
+    {"id":"fresh",       "age_ms":20, "meta_ms":30, "captured_ms":1600, "invalidate":null,       "ready":true},
+    {"id":"clock_tie",   "age_ms":10, "meta_ms":16, "captured_ms":1500, "invalidate":null,       "ready":true},
+    {"id":"pre_input",   "age_ms":20, "meta_ms":30, "captured_ms":1499, "invalidate":null,       "ready":false},
+    {"id":"no_clock",    "age_ms":20, "meta_ms":30, "captured_ms":null, "invalidate":null,       "ready":false},
+    {"id":"absent",      "age_ms":20, "meta_ms":null,"captured_ms":null,"invalidate":null,       "ready":false},
+    {"id":"expired",     "age_ms":55, "meta_ms":60, "captured_ms":1600, "invalidate":null,       "ready":false},
+    {"id":"late",        "age_ms":38, "meta_ms":63, "captured_ms":1600, "invalidate":null,       "ready":false},
+    {"id":"replaced",    "age_ms":20, "meta_ms":30, "captured_ms":1600, "invalidate":"replace",  "ready":false},
+    {"id":"discarded",   "age_ms":20, "meta_ms":30, "captured_ms":1600, "invalidate":"discard",  "ready":false},
+    {"id":"switch",      "age_ms":20, "meta_ms":30, "captured_ms":1600, "invalidate":"display",  "ready":false},
+    {"id":"privacy_hold","age_ms":20, "meta_ms":30, "captured_ms":1600, "invalidate":"hold",     "ready":false},
+    {"id":"stopped",     "age_ms":20, "meta_ms":30, "captured_ms":1600, "invalidate":"stop",     "ready":false},
+    {"id":"takeover",    "age_ms":20, "meta_ms":30, "captured_ms":1600, "invalidate":"interrupt","ready":false}
+  ]
+}
