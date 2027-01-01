@@ -239,17 +239,18 @@ async def test_bare_inspect_return_from_click_loop_preserves_no_change_streak_an
     adapter = _CapturingAdapter(
         [
             "think 聚飞书\ninspect 500 500\n",  # Step 1 (L0) -> L1 (500x500 norm = 1470x956 px)
-            "think 点输入框\nclick 500 500\n",  # Step 2 (L1) -> no_visual_change -> L2 drill ONCE
-            "think 不在框内\ninspect\n",  # Step 3 (L2 click_loop) -> bare inspect back to L1
-            "think 点输入框\nclick 500 500\n",  # Step 4 (L1) -> no_visual_change -> MUST NOT re-drill to L2!
-            "done 已核对完成\n",  # Step 5
+            "think 点输入框\nclick 500 500\n",  # Step 2 (L1) -> 1st miss -> STAYS in L1 with local coord (500, 500)!
+            "think 再点输入框\nclick 500 500\n",  # Step 3 (L1) -> 2nd miss same spot -> L2 drill ONCE!
+            "think 不在框内\ninspect\n",  # Step 4 (L2 click_loop) -> bare inspect back to L1
+            "think 点输入框\nclick 500 500\n",  # Step 5 (L1) -> MUST NOT re-drill to L2!
+            "done 已核对完成\n",  # Step 6
         ]
     )
     agent = QwenDirectLiveAgent(
         session,
         "qwen-direct:qwen3.8-omni-flash-realtime",
         adapter=adapter,
-        max_steps=6,
+        max_steps=8,
     )
     session.live = agent
     await agent.start()
@@ -311,20 +312,18 @@ async def test_bare_inspect_return_from_click_loop_preserves_no_change_streak_an
     await agent.run_text_once("给同事发新年祝福")
     await agent.close()
 
-    # Step 2->3 drilled ONCE to L2 (narrower than L1), Step 3->4 returned to L1,
-    # and Step 4->5 MUST stay at L1 (NEVER re-drilling into L2 a second time!).
+    # Step 2 (1st miss) stays in crisp L1 (no hijack into L2), Step 3 (2nd miss same spot) drills ONCE to L2,
+    # Step 4 returns to L1, and Step 5 (3rd consecutive miss) cleanly exits to L0 — NEVER re-drilling into L2!
     assert len(requested_regions) == 4, requested_regions
-    l1, l2, back_l1, after_second_click = requested_regions
+    l1, stay_l1, l2, back_l1 = requested_regions
+    assert stay_l1 == l1
     assert l2[2] < l1[2] and l2[3] < l1[3]
     assert back_l1 == l1
-    assert after_second_click == l1, (
-        f"Ping-pong regression: re-drilled to {after_second_click} instead of staying at L1 {l1}"
-    )
 
-    # Both L2 (Step 3) and return-to-parent L1 (Step 4) must keep the `type`/shortcut no-change guidance!
-    assert "直接 type" in adapter.seen_texts[2], adapter.seen_texts[2]
-    assert "已返回上一层" in adapter.seen_texts[3] and "直接 type" in adapter.seen_texts[3], adapter.seen_texts[3]
-    assert "直接 type" in adapter.seen_texts[4], adapter.seen_texts[4]
+    # First miss stays in L1 and reports exact local dead-click coordinate (500, 500)!
+    assert "(500, 500)" in adapter.seen_texts[2] and "直接 type" in adapter.seen_texts[2], adapter.seen_texts[2]
+    assert "直接 type" in adapter.seen_texts[3], adapter.seen_texts[3]
+    assert "已返回上一层" in adapter.seen_texts[4] and "直接 type" in adapter.seen_texts[4], adapter.seen_texts[4]
 
 
 @pytest.mark.asyncio
@@ -694,3 +693,135 @@ async def test_no_command_retry_preserves_l1_roi_and_exhausted_fallback_rolls_ba
     assert any("未能识别有效操作" in s for s in ws.says), ws.says
     snap = agent.context.live_snapshot()
     assert "think 见输入框" not in snap and "think 仍只思考" not in snap
+
+
+@pytest.mark.asyncio
+async def test_l1_viewport_ownership_dead_click_coords_zero_drift_and_stale_target_no_evict(monkeypatch) -> None:
+    """Verify 3 viewport-ownership invariants observed in Gomoku logs:
+    1) A 1st `no_visual_change` click inside L1 stays in L1 (never hijacks to L2) and reports
+       the exact viewport-local dead-click coordinate `(lx, ly)` plus recent dead spots.
+    2) Sticky ROI reuses the exact integer `step_requested_region` so fractional client `crop_region`
+       rounding NEVER causes +1..2px per-step region drift.
+    3) A transient `stale_target` refusal (dynamic screen update) does NOT increment
+       `sticky_roi_no_change_streak`, so `stale_target` + 2 dead clicks still stays in L1.
+    """
+    from io import BytesIO
+
+    from PIL import Image
+
+    from freefall.config import Config
+    from freefall.live.qwen_direct import QwenDirectLiveAgent
+    from freefall.server.session import Session
+    from freefall.stardive.adapters.base import ModelSessionAdapter, TurnTelemetry
+    from freefall.types import Frame
+
+    class _Adapter(ModelSessionAdapter):
+        arch = "realtime_ws"
+        model = "qwen3.8-omni-flash-realtime"
+        name = "stub:viewport-own"
+
+        def __init__(self, replies: list[str]) -> None:
+            super().__init__()
+            self._replies = list(replies)
+            self.seen_texts: list[str] = []
+
+        async def stream_turn(self, *, context, frame, user_text, audio_pcm=None, audio_wav=None, cancel_event=None):
+            self.seen_texts.append(user_text or "")
+            txt = self._replies.pop(0) if self._replies else "done ok\n"
+            self.last_telemetry = TurnTelemetry(model=self.model, arch=self.arch, audio_mode="text_only", raw_text=txt)
+            yield txt
+
+    class _NoopWS:
+        async def send(self, raw) -> None:
+            return None
+
+    b_full = BytesIO()
+    Image.new("RGB", (1120, 728), (32, 36, 44)).save(b_full, format="JPEG", quality=80)
+    session = Session(Config(stt="none", provider="fake:scripted", decider="local"), _NoopWS())
+    session.mode = "drive"
+    session.modes.add("drive")
+    session.capabilities = {"live", "frame.inspect", "frame.inspect.region", "frame.inspect.id"}
+    session.displays = {1: {"id": 1, "width_pt": 1470, "height_pt": 956, "scale": 2.0}}
+    session.active_display = 1
+
+    adapter = _Adapter(
+        [
+            "think 聚棋盘\ninspect 200 100 600 700\n",  # Step 1: enter L1 exact box (200, 100, 600, 700)
+            "think 点空位\nclick 400 500\n",  # Step 2 (L1): stale_target (dynamic opponent move!)
+            "think 换位点\nclick 450 500\n",  # Step 3 (L1): no_visual_change #1 -> stays L1, reports (450, 500)
+            "think 再换位\nclick 550 500\n",  # Step 4 (L1): no_visual_change #2 -> STILL stays L1, reports (550, 500) + (450, 500)
+            "done 结束\n",  # Step 5
+        ]
+    )
+    agent = QwenDirectLiveAgent(session, "qwen-direct:qwen3.8-omni-flash-realtime", adapter=adapter, max_steps=8)
+    session.live = agent
+    await agent.start()
+    cruise = Frame(
+        jpeg=b_full.getvalue(),
+        width=1120,
+        height=728,
+        seq=1,
+        t=1.0,
+        meta={"display": 1, "region": [0, 0, 1470, 956], "scale": 2.0, "meta_received": True},
+    )
+    session.ring.push(cruise)
+    agent._latest_frame = cruise
+    monkeypatch.setattr(agent, "_has_crop_context", lambda: True)
+
+    requested_regions: list[tuple[int, int, int, int]] = []
+    roi_seq = [10]
+
+    async def fake_request_roi_with_float_rounding(raw_f, req_region, *, authority=None):
+        reg = tuple(int(v) for v in req_region)
+        requested_regions.append(reg)
+        roi_seq[0] += 1
+        agent._last_hires_status = "ok"
+        b = BytesIO()
+        Image.new("RGB", (900, 640), (48, 52, 60)).save(b, format="JPEG", quality=80)
+        # Simulate ScreenCaptureKit even-pixel rounding returning height +0.6 norm larger than requested!
+        return (
+            Frame(
+                jpeg=b.getvalue(),
+                width=1470,
+                height=956,
+                seq=roi_seq[0],
+                t=raw_f.t + 0.05,
+                meta={
+                    "display": 1,
+                    "region": [0, 0, 1470, 956],
+                    "scale": 2.0,
+                    "meta_received": True,
+                    "crop_region": [float(reg[0]), float(reg[1]), float(reg[2]), float(reg[3]) + 0.6],
+                },
+            ),
+            raw_f,
+        )
+
+    dispatch_outcomes = [
+        ("stale_target", "observe"),
+        ("dispatched_no_visual_change", "observe"),
+        ("dispatched_no_visual_change", "observe"),
+    ]
+
+    async def fake_dispatch(cmd, *args, **kwargs):
+        if cmd.verb == "inspect":
+            return "scheduled_inspect", "inspect"
+        if cmd.verb == "click":
+            return dispatch_outcomes.pop(0) if dispatch_outcomes else ("dispatched_check_new_frame", "observe")
+        if cmd.verb == "done":
+            return "done", "done"
+        return "ok", "continue"
+
+    monkeypatch.setattr(agent, "_request_roi_frame", fake_request_roi_with_float_rounding)
+    monkeypatch.setattr(agent, "_dispatch_dsl", fake_dispatch)
+
+    await agent.run_text_once("继续下五子棋")
+    await agent.close()
+
+    # All 4 ROI frames stayed on the EXACT initial L1 box (200, 100, 600, 700) — zero drift, zero L2 hijack,
+    # and stale_target did NOT cause premature eviction to L0!
+    assert len(requested_regions) == 4, requested_regions
+    assert all(r == requested_regions[0] for r in requested_regions), f"ROI drifted or hijacked: {requested_regions}"
+    # Dead-click local coordinates projected cleanly into L1 hints!
+    assert "(450, 500)" in adapter.seen_texts[3], adapter.seen_texts[3]
+    assert "(550, 500)" in adapter.seen_texts[4] and "(450, 500)" in adapter.seen_texts[4], adapter.seen_texts[4]

@@ -451,8 +451,144 @@ def _is_roi_fullscreen_coord_echo(
     return local_dist >= 80.0
 
 
-_MAX_STICKY_ROI_STEPS = 24
+_MAX_STICKY_ROI_STEPS = 64
 _MAX_STICKY_ROI_NO_CHANGE_STREAK = 2
+_MAX_NON_RESPONSIVE_POINTS = 6
+_NON_RESPONSIVE_MERGE_NORM = 16
+_NON_RESPONSIVE_LOCAL_TILE_DIFF = 12
+
+
+@dataclass
+class _NonResponsivePoint:
+    """Viewport-agnostic record of a screen point that produced no effect (mouse zero-change or future AX disabled)."""
+
+    x_norm: int
+    y_norm: int
+    source: str = "no_visual_change"
+    hits: int = 1
+    anchor_luma: bytes | None = None
+
+
+def _project_point_to_viewport(
+    x_norm: int,
+    y_norm: int,
+    crop_region: tuple[float, float, float, float] | None,
+) -> tuple[int, int] | None:
+    """Project a global 0..1000 point into the active viewport's 0..1000 coordinate frame."""
+    if crop_region is None:
+        return (max(0, min(1000, int(x_norm))), max(0, min(1000, int(y_norm))))
+    cx, cy, cw, ch = crop_region
+    if cw <= 0 or ch <= 0:
+        return None
+    if not (cx - 4.0 <= x_norm <= cx + cw + 4.0 and cy - 4.0 <= y_norm <= cy + ch + 4.0):
+        return None
+    lx = max(0, min(1000, round((x_norm - cx) / cw * 1000.0)))
+    ly = max(0, min(1000, round((y_norm - cy) / ch * 1000.0)))
+    return (lx, ly)
+
+
+def _record_non_responsive_point(
+    points: list[_NonResponsivePoint],
+    x_norm: int,
+    y_norm: int,
+    *,
+    source: str = "no_visual_change",
+    anchor_luma: bytes | None = None,
+) -> _NonResponsivePoint:
+    """Record or increment a non-responsive screen point (shared interface for mouse & future AX)."""
+    for idx, existing in enumerate(points):
+        if (
+            abs(existing.x_norm - x_norm) <= _NON_RESPONSIVE_MERGE_NORM
+            and abs(existing.y_norm - y_norm) <= _NON_RESPONSIVE_MERGE_NORM
+        ):
+            existing.hits += 1
+            existing.x_norm = x_norm
+            existing.y_norm = y_norm
+            existing.source = source
+            if anchor_luma is not None:
+                existing.anchor_luma = anchor_luma
+            points.append(points.pop(idx))
+            return existing
+    entry = _NonResponsivePoint(
+        x_norm=int(x_norm),
+        y_norm=int(y_norm),
+        source=source,
+        hits=1,
+        anchor_luma=anchor_luma,
+    )
+    points.append(entry)
+    if len(points) > _MAX_NON_RESPONSIVE_POINTS:
+        del points[:-_MAX_NON_RESPONSIVE_POINTS]
+    return entry
+
+
+def _prune_changed_non_responsive_points(
+    points: list[_NonResponsivePoint],
+    after_luma: bytes | None,
+) -> None:
+    """Drop dead-click markers whose 3x3 local tile neighborhood visually changed."""
+    if not points or after_luma is None or len(after_luma) != 1024:
+        return
+    kept: list[_NonResponsivePoint] = []
+    for pt in points:
+        if pt.anchor_luma is None or len(pt.anchor_luma) != 1024:
+            kept.append(pt)
+            continue
+        col = max(0, min(31, int(pt.x_norm * 32 / 1000.0)))
+        row = max(0, min(31, int(pt.y_norm * 32 / 1000.0)))
+        mutated = False
+        for rr in range(max(0, row - 1), min(32, row + 2)):
+            base = rr * 32
+            for cc in range(max(0, col - 1), min(32, col + 2)):
+                idx = base + cc
+                if abs(after_luma[idx] - pt.anchor_luma[idx]) >= _NON_RESPONSIVE_LOCAL_TILE_DIFF:
+                    mutated = True
+                    break
+            if mutated:
+                break
+        if not mutated:
+            kept.append(pt)
+    points[:] = kept
+
+
+def _format_roi_no_change_hint(
+    points: list[_NonResponsivePoint],
+    crop_region: tuple[float, float, float, float] | None,
+    *,
+    base_hint: str,
+) -> str:
+    """Attach viewport-local coordinates of recent non-responsive clicks without ever leaking global coords."""
+    if not points or crop_region is None:
+        return base_hint
+    projected: list[tuple[int, int, int]] = []
+    for pt in reversed(points):
+        loc = _project_point_to_viewport(pt.x_norm, pt.y_norm, crop_region)
+        if loc is None:
+            continue
+        if any(abs(loc[0] - x) <= 10 and abs(loc[1] - y) <= 10 for x, y, _ in projected):
+            continue
+        projected.append((loc[0], loc[1], pt.hits))
+        if len(projected) >= 4:
+            break
+    if not projected:
+        return base_hint
+    lx, ly, hits = projected[0]
+    repeat_tag = f"（累计 {hits} 次）" if hits > 1 else ""
+    extra = ""
+    if len(projected) > 1:
+        others = "、".join(f"({x}, {y})" for x, y, _ in projected[1:])
+        extra = f"本图其余近期零变化落点：{others}。"
+    prefix = "已返回上一层窗口/区域聚焦视图" if base_hint.startswith("[已返回上一层") else "局部高清聚焦视图"
+    return (
+        f"[{prefix}：刚才点击本图 ({lx}, {ly}) 后画面零变化{repeat_tag}"
+        f"（该位置可能不可点击、已被占用/禁用、已聚焦或被浮窗遮挡）。"
+        f"切勿在 ({lx}, {ly}) 附近原地重复点；{extra}"
+        f"若目标就在本图内，请直接换选本图其他有效可点位置（已聚焦输入框直接 type 或 key enter，"
+        f"搜索/找人可用快捷键 cmd+k/cmd+f 或 ctrl+k/ctrl+f，看不清细节可用 inspect X Y W H）；"
+        f"仅当目标确实不在本图内时才用不带坐标的 inspect 返回上一层。]"
+    )
+
+
 _STICKY_ROI_LARGE_CHANGE_RATIO = 0.35
 _STICKY_ROI_VERBS = frozenset(
     {"click", "double_click", "right_click", "type", "key", "hold_key", "release_key", "wait", "scroll", "drag"}
@@ -5430,6 +5566,8 @@ class QwenDirectLiveAgent:
         ui_error_retries = 0
         sticky_roi_steps = 0
         sticky_roi_no_change_streak = 0
+        non_responsive_points: list[_NonResponsivePoint] = []
+        last_step_dead_click = False
         prev_step_crop_active = False
         pre_click_roi_failed_seq: int | None = None
         needs_hires_done_verify = False
@@ -6746,7 +6884,10 @@ class QwenDirectLiveAgent:
                                     await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
                                 break
                         scaled = replace(scaled, crop_region=client_crop_region)
-                        step_requested_region = _freeze_crop_region(client_crop_region)
+                        if step_requested_region is None or any(
+                            abs(float(client_crop_region[i]) - float(step_requested_region[i])) > 2.0 for i in range(4)
+                        ):
+                            step_requested_region = _freeze_crop_region(client_crop_region)
                     else:
                         if step_roi_request is None and marker is None:
                             scaled = passthrough_jpeg(
@@ -6903,6 +7044,21 @@ class QwenDirectLiveAgent:
                             )
                             else _NO_VISUAL_CHANGE_HINT
                         )
+                    if (
+                        step_crop_active
+                        and last_step_dead_click
+                        and non_responsive_points
+                        and input_hint
+                        in (
+                            _ROI_AUTO_FOCUS_HINT,
+                            _ROI_LOCAL_NO_CHANGE_HINT,
+                            _ROI_RETURN_PARENT_NO_CHANGE_HINT,
+                        )
+                    ):
+                        input_hint = _format_roi_no_change_hint(
+                            non_responsive_points, step_crop_region, base_hint=input_hint
+                        )
+                    last_step_dead_click = False
                     if step_crop_active:
                         if input_hint.startswith(("[局部高清聚焦视图：", "[高清核验：", "[已返回上一层")):
                             # Self-contained ROI hint replaces _ROI_CROP_HINT so ROI rules are never sent twice.
@@ -7303,7 +7459,7 @@ class QwenDirectLiveAgent:
                     nonlocal overlay_draw_canvas_guard_retries, own_floating_window_retries
                     nonlocal consecutive_stale_click_vetoes
                     nonlocal turn_recipient_typed, turn_recipient_selected
-                    nonlocal sticky_roi_no_change_streak
+                    nonlocal sticky_roi_no_change_streak, last_step_dead_click
                     nonlocal needs_hires_done_verify, done_hires_verify_used, last_mutating_point, last_roi_region
                     for ev in events:
                         if control != "continue" or self._cancel_event.is_set():
@@ -8332,6 +8488,14 @@ class QwenDirectLiveAgent:
                                 and self._can_native_roi()
                             ):
                                 click_pt = (int(cmd.args["x"]), int(cmd.args["y"]))
+                                _record_non_responsive_point(
+                                    non_responsive_points,
+                                    click_pt[0],
+                                    click_pt[1],
+                                    source="no_visual_change",
+                                    anchor_luma=frame_tile_grid_luma(raw_frame),
+                                )
+                                last_step_dead_click = True
                                 if not step_crop_active:
                                     next_tier = "inspect"
                                     next_inspect_src = "click_loop"
@@ -8344,40 +8508,53 @@ class QwenDirectLiveAgent:
                                         funnel_level=1,
                                     )
                                     input_hint = _ROI_AUTO_FOCUS_HINT
-                                elif (
-                                    step_crop_region is not None
-                                    and len(viewport_stack) < 2
-                                    and sticky_roi_no_change_streak == 0
-                                ):
-                                    phys_w, phys_h = self._physical_surface_size(raw_frame)
-                                    drill_region = compute_funnel_drill_region_norm(
-                                        phys_w, phys_h, click_pt, step_crop_region
-                                    )
-                                    preserves_context = (
-                                        drill_region[2] >= 200
-                                        and drill_region[3] >= 200
-                                        and (drill_region[2] / max(1.0, float(step_crop_region[2]))) >= 0.40
-                                        and (drill_region[3] / max(1.0, float(step_crop_region[3]))) >= 0.40
-                                    )
-                                    if preserves_context and (
-                                        drill_region[2] < math.floor(step_crop_region[2])
-                                        or drill_region[3] < math.floor(step_crop_region[3])
+                                else:
+                                    # Model-owned L1 viewport: on a 1st no-change click in L1, stay in crisp L1
+                                    # with exact local dead-click coordinates instead of hijacking into L2.
+                                    # Only assist with a one-shot L1->L2 drill when the model retries the exact
+                                    # same missed spot (`prior_zone.hits >= 1`) and context width/height stay healthy.
+                                    prior_zone = progress._find_zone(click_pt, (raw_frame.width, raw_frame.height))
+                                    same_spot_retry = prior_zone is not None and prior_zone.hits >= 1
+                                    if (
+                                        same_spot_retry
+                                        and step_crop_region is not None
+                                        and len(viewport_stack) < 2
+                                        and sticky_roi_no_change_streak <= 1
                                     ):
-                                        viewport_stack.append(_freeze_crop_region(step_crop_region))
-                                        next_tier = "inspect"
-                                        next_inspect_src = "click_loop"
-                                        roi_origin_global_point = None
-                                        roi_echo_retries = 0
-                                        sticky_roi_no_change_streak += 1
-                                        next_inspect_roi = _InspectROIRequest(
-                                            exact_region=drill_region,
-                                            funnel_level=max(2, len(viewport_stack)),
+                                        phys_w, phys_h = self._physical_surface_size(raw_frame)
+                                        drill_region = compute_funnel_drill_region_norm(
+                                            phys_w, phys_h, click_pt, step_crop_region
                                         )
-                                        input_hint = _ROI_LOCAL_NO_CHANGE_HINT
+                                        preserves_context = (
+                                            drill_region[2] >= 200
+                                            and drill_region[3] >= 200
+                                            and (drill_region[2] / max(1.0, float(step_crop_region[2]))) >= 0.40
+                                            and (drill_region[3] / max(1.0, float(step_crop_region[3]))) >= 0.40
+                                        )
+                                        if preserves_context and (
+                                            drill_region[2] < math.floor(step_crop_region[2])
+                                            or drill_region[3] < math.floor(step_crop_region[3])
+                                        ):
+                                            parent_box = (
+                                                step_requested_region
+                                                if step_requested_region is not None
+                                                else _freeze_crop_region(step_crop_region)
+                                            )
+                                            viewport_stack.append(parent_box)
+                                            next_tier = "inspect"
+                                            next_inspect_src = "click_loop"
+                                            roi_origin_global_point = None
+                                            roi_echo_retries = 0
+                                            sticky_roi_no_change_streak += 1
+                                            next_inspect_roi = _InspectROIRequest(
+                                                exact_region=drill_region,
+                                                funnel_level=max(2, len(viewport_stack)),
+                                            )
+                                            input_hint = _ROI_LOCAL_NO_CHANGE_HINT
+                                        else:
+                                            input_hint = _ROI_LOCAL_NO_CHANGE_HINT
                                     else:
                                         input_hint = _ROI_LOCAL_NO_CHANGE_HINT
-                                elif step_crop_active:
-                                    input_hint = _ROI_LOCAL_NO_CHANGE_HINT
                         elif control == "observe" and rcpt == "target_not_frontmost":
                             input_hint = (
                                 "先前打开的目标应用当前已不在前台，未发送操作。"
@@ -9771,6 +9948,14 @@ class QwenDirectLiveAgent:
                         )
                     )
                 )
+                if (
+                    step_page_changed
+                    or (last_action is not None and last_action.verb == "open")
+                    or (after_frame is not None and self._has_large_screen_change(raw_frame, after_frame))
+                ):
+                    non_responsive_points.clear()
+                elif after_frame is not None and non_responsive_points:
+                    _prune_changed_non_responsive_points(non_responsive_points, frame_tile_grid_luma(after_frame))
                 if click_loop_pending_in_roi and not step_hard_reset:
                     # Keep funnel convergence monotonic inside native ROI (L1->L2 or stay in L2)
                     # instead of kicking back out to a blurry L0 fullscreen inspect.
@@ -9804,9 +9989,9 @@ class QwenDirectLiveAgent:
                         # Keep the exact crisp ROI across a think-only / malformed no_command_retry
                         # so the retried step does not get kicked back to blurry L0 fullscreen.
                         retry_reg = (
-                            _freeze_crop_region(step_crop_region)
-                            if step_crop_region is not None
-                            else step_requested_region
+                            step_requested_region
+                            if step_requested_region is not None
+                            else _freeze_crop_region(step_crop_region)
                         )
                         next_tier = "inspect"
                         next_inspect_src = "sticky_roi"
@@ -9824,12 +10009,12 @@ class QwenDirectLiveAgent:
                         and last_action is not None
                         and last_action.verb in _STICKY_ROI_VERBS
                         and sticky_roi_steps < _MAX_STICKY_ROI_STEPS
-                        and sticky_roi_no_change_streak < _MAX_STICKY_ROI_NO_CHANGE_STREAK
+                        and sticky_roi_no_change_streak <= _MAX_STICKY_ROI_NO_CHANGE_STREAK
                     ):
                         retry_reg = (
-                            _freeze_crop_region(step_crop_region)
-                            if step_crop_region is not None
-                            else step_requested_region
+                            step_requested_region
+                            if step_requested_region is not None
+                            else _freeze_crop_region(step_crop_region)
                         )
                         next_tier = "inspect"
                         next_inspect_src = "sticky_roi"
@@ -9837,9 +10022,9 @@ class QwenDirectLiveAgent:
                             exact_region=retry_reg,
                             sticky=True,
                             funnel_level=max(1, len(viewport_stack)),
+                            window_snap=step_l1_window_snapped,
                         )
                         sticky_roi_steps += 1
-                        sticky_roi_no_change_streak += 1
                     elif has_saved_parent and not step_no_visual_change:
                         sticky_roi_steps = 0
                         sticky_roi_no_change_streak = 0
@@ -9880,7 +10065,11 @@ class QwenDirectLiveAgent:
                             )
                         else:
                             next_inspect_roi = _InspectROIRequest(
-                                exact_region=_freeze_crop_region(step_crop_region),
+                                exact_region=(
+                                    step_requested_region
+                                    if step_requested_region is not None
+                                    else _freeze_crop_region(step_crop_region)
+                                ),
                                 sticky=True,
                                 funnel_level=max(1, len(viewport_stack)),
                                 window_snap=step_l1_window_snapped,
