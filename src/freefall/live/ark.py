@@ -432,7 +432,7 @@ class ArkConversation:
         is_raixis = isinstance(self.backend, RaixisProvider) or getattr(exc, "vendor", None) == "raixis"
         if exc.status == 402:
             return (
-                "锐识积分不足，请充值后恢复监听。" if is_raixis else "方舟账户余额不足（HTTP 402），请充值后恢复监听。"
+                "锐识积分不足，请充值后恢复聆听。" if is_raixis else "方舟账户余额不足（HTTP 402），请充值后恢复聆听。"
             )
         if exc.status == 401:
             return "锐识登录已过期，请重新登录。" if is_raixis else "方舟鉴权失败（HTTP 401），请检查 API 密钥。"
