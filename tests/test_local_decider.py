@@ -103,10 +103,10 @@ def test_addressed_to_agent_ignores_background_talk_that_mentions_a_verb(text):
     assert decide(q, text=text)[0].probability == 0.3
 
 
-def test_other_predicates_have_fixed_answers():
+def test_missing_observations_are_abstentions():
     replan = Question("needs_replan", "predicate", "Did the screen change?")
     other = Question("step_done", "predicate", "Is it done?")
-    assert [a.probability for a in decide(replan, other)] == [0.1, 0.5]
+    assert [a.probability for a in decide(replan, other)] == [0.5, 0.5]
 
 
 def test_choice_prefers_the_option_sharing_most_words():
