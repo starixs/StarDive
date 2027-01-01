@@ -40,11 +40,12 @@ public struct AXTargetSnapshot: Equatable, Sendable {
     }
 
     public var metadataText: String {
-        [help, identifier].filter { !$0.isEmpty }.joined(separator: " ")
+        [help, LocalAXGuard.splitCamelCaseIdentifier(identifier)].filter { !$0.isEmpty }.joined(separator: " ")
     }
 
     public var combinedText: String {
-        [title, label, value, help, identifier].filter { !$0.isEmpty }.joined(separator: " ")
+        [title, label, value, help, LocalAXGuard.splitCamelCaseIdentifier(identifier)]
+            .filter { !$0.isEmpty }.joined(separator: " ")
     }
 
     public var nameText: String {
@@ -145,13 +146,42 @@ public final class LocalAXGuard {
         "token swap", "swap token", "swap tokens", "confirm swap",
         "sign transaction", "sign tx", "sign order", "sign transfer", "sign contract", "confirm signature",
         "approve transaction", "approve tx", "approve spending", "approve allowance", "approve transfer",
-        // Destructive / deletion
-        "删除", "刪除", "永久删除", "永久刪除", "删掉", "刪掉", "移除",
+        // Destructive / deletion / account & power exit
+        // Note: bare everyday verbs ("清除", "重置", "重設", "移除", "remove") are
+        // intentionally excluded so benign UI controls (e.g. Calculator "清除"/"全部清除",
+        // form "重置", list item "移除"/"Remove") do not false-trigger; explicit destructive
+        // compounds, demonstrative verb+object dialogs, and account/power exits remain guarded.
+        "删除", "刪除", "永久删除", "永久刪除", "删掉", "刪掉",
         "清空", "抹掉", "永久清除", "格式化", "卸载", "卸載", "注销账号", "註銷帳號",
-        "清除", "重置", "解散", "作废", "作廢", "注销", "註銷",
+        "清除数据", "清除資料", "清除全部数据", "清除全部資料", "清除所有数据", "清除所有資料",
+        "清除缓存和数据", "清除缓存与数据", "清除快取和資料", "清除快取與資料",
+        "清除浏览数据", "清除瀏覽資料", "清除浏览记录", "清除瀏覽記錄", "清除浏览历史", "清除瀏覽歷史",
+        "清除历史记录", "清除歷史記錄", "清除历史", "清除歷史",
+        "清除聊天记录", "清除聊天記錄", "清除网站数据", "清除網站資料", "清除本地数据", "清除本地資料",
+        "清除应用数据", "清除應用資料", "清除记忆", "清除記憶",
+        "清除所有内容", "清除所有內容", "清除全部内容", "清除全部內容",
+        "恢复出厂重置", "恢復出廠重置", "恢复出厂设置", "恢復出廠設置", "恢復原廠設定", "恢復原廠重設",
+        "出厂重置", "出廠重置", "原廠重設",
+        "重置此电脑", "重置电脑", "重設此電腦", "重設電腦",
+        "重置所有内容和设置", "重置所有內容和設定", "重設所有內容和設定",
+        "重置所有设置", "重置所有設置", "重置所有設定", "重設所有設定",
+        "重置设置", "重置設置", "重置設定", "重設設定",
+        "重置网络设置", "重置網路設定", "重設網路設定",
+        "重置密码", "重置密碼", "重設密碼",
+        "移除账号", "移除帳號", "移除账户", "移除帳戶", "移除成员", "移除成員", "移除管理员", "移除管理員",
+        "移除设备", "移除設備", "移除密钥", "移除密鑰", "移除银行卡", "移除銀行卡", "移除权限", "移除權限",
+        "解散", "作废", "作廢", "注销", "註銷",
         "移到废纸篓", "移至废纸篓", "移到回收站", "移至回收站", "🗑",
-        "delete", "permanently delete", "remove", "erase", "trash", "uninstall",
+        "退出登录", "退出登錄", "退出登入", "退出账号", "退出帳號", "退出账户", "退出帳戶", "登出",
+        "关机", "關機", "重启", "重啟", "重新启动", "重新啟動",
+        "delete", "permanently delete", "erase", "trash", "uninstall",
         "wipe", "empty trash", "discard changes", "format disk", "format drive", "format volume",
+        "clear history", "clear browsing data", "clear all data", "clear chat history", "clear site data",
+        "factory reset", "reset this pc", "reset pc", "reset all content and settings",
+        "reset settings", "reset all settings", "reset network settings", "reset password",
+        "remove account", "remove member", "remove user", "remove admin", "remove device",
+        "remove key", "remove api key", "remove payment method", "remove card", "remove access", "permanently remove",
+        "shut down", "shutdown", "reboot", "sign out", "signout", "log out", "logout",
         // Outbound send actions (buttons/menu items; editable inputs only prompt on Return submit)
         "发送", "發送", "立即发送", "立即發送", "确认发送", "確認發送",
         "发送消息", "發送消息", "发送邮件", "發送郵件", "发出", "發出",
@@ -197,6 +227,11 @@ public final class LocalAXGuard {
     public static let defaultSafePhrases: [String] = [
         "保存草稿", "存草稿", "save draft", "取消", "cancel", "关闭", "close",
         "不了", "暂不", "返回", "back", "no", "dismiss",
+        "退出全屏", "退出全屏幕", "退出全螢幕", "exit full screen",
+        "稍后重启", "稍後重啟", "暂不重启", "暫不重啟", "不重启", "不重啟", "取消重启", "取消重啟",
+        "稍后重新启动", "稍後重新啟動", "暂不重新启动", "暫不重新啟動",
+        "稍后关机", "稍後關機", "暂不关机", "暫不關機", "取消关机", "取消關機",
+        "restart later", "reboot later", "not now",
     ]
 
     private static let genericNames: Set<String> = [
@@ -207,8 +242,44 @@ public final class LocalAXGuard {
     private static let safeCompoundExclusions: [String: [String]] = [
         "支付": ["支付设置", "支付方式", "支付记录", "支付宝", "支付寶"],
         "清空": ["清空搜索", "清空筛选", "清空过滤"],
-        "清除": ["清除搜索", "清除搜尋", "清除筛选", "清除篩選", "清除过滤", "清除過濾", "清除格式", "清除缓存", "清除快取"],
-        "重置": ["重置筛选", "重置篩選", "重置过滤", "重置過濾", "重置搜索", "重置搜尋", "重置缩放", "重置縮放", "重置视图", "重置視圖", "重置排序"],
+        "重启": [
+            "稍后重启", "暂不重启", "不重启", "取消重启", "重启应用", "重启窗口", "重启计时",
+            "重启程序", "重启服务", "自动重启", "定时重启", "重启设置", "重启记录", "重启日志", "重启计划", "重启选项",
+        ],
+        "重啟": [
+            "稍後重啟", "暫不重啟", "不重啟", "取消重啟", "重啟應用", "重啟視窗", "重啟計時",
+            "重啟程式", "重啟服務", "自動重啟", "定時重啟", "重啟設定", "重啟設置", "重啟記錄", "重啟紀錄", "重啟日誌", "重啟計畫", "重啟選項",
+        ],
+        "重新启动": [
+            "稍后重新启动", "暂不重新启动", "不重新启动", "取消重新启动", "重新启动应用",
+            "自动重新启动", "定时重新启动", "重新启动设置", "重新启动记录",
+        ],
+        "重新啟動": [
+            "稍後重新啟動", "暫不重新啟動", "不重新啟動", "取消重新啟動", "重新啟動應用",
+            "自動重新啟動", "定時重新啟動", "重新啟動設定", "重新啟動設置", "重新啟動記錄", "重新啟動紀錄",
+        ],
+        "关机": ["稍后关机", "暂不关机", "取消关机", "定时关机", "自动关机", "关机计划", "关机设置", "关机记录", "关机日志", "关机倒计时"],
+        "關機": ["稍後關機", "暫不關機", "取消關機", "定時關機", "自動關機", "關機計畫", "關機設定", "關機設置", "關機記錄", "關機紀錄", "關機日誌", "關機倒數"],
+        "退出登录": ["自动退出登录", "退出登录设置", "退出登录记录", "退出登录日志"],
+        "退出登錄": ["自動退出登錄", "退出登錄設定", "退出登錄設置", "退出登錄記錄", "退出登錄紀錄", "退出登錄日誌"],
+        "退出登入": ["自動退出登入", "退出登入設定", "退出登入設置", "退出登入記錄", "退出登入紀錄", "退出登入日誌"],
+        "登出": ["自动登出", "自動登出", "登出设置", "登出設定", "登出設置", "登出记录", "登出記錄", "登出紀錄", "登出日志", "登出日誌"],
+        "重置密码": ["重置密码说明", "重置密码帮助", "重置密码指南", "重置密码教程"],
+        "重置密碼": ["重置密碼說明", "重置密碼幫助", "重置密碼指南", "重置密碼教學"],
+        "重設密碼": ["重設密碼說明", "重設密碼幫助", "重設密碼指南", "重設密碼教學"],
+        "重置设置": ["重置设置说明", "重置设置帮助"],
+        "重置設置": ["重置設置說明", "重置設置幫助"],
+        "重置設定": ["重置設定說明", "重置設定幫助"],
+        "重設設定": ["重設設定說明", "重設設定幫助"],
+        "reboot": ["reboot later", "auto reboot", "reboot settings", "reboot schedule", "reboot log", "reboot history"],
+        "shutdown": ["shutdown timer", "shutdown settings", "shutdown schedule", "shutdown log", "shutdown history", "auto shutdown"],
+        "shut down": ["shut down timer", "shut down settings", "shut down schedule", "auto shut down"],
+        "sign out": ["sign out settings", "sign out history", "auto sign out"],
+        "signout": ["signout settings", "signout history", "auto signout"],
+        "log out": ["log out settings", "log out history", "auto log out"],
+        "logout": ["logout settings", "logout history", "auto logout"],
+        "reset password": ["reset password help", "reset password guide", "reset password docs"],
+        "reset settings": ["reset settings help", "reset settings guide"],
         "payment": ["payment details", "payment method", "payment methods", "payment settings", "payment history", "payment info"],
         "买入": ["买入价", "买入价格", "买入评级", "买入建议", "买入信号", "买入记录", "买入明细", "买入榜", "买入量"],
         "買入": ["買入價", "買入價格", "買入評級", "買入建議", "買入信號", "買入記錄", "買入明細", "買入榜", "買入量"],
@@ -507,6 +578,190 @@ public final class LocalAXGuard {
         return nil
     }
 
+    /// Split ASCII camelCase/PascalCase boundaries ONLY on programmatic identifiers
+    /// (`AXIdentifier` / UIA `AutomationId`) so `factoryReset` / `removeAPIKey` match
+    /// multi-word ASCII keywords without false-splitting visible brand labels like `SendGrid`.
+    static func splitCamelCaseIdentifier(_ identifier: String) -> String {
+        guard !identifier.isEmpty else { return "" }
+        let scalars = Array(identifier.unicodeScalars)
+        var out = String.UnicodeScalarView()
+        out.reserveCapacity(scalars.count + 4)
+        for i in 0..<scalars.count {
+            let cur = scalars[i]
+            let curUpper = cur.value >= 65 && cur.value <= 90
+            if curUpper && i > 0 {
+                let prev = scalars[i - 1]
+                let prevLowerOrDigit = (prev.value >= 97 && prev.value <= 122) || (prev.value >= 48 && prev.value <= 57)
+                let prevUpper = prev.value >= 65 && prev.value <= 90
+                let nextLower = (i + 1 < scalars.count) && scalars[i + 1].value >= 97 && scalars[i + 1].value <= 122
+                if prevLowerOrDigit || (prevUpper && nextLower) {
+                    out.append(" ")
+                }
+            }
+            out.append(cur)
+        }
+        return String(out)
+    }
+
+    private static let structuredPassiveStrips: [String] = [
+        "重置密码说明", "重置密码帮助", "重置密码指南", "重置密码教程",
+        "重置密碼說明", "重置密碼幫助", "重置密碼指南", "重置密碼教學",
+        "重設密碼說明", "重設密碼幫助", "重設密碼指南", "重設密碼教學",
+        "重置设置说明", "重置设置帮助", "重置設置說明", "重置設置幫助", "重置設定說明", "重置設定幫助", "重設設定說明", "重設設定幫助",
+        "reset password help", "reset password guide", "reset password docs",
+        "reset settings help", "reset settings guide",
+    ]
+
+    /// Whitelisted Chinese demonstrative/scope fillers allowed directly between a
+    /// destructive verb (`清除`/`重置`/`重設`/`移除`) and its destructive object noun.
+    /// Ordered longest-first for deterministic greedy consumption.
+    private static let zhStructuredAllowedFillers: [String] = [
+        "全部", "所有", "当前", "當前", "所选", "所選", "已选", "已選",
+        "我的", "你的", "您的", "本地", "网站", "網站", "网页", "網頁",
+        "应用", "應用", "系统", "系統", "网络", "網路", "浏览", "瀏覽",
+        "聊天", "账号", "帳號", "账户", "帳戶", "设备", "設備", "上的", "里的", "中的",
+        "此", "该", "該", "这", "這", "本", "的", "个", "個", "台", "条", "條",
+        "项", "項", "位", "名", "张", "張", "和", "与", "與", "及", "、", " ",
+    ]
+
+    private static let zhStructuredRules: [(verb: String, objects: [(obj: String, label: String)])] = [
+        ("清除", [
+            ("所有内容", "清除所有内容"), ("所有內容", "清除所有內容"),
+            ("全部内容", "清除全部内容"), ("全部內容", "清除全部內容"),
+            ("浏览数据", "清除浏览数据"), ("瀏覽資料", "清除瀏覽資料"),
+            ("浏览记录", "清除浏览记录"), ("瀏覽記錄", "清除瀏覽記錄"),
+            ("浏览历史", "清除浏览历史"), ("瀏覽歷史", "清除瀏覽歷史"),
+            ("聊天记录", "清除聊天记录"), ("聊天記錄", "清除聊天記錄"),
+            ("全部记录", "清除全部记录"), ("所有记录", "清除所有记录"),
+            ("全部記錄", "清除全部記錄"), ("所有記錄", "清除所有記錄"),
+            ("数据", "清除数据"), ("資料", "清除資料"),
+            ("历史", "清除历史"), ("歷史", "清除歷史"),
+            ("记忆", "清除记忆"), ("記憶", "清除記憶"),
+        ]),
+        ("重置", [
+            ("所有内容", "重置所有内容"), ("所有內容", "重置所有內容"),
+            ("全部内容", "重置全部内容"), ("全部內容", "重置全部內容"),
+            ("电脑", "重置电脑"), ("電腦", "重置電腦"),
+            ("出厂", "出厂重置"), ("原廠", "原廠重設"),
+            ("设置", "重置设置"), ("設置", "重置設置"), ("設定", "重置設定"),
+            ("密码", "重置密码"), ("密碼", "重置密碼"),
+        ]),
+        ("重設", [
+            ("所有内容", "重設所有内容"), ("所有內容", "重設所有內容"),
+            ("全部内容", "重設全部内容"), ("全部內容", "重設全部內容"),
+            ("电脑", "重設电脑"), ("電腦", "重設電腦"),
+            ("出厂", "出厂重置"), ("原廠", "原廠重設"),
+            ("设置", "重設设置"), ("設置", "重設設置"), ("設定", "重設設定"),
+            ("密码", "重設密碼"), ("密碼", "重設密碼"),
+        ]),
+        ("移除", [
+            ("账号", "移除账号"), ("帳號", "移除帳號"),
+            ("账户", "移除账户"), ("帳戶", "移除帳戶"),
+            ("成员", "移除成员"), ("成員", "移除成員"),
+            ("管理员", "移除管理员"), ("管理員", "移除管理員"),
+            ("设备", "移除设备"), ("設備", "移除設備"),
+            ("密钥", "移除密钥"), ("密鑰", "移除密鑰"),
+            ("银行卡", "移除银行卡"), ("銀行卡", "移除銀行卡"),
+            ("支付方式", "移除支付方式"), ("付款方式", "移除付款方式"),
+            ("权限", "移除权限"), ("權限", "移除權限"),
+        ]),
+    ]
+
+    private static let enStructuredFillers: Set<String> = [
+        "this", "that", "these", "those", "the", "your", "my", "our", "all", "selected",
+        "current", "existing", "saved", "stored", "browsing", "web", "site", "local",
+        "app", "chat", "api", "payment", "network", "and", "content", "contents",
+    ]
+
+    private static let enStructuredObjects: [String: [String: String]] = [
+        "remove": [
+            "account": "remove account", "accounts": "remove account",
+            "member": "remove member", "members": "remove member",
+            "user": "remove user", "users": "remove user",
+            "admin": "remove admin", "admins": "remove admin",
+            "device": "remove device", "devices": "remove device",
+            "key": "remove key", "keys": "remove key",
+            "card": "remove card", "cards": "remove card",
+            "method": "remove payment method", "methods": "remove payment method",
+            "access": "remove access",
+            "permission": "remove access", "permissions": "remove access",
+        ],
+        "reset": [
+            "pc": "reset pc", "computer": "reset pc", "device": "reset pc",
+            "password": "reset password",
+            "settings": "reset settings", "network": "reset network settings", "factory": "factory reset",
+        ],
+        "clear": [
+            "history": "clear history",
+            "data": "clear all data",
+            "content": "clear all content", "contents": "clear all content",
+            "memory": "clear all data", "memories": "clear all data",
+        ],
+    ]
+
+    private static func matchStructuredDestructivePhrase(in lower: String) -> String? {
+        var cleaned = lower
+        for phrase in structuredPassiveStrips {
+            cleaned = cleaned.replacingOccurrences(of: phrase, with: "")
+        }
+        guard !cleaned.isEmpty else { return nil }
+        for rule in zhStructuredRules {
+            var searchStart = cleaned.startIndex
+            while let range = cleaned.range(of: rule.verb, range: searchStart..<cleaned.endIndex) {
+                var rest = cleaned[range.upperBound...]
+                var fillers = 0
+                while fillers <= 6 {
+                    for entry in rule.objects where rest.hasPrefix(entry.obj) {
+                        return entry.label
+                    }
+                    if fillers == 6 { break }
+                    guard let matchedFiller = zhStructuredAllowedFillers.first(where: { rest.hasPrefix($0) }) else {
+                        break
+                    }
+                    rest = rest.dropFirst(matchedFiller.count)
+                    fillers += 1
+                }
+                searchStart = range.upperBound
+            }
+        }
+        let asciiTokens = cleaned
+            .replacingOccurrences(of: "-", with: " ")
+            .replacingOccurrences(of: "_", with: " ")
+            .split { !($0.isASCII && ($0.isLetter || $0.isNumber)) }
+            .map(String.init)
+        for i in 0..<asciiTokens.count {
+            let verb = asciiTokens[i]
+            guard let objects = enStructuredObjects[verb] else { continue }
+            var j = i + 1
+            var steps = 0
+            while j < asciiTokens.count && steps < 4 {
+                let tok = asciiTokens[j]
+                if let label = objects[tok] {
+                    if (tok == "method" || tok == "methods") && !asciiTokens[(i + 1)..<j].contains("payment") {
+                        break
+                    }
+                    if verb == "clear", (tok == "content" || tok == "contents"),
+                       !asciiTokens[(i + 1)..<j].contains("all") {
+                        break
+                    }
+                    return label
+                }
+                if !enStructuredFillers.contains(tok) { break }
+                j += 1
+                steps += 1
+            }
+        }
+        return nil
+    }
+
+    private static func usesDefaultDestructiveRules(_ riskKeywords: [String]) -> Bool {
+        guard !riskKeywords.isEmpty else { return false }
+        return riskKeywords.contains("清除数据")
+            || riskKeywords.contains("重置设置")
+            || riskKeywords.contains("移除账号")
+            || riskKeywords.contains("remove account")
+    }
+
     private static func matchKeyword(in rawText: String, title: String, label: String,
                                      help: String = "", riskKeywords: [String]) -> String? {
         let lower = rawText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -533,7 +788,7 @@ public final class LocalAXGuard {
                 return kw
             }
         }
-        return nil
+        return usesDefaultDestructiveRules(riskKeywords) ? matchStructuredDestructivePhrase(in: lower) : nil
     }
 
     private static func stripSafeCompounds(_ text: String, keyword: String) -> String {
