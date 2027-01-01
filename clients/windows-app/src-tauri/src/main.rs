@@ -2917,9 +2917,9 @@ fn main() {
                                 return;
                             }
                             let notice = if normalized == "display_off" {
-                                "已停止：显示器已关闭，已自动暂停监听。"
+                                "已停止：显示器已关闭，已自动暂停聆听。"
                             } else {
-                                "已停止：系统锁屏或休眠，已自动停止监听。"
+                                "已停止：系统锁屏或休眠，已自动停止聆听。"
                             };
                             cancel_local(&lock_handle, Some(notice));
                             let bg = lock_handle.clone();

@@ -1455,7 +1455,7 @@ def test_structured_error_feedback_contract_and_no_macos_prose_rewriting():
     assert classify_live_error("DataInspectionFailed") == ("content_filter", "safety")
     assert classify_live_error("WebSocket close 4422") == ("content_filter", "safety")
     assert classify_live_error("WebSocket close 4429") == ("rate_limited", "network")
-    assert classify_live_error("锐识实时连接过多，请关闭其他监听后重试。") == ("rate_limited", "network")
+    assert classify_live_error("锐识实时连接过多，请关闭其他聆听后重试。") == ("rate_limited", "network")
     assert classify_live_error("千问实时请求过于频繁或并发超限，请稍后重试。") == ("rate_limited", "network")
     assert classify_live_error("another_stardive: only the app that started it") == ("another_stardive", "auth")
     assert classify_live_error("realtime_timeout") == ("realtime_timeout", "network")
