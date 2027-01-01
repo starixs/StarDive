@@ -34,7 +34,7 @@ public enum Theme {
         // 10% Single-brightest accent family (Lavender-Indigo brand tokens aligned with StarDive Island)
         // Successive ink fragments compare their color before joining a stroke.
         private static let teal = dynamic(0x005D78, 0x007590)
-        private static let indigoBrand = dynamic(0x56569D, 0x6F76C8)
+        private static let indigoBrand = dynamic(0x56569D, 0x5D63B8)
         public static var brand: Color { variant == .paper ? indigoBrand : teal }
         public static var accent: Color { pair(brand: (0x005E78, 0x6AD6F7), paper: (0x535A91, 0x9BA6FA)) }
         public static var cyan: Color { pair(brand: (0x007D9D, 0x42D4FF), paper: (0x666DA5, 0x8FB4FF)) }
@@ -82,7 +82,7 @@ public enum Theme {
         public static var islandInk: Color { dynamic(0x212235, 0xF5F6FA) }
         public static var islandInk2: Color { dynamic(0x64667C, 0xB4B7C9) }
         public static var islandAccent: Color { dynamic(0x535A91, 0x9BA6FA) }
-        public static var islandAccentFill: Color { dynamic(0x656394, 0x6F76C8) }
+        public static var islandAccentFill: Color { dynamic(0x656394, 0x5D63B8) }
         public static var islandControlBg: Color { dynamic(0xE6E8F8, 0x2A2E45) }
         public static var islandControlBorder: Color { dynamic(0x676D9D, 0x9BA6FA, la: 0.16, da: 0.22) }
         public static var islandInputBg: Color { dynamic(0x535A91, 0xFFFFFF, la: 0.06, da: 0.08) }

@@ -1306,7 +1306,7 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
         ["#micDevice","borderTopColor","#d7d9e8","#3e4258"],
         ["#micGuide","color","#5e5d6e","#b4b7c9"],
         ["#micMode","backgroundColor","#efeff8","#12131b"],
-        ["#pace","accentColor","#56569d","#6f76c8"],
+        ["#pace","accentColor","#56569d","#5d63b8"],
       ];
       for(const colorScheme of ["dark","light"]){
         await page.emulateMedia({colorScheme});
