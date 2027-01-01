@@ -62,6 +62,12 @@ Both enqueue time and callback jitter must stay strictly below 2 ms for every
 sample. The measurement runs once without line tracing. The ordinary suite
 runs the same workload and integrity assertions under coverage in
 `tests/test_lane_c_readonly_and_memory.py`. Either failure blocks the gate.
+The timing report includes the peak callback's phase and loop-thread CPU
+time for diagnosis. The whole elapsed time counts toward the limit. Disk
+writes use a private single-thread executor. Hosts with pthread QoS can
+run storage at utility priority without changing the event-loop thread or
+the shared executor. Hosts without that facility retain their defaults.
+
 A separate, sequential shard runs growth comparisons and real-time
 observations before parallel workers start. It retains the usual line
 coverage, freshness deadlines, timing limits and failure handling.
