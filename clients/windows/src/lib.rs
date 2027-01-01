@@ -117,18 +117,15 @@ pub fn main() -> i32 {
         }
         a.mode = freefall_client_core::protocol::Mode::Background;
     }
-    let print = |line: String| {
-        println!("{line}");
-    };
-    let result = if a.fake {
-        // --fake never starts a brain: it is the Start menu entry's check
-        // for one that already answers.
-        let backends = fakes::backends().0;
-        runner::run_with_output(CLIENT_NAME, &a, backends, RunHooks::fake(), print).map_err(explain)
-    } else {
-        run_real(&a, print)
-    };
-    runner::exit_code(result)
+    runner::exit_code(runner::with_stdout(|out| {
+        if a.fake {
+            // A fake run never starts a brain.
+            out.run(CLIENT_NAME, &a, fakes::backends().0, RunHooks::fake())
+                .map_err(explain)
+        } else {
+            run_real(&a, out)
+        }
+    }))
 }
 
 fn desktop_candidate(a: &Args, owned: bool) -> bool {
@@ -153,10 +150,10 @@ fn should_prewarm_catalog(a: &Args, desktop: bool, has_display: bool) -> bool {
 
 /// A real run, with the bundled brain started first when none listens
 /// (public #1213), before anything is shared.
-fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
+fn run_real(a: &Args, out: runner::Terminal<'_>) -> Result<(), String> {
     if desktop_launch(a) {
         // A vanished service must never fall back to a different provider.
-        return run_owned(a, freefall_client_core::owner::from_env(&a.brain), print);
+        return run_owned(a, freefall_client_core::owner::from_env(&a.brain), out.grouped());
     }
     let exe = std::env::current_exe().unwrap_or_default();
     let ensured = brain::ensure(&a.brain, &exe, brain::START_WAIT)?;
@@ -171,7 +168,7 @@ fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
         brain: ensured.url,
         ..a.clone()
     };
-    let result = run_owned(a, ensured.owner_token, print);
+    let result = run_owned(a, ensured.owner_token, out);
     match &mut started {
         Some(b) => result.map_err(|e| match b.exited() {
             Some(why) => format!("{e}\n{why}"),
@@ -181,7 +178,7 @@ fn run_real(a: &Args, print: impl FnMut(String)) -> Result<(), String> {
     }
 }
 
-fn run_owned(a: &Args, owner_token: Option<String>, print: impl FnMut(String)) -> Result<(), String> {
+fn run_owned(a: &Args, owner_token: Option<String>, out: runner::Terminal<'_>) -> Result<(), String> {
     // A run without --text or --stay only checks the connection: no capture
     // backend, no input hooks; the fake ones stand in and no frame is sent.
     // It still proves the token of the brain this run started. --stay needs
@@ -192,9 +189,9 @@ fn run_owned(a: &Args, owner_token: Option<String>, print: impl FnMut(String)) -
             owner_token,
             ..RunHooks::fake()
         };
-        runner::run_with_output(CLIENT_NAME, a, backends, hooks, print)
+        out.run(CLIENT_NAME, a, backends, hooks)
     } else {
-        real(a, owner_token, print)
+        real(a, owner_token, out)
     }
 }
 
@@ -209,7 +206,7 @@ pub fn explain(error: String) -> String {
 }
 
 #[cfg(windows)]
-fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Result<(), String> {
+fn real(a: &Args, owner_token: Option<String>, out: runner::Terminal<'_>) -> Result<(), String> {
     let _com_apartment = win::init()?;
     let background = a.mode == freefall_client_core::protocol::Mode::Background;
     let run = win::interrupt::InputRun::default();
@@ -270,12 +267,12 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
             }
         }
         let _finish = Finish(release);
-        run.scoped(|| runner::run_with_output(CLIENT_NAME, a, backends, hooks, output))
+        run.scoped(|| out.run(CLIENT_NAME, a, backends, hooks))
     })
 }
 
 #[cfg(not(windows))]
-fn real(a: &Args, owner_token: Option<String>, _: impl FnMut(String)) -> Result<(), String> {
+fn real(a: &Args, owner_token: Option<String>, _: runner::Terminal<'_>) -> Result<(), String> {
     let _ = RunHooks {
         user_events: Box::new(Vec::new),
         consent: Some(Gate::terminal(a.yes)),
@@ -412,7 +409,7 @@ mod tests {
     fn real_backends_say_where_they_run() {
         #[cfg(not(windows))]
         assert!(
-            real(&runner::parse_args(&[]).unwrap(), None, |_| {})
+            runner::with_stdout(|out| real(&runner::parse_args(&[]).unwrap(), None, out))
                 .unwrap_err()
                 .contains("Windows only")
         );

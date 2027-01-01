@@ -145,6 +145,11 @@ const BACKGROUND_UNSUPPORTED: &str =
 
 /// Run against the brain with the real Linux backends.
 pub fn run_real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
+    let (backends, hooks) = real_session(a)?;
+    runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
+}
+
+fn real_session(a: &Args) -> Result<(Backends, RunHooks), String> {
     if a.mode == Mode::Background {
         return Err(BACKGROUND_UNSUPPORTED.into());
     }
@@ -161,7 +166,7 @@ pub fn run_real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
         consent: Some(Gate::terminal(a.yes).sharing(notice)),
         owner_token: None,
     };
-    runner::run_with_output(CLIENT_NAME, a, real.backends, hooks, output)
+    Ok((real.backends, hooks))
 }
 
 /// The core's `UserMonitor`: the session polls it between brain messages and
@@ -208,18 +213,18 @@ pub fn main() -> i32 {
     if let Some(width) = max_width {
         pixels::set_frame_width(width);
     }
-    let print = |line: String| println!("{line}");
     // A run without --text or --stay only checks the connection: it builds no
     // screen backend at all (on Wayland that would open the screen-share dialog
     // and a PipeWire stream), so the fake ones stand in and no frame is sent.
     // --stay needs the real ones: a driver reads this client's captures.
-    let result = if a.fake || a.connection_check() {
-        let backends = fakes::backends().0;
-        runner::run_with_output(CLIENT_NAME, &a, backends, RunHooks::fake(), print)
-    } else {
-        run_real(&a, print)
-    };
-    runner::exit_code(result)
+    runner::exit_code(runner::with_stdout(|out| {
+        let (backends, hooks) = if a.fake || a.connection_check() {
+            (fakes::backends().0, RunHooks::fake())
+        } else {
+            real_session(&a)?
+        };
+        out.run(CLIENT_NAME, &a, backends, hooks)
+    }))
 }
 
 /// The Linux backends for this session.

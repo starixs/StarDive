@@ -40,6 +40,14 @@ frame. Set `--seconds 120` on the client to allow two minutes for the task.
 This is separate from the brain's model request timeout. A client timeout
 does not tell you which actions already ran. Check before repeating a task.
 
+In a Windows or Linux terminal, `--text` prints `say:` replies while the task
+runs. An early reply can precede the command results. Wait for the exit code
+to tell whether the task finished. If the output pipe backs up, pending
+replies stay in the bounded session history. Later polls retry in order,
+and the final report includes any replies still waiting.
+A blocked reader can delay process exit after input has been released.
+The desktop launcher and library callbacks keep their results-first order.
+
 ## Linux client
 
 Linux runs in single-screen `drive` mode only (foreground input scoped to the

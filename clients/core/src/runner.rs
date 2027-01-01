@@ -11,6 +11,8 @@
 //! is captured or touched. Without `--fake` the OS backends are used once they
 //! exist. A headless client denies every confirmation.
 
+use std::io::{self, Write};
+use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::time::{Duration, Instant};
 
 use crate::backend::{Backends, SampleResult};
@@ -252,9 +254,7 @@ pub fn main(client_name: &str, real: fn() -> Result<Backends, String>) -> i32 {
     if !a.fake {
         hooks.consent = Some(consent::Gate::terminal(a.yes));
     }
-    exit_code(run_with_output(client_name, &a, backends, hooks, |line| {
-        println!("{line}")
-    }))
+    exit_code(with_stdout(|out| out.run(client_name, &a, backends, hooks)))
 }
 
 /// What an OS binary adds to [`run`]: the user-input monitor (low-level hooks
@@ -297,7 +297,7 @@ pub fn live_max_duration() -> Option<Duration> {
 
 /// Connect, send one request, answer the brain until the task ends or time is up.
 /// A timeout or a task the brain stopped is an error; its lines are dropped
-/// (the binaries use [`run_with_output`], which prints them first).
+/// (the binaries print the lines even when the request subsequently fails).
 pub fn run(client_name: &str, a: &Args, backends: Backends) -> Result<Vec<String>, String> {
     run_with(client_name, a, backends, RunHooks::fake())
 }
@@ -315,8 +315,109 @@ pub fn run_with_output(
     client_name: &str,
     a: &Args,
     backends: Backends,
-    mut hooks: RunHooks,
+    hooks: RunHooks,
     mut output: impl FnMut(String),
+) -> Result<(), String> {
+    // Keep collecting and callback APIs on the caller thread, results first.
+    run_session(
+        client_name,
+        a,
+        backends,
+        hooks,
+        |line| {
+            output(line);
+            Ok(())
+        },
+        None,
+    )
+}
+
+/// One run on stdout. Taking the handle by value keeps its writer scoped to one session.
+pub struct Terminal<'a>(&'a mut Report);
+
+#[derive(Default)]
+struct Report {
+    writer: Option<std::thread::JoinHandle<io::Result<()>>>,
+    grouped: bool,
+    trailing: Vec<String>,
+}
+
+fn stdout_line(line: String) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    writeln!(out, "{line}")?;
+    out.flush()
+}
+
+fn output_error(err: io::Error) -> String {
+    format!("stdout: {err}")
+}
+
+/// Finish output outside the session, OS monitors, and any locally started service.
+/// A slow reader can delay process exit, but cannot keep an input hook or key held.
+pub fn with_stdout(run: impl FnOnce(Terminal<'_>) -> Result<(), String>) -> Result<(), String> {
+    let mut out = Report::default();
+    let outcome = run(Terminal(&mut out));
+    match (outcome, out.finish(stdout_line)) {
+        // Keep the task error first: the exit code also distinguishes an owner mismatch.
+        (Err(task), Err(output)) => Err(format!("{task}\n{output}")),
+        (task, output) => task.and(output),
+    }
+}
+
+impl Terminal<'_> {
+    /// The desktop launcher consumes the original results-first report.
+    pub fn grouped(self) -> Self {
+        self.0.grouped = true;
+        self
+    }
+
+    pub fn run(self, name: &str, a: &Args, backends: Backends, hooks: RunHooks) -> Result<(), String> {
+        run_session(name, a, backends, hooks, stdout_line, Some(self.0))
+    }
+}
+
+impl Report {
+    fn start(
+        &mut self,
+        mut write: impl FnMut(String) -> io::Result<()> + Send + 'static,
+    ) -> Option<SyncSender<String>> {
+        if self.grouped {
+            return None;
+        }
+        let (tx, rx) = sync_channel(REPLY_BURST);
+        let worker = std::thread::Builder::new()
+            .spawn(move || {
+                for text in rx {
+                    write(format!("say: {text}"))?;
+                }
+                Ok(())
+            })
+            .ok()?; // If the thread cannot start, keep the normal report.
+        self.writer = Some(worker);
+        Some(tx)
+    }
+
+    fn finish(self, mut write: impl FnMut(String) -> io::Result<()>) -> Result<(), String> {
+        if let Some(worker) = self.writer {
+            worker
+                .join()
+                .map_err(|_| "reply writer panicked")?
+                .map_err(output_error)?;
+        }
+        for line in self.trailing {
+            write(line).map_err(output_error)?;
+        }
+        Ok(())
+    }
+}
+
+fn run_session(
+    client_name: &str,
+    a: &Args,
+    backends: Backends,
+    mut hooks: RunHooks,
+    mut output: impl FnMut(String) -> io::Result<()>,
+    mut terminal: Option<&mut Report>,
 ) -> Result<(), String> {
     // Don't submit a task the client would abandon at once.
     if a.text.is_some() && a.seconds == 0 {
@@ -358,23 +459,29 @@ pub fn run_with_output(
     }
     c.set_user_monitor(hooks.user_events);
     let created = c.start(Duration::from_secs(5))?;
-    output(format!("session {} with {}", created.session, created.brain));
+    output(format!("session {} with {}", created.session, created.brain)).map_err(output_error)?;
     if verified {
-        output("brain verified: it is the brain this launch started".into());
+        output("brain verified: it is the brain this launch started".into()).map_err(output_error)?;
     } else {
-        output(format!("{NOT_VERIFIED} at {}", a.brain));
+        output(format!("{NOT_VERIFIED} at {}", a.brain)).map_err(output_error)?;
     }
-    output(disclosure::line(&created, &disclosure::env_base_url));
+    output(disclosure::line(&created, &disclosure::env_base_url)).map_err(output_error)?;
     // No request, no frame: a bare launch (the Linux menu entry, the Windows
     // Start menu check) only checks the connection and sends no frame. The
     // binaries give such a run the fake backends, so no screen backend (on
     // Wayland, the screen-share dialog) is even opened. --stay still sends
     // frames: it holds the session for a driver that reads them.
     if a.connection_check() {
-        output(NO_SCREEN_SENT.into());
+        output(NO_SCREEN_SENT.into()).map_err(output_error)?;
         return Ok(());
     }
-    let ready = ready_to_share(&mut c, hooks.consent.as_mut(), &created, &a.brain, &mut output)?;
+    let mut notice = Ok(());
+    let ready = ready_to_share(&mut c, hooks.consent.as_mut(), &created, &a.brain, &mut |line| {
+        if notice.is_ok() {
+            notice = output(line);
+        }
+    })?;
+    notice.map_err(output_error)?;
     let sent = ready
         && c.capture_once().map_err(|e| {
             if a.text.is_some() {
@@ -384,23 +491,24 @@ pub fn run_with_output(
             }
         })?;
     if !ready || c.sharing_stopped()? {
-        output("stopped: Esc pressed twice".into());
+        output("stopped: Esc pressed twice".into()).map_err(output_error)?;
         return Ok(());
     }
     for line in log_lines("capture", c.log.drain(..)) {
-        output(line);
+        output(line).map_err(output_error)?;
     }
     if !sent {
         // A refused first capture (Private-mode plan or guard) used to leave
         // no trace: the run exited 0 with nothing on screen (#793).
-        output("first capture sent no frame".into());
+        output("first capture sent no frame".into()).map_err(output_error)?;
     }
     let outcome = match &a.text {
         None => {
             output(format!(
                 "staying connected for {} s (MCP can drive this session)",
                 a.stay
-            ));
+            ))
+            .map_err(output_error)?;
             let start = Instant::now();
             stay_connected(&mut c, Duration::from_secs(a.stay), || start.elapsed())
         }
@@ -408,12 +516,21 @@ pub fn run_with_output(
             c.send_text_with_live_provider(text, None)?;
             let start = Instant::now();
             let budget = Duration::from_secs(a.seconds);
-            wait_for_task_with_live(&mut c, text, false, budget, || start.elapsed())
+            let replies = terminal.as_deref_mut().and_then(|out| out.start(stdout_line));
+            wait_for_task_with_live(&mut c, text, false, budget, || start.elapsed(), replies)
         }
     };
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
     let released = c.release_input();
+    let mut written = Ok(());
+    let mut output = |line| {
+        if let Some(out) = terminal.as_deref_mut() {
+            out.trailing.push(line);
+        } else if written.is_ok() {
+            written = output(line);
+        }
+    };
     for r in &c.results {
         output(format!(
             "{} ok={} {}",
@@ -440,7 +557,7 @@ pub fn run_with_output(
     for line in log_lines("log", c.log.drain(..)) {
         output(line);
     }
-    outcome
+    outcome.and(written.map_err(output_error))
 }
 
 /// A stop can arrive while the terminal is asking, or before a remembered
@@ -653,7 +770,25 @@ fn wait_for_task<T: Transport>(
     budget: Duration,
     elapsed: impl FnMut() -> Duration,
 ) -> Result<(), String> {
-    wait_for_task_with_live(c, text, false, budget, elapsed)
+    wait_for_task_with_live(c, text, false, budget, elapsed, None)
+}
+
+// A few replies can arrive in one socket read. Keep both the additional
+// storage and the work between user-stop checks independent of task length.
+const REPLY_BURST: usize = 8;
+
+fn offer_replies(pending: &mut Vec<String>, tx: &SyncSender<String>) {
+    let mut sent = 0;
+    for line in pending.iter_mut().take(REPLY_BURST) {
+        if let Err(TrySendError::Full(text) | TrySendError::Disconnected(text)) = tx.try_send(std::mem::take(line)) {
+            *line = text;
+            break;
+        }
+        sent += 1;
+    }
+    if sent != 0 {
+        pending.drain(..sent);
+    }
 }
 
 fn wait_for_task_with_live<T: Transport>(
@@ -662,6 +797,7 @@ fn wait_for_task_with_live<T: Transport>(
     live_text: bool,
     budget: Duration,
     mut elapsed: impl FnMut() -> Duration,
+    replies: Option<SyncSender<String>>,
 ) -> Result<(), String> {
     let mut end = RunEnd::for_live_text(text, live_text);
     let mut last_frame = Duration::ZERO;
@@ -706,6 +842,13 @@ fn wait_for_task_with_live<T: Transport>(
         let event = c.pump(timeout)?;
         if c.stopped() {
             return Ok(()); // Esc twice while a batch ran
+        }
+        // Retry the oldest unsent line on the next pump, even on an idle poll.
+        // Anything still pending at exit stays in the client's bounded history.
+        if let Some(tx) = &replies
+            && !c.said.is_empty()
+        {
+            offer_replies(&mut c.said, tx);
         }
         if let Some(outcome) = event.as_ref().and_then(|e| end.see(e)) {
             if live_text && c.interrupted() && outcome.is_ok() {
@@ -950,6 +1093,196 @@ fn stay_connected<T: Transport>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_printed_reply_can_unblock_the_last_task_event() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+
+        let (client, mut peer) = mem_pair();
+        let mut c = Client::new(ClientConfig::new("test"), client, fakes::backends().0);
+        let mut out = Report::default();
+        peer.send_text(encode(ev::SAY, None, 1.0, 1, &json!({"text": "rain"})))
+            .unwrap();
+        let tx = out
+            .start(move |line| {
+                assert_eq!(line, "say: rain");
+                let end = json!({"task_id": 1, "title": "forecast", "state": "done"});
+                peer.send_text(encode(ev::TASK_UPDATED, None, 2.0, 2, &end)).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        let start = Instant::now();
+        wait_for_task_with_live(
+            &mut c,
+            "forecast",
+            false,
+            Duration::from_secs(5),
+            || start.elapsed(),
+            Some(tx),
+        )
+        .unwrap();
+        assert!(c.said.is_empty());
+        out.finish(|_| panic!("already printed")).unwrap();
+    }
+
+    #[test]
+    fn a_temporary_full_pipe_resumes_without_another_reply() {
+        let (tx, rx) = sync_channel(1);
+        tx.try_send("already queued".to_string()).unwrap();
+        let mut pending = vec!["first".to_string(), "second".to_string()];
+        offer_replies(&mut pending, &tx);
+        assert_eq!(rx.try_recv().unwrap(), "already queued");
+        offer_replies(&mut pending, &tx);
+        assert_eq!(rx.try_recv().unwrap(), "first");
+        assert_eq!(pending, ["second"]);
+        offer_replies(&mut pending, &tx);
+        assert_eq!(rx.try_recv().unwrap(), "second");
+        assert!(pending.is_empty());
+        drop(rx);
+        pending.push("last".into());
+        offer_replies(&mut pending, &tx);
+        assert_eq!(pending, ["last"]);
+    }
+
+    #[test]
+    fn a_burst_never_drains_the_entire_history_in_one_poll() {
+        let (tx, rx) = sync_channel(REPLY_BURST + 1);
+        let mut lines: Vec<_> = (0..=REPLY_BURST).map(|n| n.to_string()).collect();
+        offer_replies(&mut lines, &tx);
+        assert_eq!(lines, [REPLY_BURST.to_string()]);
+        for n in 0..REPLY_BURST {
+            assert_eq!(rx.try_recv().unwrap(), n.to_string());
+        }
+    }
+
+    #[test]
+    fn backpressure_keeps_the_remaining_replies_in_order_on_failure() {
+        use crate::protocol::{encode, ev};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+
+        let (client, mut peer) = mem_pair();
+        let mut c = Client::new(ClientConfig::new("test"), client, fakes::backends().0);
+        let (tx, rx) = sync_channel(1);
+        tx.try_send("one".to_string()).unwrap();
+        for (i, text) in ["two", "two", "three"].iter().enumerate() {
+            peer.send_text(encode(ev::SAY, None, 1.0, i as u64 + 1, &json!({"text": text})))
+                .unwrap();
+        }
+        let end = json!({"task_id": 1, "title": "forecast", "state": "stopped"});
+        peer.send_text(encode(ev::TASK_UPDATED, None, 2.0, 4, &end)).unwrap();
+        let start = Instant::now();
+        let result = wait_for_task_with_live(
+            &mut c,
+            "forecast",
+            false,
+            Duration::from_secs(5),
+            || start.elapsed(),
+            Some(tx),
+        );
+        assert_eq!(result.unwrap_err(), "task stopped");
+        assert_eq!(rx.try_recv().unwrap(), "one");
+        assert_eq!(c.said, ["two", "two", "three"]);
+    }
+
+    #[test]
+    fn a_stalled_terminal_cannot_keep_a_key_down_after_double_escape() {
+        use crate::protocol::{encode, ev};
+        use crate::safety::{UserEvent, UserEventKind};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+
+        let (client, mut peer) = mem_pair();
+        let (backends, handles) = fakes::backends();
+        let mut cfg = ClientConfig::new("stardive-windows/fixture");
+        cfg.mode = Mode::Drive;
+        let mut c = Client::new(cfg, client, backends);
+        let budget = Duration::from_secs(5);
+        assert!(c.capture_once().unwrap());
+        let hold = json!({"cmds":[{"cmd_id":"c1","line":"hold shift","frame_seq":1,"mode":"drive"}]});
+        peer.send_text(encode(ev::COMMANDS, None, 0.0, 1, &hold)).unwrap();
+        c.pump(budget).unwrap();
+        assert_eq!(handles.posted.borrow().len(), 1);
+        let mut out = Report::default();
+        let (entered, seen) = sync_channel(1);
+        let (release, wait) = sync_channel(1);
+        let tx = out
+            .start(move |_| {
+                entered.send(()).unwrap();
+                wait.recv_timeout(budget).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        peer.send_text(encode(ev::SAY, None, 1.0, 2, &json!({"text": "forecast"})))
+            .unwrap();
+        c.set_user_monitor(Box::new(move || {
+            if seen.try_recv().is_err() {
+                return vec![];
+            }
+            [0.1, 0.2]
+                .map(|t| UserEvent {
+                    kind: UserEventKind::KeyDown { escape: true },
+                    tag: 0,
+                    t,
+                })
+                .to_vec()
+        }));
+        let start = Instant::now();
+        wait_for_task_with_live(&mut c, "forecast", false, budget, || start.elapsed(), Some(tx)).unwrap();
+        assert!(c.stopped());
+        assert_eq!(handles.posted.borrow().last().unwrap().1.to_string(), "key_up shift");
+        assert!(c.release_input().is_empty());
+        drop(c);
+        release.send(()).unwrap();
+        out.finish(|_| panic!("no pending lines")).unwrap();
+    }
+
+    #[test]
+    fn grouped_output_keeps_the_desktop_order_without_a_writer() {
+        let mut report = Report::default();
+        let grouped = Terminal(&mut report).grouped();
+        assert!(grouped.0.start(|_| panic!("no live writer")).is_none());
+    }
+
+    #[test]
+    fn late_output_failure_preserves_the_primary_error() {
+        let result = with_stdout(|terminal| {
+            let sender = terminal.0.start(|_| Err(io::ErrorKind::BrokenPipe.into())).unwrap();
+            sender.send("first".into()).unwrap();
+            Err(ANOTHER_FREEFALL.into())
+        });
+        let err = result.unwrap_err();
+        assert!(err.starts_with(ANOTHER_FREEFALL) && err.contains("stdout:"));
+    }
+
+    #[test]
+    fn a_broken_reply_writer_is_reported_even_if_the_task_finishes() {
+        let mut out = Report::default();
+        let tx = out.start(|_| Err(io::ErrorKind::BrokenPipe.into())).unwrap();
+        tx.send("reply".into()).unwrap();
+        drop(tx);
+        assert!(out.finish(|_| Ok(())).unwrap_err().starts_with("stdout:"));
+    }
+
+    #[test]
+    fn failed_startup_output_neither_shares_nor_submits() {
+        let (url, peer) = stub_brain(anthropic_brain());
+        let args = parse_args(&s(&["--fake", "--brain", &url, "--text", "forecast"])).unwrap();
+        let result = run_session(
+            "stardive-linux/fixture",
+            &args,
+            fakes::backends().0,
+            RunHooks::fake(),
+            |_| Err(io::ErrorKind::BrokenPipe.into()),
+            None,
+        );
+        assert!(result.unwrap_err().starts_with("stdout:"));
+        let got = peer.join().unwrap();
+        assert_eq!(got.frames, 0);
+        assert!(!got.kinds.iter().any(|k| k == crate::protocol::ev::INPUT_TEXT_APPEND));
+    }
 
     #[test]
     fn a_stop_before_sharing_applies_with_or_without_a_prompt() {
@@ -1633,7 +1966,7 @@ mod tests {
             }]
         }));
         let budget = Duration::from_secs(5);
-        let outcome = wait_for_task_with_live(&mut c, "click send", true, budget, || Duration::ZERO);
+        let outcome = wait_for_task_with_live(&mut c, "click send", true, budget, || Duration::ZERO, None);
         assert!(c.interrupted() && !c.stopped());
         assert_eq!(outcome, Err("task stopped".into()));
     }
