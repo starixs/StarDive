@@ -1518,12 +1518,13 @@ class QwenNativeVadDuplex:
             if (
                 not c.audio_only_confirm
                 and a._pending_confirm is None
-                and a.s.mode in ("drive", "background")
-                and not a.s.local
+                and getattr(a.s, "mode", None) in ("drive", "background")
+                and not getattr(a.s, "local", False)
                 and "ax.controls" in getattr(a.s, "capabilities", ())
                 and hasattr(a, "_sense_step_controls")
             ):
-                cand_ctrl = a.s.ring.newest() or a._latest_frame
+                ring = getattr(a.s, "ring", None)
+                cand_ctrl = (ring.newest() if ring is not None else None) or getattr(a, "_latest_frame", None)
                 if cand_ctrl is not None and self._can_upload_turn(c, frame=cand_ctrl):
                     displays = getattr(a.s, "displays", None)
                     if (
@@ -1611,12 +1612,12 @@ class QwenNativeVadDuplex:
                     extra_parts.append(a._voice_question)
                 a.context.begin_voice(continuing=continuing)
                 state_dict = getattr(a.s, "state", None)
-                if not c.audio_only_confirm and a.s.mode in ("drive", "background"):
+                if not c.audio_only_confirm and getattr(a.s, "mode", None) in ("drive", "background"):
                     from freefall.stardive.focus_policy import format_frontmost_app_note
 
                     frontmost_note = format_frontmost_app_note(
                         state_dict,
-                        mode=a.s.mode,
+                        mode=getattr(a.s, "mode", None),
                         background_target=getattr(a.s, "background_target", None),
                     )
                     if frontmost_note:
@@ -1647,14 +1648,19 @@ class QwenNativeVadDuplex:
                     if self._closed or c.cancel_event.is_set():
                         return
                 base_extra_parts = list(extra_parts)
-                latest_ctrl_target = a.s.ring.newest() or a._latest_frame or cand_ctrl_frame
+                ring = getattr(a.s, "ring", None)
+                latest_ctrl_target = (
+                    (ring.newest() if ring is not None else None)
+                    or getattr(a, "_latest_frame", None)
+                    or cand_ctrl_frame
+                )
                 if (
                     sensed_table is not None
                     and cand_ctrl_frame is not None
                     and not c.audio_only_confirm
                     and a._pending_confirm is None
-                    and a.s.mode in ("drive", "background")
-                    and not a.s.local
+                    and getattr(a.s, "mode", None) in ("drive", "background")
+                    and not getattr(a.s, "local", False)
                     and self._can_upload_turn(c, frame=cand_ctrl_frame)
                     and (
                         not hasattr(a, "_controls_table_compatible_with_frame")
@@ -1754,13 +1760,18 @@ class QwenNativeVadDuplex:
                             )
                     return
                 if c.controls_frame is not None:
-                    retry_target = a.s.ring.newest() or a._latest_frame or c.controls_frame
+                    ring = getattr(a.s, "ring", None)
+                    retry_target = (
+                        (ring.newest() if ring is not None else None)
+                        or getattr(a, "_latest_frame", None)
+                        or c.controls_frame
+                    )
                     still_valid_controls = (
                         c.controls_table is not None
                         and not c.audio_only_confirm
                         and a._pending_confirm is None
-                        and a.s.mode in ("drive", "background")
-                        and not a.s.local
+                        and getattr(a.s, "mode", None) in ("drive", "background")
+                        and not getattr(a.s, "local", False)
                         and self._can_upload_turn(c, frame=c.controls_frame)
                         and (
                             not hasattr(a, "_controls_table_compatible_with_frame")

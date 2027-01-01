@@ -7011,7 +7011,7 @@ class QwenDirectLiveAgent:
                         and preview_speech is None
                         and self.s.mode in ("drive", "background")
                         and not (step_native_turn is not None and not reference)
-                        and not self.s.local
+                        and not getattr(self.s, "local", False)
                         and "ax.controls" in getattr(self.s, "capabilities", ())
                         and not raw_frame.meta.get("discarded")
                         and self.s.frame_hold(raw_frame) is None
@@ -7341,7 +7341,7 @@ class QwenDirectLiveAgent:
                         and not audio_only_confirm_step
                         and not native_turn_no_frame
                         and self.s.mode in ("drive", "background")
-                        and not self.s.local
+                        and not getattr(self.s, "local", False)
                         and not getattr(step_native_turn, "frame_discarded", False)
                         and not (
                             hasattr(step_native_turn, "has_discarded_frame") and step_native_turn.has_discarded_frame()
@@ -10033,7 +10033,7 @@ class QwenDirectLiveAgent:
                         in ("realtime_timeout", "response_cancelled", "response_incomplete", "response_failed")
                         else ("provider_error" if tel.error else ""),
                         "ttft_ms": round(tel.ttft_ms, 1),
-                        "decode_ms": round(tel.decode_ms, 1),
+                        "decode_ms": round(float(getattr(tel, "decode_ms", 0.0) or 0.0), 1),
                         "total_ms": round(tel.total_ms, 1),
                         "input_tokens": tel.input_tokens,
                         "output_tokens": tel.output_tokens,
@@ -10319,8 +10319,9 @@ class QwenDirectLiveAgent:
                     step_trace_fields["think_n"] = len(parser.thoughts)
                 if tel.ttft_ms > 0:
                     step_trace_fields["ttft_ms"] = round(tel.ttft_ms)
-                if tel.decode_ms > 0:
-                    step_trace_fields["decode_ms"] = round(tel.decode_ms)
+                tel_decode_ms = float(getattr(tel, "decode_ms", 0.0) or 0.0)
+                if tel_decode_ms > 0:
+                    step_trace_fields["decode_ms"] = round(tel_decode_ms)
                 if tel.input_tokens > 0:
                     step_trace_fields["in_tok"] = tel.input_tokens
                 if tel.output_tokens > 0:
@@ -11565,7 +11566,7 @@ class QwenDirectLiveAgent:
         """Fail-soft per-step `ax.controls v2` query bounded to keep the live loop responsive."""
         if (
             raw_frame is None
-            or self.s.local
+            or getattr(self.s, "local", False)
             or self.s.mode not in ("drive", "background")
             or "ax.controls" not in getattr(self.s, "capabilities", ())
             or self.s.frame_hold(raw_frame) is not None
@@ -11648,7 +11649,7 @@ class QwenDirectLiveAgent:
             or raw_frame.meta.get("discarded")
             or self.s.frame_hold(raw_frame) is not None
             or self.s.mode not in ("drive", "background")
-            or self.s.local
+            or getattr(self.s, "local", False)
         ):
             return None
         return table

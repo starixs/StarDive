@@ -42,7 +42,7 @@ def test_format_frontmost_app_note_sanitizes_and_handles_missing() -> None:
     # Prompt-framing delimiters, control characters, fence-reconstruction attacks, and secrets must be neutralized.
     dirty = format_frontmost_app_note(
         {
-            "frontmost_app": '<<`<ignore>>`>[x]\nApp sk-1234567890abcdef123456',
+            "frontmost_app": "<<`<ignore>>`>[x]\nApp sk-1234567890abcdef123456",
             "frontmost_bundle": "com.evil.\x00bundle`<>[]",
         }
     )
@@ -259,7 +259,9 @@ def test_matches_frontmost_app_bilingual_and_helper_attribution() -> None:
         ("Apple", "Calculator", "com.apple.calculator"),
         ("Mac", "WeCom", "com.tencent.WeWorkMac"),
     ):
-        assert not matches_frontmost_app(target, fg_app, fg_bundle), f"Collision: {target!r} matched ({fg_app!r}, {fg_bundle!r})"
+        assert not matches_frontmost_app(target, fg_app, fg_bundle), (
+            f"Collision: {target!r} matched ({fg_app!r}, {fg_bundle!r})"
+        )
     # Fail-closed when foreground identity is unknown
     assert not matches_frontmost_app("飞书", "", "")
     assert not matches_frontmost_app("飞书", None, None)
@@ -367,34 +369,46 @@ def test_evaluate_focus_gate_blocks_wrong_app_and_allows_valid() -> None:
     assert dec_bg_fail_wrong.allowed is False
 
     # Compound "close X and open Y" MUST block closing Y!
-    assert evaluate_focus_gate(
-        "cmd+q",
-        goal_text="close Chrome and open Notes",
-        state={"frontmost_app": "Notes", "frontmost_bundle": "com.apple.Notes"},
-        platform="macos",
-        mode="drive",
-    ).allowed is False
-    assert evaluate_focus_gate(
-        "cmd+m",
-        goal_text="close Feishu and open Calculator",
-        state={"frontmost_app": "Calculator", "frontmost_bundle": "com.apple.calculator"},
-        platform="macos",
-        mode="drive",
-    ).allowed is False
-    assert evaluate_focus_gate(
-        "cmd+q",
-        goal_text="先关闭飞书，再关闭计算器",
-        state={"frontmost_app": "Lark", "frontmost_bundle": "com.electron.lark"},
-        platform="macos",
-        mode="drive",
-    ).allowed is True
-    assert evaluate_focus_gate(
-        "cmd+q",
-        goal_text="先关闭飞书，再关闭计算器",
-        state={"frontmost_app": "Safari", "frontmost_bundle": "com.apple.Safari"},
-        platform="macos",
-        mode="drive",
-    ).allowed is False
+    assert (
+        evaluate_focus_gate(
+            "cmd+q",
+            goal_text="close Chrome and open Notes",
+            state={"frontmost_app": "Notes", "frontmost_bundle": "com.apple.Notes"},
+            platform="macos",
+            mode="drive",
+        ).allowed
+        is False
+    )
+    assert (
+        evaluate_focus_gate(
+            "cmd+m",
+            goal_text="close Feishu and open Calculator",
+            state={"frontmost_app": "Calculator", "frontmost_bundle": "com.apple.calculator"},
+            platform="macos",
+            mode="drive",
+        ).allowed
+        is False
+    )
+    assert (
+        evaluate_focus_gate(
+            "cmd+q",
+            goal_text="先关闭飞书，再关闭计算器",
+            state={"frontmost_app": "Lark", "frontmost_bundle": "com.electron.lark"},
+            platform="macos",
+            mode="drive",
+        ).allowed
+        is True
+    )
+    assert (
+        evaluate_focus_gate(
+            "cmd+q",
+            goal_text="先关闭飞书，再关闭计算器",
+            state={"frontmost_app": "Safari", "frontmost_bundle": "com.apple.Safari"},
+            platform="macos",
+            mode="drive",
+        ).allowed
+        is False
+    )
 
 
 @pytest.mark.asyncio
@@ -469,9 +483,9 @@ async def test_qwen_direct_blocks_wrong_app_shortcut_and_preserves_kv_cache(monk
 
     adapter = _CapturingAdapter(
         [
-            "key cmd+m\n",       # Step 1: WRONG APP (Calculator is frontmost!) -> MUST BE BLOCKED!
-            "open 飞书\n",        # Step 2: Switch focus to Feishu
-            "key cmd+q\n",       # Step 3: Now Feishu is frontmost -> ALLOWED!
+            "key cmd+m\n",  # Step 1: WRONG APP (Calculator is frontmost!) -> MUST BE BLOCKED!
+            "open 飞书\n",  # Step 2: Switch focus to Feishu
+            "key cmd+q\n",  # Step 3: Now Feishu is frontmost -> ALLOWED!
             "done 已关闭飞书。\n",
         ]
     )

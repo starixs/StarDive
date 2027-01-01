@@ -744,10 +744,12 @@ def test_windows_desktop_open_unaffected_by_macos_already_frontmost_fastpath(mon
                     return
                 if msg.get("type") != "computer.commands":
                     return
+                # Omit `opened_bundle` so post-#1046 Windows open exercises `_verify_windows_open`
+                # while `s.state["frontmost_app"]` still matches `"Notepad"`.
                 await _ack_open(
                     s,
                     msg["data"]["cmds"][0]["cmd_id"],
-                    bundle="notepad.exe",
+                    bundle=None,
                     app="Notepad",
                 )
 

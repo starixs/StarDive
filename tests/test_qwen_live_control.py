@@ -1266,8 +1266,12 @@ def test_background_type_follows_bound_click_on_unchanged_heartbeat(
                 assert ("type->field_value_verified" in agent.adapter.turn_texts[-1]) is verified
                 assert ("核对目标输入框" in agent.adapter.turn_texts[-1]) is (not verified)
             else:
-                assert "type->dispatched_no_visual_change" in agent.adapter.turn_texts[-1]
-                assert "核对目标输入框" in agent.adapter.turn_texts[-1]
+                if via.startswith("ax-"):
+                    assert "type->ax_no_effect" in agent.adapter.turn_texts[-1]
+                    assert "核对目标输入" in agent.adapter.turn_texts[-1]
+                else:
+                    assert "type->dispatched_no_visual_change" in agent.adapter.turn_texts[-1]
+                    assert "核对目标输入框" in agent.adapter.turn_texts[-1]
                 assert client.answers == ["未能核实文字是否写入目标输入框。\n模型回复「verified」"]
         finally:
             await agent.close()

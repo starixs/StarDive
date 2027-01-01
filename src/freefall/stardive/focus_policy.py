@@ -776,9 +776,7 @@ _BILINGUAL_APP_GROUPS: tuple[frozenset[str], ...] = (
     frozenset({"obsidian"}),
 )
 
-_ALIAS_TO_GROUP_IDX: dict[str, int] = {
-    alias: idx for idx, grp in enumerate(_BILINGUAL_APP_GROUPS) for alias in grp
-}
+_ALIAS_TO_GROUP_IDX: dict[str, int] = {alias: idx for idx, grp in enumerate(_BILINGUAL_APP_GROUPS) for alias in grp}
 
 # Generic UI / window / toggle nouns that are NOT external desktop applications.
 # Bilingual pairs (e.g. preview/预览, settings/设置) are classified symmetrically.
@@ -1191,7 +1189,9 @@ def _clean_extracted_target(raw_candidate: str) -> str | None:
     if not cand:
         return None
     # Strip leading demonstrative / filler prefixes and trailing politeness/ordering/quantifier words.
-    cand = re.sub(r"^(?:一下|掉|这个|那个|当前|正在运行的|当前打开的|打开着的|打开的|the\s+)\s*", "", cand, flags=re.I).strip()
+    cand = re.sub(
+        r"^(?:一下|掉|这个|那个|当前|正在运行的|当前打开的|打开着的|打开的|the\s+)\s*", "", cand, flags=re.I
+    ).strip()
     cand = re.sub(r"\s*(?:都|吧|啊|呀|呢|哦|嘛|一下|起来|please|first|now)$", "", cand, flags=re.I).strip()
     cand = re.sub(r"(?:的(?:设置|主|当前)?窗口|的窗口)$", "", cand).strip()
     cand = re.sub(r"\s*(?:应用|软件|程序|客户端|窗口|app|application|window)$", "", cand, flags=re.I).strip()
