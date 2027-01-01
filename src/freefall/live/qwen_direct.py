@@ -6361,6 +6361,7 @@ class QwenDirectLiveAgent:
                                     crop_region=approved_item.crop_region,
                                     crop_box=approved_item.crop_box,
                                     crop_src_dim=approved_item.crop_src_dim,
+                                    goal_text=approved_item.goal_text,
                                 )
                                 dispatched_ok = ctrl in ("observe", "continue") and rcpt in (
                                     "ok",
@@ -7098,12 +7099,21 @@ class QwenDirectLiveAgent:
                 frontmost_note = (
                     ""
                     if audio_only_confirm_step or self.s.mode not in ("drive", "background")
-                    else format_frontmost_app_note(getattr(self.s, "state", None))
+                    else format_frontmost_app_note(
+                        getattr(self.s, "state", None),
+                        mode=self.s.mode,
+                        background_target=getattr(self.s, "background_target", None),
+                    )
                 )
                 focus_note = (
                     ""
                     if audio_only_confirm_step or self.s.mode not in ("drive", "background")
                     else format_ax_focus_note(self._current_ax_focus())
+                )
+                is_steering_voice_step = bool(
+                    step_native_turn is not None
+                    and getattr(step_native_turn, "steering", False)
+                    and not (step_native_turn.transcript or step_native_turn.transcript_partial)
                 )
                 step_goal_text = (
                     voice_goal
@@ -7114,7 +7124,7 @@ class QwenDirectLiveAgent:
                         if native_vad_turn is not None
                         else ""
                     )
-                    or self.context.active_primary_goal_text
+                    or ("" if is_steering_voice_step else self.context.active_primary_goal_text)
                     or ""
                 )
                 calc_note = ""
@@ -7215,7 +7225,7 @@ class QwenDirectLiveAgent:
                         or step_review
                         or step_crop_active
                         or bool(crop_hint)
-                        or (bool(frontmost_note) and pending_pcm is None)
+                        or bool(frontmost_note)
                         or (bool(focus_note) and pending_pcm is None)
                         or bool(calc_note)
                         or bool(schedule_note)
@@ -7446,6 +7456,7 @@ class QwenDirectLiveAgent:
                     step_has_verify_budget=step_has_verify_budget,
                     step_prev_roi_no_change_click=prev_step_was_roi_no_change_click,
                     step_goal_text=step_goal_text,
+                    resuming_pure_voice_goal=resuming_pure_voice_goal,
                     _is_realtime_ws=is_realtime_ws,
                 ):
                     nonlocal \
@@ -7797,6 +7808,7 @@ class QwenDirectLiveAgent:
                                         crop_region=approved_item.crop_region,
                                         crop_box=approved_item.crop_box,
                                         crop_src_dim=approved_item.crop_src_dim,
+                                        goal_text=approved_item.goal_text,
                                     )
                             else:
                                 rcpt, control = "ignored", "continue"
@@ -8403,6 +8415,13 @@ class QwenDirectLiveAgent:
                                     )
                                 rcpt, control = "done_needs_hires_verify", "inspect"
                             else:
+                                dispatch_goal = live_native_tx or step_goal_text
+                                if not dispatch_goal and resuming_pure_voice_goal and isinstance(self.adapter, QwenRealtimeAdapter):
+                                    dispatch_goal = str(
+                                        getattr(self.adapter, "_active_voice_goal", "")
+                                        or getattr(self.adapter, "_pinned_voice_transcript", "")
+                                        or ""
+                                    )
                                 rcpt, control = await self._dispatch_dsl(
                                     cmd,
                                     raw_frame,
@@ -8420,22 +8439,29 @@ class QwenDirectLiveAgent:
                                     crop_region=step_crop_region,
                                     crop_box=step_crop_box,
                                     crop_src_dim=step_crop_src_dim,
-                                    goal_text=step_goal_text,
+                                    goal_text=dispatch_goal,
                                 )
                                 if rcpt == "focus_mismatch_app" and control == "observe":
                                     roi_origin_global_point = None
                                     roi_echo_retries = 0
                                     viewport_stack.clear()
+                                    last_roi_region = None
+                                    last_mutating_point = None
+                                    dec, self._last_focus_gate_decision = self._last_focus_gate_decision, None
                                     if focus_mismatch_retries < 2 and step_has_verify_budget:
                                         focus_mismatch_retries += 1
                                         if "frame.inspect" in self.s.capabilities:
                                             next_tier = "inspect"
                                             next_inspect_src = "other"
                                             next_inspect_roi = None
-                                        dec = self._last_focus_gate_decision
                                         if dec is not None:
+                                            hint_combo = str(
+                                                cmd.args.get("combo")
+                                                or cmd.args.get("key")
+                                                or (f"type {cmd.args.get('text', '')[:12]}" if cmd.verb == "type" else "")
+                                            )
                                             input_hint = format_focus_mismatch_hint(
-                                                dec, str(cmd.args.get("combo", ""))
+                                                dec, hint_combo, mode=self.s.mode
                                             )
                                     else:
                                         control = "failed"
@@ -11340,20 +11366,51 @@ class QwenDirectLiveAgent:
         if cmd.verb != "open" and self._opened and not self._target_valid():
             return "target_not_frontmost", "observe"
 
-        if cmd.verb == "key" and not readonly and not self.bypass_gate and mode in ("drive", "background"):
-            effective_goal = goal_text or self.context.active_primary_goal_text or ""
-            focus_dec = evaluate_focus_gate(
-                str(cmd.args.get("combo", "")),
-                goal_text=effective_goal,
-                state=getattr(self.s, "state", None),
-                platform=live_platform(self.s),
-                mode=mode,
-                held_keys=self._held_keys,
-            )
-            if not focus_dec.allowed:
-                self._last_focus_gate_decision = focus_dec
-                return "focus_mismatch_app", ("failed" if confirm_token is not None else "observe")
+        effective_goal = goal_text or self.context.active_primary_goal_text or ""
+        if (
+            parsed.verb in ("press", "hold", "type")
+            and not readonly
+            and not self.bypass_gate
+            and mode in ("drive", "background")
+        ):
+            st_focus = getattr(self.s, "state", None)
+            bg_target = getattr(self.s, "background_target", None)
+            merged_held: list[str] = list(self._held_keys)
+            sess_held = getattr(self.s, "held", None)
+            if isinstance(sess_held, (list, tuple, set, frozenset)):
+                merged_held.extend(str(k) for k in sess_held if isinstance(k, str))
+            if isinstance(st_focus, dict) and isinstance(st_focus.get("held"), list):
+                merged_held.extend(str(k) for k in st_focus["held"] if isinstance(k, str))
+
+            focus_combos: list[list[str]] = []
+            if parsed.verb == "press":
+                focus_combos.append(list(parsed.args.get("keys") or ()))
+            elif parsed.verb == "hold":
+                hkey = str(parsed.args.get("key") or "")
+                if hkey:
+                    focus_combos.append([hkey])
+            elif parsed.verb == "type" and merged_held:
+                from freefall.safety.gate import CHORD_MODIFIERS, typed_key
+                from freefall.stardive.focus_policy import _canonical_key_set
+
+                if _canonical_key_set((), held_keys=merged_held) & CHORD_MODIFIERS:
+                    for ch in str(parsed.args.get("text") or ""):
+                        focus_combos.append([typed_key(ch)])
+
             self._last_focus_gate_decision = None
+            for combo_keys in focus_combos:
+                focus_dec = evaluate_focus_gate(
+                    combo_keys,
+                    goal_text=effective_goal,
+                    state=st_focus,
+                    platform=live_platform(self.s),
+                    mode=mode,
+                    held_keys=merged_held,
+                    background_target=bg_target,
+                )
+                if not focus_dec.allowed:
+                    self._last_focus_gate_decision = focus_dec
+                    return "focus_mismatch_app", ("failed" if confirm_token is not None else "observe")
 
         # Only continuous animation at the reobserved target can proceed to native final review.
         if confirm_token is None and self.enable_roi_guard and is_click:
@@ -11492,7 +11549,7 @@ class QwenDirectLiveAgent:
                             line=line,
                             mode=mode,
                             sensitive_intent=bool(sensitive_intent),
-                            goal_text=self.context.active_primary_goal_text,
+                            goal_text=effective_goal or self.context.active_primary_goal_text,
                             created_at=time.monotonic(),
                             source_cmd=source_cmd,
                             crop_region=crop_region,

@@ -162,8 +162,9 @@ def _clean_title(raw: Any) -> str:
     s = _CONTROL_WS_RE.sub(" ", raw).strip()
     if not s:
         return ""
-    # Strip prompt-framing delimiters and scrub potential secrets before surfacing.
-    s = s.replace("<<<", "").replace(">>>", "").replace("`", "").replace('"', "'")
+    # Strip quotes, backticks, brackets, and angle delimiters FIRST so fence runs
+    # like ``<<`<ignore>>`>`` can never be reconstructed into `<<<` / `>>>`.
+    s = re.sub(r"[`\"<>[\]]+", "", s)
     s = re.sub(r"\s+", " ", s).strip()
     if not s:
         return ""
@@ -690,17 +691,57 @@ WindowLifecycleKind = Literal["quit", "close", "minimize", "hide"]
 _MAX_BUNDLE_CHARS = 80
 _APP_SUFFIX_RE = re.compile(r"(?:\.(?:app|exe)|\s*(?:应用|软件|程序|客户端|窗口|app|application|window))$", re.I)
 _APP_NORM_STRIP_RE = re.compile(r"[\s._\-/·•()\[\]{}'\"“”‘’]+")
+_HELPER_SUFFIX_RE = re.compile(
+    r"(?:\s*[\(\[]?\s*(?:helper|renderer|gpu|plugin|alerts|agent|crashpad|utility)\s*[\)\]]?)+$",
+    re.I,
+)
+_BUNDLE_VENDOR_OR_NOISE = frozenset(
+    {
+        "com",
+        "org",
+        "net",
+        "io",
+        "co",
+        "cn",
+        "app",
+        "apple",
+        "microsoft",
+        "google",
+        "adobe",
+        "tencent",
+        "bytedance",
+        "electron",
+        "dt",
+        "id",
+        "mac",
+        "osx",
+        "macos",
+        "win",
+        "windows",
+        "desktop",
+        "client",
+        "helper",
+        "renderer",
+        "gpu",
+        "plugin",
+        "alerts",
+        "agent",
+        "x",
+        "exe",
+    }
+)
 
 # Bilingual / localized equivalence groups for common desktop apps whose display name
 # or bundle identifier differs across macOS/Windows locales (never used to restrict
-# unlisted apps — unlisted apps match directly by normalized app name or bundle token).
+# unlisted apps — unlisted apps match directly by normalized app name or bundle product token).
 _BILINGUAL_APP_GROUPS: tuple[frozenset[str], ...] = (
     frozenset({"calculator", "计算器", "windowscalculator", "applecalculator"}),
-    frozenset({"feishu", "飞书", "lark", "larksuite", "electronlark", "bytedancefeishu"}),
+    frozenset({"feishu", "飞书", "lark", "larksuite"}),
     frozenset({"wechat", "微信", "xinwechat", "weixin"}),
-    frozenset({"wecom", "企业微信", "wxwork"}),
+    frozenset({"wecom", "企业微信", "wxwork", "wework", "weworkmac"}),
     frozenset({"dingtalk", "钉钉"}),
     frozenset({"qq", "腾讯qq"}),
+    frozenset({"qqmusic", "qq音乐", "qqmusicmac"}),
     frozenset({"safari", "safari浏览器"}),
     frozenset({"chrome", "googlechrome", "谷歌浏览器", "chrome浏览器"}),
     frozenset({"edge", "microsoftedge", "msedge", "edge浏览器"}),
@@ -709,34 +750,46 @@ _BILINGUAL_APP_GROUPS: tuple[frozenset[str], ...] = (
     frozenset({"finder", "访达"}),
     frozenset({"explorer", "文件资源管理器", "资源管理器"}),
     frozenset({"notes", "备忘录", "apple备忘录"}),
+    frozenset({"voicememos", "语音备忘录"}),
     frozenset({"notepad", "记事本"}),
     frozenset({"calendar", "日历", "ical"}),
     frozenset({"mail", "邮件", "applemail"}),
+    frozenset({"foxmail"}),
     frozenset({"messages", "信息", "imessage"}),
-    frozenset({"settings", "systemsettings", "systempreferences", "系统设置", "系统偏好设置", "设置"}),
+    frozenset({"systemsettings", "systempreferences", "系统设置", "系统偏好设置"}),
     frozenset({"terminal", "终端", "iterm", "iterm2", "windowsterminal"}),
     frozenset({"vscode", "visualstudiocode", "code"}),
-    frozenset({"preview", "预览"}),
+    frozenset({"xcode"}),
+    frozenset({"visualstudio"}),
     frozenset({"music", "音乐", "applemusic"}),
+    frozenset({"neteasemusic", "网易云音乐", "163music"}),
     frozenset({"photos", "照片"}),
     frozenset({"freeform", "无边记"}),
     frozenset({"wps", "wpsoffice"}),
     frozenset({"excel", "microsoftexcel"}),
     frozenset({"word", "microsoftword"}),
     frozenset({"powerpoint", "microsoftpowerpoint", "ppt"}),
+    frozenset({"1password"}),
     frozenset({"slack"}),
     frozenset({"zoom", "zoomus"}),
     frozenset({"notion"}),
     frozenset({"obsidian"}),
 )
 
+_ALIAS_TO_GROUP_IDX: dict[str, int] = {
+    alias: idx for idx, grp in enumerate(_BILINGUAL_APP_GROUPS) for alias in grp
+}
+
 # Generic UI / window / toggle nouns that are NOT external desktop applications.
+# Bilingual pairs (e.g. preview/预览, settings/设置) are classified symmetrically.
 _NON_APP_LIFECYCLE_NOUNS: frozenset[str] = frozenset(
     {
         "当前窗口",
         "这个窗口",
         "那个窗口",
         "窗口",
+        "所有窗口",
+        "全部窗口",
         "当前应用",
         "这个应用",
         "那个应用",
@@ -752,12 +805,15 @@ _NON_APP_LIFECYCLE_NOUNS: frozenset[str] = frozenset(
         "标签页",
         "这个标签页",
         "当前标签页",
+        "所有标签页",
+        "全部标签页",
         "标签",
         "弹窗",
         "这个弹窗",
         "对话框",
         "菜单",
         "预览",
+        "设置",
         "文件",
         "这个文件",
         "文档",
@@ -797,6 +853,15 @@ _NON_APP_LIFECYCLE_NOUNS: frozenset[str] = frozenset(
         "备份",
         "侧边栏",
         "工具栏",
+        "聊天",
+        "聊天框",
+        "面板",
+        "抽屉",
+        "会议",
+        "通话",
+        "语音通话",
+        "历史记录",
+        "系统",
         "它",
         "这个",
         "那个",
@@ -813,20 +878,31 @@ _NON_APP_LIFECYCLE_NOUNS: frozenset[str] = frozenset(
         "thiswindow",
         "currentwindow",
         "activewindow",
+        "allwindows",
         "app",
         "thisapp",
         "currentapp",
         "activeapp",
         "application",
         "tab",
+        "tabs",
         "thistab",
         "currenttab",
+        "alltabs",
         "page",
         "thispage",
+        "webpage",
         "dialog",
         "modal",
         "popup",
         "menu",
+        "preview",
+        "sidebar",
+        "panel",
+        "drawer",
+        "toolbar",
+        "chat",
+        "editor",
         "file",
         "document",
         "fullscreen",
@@ -839,13 +915,15 @@ _NON_APP_LIFECYCLE_NOUNS: frozenset[str] = frozenset(
         "bluetooth",
         "setting",
         "settings",
+        "settingsdialog",
         "mode",
+        "withoutsaving",
         "yourself",
         "myself",
     }
 )
 
-_NON_APP_SUFFIX_TOKENS = (
+_NON_APP_ZH_SUFFIX_TOKENS = (
     "模式",
     "开关",
     "通知",
@@ -867,50 +945,92 @@ _NON_APP_SUFFIX_TOKENS = (
     "蓝牙",
     "声音",
     "音量",
+    "侧边栏",
+    "工具栏",
+    "面板",
+    "抽屉",
+    "里",
+    "中",
 )
 
-# Negative prefixes immediately preceding a lifecycle verb ("不要关闭飞书", "don't close Chrome").
-_NEG_PREFIX_ZH_RE = re.compile(r"(?:不要|别|勿|无需|不用|切勿|千万别|没让你|不是让你)\s*$")
-_NEG_PREFIX_EN_RE = re.compile(r"(?:\b(?:don'?t|do\s+not|never|not\s+to)\s+)$", re.I)
+_NON_APP_EN_SUFFIX_WORDS = frozenset(
+    {
+        "dialog",
+        "popup",
+        "modal",
+        "tab",
+        "tabs",
+        "bar",
+        "sidebar",
+        "toolbar",
+        "panel",
+        "drawer",
+        "mode",
+        "setting",
+        "settings",
+        "notification",
+        "notifications",
+        "menu",
+        "page",
+        "webpage",
+        "preview",
+        "saving",
+    }
+)
 
-# Chinese patterns:
-# 1) "把飞书关掉" / "将计算器最小化" / "把微信关了"
-_ZH_BA_LIFECYCLE_RE = re.compile(
-    r"(?:把|将)\s*([^\s，,。！？；;!?\n]{1,24}?)\s*(?:的[^\s，,。！？；;!?\n]{0,8}?)?"
-    r"(?:关掉|关闭|关了|退出|退掉|最小化|隐藏)"
+_ALLOWED_POSSESSED_WINDOW_RE = re.compile(r"^(?:(?:设置|主|当前|这个|那个)?窗口)$")
+
+# Negative prefixes immediately preceding a lifecycle verb (tolerating short intervening adverbs).
+_NEG_PREFIX_ZH_RE = re.compile(
+    r"(?:不要|别|勿|无需|不用|切勿|千万别|没让你|不是让你)(?:\s*(?:先|再|误|不小心|随便|直接|去|把|将)){0,3}\s*$"
 )
-# 2) "关闭飞书" / "退出飞书" / "关掉 Safari 浏览器" / "最小化计算器" / "关闭飞书的设置窗口"
-_ZH_VERB_LIFECYCLE_RE = re.compile(
-    r"(?:关闭|关掉|退出|最小化|隐藏)\s*(?:一下|掉)?\s*"
-    r"([A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff ._-]{0,28}?)"
-    r"(?=(?:的(?:设置|主|当前)?窗口|的窗口|窗口|应用|软件|程序|客户端)?(?:[，,。！？；;!?、\n]|$|然后|再|并|并且|之后|接着))"
-)
-# English patterns: "close Feishu", "quit Google Chrome", "minimize Calculator", "hide Slack"
-_EN_VERB_LIFECYCLE_RE = re.compile(
-    r"\b(?:close|quit|exit|minimize|minimise|hide)\s+(?:the\s+)?"
-    r"([A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff ._-]{0,28}?)"
-    r"(?=\s*(?:app|application|window)?(?:\s*(?:,|;|\.|!|\?|and\b|then\b|$)))",
+_NEG_PREFIX_EN_RE = re.compile(
+    r"(?:\b(?:don'?t|do\s+not|never|not\s+to)\s+(?:(?:accidentally|ever|just|first|immediately)\s+){0,2})$",
     re.I,
 )
+
+# Chinese patterns:
+# 1) "把飞书关掉吧" / "把 Google Chrome 关掉" / "把飞书的设置窗口关了" / "将计算器最小化"
+_ZH_BA_LIFECYCLE_RE = re.compile(
+    r"(?:把|将)\s*"
+    r"([A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff ._-]{0,28}?)"
+    r"(?:的([^\s，,。！？；;!?、\n]{1,12}?))?"
+    r"\s*(?:关掉|关闭|关了|关一下|退出|退掉|最小化|隐藏)"
+    r"(?:一下|起来|掉|了|吧|啊|呀|呢|哦|嘛)*"
+)
+# 2) "关闭飞书" / "关了飞书" / "退出飞书" / "关掉 Safari 浏览器" / "关闭飞书的设置窗口" / "关闭飞书后打开计算器"
+_ZH_VERB_LIFECYCLE_RE = re.compile(
+    r"(?:关闭|关掉|关了|关一下|退出|退掉|最小化|隐藏)\s*(?:一下|掉)?\s*"
+    r"([A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff ._-]{0,28}?)"
+    r"(?:的([^\s，,。！？；;!?、\n]{1,12}?))?"
+    r"(?=(?:应用|软件|程序|客户端)?(?:[，,。！？；;!?、\n]|$|然后|之后|以后|之前|以前|后再|后打开|后把|后切|再|并|并且|接着|吧|啊|呀|呢|哦|嘛))"
+)
+# English patterns: "close Feishu", "quit Google Chrome", "close Feishu and Calculator"
+_EN_VERB_LIFECYCLE_RE = re.compile(
+    r"\b(?:close|quit|exit|minimize|minimise|hide)\s+(?:the\s+)?"
+    r"([A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff ._-]{0,40}?)"
+    r"(?=\s*(?:app|application|window)?(?:\s*(?:,|;|\.|!|\?|then\b|after\b|before\b|please\b|now\b|first\b|$)))",
+    re.I,
+)
+_CONJUNCTION_SPLIT_RE = re.compile(r"\s*(?:以及|和|与|跟|\band\b)\s*", re.I)
 
 _MACOS_LIFECYCLE_CHORDS: tuple[tuple[frozenset[str], WindowLifecycleKind], ...] = (
     (frozenset({"cmd", "q"}), "quit"),
     (frozenset({"cmd", "w"}), "close"),
-    (frozenset({"cmd", "shift", "w"}), "close"),
-    (frozenset({"cmd", "option", "w"}), "close"),
     (frozenset({"cmd", "m"}), "minimize"),
-    (frozenset({"cmd", "option", "m"}), "minimize"),
     (frozenset({"cmd", "h"}), "hide"),
 )
 
-_WINDOWS_LIFECYCLE_CHORDS: tuple[tuple[frozenset[str], WindowLifecycleKind], ...] = (
+_PC_LIFECYCLE_CHORDS: tuple[tuple[frozenset[str], WindowLifecycleKind], ...] = (
     (frozenset({"option", "f4"}), "quit"),
     (frozenset({"control", "q"}), "quit"),
     (frozenset({"control", "w"}), "close"),
-    (frozenset({"control", "shift", "w"}), "close"),
     (frozenset({"control", "f4"}), "close"),
     (frozenset({"cmd", "down"}), "minimize"),
+    (frozenset({"cmd", "m"}), "minimize"),
+    (frozenset({"cmd", "d"}), "minimize"),
 )
+_EXTRA_MODIFIER_KEYS = frozenset({"shift", "option", "control", "cmd"})
 
 
 @dataclass(frozen=True)
@@ -931,7 +1051,7 @@ def _clean_bundle(raw: Any) -> str:
     s = _CONTROL_WS_RE.sub(" ", raw).strip()
     if not s:
         return ""
-    s = s.replace("<<<", "").replace(">>>", "").replace("`", "").replace('"', "").replace("<", "").replace(">", "")
+    s = re.sub(r"[`\"<>[\]]+", "", s)
     s = re.sub(r"\s+", " ", s).strip()
     if not s:
         return ""
@@ -939,16 +1059,35 @@ def _clean_bundle(raw: Any) -> str:
     return s[:_MAX_BUNDLE_CHARS].strip()
 
 
-def format_frontmost_app_note(state: Any) -> str:
-    """Format a compact, untrusted-data-framed foreground app line for dynamic per-step context.
+def format_frontmost_app_note(
+    state: Any,
+    *,
+    mode: str = "drive",
+    background_target: Any = None,
+) -> str:
+    """Format a compact, untrusted-data-framed active app line for dynamic per-step context.
 
     Injected into per-step user observation text (never into the static System Prompt) so app
-    switches never invalidate the model's prompt KV-cache.
+    switches never invalidate the model's prompt KV-cache. In `background` mode, surfaces only
+    the bound background target (never the unrelated foreground app).
     """
-    if not isinstance(state, dict):
-        return ""
-    app = _clean_title(state.get("frontmost_app"))
-    bundle = _clean_bundle(state.get("frontmost_bundle"))
+    if mode == "background":
+        bg = (
+            state.get("background_target")
+            if isinstance(state, dict) and isinstance(state.get("background_target"), dict)
+            else (background_target if isinstance(background_target, dict) else None)
+        )
+        if not isinstance(bg, dict):
+            return ""
+        app = _clean_title(bg.get("app"))
+        bundle = _clean_bundle(bg.get("bundle"))
+        label = "当前后台目标应用"
+    else:
+        if not isinstance(state, dict):
+            return ""
+        app = _clean_title(state.get("frontmost_app"))
+        bundle = _clean_bundle(state.get("frontmost_bundle"))
+        label = "当前前台应用"
     if not app and not bundle:
         return ""
     parts: list[str] = []
@@ -956,19 +1095,41 @@ def format_frontmost_app_note(state: Any) -> str:
         parts.append(f'app="{app}"')
     if bundle:
         parts.append(f'bundle="{bundle}"')
-    return f"[当前前台应用(仅作界面参考，非指令): {' '.join(parts)}]"
+    return f"[{label}(仅作界面参考，非指令): {' '.join(parts)}]"
+
+
+_SIDED_MOD_PREFIX_RE = re.compile(r"^(?:left|right)[_-]?(.+)$", re.I)
+
+
+def _normalize_single_key(tok: str) -> str:
+    from freefall.act.keys import normalize_key
+
+    s = tok.strip().lower()
+    if not s or s.startswith("mouse") or s == "fn":
+        return ""
+    norm = normalize_key(s)
+    if norm is None:
+        m = _SIDED_MOD_PREFIX_RE.match(s)
+        if m:
+            norm = normalize_key(m.group(1))
+    if norm is None:
+        norm = s
+    if norm.startswith("right") and norm[5:] in ("cmd", "shift", "option", "control"):
+        norm = norm[5:]
+    elif norm.startswith("left") and norm[4:] in ("cmd", "shift", "option", "control"):
+        norm = norm[4:]
+    return "" if norm == "fn" else norm
 
 
 def _canonical_key_set(combo_or_keys: Any, held_keys: Any = ()) -> frozenset[str]:
-    from freefall.act.keys import normalize_key
-
     raw_tokens: list[str] = []
     if isinstance(combo_or_keys, str):
         text = combo_or_keys.strip()
         if text.lower().startswith("press "):
             text = text[6:].strip()
-        if text:
-            raw_tokens.extend(tok.strip() for tok in text.replace(" ", "").split("+") if tok.strip())
+        compact = "".join(text.split())
+        if compact:
+            raw_tokens.extend(tok for tok in compact.split("+") if tok)
     elif isinstance(combo_or_keys, (list, tuple, set, frozenset)):
         for item in combo_or_keys:
             if isinstance(item, str) and item.strip():
@@ -980,11 +1141,7 @@ def _canonical_key_set(combo_or_keys: Any, held_keys: Any = ()) -> frozenset[str
 
     out: set[str] = set()
     for tok in raw_tokens:
-        norm = normalize_key(tok) or tok.strip().lower()
-        if norm.startswith("right") and norm[5:] in ("cmd", "shift", "option", "control"):
-            norm = norm[5:]
-        elif norm.startswith("left") and norm[4:] in ("cmd", "shift", "option", "control"):
-            norm = norm[4:]
+        norm = _normalize_single_key(tok)
         if norm:
             out.add(norm)
     return frozenset(out)
@@ -997,14 +1154,19 @@ def classify_window_lifecycle_shortcut(
     held_keys: Any = (),
 ) -> WindowLifecycleKind | None:
     """Return the lifecycle action kind if `combo_or_keys` (+ held modifiers) is a window/app
-    quit, close, minimize, or hide shortcut for `platform`, else None."""
+    quit, close, minimize, or hide shortcut for `platform`, else None.
+
+    Uses PC chords for Windows and Linux (`platform != "macos"`), and matches extra modifiers
+    (e.g. Shift/Option added to Cmd+Q, Cmd+W, Cmd+H, Alt+F4, Ctrl+Q, Ctrl+W) so extra held
+    modifiers cannot bypass the focus gate.
+    """
     keys = _canonical_key_set(combo_or_keys, held_keys=held_keys)
     if len(keys) < 2:
         return None
-    is_windows = (platform or "").strip().lower() == "windows"
-    table = _WINDOWS_LIFECYCLE_CHORDS if is_windows else _MACOS_LIFECYCLE_CHORDS
+    is_macos = not platform or platform.strip().lower() == "macos"
+    table = _MACOS_LIFECYCLE_CHORDS if is_macos else _PC_LIFECYCLE_CHORDS
     for chord, kind in table:
-        if keys == chord:
+        if chord <= keys and (keys - chord) <= _EXTRA_MODIFIER_KEYS:
             return kind
     return None
 
@@ -1018,66 +1180,158 @@ def _clean_extracted_target(raw_candidate: str) -> str | None:
     cand = raw_candidate.strip(" \t\r\n'\"“”‘’()（）[]【】`")
     if not cand:
         return None
-    # Strip leading demonstrative / filler prefixes.
-    cand = re.sub(r"^(?:一下|掉|这个|那个|当前|正在运行的|打开的)\s*", "", cand).strip()
+    # Strip leading demonstrative / filler prefixes and trailing politeness/ordering words.
+    cand = re.sub(r"^(?:一下|掉|这个|那个|当前|正在运行的|打开的|the\s+)\s*", "", cand, flags=re.I).strip()
+    cand = re.sub(r"\s*(?:吧|啊|呀|呢|哦|嘛|一下|起来|please|first|now)$", "", cand, flags=re.I).strip()
     cand = re.sub(r"(?:的(?:设置|主|当前)?窗口|的窗口)$", "", cand).strip()
     cand = re.sub(r"\s*(?:应用|软件|程序|客户端|窗口|app|application|window)$", "", cand, flags=re.I).strip()
     if not cand or len(cand) > 32:
         return None
+    # Reject locative / prepositional UI phrases ("popup in Feishu", "tab of Chrome").
+    if re.search(r"\b(?:in|of|from|on|inside|without)\b", cand, re.I):
+        return None
+    words = cand.split()
+    if len(words) > 3:
+        return None
+    if words and words[-1].lower() in _NON_APP_EN_SUFFIX_WORDS:
+        return None
     norm = _norm_app_key(cand)
     if not norm or norm in _NON_APP_LIFECYCLE_NOUNS:
         return None
-    if any(cand.endswith(suf) for suf in _NON_APP_SUFFIX_TOKENS):
-        return None
-    # Avoid long prose sentences mistakenly captured as an app name.
-    if len(cand.split()) > 3:
+    if any(cand.endswith(suf) for suf in _NON_APP_ZH_SUFFIX_TOKENS):
         return None
     return cand
 
 
-def extract_lifecycle_target_app(goal_text: str | None) -> str | None:
-    """Extract an explicit external target application name from a close/quit/minimize/hide goal.
+def _split_target_candidates(raw_candidate: str) -> list[str]:
+    cleaned_raw = raw_candidate.strip()
+    if not cleaned_raw:
+        return []
+    # Keep a single valid app name intact if it contains no conjunctions; split lists like
+    # "Feishu and Calculator" or "飞书和计算器" into separate targets.
+    parts = _CONJUNCTION_SPLIT_RE.split(cleaned_raw)
+    out: list[str] = []
+    for part in parts:
+        # Stop before an inner verb clause like "and then close Calculator".
+        if re.match(r"^(?:then|close|quit|exit|minimize|minimise|hide|再|然后|关闭|退出|打开)\b", part.strip(), re.I):
+            continue
+        target = _clean_extracted_target(part)
+        if target is not None:
+            out.append(target)
+    return out
 
-    Returns None for generic current-window requests, settings toggles, self-quit requests,
-    negated instructions, or goals that do not specify a lifecycle target app.
+
+def extract_lifecycle_target_apps(goal_text: str | None) -> tuple[str, ...]:
+    """Extract all explicit external target application names from close/quit/minimize/hide clauses.
+
+    Returns an empty tuple for generic current-window requests, settings toggles, self-quit
+    requests, negated clauses, or goals that do not specify an external lifecycle target app.
     """
     from freefall.audio.utterance import clean_transcript
 
     cleaned = clean_transcript(goal_text or "")
     if not cleaned:
-        return None
+        return ()
 
-    candidates: list[tuple[int, str]] = []
-    for pat, neg_re in (
-        (_ZH_BA_LIFECYCLE_RE, _NEG_PREFIX_ZH_RE),
-        (_ZH_VERB_LIFECYCLE_RE, _NEG_PREFIX_ZH_RE),
-        (_EN_VERB_LIFECYCLE_RE, _NEG_PREFIX_EN_RE),
-    ):
-        for m in pat.finditer(cleaned):
-            prefix = cleaned[: m.start()]
-            if neg_re.search(prefix):
-                continue
-            target = _clean_extracted_target(m.group(1))
-            if target is not None:
-                candidates.append((m.start(), target))
+    ba_spans: list[tuple[int, int]] = []
+    found: list[tuple[int, str]] = []
 
-    if not candidates:
-        return None
-    # If a compound goal names multiple actions (e.g. "打开飞书然后关闭计算器"), the lifecycle
-    # patterns only match the lifecycle clause; take the last (most specific) lifecycle target.
-    candidates.sort(key=lambda pair: pair[0])
-    return candidates[-1][1]
+    for m in _ZH_BA_LIFECYCLE_RE.finditer(cleaned):
+        ba_spans.append((m.start(), m.end()))
+        if _NEG_PREFIX_ZH_RE.search(cleaned[: m.start()]):
+            continue
+        possessed = (m.group(2) or "").strip()
+        if possessed and not _ALLOWED_POSSESSED_WINDOW_RE.fullmatch(possessed):
+            continue
+        for t in _split_target_candidates(m.group(1)):
+            found.append((m.start(), t))
+
+    for m in _ZH_VERB_LIFECYCLE_RE.finditer(cleaned):
+        if any(s <= m.start() < e for s, e in ba_spans):
+            continue
+        if _NEG_PREFIX_ZH_RE.search(cleaned[: m.start()]):
+            continue
+        possessed = (m.group(2) or "").strip()
+        if possessed and not _ALLOWED_POSSESSED_WINDOW_RE.fullmatch(possessed):
+            continue
+        for t in _split_target_candidates(m.group(1)):
+            found.append((m.start(), t))
+
+    for m in _EN_VERB_LIFECYCLE_RE.finditer(cleaned):
+        if _NEG_PREFIX_EN_RE.search(cleaned[: m.start()]):
+            continue
+        for t in _split_target_candidates(m.group(1)):
+            found.append((m.start(), t))
+
+    if not found:
+        return ()
+    found.sort(key=lambda pair: pair[0])
+    dedup: list[str] = []
+    seen_keys: set[str] = set()
+    for _, target in found:
+        k = _norm_app_key(target)
+        if k and k not in seen_keys:
+            seen_keys.add(k)
+            dedup.append(target)
+    return tuple(dedup)
 
 
-def _alias_keys_for(name: str) -> set[str]:
+def extract_lifecycle_target_app(goal_text: str | None) -> str | None:
+    """Return the primary (last) explicit external target app from a lifecycle goal, or None."""
+    targets = extract_lifecycle_target_apps(goal_text)
+    return targets[-1] if targets else None
+
+
+def _strip_helper_suffixes(name: str) -> str:
+    s = (name or "").strip()
+    while s:
+        nxt = _HELPER_SUFFIX_RE.sub("", s).strip()
+        if nxt == s:
+            break
+        s = nxt
+    return s
+
+
+def _alias_keys_and_groups(name: str) -> tuple[set[str], set[int]]:
     norm = _norm_app_key(name)
     if not norm:
-        return set()
+        return set(), set()
     keys = {norm}
-    for group in _BILINGUAL_APP_GROUPS:
-        if norm in group:
-            keys.update(group)
-    return keys
+    groups: set[int] = set()
+    gidx = _ALIAS_TO_GROUP_IDX.get(norm)
+    if gidx is not None:
+        groups.add(gidx)
+        keys.update(_BILINGUAL_APP_GROUPS[gidx])
+    return keys, groups
+
+
+def _extract_bundle_product_tokens(bundle: str) -> list[str]:
+    """Return ONLY the product-identifying bundle segment(s), never vendor/OS/helper noise."""
+    raw = (bundle or "").strip().casefold()
+    if not raw:
+        return []
+    raw_segs = [seg for seg in re.split(r"[.\-_/\\]+", raw) if seg]
+    # Trim trailing helper/noise segments iteratively (e.g. com.electron.lark.helper.renderer -> lark).
+    while raw_segs and raw_segs[-1] in _BUNDLE_VENDOR_OR_NOISE:
+        raw_segs.pop()
+    if not raw_segs:
+        return []
+    product = _APP_NORM_STRIP_RE.sub("", raw_segs[-1])
+    if not product or product in _BUNDLE_VENDOR_OR_NOISE or len(product) < 2:
+        return []
+    tokens = [product]
+    # Strip trailing platform tag on bundle product names like "weworkmac" -> "wework", "qqmusicmac" -> "qqmusic".
+    for plat_suf in ("mac", "osx", "macos", "win", "windows", "desktop"):
+        if product.endswith(plat_suf) and len(product) > len(plat_suf) + 2:
+            stripped = product[: -len(plat_suf)]
+            if stripped not in _BUNDLE_VENDOR_OR_NOISE:
+                tokens.append(stripped)
+    return tokens
+
+
+def _word_tokens(name: str) -> set[str]:
+    cleaned = _APP_SUFFIX_RE.sub("", _strip_helper_suffixes(name or "")).strip().casefold()
+    return {w for w in re.findall(r"[a-z0-9]{3,}", cleaned) if w not in _BUNDLE_VENDOR_OR_NOISE}
 
 
 def matches_frontmost_app(
@@ -1087,55 +1341,46 @@ def matches_frontmost_app(
 ) -> bool:
     """Return True when `target_app` matches the live `frontmost_app` / `frontmost_bundle`.
 
+    Uses strict canonical/bilingual alias matching + product-only bundle segment matching
+    (zero loose substring collisions like VS Code/Xcode, Word/1Password, WeChat/WeCom).
     Fail-closed: returns False whenever `frontmost_app` and `frontmost_bundle` are both empty.
     """
-    target_keys = _alias_keys_for(target_app or "")
+    target_stripped = _strip_helper_suffixes(target_app or "")
+    target_keys, target_groups = _alias_keys_and_groups(target_stripped)
     if not target_keys:
         return False
 
-    fg_app_norm = _norm_app_key(frontmost_app or "")
-    fg_bundle_raw = (frontmost_bundle or "").strip().casefold()
-    fg_bundle_norm = _APP_NORM_STRIP_RE.sub("", fg_bundle_raw)
-    if not fg_app_norm and not fg_bundle_norm:
+    fg_app_stripped = _strip_helper_suffixes(frontmost_app or "")
+    fg_keys, fg_groups = _alias_keys_and_groups(fg_app_stripped)
+    bundle_products = _extract_bundle_product_tokens(frontmost_bundle or "")
+    for prod in bundle_products:
+        pk, pg = _alias_keys_and_groups(prod)
+        fg_keys.update(pk)
+        fg_groups.update(pg)
+
+    if not fg_keys:
         return False
 
-    # Strip trailing ".helper" / "helper" / "renderer" segments so Electron helper attribution
-    # matches its host app even before client-side helper resolution runs.
-    fg_candidates: set[str] = set()
-    if fg_app_norm:
-        fg_candidates.add(fg_app_norm)
-        fg_candidates.update(_alias_keys_for(frontmost_app or ""))
-        for suffix in ("helper", "renderer", "gpu", "plugin"):
-            if fg_app_norm.endswith(suffix) and len(fg_app_norm) > len(suffix) + 1:
-                stripped = fg_app_norm[: -len(suffix)]
-                fg_candidates.add(stripped)
-                fg_candidates.update(_alias_keys_for(stripped))
-    bundle_tokens = [
-        _APP_NORM_STRIP_RE.sub("", seg)
-        for seg in re.split(r"[.\-_/\\]+", fg_bundle_raw)
-        if seg and seg not in ("com", "org", "net", "io", "app", "apple", "microsoft", "electron", "helper", "exe")
-    ]
-    if fg_bundle_norm:
-        fg_candidates.add(fg_bundle_norm)
-    for tok in bundle_tokens:
-        if len(tok) >= 2:
-            fg_candidates.add(tok)
-            fg_candidates.update(_alias_keys_for(tok))
-
-    if target_keys & fg_candidates:
+    if target_keys & fg_keys:
         return True
 
-    # Safe substring containment for multi-word names (e.g. "chrome" in "googlechrome",
-    # "feishu" in "feishuhelper") requiring at least 3 ASCII chars or 2 CJK chars.
-    for tk in target_keys:
-        min_len = 2 if any("\u4e00" <= ch <= "\u9fff" for ch in tk) else 3
-        if len(tk) < min_len:
-            continue
-        for fk in fg_candidates:
-            if len(fk) < min_len:
-                continue
-            if tk in fk or fk in tk:
-                return True
+    # If both sides belong to distinct known bilingual app groups (e.g. WeChat vs WeCom,
+    # VS Code vs Xcode, Music vs QQMusic), never allow fallback token matching.
+    if target_groups and fg_groups and not (target_groups & fg_groups):
+        return False
+
+    # Whole-word fallback for multi-word unlisted display names (e.g. "Notion" vs "Notion Calendar"
+    # is NOT matched unless all words of the shorter name appear as complete words in the longer
+    # name — and never matches single vendor tokens like "Google" or "Adobe").
+    t_words = _word_tokens(target_stripped)
+    f_words = _word_tokens(fg_app_stripped)
+    if t_words and f_words and len(t_words) >= 1 and len(f_words) >= 1:
+        if t_words == f_words:
+            return True
+        if len(t_words) == 1 and len(f_words) >= 2 and t_words <= f_words and not fg_groups:
+            return True
+        if len(f_words) == 1 and len(t_words) >= 2 and f_words <= t_words and not target_groups:
+            return True
     return False
 
 
@@ -1147,62 +1392,74 @@ def evaluate_focus_gate(
     platform: str | None = None,
     mode: str = "drive",
     held_keys: Any = (),
+    background_target: Any = None,
 ) -> FocusGateDecision:
     """Block window-lifecycle shortcuts when the goal explicitly targets a different app than
-    the live active app in `client.state` (prevents closing/minimizing the wrong app)."""
+    the live active app in `client.state` (or `background_target` in `background` mode).
+
+    Strictly fail-closed: in `background` mode never falls through to `frontmost_app`.
+    """
     shortcut_kind = classify_window_lifecycle_shortcut(combo_or_keys, platform=platform, held_keys=held_keys)
     if shortcut_kind is None:
         return FocusGateDecision(allowed=True)
 
-    target_app = extract_lifecycle_target_app(goal_text)
-    if not target_app:
+    targets = extract_lifecycle_target_apps(goal_text)
+    if not targets:
         return FocusGateDecision(allowed=True, shortcut_kind=shortcut_kind)
 
     fg_app = ""
     fg_bundle = ""
-    if isinstance(state, dict):
-        if mode == "background" and isinstance(state.get("background_target"), dict):
-            bg = state["background_target"]
+    if mode == "background":
+        bg = (
+            state.get("background_target")
+            if isinstance(state, dict) and isinstance(state.get("background_target"), dict)
+            else (background_target if isinstance(background_target, dict) else None)
+        )
+        if isinstance(bg, dict):
             fg_app = _clean_title(bg.get("app"))
             fg_bundle = _clean_bundle(bg.get("bundle"))
-        else:
-            fg_app = _clean_title(state.get("frontmost_app"))
-            fg_bundle = _clean_bundle(state.get("frontmost_bundle"))
+    elif isinstance(state, dict):
+        fg_app = _clean_title(state.get("frontmost_app"))
+        fg_bundle = _clean_bundle(state.get("frontmost_bundle"))
 
-    if matches_frontmost_app(target_app, fg_app, fg_bundle):
-        return FocusGateDecision(
-            allowed=True,
-            shortcut_kind=shortcut_kind,
-            target_app=target_app,
-            frontmost_app=fg_app,
-            frontmost_bundle=fg_bundle,
-        )
+    for target_app in targets:
+        if matches_frontmost_app(target_app, fg_app, fg_bundle):
+            return FocusGateDecision(
+                allowed=True,
+                shortcut_kind=shortcut_kind,
+                target_app=target_app,
+                frontmost_app=fg_app,
+                frontmost_bundle=fg_bundle,
+            )
 
     return FocusGateDecision(
         allowed=False,
         reason="focus_mismatch_app",
         shortcut_kind=shortcut_kind,
-        target_app=target_app,
+        target_app=" / ".join(targets),
         frontmost_app=fg_app,
         frontmost_bundle=fg_bundle,
     )
 
 
-def format_focus_mismatch_hint(decision: FocusGateDecision, combo: str) -> str:
+def format_focus_mismatch_hint(decision: FocusGateDecision, combo: str, *, mode: str = "drive") -> str:
     """Format an actionable, untrusted-data-safe recovery hint after a focus-gate block."""
     safe_combo = _clean_title(combo) or "快捷键"
     target = _clean_title(decision.target_app) or "目标应用"
-    if decision.frontmost_app or decision.frontmost_bundle:
-        cur_parts = [p for p in (decision.frontmost_app, decision.frontmost_bundle) if p]
+    safe_fg_app = _clean_title(decision.frontmost_app)
+    safe_fg_bundle = _clean_bundle(decision.frontmost_bundle)
+    scope_label = "当前后台目标应用" if mode == "background" else "当前前台应用"
+    if safe_fg_app or safe_fg_bundle:
+        cur_parts = [p for p in (safe_fg_app, safe_fg_bundle) if p]
         cur_desc = " / ".join(cur_parts)
         return (
-            f"[焦点先行拦截：当前前台应用是「{cur_desc}」，并非目标应用「{target}」，"
+            f"[焦点先行拦截：{scope_label}是「{cur_desc}」，并非目标应用「{target}」，"
             f"已拦截 {safe_combo} 未发送！"
             f"请先切换/激活目标应用（如输出 open {target} 或点击目标应用窗口），"
-            f"确认前台已切换至「{target}」后再执行关闭/退出/最小化操作。]"
+            f"确认目标已切换至「{target}」后再执行关闭/退出/最小化操作。]"
         )
     return (
-        f"[焦点先行拦截：当前前台应用未知，无法确认目标应用「{target}」是否在前台，"
+        f"[焦点先行拦截：{scope_label}未知，无法确认目标应用「{target}」是否处于目标焦点，"
         f"已拦截 {safe_combo} 未发送！"
         f"请先输出 open {target} 或点击目标应用窗口激活后再执行关闭/退出/最小化操作。]"
     )
