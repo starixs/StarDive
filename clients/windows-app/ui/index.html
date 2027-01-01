@@ -308,7 +308,7 @@
 <button class="linkBtn" id="updateNotesLink" type="button" hidden>查看更新说明</button>
 </div>
 <div id="updateProgressWrap" class="progressRow" hidden><progress id="updateProgress" max="100" value="0"></progress><span id="updateProgressText">0%</span></div>
-<p id="updateNote" role="status"></p>
+<p id="updateNote" role="status" tabindex="-1"></p>
 </div>
 <h3 id="feedbackHeading" tabindex="-1">反馈与报障</h3>
 <div id="officialFeedbackCard" class="feedbackQrCard">
@@ -461,8 +461,8 @@
 </div>
 </div>
 </dialog>
-<div id="feedbackQrModal" class="modalBackdrop" hidden>
-<div class="modalCard feedbackModalCard" role="dialog" aria-modal="true" aria-labelledby="fqHeading">
+<dialog id="feedbackQrModal" class="modalBackdrop" aria-labelledby="fqHeading">
+<div class="modalCard feedbackModalCard">
 <div class="modalTop"><span class="feedbackQrHead"><svg class="wechatIcon" viewBox="0 0 24 24" aria-hidden="true"><path fill="#07C160" d="M8.5 2.5C4.36 2.5 1 5.34 1 8.85c0 1.98 1.07 3.74 2.74 4.91l-.74 2.49 2.66-1.36c.9.25 1.85.39 2.84.39.27 0 .53-.02.79-.04a5.6 5.6 0 0 1-.29-1.79c0-3.44 3.22-6.23 7.2-6.23.29 0 .58.02.86.05C16.32 4.52 12.78 2.5 8.5 2.5zm-2.6 5a1.05 1.05 0 1 1 0-2.1 1.05 1.05 0 0 1 0 2.1zm5.2 0a1.05 1.05 0 1 1 0-2.1 1.05 1.05 0 0 1 0 2.1z"/><path fill="#07C160" d="M16.2 8.7c-3.42 0-6.2 2.34-6.2 5.23s2.78 5.23 6.2 5.23c.73 0 1.44-.11 2.09-.31l2.14 1.09-.59-2c1.43-.96 2.36-2.4 2.36-4.01 0-2.89-2.78-5.23-6-5.23zm-2.05 4.25a.92.92 0 1 1 0-1.84.92.92 0 0 1 0 1.84zm4.1 0a.92.92 0 1 1 0-1.84.92.92 0 0 1 0 1.84z"/></svg><strong id="fqHeading">StarDive 反馈群</strong></span><button class="regular feedbackModalClose" id="closeFeedbackQrModal" type="button" aria-label="关闭" data-i18n-en="Close">关闭</button></div>
 <div class="feedbackModalBody">
 <div class="feedbackModalQrBox"><img id="feedbackQrModalImg" src="wechat-feedback-qr.png" alt="StarDive 反馈群微信二维码"></div>
@@ -471,5 +471,5 @@
 </div>
 <div class="modalFoot"><button class="regular" id="refreshFeedbackQrModal" type="button">刷新群码</button></div>
 </div>
-</div>
+</dialog>
 </body></html>

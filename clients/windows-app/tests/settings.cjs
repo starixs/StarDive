@@ -753,6 +753,22 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
     localStorage.prefs=JSON.stringify({...JSON.parse(localStorage.prefs),voiceShortcut:"Ctrl+Win+D"});
   });
   await page.reload();
+  const historyRoundTrip=async title=>{
+    await page.press("#showHistory","Enter");
+    assert.equal(await page.textContent("h1"),"任务记录");
+    assert.equal(await page.evaluate(()=>document.activeElement.id),"historyBack");
+    await page.keyboard.press("Tab");
+    assert.equal(await page.evaluate(()=>document.activeElement.id),"historySearch");
+    await page.keyboard.press("Shift+Tab");
+    await page.keyboard.press("Enter");
+    assert.equal(await page.textContent("h1"),title);
+    assert.equal(await page.evaluate(()=>document.activeElement.id),"showHistory");
+    assert.equal(await page.evaluate(()=>{
+      const button=document.querySelector("#showHistory").getBoundingClientRect();
+      const area=document.querySelector("article").getBoundingClientRect();
+      return button.top>=area.top&&button.bottom<=area.bottom;
+    }),true);
+  };
   await page.click("#voiceShortcutSummary");
   assert.deepEqual(await page.evaluate(()=>window.shortcutCalls),["LeftShift+Z"]);
   assert.equal(await page.innerText("#voiceShortcutCap"),"左 Shift + Z");
@@ -762,6 +778,7 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   assert.equal(await page.evaluate(()=>document.activeElement.id),"feedbackHeading");
   assert.equal(await page.isVisible("#officialFeedbackCard"),true);
   assert.equal(await page.isVisible("#open"),false);
+  await historyRoundTrip("关于");
   for(const i of [0,1,2,3]){
     await page.click('[data-page="'+i+'"]');
     assert.equal(await page.isVisible("#stop"),i===0||i===2);
@@ -832,11 +849,59 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.locator("#officialFeedbackCard").scrollIntoViewIfNeeded();
   await snap("about-feedback");
   await page.click("#openWeChatQr");
-  await page.waitForSelector("#feedbackQrModal:not([hidden])");
+  await page.waitForSelector("#feedbackQrModal:visible");
   await snap("about-feedback-modal");
   await page.keyboard.press("Escape");
   assert.equal(await page.isVisible("#feedbackQrModal"),false);
+  const focused=()=>page.evaluate(()=>document.activeElement.id);
+  assert.equal(await focused(),"openWeChatQr");
   await page.setViewportSize({width:750,height:550});
+  await page.press("#sideFeedback","Enter");
+  for(const trigger of ["zoomFeedbackQr","feedbackQrBox"]){
+    await page.press("#"+trigger,"Enter");
+    await page.waitForSelector("#feedbackQrModal:visible");
+    assert.equal(await focused(),"closeFeedbackQrModal");
+    // The settings behind the QR code must be inert until dismissal.
+    await page.evaluate(()=>document.querySelector("#sideFeedback").focus());
+    assert.equal(await focused(),"closeFeedbackQrModal");
+    await page.keyboard.press("Tab");
+    assert.equal(await focused(),"refreshFeedbackQrModal");
+    await page.keyboard.press("Shift+Tab");
+    if(trigger==="zoomFeedbackQr")await page.keyboard.press("Enter");
+    else await page.mouse.click(8,8);
+    assert.equal(await page.isVisible("#feedbackQrModal"),false);
+    assert.equal(await focused(),trigger);
+  }
+  // Other windows can also navigate while the QR preview is modal.
+  for(const [event,index] of [["privacy-settings",4],["general-settings",0],["voice-settings",3],["feedback",6]]){
+    await page.press("#sideFeedback","Enter");
+    await page.press("#zoomFeedbackQr","Enter");
+    assert.equal(await page.isVisible("#feedbackQrModal"),true);
+    await page.evaluate(event=>window.handlers[event](),event);
+    assert.equal(await page.isVisible("#feedbackQrModal"),false);
+    assert.equal(await page.locator("section").nth(index).isVisible(),true);
+    if(event==="feedback")assert.equal(await focused(),"feedbackHeading");
+  }
+  await page.press("#zoomFeedbackQr","Enter");
+  await page.evaluate(()=>window.handlers["open-guide"]());
+  assert.equal(await page.isVisible("#feedbackQrModal"),false);
+  assert.equal(await page.isVisible("#quickGuideModal"),true);
+  await page.press("#qgClose","Enter");
+  // A tray command can arrive while the QR preview is modal.
+  await page.press("#zoomFeedbackQr","Enter");
+  await page.evaluate(()=>window.handlers["open-history"]());
+  assert.equal(await page.isVisible("#feedbackQrModal"),false);
+  assert.equal(await focused(),"historyBack");
+  await page.keyboard.press("Tab");
+  assert.equal(await focused(),"historySearch");
+  await page.press("#historyBack","Enter");
+  assert.equal(await focused(),"showHistory");
+  await page.press("#feedbackQrBox","Enter");
+  const beforeTrayUpdate=await page.evaluate(()=>calls.filter(op=>op==="update_check").length);
+  await page.evaluate(()=>window.handlers["open-update"]());
+  assert.equal(await page.isVisible("#feedbackQrModal"),false);
+  assert.equal(await focused(),"updateNote");
+  assert.equal(await page.evaluate(()=>calls.filter(op=>op==="update_check").length),beforeTrayUpdate+1);
   await page.click("#checkUpdate");
   assert.equal(await page.isVisible("#applyUpdate"),true);
   assert.equal(await page.isVisible("#updateNotesLink"),true);
@@ -1116,6 +1181,7 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.waitForFunction(n=>(window.externalUrls||[]).length===n+1,extBefore);
   assert.equal(await page.evaluate(()=>window.externalUrls.at(-1)),"https://github.com/starixs/StarDive/issues/new?template=bug_report.yml");
   assert.deepEqual(await page.locator("nav button").allTextContents(),["通用与快捷键","模型与语音","隐私与安全","高级与关于"]);
+  await historyRoundTrip("高级与关于");
   await page.evaluate(()=>localStorage["prefs-oss"]=JSON.stringify({provider:"raixis"}));
   await page.reload();
   await page.click('[data-jump="3"]');

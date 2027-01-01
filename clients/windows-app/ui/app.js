@@ -350,7 +350,7 @@ addEventListener("keydown", e=>{
   if(e.key!=="Escape" || e.repeat) return;
   stopSpeech();
   // Do not leak Escape to global stop/dismiss-ink while an in-window modal is open.
-  if(document.querySelector("dialog[open]")||($("feedbackQrModal")&&!$("feedbackQrModal").hidden)) return;
+  if(document.querySelector("dialog[open]")) return;
   const now=performance.now();
   const stop=now-escapeAt<1000;
   // Consume the pair. The second press cannot start the next task's pair.
@@ -1131,6 +1131,7 @@ function settings(){
   const tabs=[["通用","快捷键"],[official?"账号与积分":"模型与服务","语音"],["隐私与共享","安全"],[]];
   const groupStarts=[0,2,4,6];
   function page(i){
+    if($("feedbackQrModal").open)closeFeedbackQrModal();
     if(setup.open)closeSetup();
     stopPreview();
     voiceCtrl.stop();
@@ -1172,7 +1173,12 @@ function settings(){
     globalThis.StarDiveI18n?.applyDocument?.(document,p.uiLanguage);
   }
   nav.forEach((b,j)=>{b.insertAdjacentHTML("afterbegin",svg(icons[j]));b.onclick=()=>page(groupStarts[j]);});
-  document.querySelectorAll("[data-jump]").forEach(b=>b.onclick=()=>page(+b.dataset.jump));
+  document.querySelectorAll("[data-jump]").forEach(b=>b.onclick=()=>{
+    page(+b.dataset.jump);
+    // The history links hide their own section. Return focus to the matching control.
+    if(b.id==="showHistory")$("historyBack").focus();
+    else if(b.id==="historyBack")$("showHistory").focus();
+  });
   const models=[
     {id:"sensevoice:small",name:"SenseVoice Small",hint:"已内置，可离线转写。"},
     {id:"qwen3-asr:0.6b",name:"千问 Qwen3-ASR 0.6B",hint:"约 987 MB，离线转写，适合中英混合。"},
@@ -2535,7 +2541,7 @@ function settings(){
     if($("fbSubmit"))$("fbSubmit").disabled=showPrivateForm&&!signedIn;
     $("ossFeedbackCard").hidden=official;
     if($("openOssPrivateFeedback"))$("openOssPrivateFeedback").hidden=official||!signedIn;
-    if(!official)$("feedbackQrModal").hidden=true;
+    if(!official)closeFeedbackQrModal();
   }
   if($("openOssPrivateFeedback")){
     $("openOssPrivateFeedback").onclick=()=>{
@@ -2627,11 +2633,11 @@ function settings(){
   }
   function openFeedbackQrModal(){
     if(!official)return;
-    $("feedbackQrModal").hidden=false;
+    $("feedbackQrModal").showModal();
     syncFeedbackQr(false);
   }
   function closeFeedbackQrModal(){
-    $("feedbackQrModal").hidden=true;
+    $("feedbackQrModal").close();
   }
   $("openWeChatQr").onclick=openFeedbackQrModal;
   $("feedbackQrBox").onclick=openFeedbackQrModal;
@@ -2640,13 +2646,6 @@ function settings(){
   $("feedbackQrModal").onclick=e=>{if(e.target===$("feedbackQrModal"))closeFeedbackQrModal();};
   $("refreshFeedbackQr").onclick=()=>syncFeedbackQr(true);
   $("refreshFeedbackQrModal").onclick=()=>syncFeedbackQr(true);
-  document.addEventListener("keydown",e=>{
-    if(e.key==="Escape"&&!$("feedbackQrModal").hidden){
-      e.preventDefault();
-      e.stopPropagation();
-      closeFeedbackQrModal();
-    }
-  });
   updateFeedbackUiVisibility();
   async function diagnosticPayload(){
     // The history tab may retain an older list after an error. Only report this request's snapshot.
@@ -3017,6 +3016,7 @@ function settings(){
   }
   function openQuickGuide(){
     if(!quickGuide)return;
+    if($("feedbackQrModal").open)closeFeedbackQrModal();
     stopShortcutRecord?.();
     voiceCtrl.stop();
     if($("qgShortcuts"))$("qgShortcuts").hidden=setup.open;
@@ -3133,8 +3133,18 @@ function settings(){
   }
   listen("open-settings",()=>{if(setup.open)return;closeQuickGuide();page(0);});
   listen("general-settings",()=>{closeQuickGuide();page(0);});
-  listen("open-history",()=>{closeQuickGuide();page(7);});
-  listen("open-update",()=>{closeQuickGuide();page(6);$("checkUpdate").click();});
+  // Tray navigation hides the old focus target without clicking a settings control.
+  listen("open-history",()=>{
+    closeQuickGuide();
+    page(7);
+    $("historyBack").focus();
+  });
+  listen("open-update",()=>{
+    closeQuickGuide();
+    page(6);
+    $("checkUpdate").click();
+    $("updateNote").focus();
+  });
   listen("progress",({payload:m})=>{setServiceBadge(m.event==="status"?m.text:"处理中");});
   listen("cancel",()=>{
     resetEscape();

@@ -258,7 +258,9 @@ kbd{border:1px solid var(--strong);border-radius:5px;padding:4px 7px;color:var(-
 .historyDetail{border:1px solid var(--line);border-radius:12px;background:var(--card);padding:14px;overflow-wrap:anywhere}
 .historyDetailHead{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:10px}
 .historyResult{white-space:pre-wrap;background:var(--sunken);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:10px 0;font-size:13px;line-height:1.6}
-.modalBackdrop{position:fixed;inset:0;background:#10192066;display:grid;place-items:center;z-index:50;padding:16px}
+.modalBackdrop{width:100%;height:100%;max-width:none;max-height:none;border:0;padding:16px;color:inherit;background:transparent}
+.modalBackdrop[open]{display:grid;place-items:center}
+.modalBackdrop::backdrop{background:#10192066}
 .modalCard{width:min(540px,100%);background:var(--paper);border:1px solid var(--line);border-radius:16px;padding:20px;box-shadow:0 16px 40px #0f1b2433}
 .modalCard.modalWide{width:min(620px,100%)}
 .modalTop{display:flex;align-items:center;justify-content:space-between;gap:10px;padding-bottom:12px;border-bottom:1px solid var(--line)}
