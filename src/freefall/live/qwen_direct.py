@@ -6829,6 +6829,23 @@ class QwenDirectLiveAgent:
                                 break
                         scaled = replace(scaled, crop_region=client_crop_region)
                         step_requested_region = _freeze_crop_region(client_crop_region)
+                    elif (
+                        preview_speech is not None
+                        and self.duplex is not None
+                        and is_realtime_ws
+                        and next_tier == "cruise"
+                        and step_roi_request is None
+                        and marker is None
+                        and (scaled := self.duplex.take_preview_image(preview_speech, raw_frame, budget)) is not None
+                    ):
+                        # Preserve the cancellation point and the same post-encoding checks.
+                        await asyncio.sleep(0)
+                        if reason := self._turn_block_reason(turn_authority):
+                            if reason != "cancelled":
+                                outcome = "error"
+                                turn_err = reason
+                                await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
+                            break
                     else:
                         if step_roi_request is None and marker is None:
                             scaled = passthrough_jpeg(

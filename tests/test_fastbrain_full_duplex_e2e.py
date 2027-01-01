@@ -542,3 +542,101 @@ def test_verified_long_prompt_survives_pause_and_correction(monkeypatch):
             assert dial.call_count == 1 and not client.commands
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("outcome", ["failed", "cancelled", "replaced"])
+def test_reuse_preview_encoding_releases_only_its_failed_task(monkeypatch, outcome):
+    async def run():
+        async with live(monkeypatch, [_Peer([])]) as (a, client, mic, _):
+            started, release = asyncio.Event(), asyncio.Event()
+            failure = OSError("preview encoding")
+
+            async def encode(*args, **kwargs):
+                if started.is_set():
+                    await asyncio.Future()  # Keep the successor pending until cancelled.
+                started.set()
+                await release.wait()
+                raise failure
+
+            monkeypatch.setattr(a, "_run_vision", encode)
+            mic.text = "查看窗口"
+            await mic.feed(12)
+            await mic.feed(15, SILENCE)
+            await until(started.is_set)
+            speech = a.duplex.current
+            first = speech.preview
+            assert a.duplex._preview_image.task is first
+            if outcome == "replaced":
+                a.duplex.preview(speech)
+                assert speech.preview is not first
+            if outcome == "cancelled":
+                first.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await first
+            else:
+                release.set()
+                with pytest.raises(OSError) as exc:
+                    await first
+                assert exc.value is failure
+            if outcome == "replaced":
+                assert a.duplex._preview_image.task is speech.preview
+                speech.preview.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await speech.preview
+            assert a.duplex._preview_image is None
+            assert not client.commands and not client.answers
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("change", ["none", "cursor", "budget", "retire"])
+def test_reuse_preview_encoding_only_for_identical_settings(monkeypatch, change):
+    async def run():
+        peer = _Peer([_Turn("done 好", "查看窗口")])
+        async with live(monkeypatch, [peer]) as (a, client, mic, dial):
+            encode = AsyncMock(wraps=a._run_vision)
+            monkeypatch.setattr(a, "_run_vision", encode)
+            mic.text = "查看窗口"
+            await mic.feed(12)
+            await mic.feed(15, SILENCE)
+            speech = a.duplex.current
+            await until(lambda: speech.preview and speech.preview.done())
+            assert sum(call.args[0] is scale_frame for call in encode.await_args_list) == 1
+            assert not client.commands and not client.answers
+            if change == "retire":
+                await a.duplex.discard(speech, "cancelled")
+                assert getattr(a.duplex, "_preview_image", None) is None and not client.commands
+                return
+            queued = a.context.queue_turn
+            observed = []
+
+            def on_queue(turn, *args, **kwargs):
+                observed.append((turn.frame, getattr(a.duplex, "_preview_image", None) is None))
+                return queued(turn, *args, **kwargs)
+
+            monkeypatch.setattr(a.context, "queue_turn", on_queue)
+            if change == "cursor":
+                frame = a.s.ring.newest()
+                cursor = (frame.meta.get("display"), frame.meta.get("region"), (300, 300))
+                monkeypatch.setattr(a, "_cursor_from_pointer", lambda: cursor)
+            elif change == "budget":
+                a.cruise_budget = 256
+
+            await mic.feed(15, SILENCE)
+            await until(lambda: a.turn and a.turn.done())
+            await a.turn
+            assert client.answers == ["好"] and not client.commands
+            assert dial.call_count == 1 and sum("image" in e for e in peer.sent) == 1
+            calls = [call for call in encode.await_args_list if call.args[0] is scale_frame]
+            assert len(calls) == (1 if change == "none" else 2)
+            ((archived, released),) = observed
+            assert released
+            if change == "none":
+                assert a.duplex._preview_image is None
+                assert archived is not None and archived.b64() == next(e["image"] for e in peer.sent if "image" in e)
+            elif change == "cursor":
+                assert calls[-1].kwargs["cursor_norm"] == (300, 300)
+            elif change == "budget":
+                assert calls[-1].kwargs["budget_tokens"] == 256
+
+    asyncio.run(run())

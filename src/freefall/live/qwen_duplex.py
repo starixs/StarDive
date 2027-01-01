@@ -30,7 +30,7 @@ from freefall.stardive.context import is_checkpoint_resume_phrase
 from freefall.stardive.eou import EOUController, EOUState, evaluate_semantic_closure
 from freefall.stardive.lazy_transport import LazyTransport
 from freefall.stardive.mailbox import IntentMailbox, QueuedIntent
-from freefall.stardive.vision import REALTIME_MAX_IMAGE_BYTES, passthrough_jpeg, scale_frame
+from freefall.stardive.vision import REALTIME_MAX_IMAGE_BYTES, ScaledFrame, passthrough_jpeg, scale_frame
 from freefall.types import Frame
 
 if TYPE_CHECKING:
@@ -87,6 +87,14 @@ class Speech:
 @dataclass
 class PendingSpeech(QueuedIntent):
     speech: Speech | None = None
+
+
+@dataclass
+class _PreviewImage:
+    """Single-use handoff. A retained Speech or completed task never owns the extra JPEG."""
+
+    task: asyncio.Task = field(repr=False)
+    encoded: tuple[bytes, int, ScaledFrame] | None = field(default=None, repr=False)
 
 
 class SpeechMailbox(IntentMailbox):
@@ -148,6 +156,8 @@ async def _await_probe_bounded(task, timeout_s: float):
 
 
 class QwenDuplex:
+    _preview_image: _PreviewImage | None = None
+
     def __init__(
         self,
         agent: QwenDirectLiveAgent,
@@ -640,6 +650,7 @@ class QwenDuplex:
         self.wire_epoch += 1
         c = self.active
         self.owner = None
+        self._preview_image = None
         self.agent.context.previewing = False
         await self.transport.clear_uncommitted_audio(epoch)
         if c is not None:
@@ -654,6 +665,7 @@ class QwenDuplex:
         self.transport.mark_cancelled(epoch)
         self.wire_epoch += 1
         owner, self.owner = self.owner, None
+        self._preview_image = None
         previews: list[asyncio.Task] = []
         seen_previews: set[int] = set()
         for cand in (owner, self.current, self.finishing, self.active):
@@ -1130,6 +1142,29 @@ class QwenDuplex:
                 data = bytes(c.eou.pcm_buf[c.sent :])
             await self.send(c, data)
 
+    def _release_failed_preview(self, task: asyncio.Task) -> None:
+        slot = self._preview_image
+        if slot is not None and slot.task is task and (task.cancelled() or task.exception() is not None):
+            self._preview_image = None
+
+    def take_preview_image(self, c: Speech, frame: Frame, budget: int) -> ScaledFrame | None:
+        slot = self._preview_image
+        if slot is None or slot.task is not c.preview or self.owner is not c:
+            return None
+        self._preview_image = None
+        if not slot.encoded or c.frame is not frame or not slot.task.done() or slot.task.cancelled():
+            return None
+        source, tokens, scaled = slot.encoded
+        if (
+            slot.task.exception() is not None
+            or source is not frame.jpeg
+            or tokens != budget
+            or (scaled.seq, scaled.frame_ts) != (frame.seq, frame.t)
+            or (scaled.src_width, scaled.src_height) != (frame.width, frame.height)
+        ):
+            return None
+        return scaled
+
     def preview(self, c):
         a = self.agent
         frame = a.s.ring.newest()
@@ -1188,22 +1223,28 @@ class QwenDuplex:
             if frame.meta.get("discarded") or off_display or a.s.frame_hold(frame) is not None:
                 if c.preview is asyncio.current_task():
                     c.preview = None
+                if self._preview_image is not None and self._preview_image.task is asyncio.current_task():
+                    self._preview_image = None
                 if c.frame is frame:
                     c.frame = None
                 active_preview = self.current.preview if self.current is not None else None
                 if active_preview is None or active_preview.done():
                     a.context.previewing = False
                 return outputs
+            budget = a.cruise_budget
             options = dict(
                 frame_ts=frame.t,
                 seq=frame.seq,
                 tier="cruise",
-                budget_tokens=a.cruise_budget,
+                budget_tokens=budget,
                 max_bytes=REALTIME_MAX_IMAGE_BYTES,
             )
             scaled = passthrough_jpeg(frame.jpeg, frame.width, frame.height, **options)
             if scaled is None:
-                scaled = await a._run_vision(scale_frame, frame.jpeg, **options)
+                source = frame.jpeg
+                scaled = await a._run_vision(scale_frame, source, **options)
+                if self._preview_image is not None and self._preview_image.task is asyncio.current_task():
+                    self._preview_image.encoded = source, budget, scaled
             # finish() clears current while the same committed speech still owns
             # the prestreamed audio. Keep that prefix instead of appending the quiet tail.
             finalized = self.owner is c and c.eou.state == EOUState.COMMITTED
@@ -1223,6 +1264,8 @@ class QwenDuplex:
                 # A finalized utterance must still be able to stream without a prediction.
                 if c.preview is asyncio.current_task():
                     c.preview = None
+                if self._preview_image is not None and self._preview_image.task is asyncio.current_task():
+                    self._preview_image = None
                 if c.frame is frame and (frame.meta.get("discarded") or off_display):
                     c.frame = None
                 active_preview = self.current.preview if self.current is not None else None
@@ -1248,10 +1291,14 @@ class QwenDuplex:
             return outputs
 
         c.preview = asyncio.create_task(predict())
+        if self.native_stream and self.owner is c:
+            self._preview_image = _PreviewImage(c.preview)
+            c.preview.add_done_callback(self._release_failed_preview)
 
     async def finish(self, c):
         a = self.agent
         c.finalizing = True
+        queued = False
         try:
             self._hold(c)
             if self.gate.utterance_id == int(c.key[1]):
@@ -1362,9 +1409,13 @@ class QwenDuplex:
                     a._queue.put_nowait(("mailbox", None))
                 else:
                     a._queue.put_nowait(("duplex", c))
+                    queued = True
                 if resume or (c.steering and decision.cancel_inflight_step):
                     a._queue.put_nowait(("mailbox", None))
         finally:
+            # A pending mailbox entry or discarded utterance may outlive this socket.
+            if not queued and self.owner is c:
+                self._preview_image = None
             c.finalizing = False
             if self.finishing is c:
                 self.finishing = None
@@ -1442,6 +1493,8 @@ class QwenDuplex:
                 utterance_started_at=c.created_mono,
             )
         finally:
+            if self._preview_image is not None and self._preview_image.task is c.preview:
+                self._preview_image = None
             a.context.steering = False
             self.active = None
             if self.owner is c:
@@ -1451,6 +1504,9 @@ class QwenDuplex:
         a = self.agent
         c = self.active
         pcm = kwargs["audio_pcm"]
+        # A cursor or crop may have needed a different encoding.
+        if c and pcm and self._preview_image is not None and self._preview_image.task is c.preview:
+            self._preview_image = None
         if self.cleanup:
             await asyncio.gather(*self.cleanup, return_exceptions=True)
         await self._drain_before_send()
