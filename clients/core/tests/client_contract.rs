@@ -2943,3 +2943,50 @@ fn windows_drive_blocking_own_window_vetoes_before_gate4_and_scopes_to_drive_poi
     assert_eq!(receipts[0].1["ok"], true);
     assert!(!bg_posted.borrow().is_empty());
 }
+
+#[test]
+fn post_input_frame_receipt_contract() {
+    let file: Value = load_contract_json("post_input_frame_cases.json");
+    assert_eq!(file["schema"], 1);
+    let grace = file["grace_ms"].as_u64().unwrap();
+    assert_eq!(grace, 50);
+    let posted = file["posted_ms"].as_u64().unwrap();
+    let cases = file["cases"].as_array().unwrap();
+    let mut ids = BTreeSet::new();
+    assert_eq!(cases.len(), 13);
+    for row in cases {
+        let id = row["id"].as_str().unwrap();
+        assert!(ids.insert(id));
+        let age = row["age_ms"].as_u64().unwrap();
+        let timely = row["meta_ms"].as_u64().is_some_and(|t| (age..=grace).contains(&t));
+        let after_input = row["captured_ms"].as_u64().is_some_and(|t| t >= posted);
+        let same_frame = row["invalidate"].is_null() && age < grace;
+        assert_eq!(row["ready"], timely && after_input && same_frame, "{id}");
+    }
+}
+
+#[test]
+fn live_confirmation_ordering_contract() {
+    let file: Value = load_contract_json("live_confirmation_cases.json");
+    assert_eq!(file["schema"], 1);
+    assert_eq!(file["onset_packets"], 5);
+    let cases = file["cases"].as_array().expect("reply cases");
+    let mut ids = BTreeSet::new();
+    for row in cases {
+        assert!(ids.insert(row["id"].as_str().expect("case id")));
+        let same_question = row["initial_prompt"] == true && row["new_prompt_after"].is_null();
+        assert_eq!(
+            row["clicks"],
+            if same_question && row["reply"] == "确认" {
+                1
+            } else {
+                0
+            }
+        );
+        assert_eq!(row["pending"], !same_question);
+    }
+    assert_eq!(ids.len(), 7);
+    assert_eq!(file["upload"]["close_code"], 4400);
+    assert_eq!(file["upload"]["diagnostics"], 1);
+    assert_eq!(file["upload"]["allow_raw_reason"], false);
+}
