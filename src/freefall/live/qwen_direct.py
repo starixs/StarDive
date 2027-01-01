@@ -7110,20 +7110,25 @@ class QwenDirectLiveAgent:
                     if audio_only_confirm_step or self.s.mode not in ("drive", "background")
                     else format_ax_focus_note(self._current_ax_focus())
                 )
+                native_turn_tx = (
+                    (native_vad_turn.transcript or native_vad_turn.transcript_partial)
+                    if native_vad_turn is not None
+                    else ""
+                )
                 is_steering_voice_step = bool(
-                    step_native_turn is not None
-                    and getattr(step_native_turn, "steering", False)
-                    and not (step_native_turn.transcript or step_native_turn.transcript_partial)
+                    not text_input
+                    and not resuming_pure_voice_goal
+                    and (
+                        (native_vad_turn is not None and getattr(native_vad_turn, "steering", False))
+                        or getattr(self.context, "steering", False)
+                    )
+                    and not (voice_goal or local_transcript or native_turn_tx)
                 )
                 step_goal_text = (
                     voice_goal
                     or user_note
                     or local_transcript
-                    or (
-                        (native_vad_turn.transcript or native_vad_turn.transcript_partial)
-                        if native_vad_turn is not None
-                        else ""
-                    )
+                    or native_turn_tx
                     or ("" if is_steering_voice_step else self.context.active_primary_goal_text)
                     or ""
                 )
@@ -11134,7 +11139,7 @@ class QwenDirectLiveAgent:
         crop_region: tuple[float, float, float, float] | None = None,
         crop_box: tuple[int, int, int, int] | None = None,
         crop_src_dim: tuple[int, int] | None = None,
-        goal_text: str = "",
+        goal_text: str | None = None,
     ) -> tuple[str, str]:
         is_click = cmd.verb in ("click", "double_click", "right_click")
         if not is_click:
@@ -11366,7 +11371,7 @@ class QwenDirectLiveAgent:
         if cmd.verb != "open" and self._opened and not self._target_valid():
             return "target_not_frontmost", "observe"
 
-        effective_goal = goal_text or self.context.active_primary_goal_text or ""
+        effective_goal = (self.context.active_primary_goal_text or "") if goal_text is None else goal_text
         if (
             parsed.verb in ("press", "hold", "type")
             and not readonly

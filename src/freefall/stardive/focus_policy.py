@@ -975,8 +975,11 @@ _NON_APP_EN_SUFFIX_WORDS = frozenset(
         "webpage",
         "preview",
         "saving",
+        "file",
+        "document",
     }
 )
+_PRE_PARTICIPLE_APP_PREFIX_RE = re.compile(r"(正在运行的|当前打开的|打开着的|打开的)\s*")
 
 _ALLOWED_POSSESSED_WINDOW_RE = re.compile(r"^(?:(?:设置|主|当前|这个|那个)?窗口)$")
 
@@ -998,12 +1001,12 @@ _ZH_BA_LIFECYCLE_RE = re.compile(
     r"\s*(?:关掉|关闭|关了|关一下|退出|退掉|最小化|隐藏)"
     r"(?:一下|起来|掉|了|吧|啊|呀|呢|哦|嘛)*"
 )
-# 2) "关闭飞书" / "关了飞书" / "退出飞书" / "关掉 Safari 浏览器" / "关闭飞书的设置窗口" / "关闭飞书后打开计算器"
+# 2) "关闭飞书" / "关了飞书" / "退出飞书" / "关掉 Safari 浏览器" / "关闭飞书的设置窗口" / "关闭飞书后去打开计算器"
 _ZH_VERB_LIFECYCLE_RE = re.compile(
     r"(?:关闭|关掉|关了|关一下|退出|退掉|最小化|隐藏)\s*(?:一下|掉)?\s*"
     r"([A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff ._-]{0,28}?)"
     r"(?:的([^\s，,。！？；;!?、\n]{1,12}?))?"
-    r"(?=(?:应用|软件|程序|客户端)?(?:[，,。！？；;!?、\n]|$|然后|之后|以后|之前|以前|后再|后打开|后把|后切|再|并|并且|接着|吧|啊|呀|呢|哦|嘛))"
+    r"(?=(?:应用|软件|程序|客户端)?(?:[，,。！？；;!?、\n]|$|然后|之后|以后|之前|以前|后|再|并|并且|接着|吧|啊|呀|呢|哦|嘛))"
 )
 # English patterns: "close Feishu", "quit Google Chrome", "close Feishu and Calculator"
 _EN_VERB_LIFECYCLE_RE = re.compile(
@@ -1013,6 +1016,12 @@ _EN_VERB_LIFECYCLE_RE = re.compile(
     re.I,
 )
 _CONJUNCTION_SPLIT_RE = re.compile(r"\s*(?:以及|和|与|跟|\band\b)\s*", re.I)
+_CLAUSE_BREAK_PREFIX_RE = re.compile(
+    r"^(?:then|close|quit|exit|minimize|minimise|hide|open|launch|start|switch|focus|activate|"
+    r"go|use|check|click|type|send|search|find|run|create|edit|read|write|show|"
+    r"don'?t|do\s+not|never|not\s+to|再|然后|关闭|关掉|退出|打开|切到|切换|启动|使用|不要|别)\b",
+    re.I,
+)
 
 _MACOS_LIFECYCLE_CHORDS: tuple[tuple[frozenset[str], WindowLifecycleKind], ...] = (
     (frozenset({"cmd", "q"}), "quit"),
@@ -1180,9 +1189,9 @@ def _clean_extracted_target(raw_candidate: str) -> str | None:
     cand = raw_candidate.strip(" \t\r\n'\"“”‘’()（）[]【】`")
     if not cand:
         return None
-    # Strip leading demonstrative / filler prefixes and trailing politeness/ordering words.
-    cand = re.sub(r"^(?:一下|掉|这个|那个|当前|正在运行的|打开的|the\s+)\s*", "", cand, flags=re.I).strip()
-    cand = re.sub(r"\s*(?:吧|啊|呀|呢|哦|嘛|一下|起来|please|first|now)$", "", cand, flags=re.I).strip()
+    # Strip leading demonstrative / filler prefixes and trailing politeness/ordering/quantifier words.
+    cand = re.sub(r"^(?:一下|掉|这个|那个|当前|正在运行的|当前打开的|打开着的|打开的|the\s+)\s*", "", cand, flags=re.I).strip()
+    cand = re.sub(r"\s*(?:都|吧|啊|呀|呢|哦|嘛|一下|起来|please|first|now)$", "", cand, flags=re.I).strip()
     cand = re.sub(r"(?:的(?:设置|主|当前)?窗口|的窗口)$", "", cand).strip()
     cand = re.sub(r"\s*(?:应用|软件|程序|客户端|窗口|app|application|window)$", "", cand, flags=re.I).strip()
     if not cand or len(cand) > 32:
@@ -1193,10 +1202,13 @@ def _clean_extracted_target(raw_candidate: str) -> str | None:
     words = cand.split()
     if len(words) > 3:
         return None
-    if words and words[-1].lower() in _NON_APP_EN_SUFFIX_WORDS:
-        return None
     norm = _norm_app_key(cand)
     if not norm or norm in _NON_APP_LIFECYCLE_NOUNS:
+        return None
+    # Allow explicitly registered multi-word system apps (e.g. "System Settings") before suffix rejection.
+    if norm in _ALIAS_TO_GROUP_IDX:
+        return cand
+    if words and words[-1].lower() in _NON_APP_EN_SUFFIX_WORDS:
         return None
     if any(cand.endswith(suf) for suf in _NON_APP_ZH_SUFFIX_TOKENS):
         return None
@@ -1208,14 +1220,17 @@ def _split_target_candidates(raw_candidate: str) -> list[str]:
     if not cleaned_raw:
         return []
     # Keep a single valid app name intact if it contains no conjunctions; split lists like
-    # "Feishu and Calculator" or "飞书和计算器" into separate targets.
+    # "Feishu and Calculator" or "飞书和计算器" into separate targets, breaking immediately once
+    # a non-target verb/negation clause starts (e.g. "close Chrome and open Notes").
     parts = _CONJUNCTION_SPLIT_RE.split(cleaned_raw)
     out: list[str] = []
-    for part in parts:
-        # Stop before an inner verb clause like "and then close Calculator".
-        if re.match(r"^(?:then|close|quit|exit|minimize|minimise|hide|再|然后|关闭|退出|打开)\b", part.strip(), re.I):
+    for idx, part in enumerate(parts):
+        stripped = part.strip()
+        if idx > 0 and _CLAUSE_BREAK_PREFIX_RE.match(stripped):
+            break
+        if _CLAUSE_BREAK_PREFIX_RE.match(stripped):
             continue
-        target = _clean_extracted_target(part)
+        target = _clean_extracted_target(stripped)
         if target is not None:
             out.append(target)
     return out
@@ -1232,6 +1247,8 @@ def extract_lifecycle_target_apps(goal_text: str | None) -> tuple[str, ...]:
     cleaned = clean_transcript(goal_text or "")
     if not cleaned:
         return ()
+    # Normalize participial prefixes like "把正在运行的飞书关掉" -> "把飞书关掉" before possessed-noun parsing.
+    cleaned = _PRE_PARTICIPLE_APP_PREFIX_RE.sub("", cleaned)
 
     ba_spans: list[tuple[int, int]] = []
     found: list[tuple[int, str]] = []
@@ -1310,13 +1327,26 @@ def _extract_bundle_product_tokens(bundle: str) -> list[str]:
     raw = (bundle or "").strip().casefold()
     if not raw:
         return []
-    raw_segs = [seg for seg in re.split(r"[.\-_/\\]+", raw) if seg]
+    # Strip Windows UWP AUMID publisher/entry suffix (e.g. `Microsoft.WindowsCalculator_8wekyb3d8bbwe!App`).
+    raw = re.sub(r"_[a-z0-9]{13}(?:!.*)?$", "", raw)
+    raw = re.sub(r"!.*$", "", raw)
+    # Split on hierarchy separators ONLY (`.`, `/`, `\`) — never `-` or `_` — so hyphenated
+    # product IDs like `com.github.th-ch.youtube-music` stay `youtube-music` (`youtubemusic`)
+    # rather than collapsing to `music` and colliding with Apple Music.
+    raw_segs = [seg for seg in re.split(r"[./\\]+", raw) if seg]
     # Trim trailing helper/noise segments iteratively (e.g. com.electron.lark.helper.renderer -> lark).
     while raw_segs and raw_segs[-1] in _BUNDLE_VENDOR_OR_NOISE:
         raw_segs.pop()
     if not raw_segs:
         return []
-    product = _APP_NORM_STRIP_RE.sub("", raw_segs[-1])
+    # Strip hyphen/underscore-attached helper suffixes on the final segment (e.g. `lark-helper` -> `lark`),
+    # without splitting genuine hyphenated product names (`youtube-music`).
+    seg = re.sub(
+        r"(?:[-_](?:helper|renderer|gpu|plugin|alerts|agent|crashpad|utility|client|exe))+$",
+        "",
+        raw_segs[-1],
+    )
+    product = _APP_NORM_STRIP_RE.sub("", seg)
     if not product or product in _BUNDLE_VENDOR_OR_NOISE or len(product) < 2:
         return []
     tokens = [product]
@@ -1329,9 +1359,18 @@ def _extract_bundle_product_tokens(bundle: str) -> list[str]:
     return tokens
 
 
+_RELEASE_CHANNEL_WORDS = frozenset(
+    {"canary", "beta", "dev", "developer", "edition", "nightly", "insiders", "technology", "browser"}
+)
+
+
 def _word_tokens(name: str) -> set[str]:
     cleaned = _APP_SUFFIX_RE.sub("", _strip_helper_suffixes(name or "")).strip().casefold()
-    return {w for w in re.findall(r"[a-z0-9]{3,}", cleaned) if w not in _BUNDLE_VENDOR_OR_NOISE}
+    return {
+        w
+        for w in re.findall(r"[a-z0-9]{3,}", cleaned)
+        if w not in _BUNDLE_VENDOR_OR_NOISE and w not in _RELEASE_CHANNEL_WORDS
+    }
 
 
 def matches_frontmost_app(
@@ -1341,8 +1380,9 @@ def matches_frontmost_app(
 ) -> bool:
     """Return True when `target_app` matches the live `frontmost_app` / `frontmost_bundle`.
 
-    Uses strict canonical/bilingual alias matching + product-only bundle segment matching
-    (zero loose substring collisions like VS Code/Xcode, Word/1Password, WeChat/WeCom).
+    Uses strict canonical/bilingual alias matching + product-only bundle segment matching +
+    exact product-word-set equality (stripping vendor/release-channel tags only, never allowing
+    1-word subset collisions like Notion/Notion Calendar, Mail/Spark Mail, Notes/Bear Notes).
     Fail-closed: returns False whenever `frontmost_app` and `frontmost_bundle` are both empty.
     """
     target_stripped = _strip_helper_suffixes(target_app or "")
@@ -1364,24 +1404,17 @@ def matches_frontmost_app(
     if target_keys & fg_keys:
         return True
 
-    # If both sides belong to distinct known bilingual app groups (e.g. WeChat vs WeCom,
-    # VS Code vs Xcode, Music vs QQMusic), never allow fallback token matching.
+    # If both sides belong to distinct known bilingual app groups, never allow fallback matching.
     if target_groups and fg_groups and not (target_groups & fg_groups):
         return False
 
-    # Whole-word fallback for multi-word unlisted display names (e.g. "Notion" vs "Notion Calendar"
-    # is NOT matched unless all words of the shorter name appear as complete words in the longer
-    # name — and never matches single vendor tokens like "Google" or "Adobe").
+    # Exact product word-set equality (after stripping vendor & release-channel qualifiers like
+    # Google/Microsoft/Canary/Beta/Developer/Edition/Browser): matches "Chrome" <-> "Google Chrome Canary"
+    # and "Firefox" <-> "Firefox Developer Edition", while rejecting distinct apps like
+    # "Notion" vs "Notion Calendar", "Mail" vs "Spark Mail", "Music" vs "YouTube Music".
     t_words = _word_tokens(target_stripped)
     f_words = _word_tokens(fg_app_stripped)
-    if t_words and f_words and len(t_words) >= 1 and len(f_words) >= 1:
-        if t_words == f_words:
-            return True
-        if len(t_words) == 1 and len(f_words) >= 2 and t_words <= f_words and not fg_groups:
-            return True
-        if len(f_words) == 1 and len(t_words) >= 2 and f_words <= t_words and not target_groups:
-            return True
-    return False
+    return bool(t_words and f_words and t_words == f_words)
 
 
 def evaluate_focus_gate(

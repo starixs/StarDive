@@ -142,14 +142,23 @@ def test_extract_lifecycle_target_app_bilingual_and_false_positive_guards() -> N
     assert extract_lifecycle_target_app("关闭飞书的设置窗口") == "飞书"
     assert extract_lifecycle_target_app("打开飞书然后关闭计算器") == "计算器"
     assert extract_lifecycle_target_app("关闭飞书后打开计算器") == "飞书"
+    assert extract_lifecycle_target_app("关闭飞书后去打开计算器") == "飞书"
     assert extract_lifecycle_target_app("把飞书关掉后把计算器打开") == "飞书"
+    assert extract_lifecycle_target_app("把正在运行的飞书关掉") == "飞书"
     assert extract_lifecycle_target_app("close Feishu") == "Feishu"
+    assert extract_lifecycle_target_app("close System Settings") == "System Settings"
     assert extract_lifecycle_target_app("please quit Google Chrome") == "Google Chrome"
     assert extract_lifecycle_target_app("minimize Calculator") == "Calculator"
     assert extract_lifecycle_target_app("hide Slack") == "Slack"
 
+    # Compound English "close X and open/switch Y" must NEVER treat Y as a close target!
+    assert extract_lifecycle_target_apps("close Chrome and open Notes") == ("Chrome",)
+    assert extract_lifecycle_target_apps("close Feishu and open Calculator") == ("Feishu",)
+    assert extract_lifecycle_target_apps("close Chrome and switch to Slack") == ("Chrome",)
+
     # Multi-target extraction keeps every requested target so first target isn't blocked.
     assert extract_lifecycle_target_apps("先关闭飞书，再关闭计算器") == ("飞书", "计算器")
+    assert extract_lifecycle_target_apps("把飞书和计算器都关掉") == ("飞书", "计算器")
     assert extract_lifecycle_target_apps("close Feishu and then close Calculator") == ("Feishu", "Calculator")
     assert extract_lifecycle_target_apps("close Feishu and Calculator") == ("Feishu", "Calculator")
 
@@ -187,6 +196,9 @@ def test_extract_lifecycle_target_app_bilingual_and_false_positive_guards() -> N
         "退出 StarDive",
         "退出你自己",
         "close this window",
+        "close this file",
+        "close current document",
+        "close the current file",
         "quit current app",
         "close tab",
         "minimize it",
@@ -212,6 +224,8 @@ def test_matches_frontmost_app_bilingual_and_helper_attribution() -> None:
     assert matches_frontmost_app("微信", "WeChat", "com.tencent.xinWeChat")
     assert matches_frontmost_app("Google Chrome", "Chrome", "com.google.Chrome")
     assert matches_frontmost_app("Chrome", "Google Chrome", "com.google.Chrome")
+    assert matches_frontmost_app("Chrome", "Google Chrome Canary", "com.google.Chrome.canary")
+    assert matches_frontmost_app("Firefox", "Firefox Developer Edition", "org.mozilla.firefoxdeveloperedition")
     assert matches_frontmost_app("Notion", "Notion", "notion.id")
 
     # Strict negative collision matrix — none of these distinct apps may ever false-match!
@@ -225,10 +239,17 @@ def test_matches_frontmost_app_bilingual_and_helper_attribution() -> None:
         ("企业微信", "微信", "com.tencent.xinWeChat"),
         ("备忘录", "语音备忘录", "com.apple.VoiceMemos"),
         ("Mail", "Foxmail", "com.tencent.Foxmail"),
+        ("Mail", "Spark Mail", "com.readdle.smartemail-Mac"),
         ("音乐", "网易云音乐", "com.netease.163music"),
         ("Music", "QQ音乐", "com.tencent.QQMusicMac"),
+        ("Music", "YouTube Music", "com.github.th-ch.youtube-music"),
         ("Arc", "Archive Utility", "com.apple.archiveutility"),
         ("Notes", "GoodNotes", "com.goodnotesapp.x"),
+        ("Notes", "Bear Notes", "net.shinyfrog.bear"),
+        ("Notion", "Notion Calendar", "com.cron.electron"),
+        ("Calendar", "Notion Calendar", "com.cron.electron"),
+        ("Pro", "Final Cut Pro", "com.apple.FinalCut"),
+        ("open Calculator", "Calculator", "com.apple.calculator"),
         ("Google Drive", "Chrome", "com.google.Chrome"),
         ("Adobe Premiere", "Photoshop", "com.adobe.Photoshop"),
         ("Visual Studio", "VS Code", "com.microsoft.VSCode"),
@@ -345,7 +366,21 @@ def test_evaluate_focus_gate_blocks_wrong_app_and_allows_valid() -> None:
     )
     assert dec_bg_fail_wrong.allowed is False
 
-    # Multi-target goal allows closing either explicitly requested target, still blocks unrelated apps.
+    # Compound "close X and open Y" MUST block closing Y!
+    assert evaluate_focus_gate(
+        "cmd+q",
+        goal_text="close Chrome and open Notes",
+        state={"frontmost_app": "Notes", "frontmost_bundle": "com.apple.Notes"},
+        platform="macos",
+        mode="drive",
+    ).allowed is False
+    assert evaluate_focus_gate(
+        "cmd+m",
+        goal_text="close Feishu and open Calculator",
+        state={"frontmost_app": "Calculator", "frontmost_bundle": "com.apple.calculator"},
+        platform="macos",
+        mode="drive",
+    ).allowed is False
     assert evaluate_focus_gate(
         "cmd+q",
         goal_text="先关闭飞书，再关闭计算器",
@@ -594,3 +629,124 @@ async def test_qwen_direct_blocks_held_modifier_type_and_confirm_replay_after_fo
     await agent.run_text_once("确认")
     assert len(sent_cmds) == 1, f"Confirmed cmd+q replay leaked to Calculator after focus drift: {sent_cmds}"
     await agent.close()
+
+
+@pytest.mark.asyncio
+async def test_qwen_direct_native_vad_late_transcript_and_steering_no_stale_goal(monkeypatch) -> None:
+    """Verify: (1) Native VAD Step 0 with late-arriving transcript blocks wrong-app shortcut;
+    (2) explicit empty goal_text='' on a steering voice turn does NOT fall back to stale active_primary_goal_text."""
+    from freefall.stardive.dsl import ActionCommand
+    from test_qwen_direct_session import _FakeWS, _StubAdapter, _jpeg
+
+    brain_host.as_brain_host(monkeypatch, "macos")
+    holder: list[Session | None] = [None]
+    sent_cmds: list[dict] = []
+
+    class _SimpleWS(_FakeWS):
+        async def send(self, raw) -> None:
+            import json
+
+            msg = json.loads(raw) if isinstance(raw, str) else {"binary": len(raw)}
+            self.messages.append(msg)
+            s = self._session_holder[0]
+            if s is None or msg.get("type") != "computer.commands":
+                return
+            for item in (msg.get("data") or {}).get("cmds") or []:
+                sent_cmds.append(dict(item))
+                s.resolve(item["cmd_id"], {"ok": True, "observed": {"via": "hid-events", "posted": "1"}})
+                seq = s.ring.seq + 1
+                asyncio.get_running_loop().call_soon(
+                    s.media, HEADER.pack(1, float(seq), seq) + _jpeg(color=(seq * 20 % 255, 40, 80))
+                )
+
+    ws = _SimpleWS(holder)
+    cfg = Config(stt="none", provider="fake:scripted", decider="local")
+    session = Session(cfg, ws)
+    holder[0] = session
+    session.mode = "drive"
+    session.modes.add("drive")
+    session.platform = "macos"
+    session.owner = True
+    session.owner_proof = True
+    session.capabilities.add("ax.controls")
+    session.state = {"frontmost_app": "Calculator", "frontmost_bundle": "com.apple.calculator"}
+
+    captured_prompts: list[str] = []
+
+    class _CapturingAdapter(_StubAdapter):
+        async def stream_turn(self, **kwargs):
+            captured_prompts.append(str(kwargs.get("user_text") or ""))
+            async for chunk in super().stream_turn(**kwargs):
+                yield chunk
+
+    adapter = _CapturingAdapter([])
+    agent = QwenDirectLiveAgent(session, "qwen-direct:qwen3.8-omni-flash-realtime", adapter=adapter, max_steps=4)
+    session.live = agent
+    await agent.start()
+    session.media(HEADER.pack(1, 0.1, 1) + _jpeg(1280, 800))
+    frame = session.ring.newest()
+
+    # 1. Late-arriving voice transcript "关闭飞书" passed as goal_text blocks cmd+m on Calculator.
+    rcpt, ctrl = await agent._dispatch_dsl(
+        ActionCommand("key", {"combo": "cmd+m"}, raw="key cmd+m"),
+        frame,
+        0.1,
+        goal_text="关闭飞书",
+    )
+    assert (rcpt, ctrl) == ("focus_mismatch_app", "observe")
+    assert sent_cmds == []
+
+    # 2. Stale active_primary_goal_text="关闭飞书", but steering voice turn explicitly passes goal_text="" ->
+    #    must NOT fall back to stale active_primary_goal_text and must allow closing Calculator!
+    agent.context.record_user_intent("关闭飞书", step_id=1)
+    assert agent.context.active_primary_goal_text == "关闭飞书"
+    rcpt2, ctrl2 = await agent._dispatch_dsl(
+        ActionCommand("key", {"combo": "cmd+m"}, raw="key cmd+m"),
+        frame,
+        0.1,
+        goal_text="",
+    )
+    assert rcpt2 != "focus_mismatch_app", f"Explicit empty steering goal_text fell back to stale goal: {rcpt2}"
+    assert [c["line"] for c in sent_cmds] == ["press cmd+m"]
+
+    # 3. Native VAD Step 0 with late-arriving transcript during stream_turn blocks cmd+m via consume()!
+    from freefall.live.qwen_native_vad import NativeVoiceTurn
+
+    sent_cmds.clear()
+
+    class _FakeNativeTurn(NativeVoiceTurn):
+        def authorized(self) -> bool:
+            return True
+
+        async def iter_deltas(self, *, cancel_event=None):
+            # Transcript arrives asynchronously mid-stream (was "" when step_goal_text was computed)!
+            self.transcript = "关闭飞书"
+            yield "key cmd+m\n"
+
+    native_turn = _FakeNativeTurn(
+        authority=agent._capture_authority(),
+        key=(1, "k1"),
+        onset_ts=0.1,
+        barge_in=False,
+        voiced_ms=800,
+    )
+    agent.context.clear_primary_goal()
+    adapter._replies = ["done 已拦截。\n"]
+    await agent._run_utterance(
+        None,
+        native_vad_turn=native_turn,
+        text_input=False,
+    )
+    assert sent_cmds == [], f"Native VAD late-transcript step 0 leaked cmd+m to Calculator: {sent_cmds}"
+    assert any("焦点先行拦截" in prompt for prompt in captured_prompts), (
+        f"Expected focus mismatch hint on follow-up step, got prompts={captured_prompts}"
+    )
+    await agent.close()
+
+
+def test_matches_windows_uwp_aumid_and_hyphenated_bundle_ids() -> None:
+    assert matches_frontmost_app("计算器", "Calculator", "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App")
+    assert matches_frontmost_app("Calculator", "", "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App")
+    assert matches_frontmost_app("飞书", "Feishu", "com.electron.lark-helper")
+    assert not matches_frontmost_app("Music", "YouTube Music", "com.github.th-ch.youtube-music")
+    assert not matches_frontmost_app("音乐", "YouTube Music", "com.github.th-ch.youtube-music")
