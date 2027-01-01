@@ -277,6 +277,14 @@ class AdapterTests(IsolatedAsyncioTestCase):
         self.assertEqual(_key_vendor("jev:openrouter:typesafe/jev-1.14"), "openrouter")
         self.assertEqual(_key_vendor("jev"), "typesafe")
 
+    def test_jev_openrouter_spec_requires_a_model(self):
+        from freefall.config import Config, ConfigError
+        from freefall.decide import get_decider
+
+        for spec in ("jev:openrouter:", "jev:openrouter:   "):
+            with self.assertRaises(ConfigError):
+                get_decider(spec, Config())
+
     async def test_invalid_and_empty(self):
         d = OpenAIDecisions()
         self.assertEqual(await d.decide([]), [])
