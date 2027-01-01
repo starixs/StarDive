@@ -98,6 +98,9 @@ def test_account_client_discards_errored_and_proxy_changed_clients(monkeypatch):
         return client
 
     monkeypatch.setattr(auth, "_http_client", make_client)
+    # urllib prefers a pre-existing lower-case proxy on POSIX. Isolate
+    # the variable controlled by this offline test in either environment.
+    monkeypatch.delenv("https_proxy", raising=False)
     monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
     auth._close_idle_account_client()
     try:

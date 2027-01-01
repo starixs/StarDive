@@ -33,6 +33,9 @@ done
 echo "==> Verifying update manifest & SHA-256 before upload"
 "$HOST_PY" "$ROOT/scripts/sign_update_manifest.py" verify --dir "$DIST"
 TAG="$("$HOST_PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["tag"])' "$DIST/stardive-update.json")"
+# Dry packaging must remain possible before human review. Network writes may not.
+"$HOST_PY" -I -B -S "$ROOT/scripts/ci/benchmark_gate.py" smoke
+"$HOST_PY" -I -B "$ROOT/scripts/ci/benchmark_release.py" check --dir "$DIST" --version "${TAG#v}" --mode mirror
 echo "==> Publishing $TAG to oss://$BUCKET/$PREFIX/ (public-read)"
 
 run_oss() {

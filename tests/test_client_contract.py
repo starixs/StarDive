@@ -270,6 +270,8 @@ def test_all_contract_json_files_parse_and_have_valid_schemas():
     expected_files = {
         "error_codes.json",
         "error_feedback_cases.json",
+        "live_confirmation_cases.json",
+        "post_input_frame_cases.json",
         "gate1_cases.json",
         "arbiter_cases.json",
         "keys_cases.json",
@@ -699,6 +701,22 @@ def test_platform_params_and_budget_params_are_live_bound_across_all_stacks():
         else f"LIVE_DEFAULT_CHECKPOINT_SECONDS={LIVE_DEFAULT_CHECKPOINT_SECONDS} != {budget['default_checkpoint_seconds']}",
     )
     tracker.assert_clean()
+
+
+def test_split_frame_receipt_is_covered_on_both_clients():
+    from freefall.capture.ring import META_GRACE_S
+
+    cases = _load_json("post_input_frame_cases.json")
+    capability = next(c for c in _load_json("parity_matrix.json")["capabilities"] if c["id"] == "CAP-VISION-02")
+    assert capability["rule"] == cases["rule"] == "R-TIME-12"
+    assert cases["grace_ms"] == META_GRACE_S * 1000
+    assert len(cases["cases"]) == len({v["id"] for v in cases["cases"]}) == 13
+    assert {v["id"] for v in cases["cases"] if v["ready"]} == {"fresh", "clock_tie"}
+    for side in ("macos", "windows"):
+        assert capability[side]["status"] == "implemented"
+        assert "tests/test_post_input_frames.py" in capability[side]["tests"]
+    contract = (ROOT / DOC_REL).read_text(encoding="utf-8")
+    assert all(s in contract for s in ("CAP-VISION-02", "R-TIME-12", "post_input_frame_cases.json"))
 
 
 def test_parity_matrix_enforces_bidirectional_macos_windows_integrity():
