@@ -16,7 +16,7 @@ The script uses only in-memory strings and in-memory stores: no audio, network,
 model, screen or input device.
 
 | checkout | long-form request (Trad) | long-form request (Simp) | guards | new guards (Trad) | hires screen ref (Trad) | auto-insert (Trad) | auto-insert blocked (Safari, Trad/Simp) | app aliases (Trad) | contact extract (Trad) | pref extract (Trad) | app habit (Trad) | distill cue (Trad) | distill cue (Simp) | injection blocked (Trad) | safe prefs kept | Traditional recall |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `origin/main` | 2 / 19 | 18 / 18 | 25 / 25 | 5 / 7 | 0 / 6 | 1 / 11 | 2 / 2 | 0 / 8 | 0 / 5 | 0 / 2 | 0 / 1 | 1 / 2 | 2 / 2 | 0 / 6 | 2 / 2 | 2 / 4 |
 | branch | 19 / 19 | 18 / 18 | 25 / 25 | 7 / 7 | 6 / 6 | 11 / 11 | 2 / 2 | 8 / 8 | 5 / 5 | 2 / 2 | 1 / 1 | 2 / 2 | 2 / 2 | 6 / 6 | 2 / 2 | 4 / 4 |
 
