@@ -1475,6 +1475,7 @@ impl<T: Transport> Client<T> {
                 id,
                 &InputNack {
                     scope: NackScope::Escape,
+                    reason: Some(NackReason::Escape),
                     cmd_ids: vec![],
                     released: vec![],
                 },
@@ -1493,7 +1494,7 @@ impl<T: Transport> Client<T> {
         self.hosted_qwen_text = false;
         self.clear_observations();
         self.pending.clear();
-        self.halt(NackScope::Escape)
+        self.halt(NackScope::Escape, Some(NackReason::Escape))
     }
 
     /// A deliberate task-only interruption keeps the microphone state and frame ring intact.
@@ -1505,7 +1506,22 @@ impl<T: Transport> Client<T> {
         self.takeover_pending = true;
         self.clear_transient_observations();
         self.sync_active_task(None);
-        self.halt(NackScope::UserInput)
+        self.halt(NackScope::UserInput, Some(NackReason::ExplicitStop))
+    }
+
+    /// Display sleep or lock halts active work with `reason = "sleep"` so the brain never auto-resumes.
+    pub fn on_display_sleep(&mut self) -> Result<(), String> {
+        let has_active = !self.queue.is_empty()
+            || self.active_task_id.is_some()
+            || self.dialogue_confirm.is_some();
+        if !has_active || self.stopped() {
+            return Ok(());
+        }
+        self.interrupted = true;
+        self.takeover_pending = true;
+        self.clear_transient_observations();
+        self.sync_active_task(None);
+        self.halt(NackScope::UserInput, Some(NackReason::Sleep))
     }
 
     fn clear_transient_observations(&mut self) {
@@ -1566,7 +1582,7 @@ impl<T: Transport> Client<T> {
         true
     }
 
-    fn halt(&mut self, scope: NackScope) -> Result<(), String> {
+    fn halt(&mut self, scope: NackScope, reason: Option<NackReason>) -> Result<(), String> {
         if scope == NackScope::UserInput {
             self.takeover_pending = true;
         }
@@ -1586,6 +1602,7 @@ impl<T: Transport> Client<T> {
         // flush any already-completed command receipts right after the NACK.
         let nack = InputNack {
             scope,
+            reason,
             cmd_ids,
             released,
         };
@@ -3604,7 +3621,7 @@ impl<T: Transport> Client<T> {
                 if self.final_gate.run().is_some() {
                     self.clear_transient_observations();
                 }
-                self.halt(NackScope::UserInput)?;
+                self.halt(NackScope::UserInput, Some(NackReason::UserTakeover))?;
             }
             Decision::KillAll => self.send_user_stop()?,
         }

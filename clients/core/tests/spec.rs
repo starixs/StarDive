@@ -146,6 +146,7 @@ fn client_payloads_fit_the_spec() {
         "InputNack",
         &InputNack {
             scope: NackScope::Escape,
+            reason: Some(freefall_client_core::protocol::NackReason::Escape),
             cmd_ids: vec![],
             released: vec![],
         },

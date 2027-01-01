@@ -329,10 +329,15 @@
       "type": "object", "required": ["scope", "cmd_ids", "released"], "additionalProperties": false,
       "properties": {
         "scope": {"enum": ["user-input", "escape", "permission"]},
+        "reason": {"enum": ["user_takeover", "explicit_stop", "escape", "permission", "sleep"]},
         "cmd_ids": {"type": "array", "items": {"type": "string"}},
         "released": {"type": "array", "items": {"type": "string"}}
       },
-      "examples": [{"scope": "escape", "cmd_ids": ["0003"], "released": []}]
+      "examples": [
+        {"scope": "escape", "cmd_ids": ["0003"], "released": []},
+        {"scope": "user-input", "reason": "user_takeover", "cmd_ids": ["0004"], "released": []},
+        {"scope": "user-input", "reason": "explicit_stop", "cmd_ids": ["0005"], "released": []}
+      ]
     },
     "TaskAction": {
       "x-events": ["task.activate", "task.dismiss", "task.finish"], "x-direction": "client-to-brain",

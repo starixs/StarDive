@@ -324,10 +324,13 @@ def build_slow_brain_messages(
     dialogue_history: Sequence[DialogueExchange] = (),
     live_context: str = "",
     long_term_memory_block: str = "",
+    agent_os_context: str = "",
     has_frame: bool = False,
 ) -> list[Message]:
     """Assemble true multi-turn messages for the long-form strong model."""
     system_parts = [SLOW_BRAIN_SYSTEM_PROMPT.strip()]
+    if agent_os_context.strip():
+        system_parts.append(agent_os_context.strip())
     if live_context.strip():
         system_parts.append(live_context.strip())
     if long_term_memory_block.strip():
@@ -339,7 +342,11 @@ def build_slow_brain_messages(
         if turn.user_text:
             user_chunks.append(turn.user_text)
         if turn.actions:
-            user_chunks.append("[此前已完成的桌面操作（仅供参考，勿重复执行）：" + "；".join(turn.actions) + "]")
+            user_chunks.append(
+                "[此前记录的桌面动作与回执状态（仅供参考，切勿将未核实/待核实动作当成已完成，也勿重复执行）："
+                + "；".join(turn.actions)
+                + "]"
+            )
         if user_chunks:
             messages.append(Message("user", "\n".join(user_chunks)))
         if turn.assistant_text:
@@ -359,7 +366,9 @@ async def run_slow_brain_answer(
     dialogue_history: Sequence[DialogueExchange] = (),
     live_context: str = "",
     long_term_memory_block: str = "",
+    agent_os_context: str = "",
     frame: Frame | None = None,
+    allow_screen: bool | None = None,
     max_tokens: int = DEFAULT_SLOW_BRAIN_MAX_TOKENS,
     effort: str | None = None,
     cancel_event: asyncio.Event | None = None,
@@ -370,13 +379,19 @@ async def run_slow_brain_answer(
     cumulative partial updates via `on_partial` for instant typewriter rendering."""
     if cancel_event is not None and cancel_event.is_set():
         return None
-    use_frame = frame if (frame is not None and getattr(provider, "supports_images", True)) else None
+    screen_permitted = (frame is not None) if allow_screen is None else bool(allow_screen)
+    use_frame = (
+        frame
+        if (screen_permitted and frame is not None and getattr(provider, "supports_images", True))
+        else None
+    )
     images: tuple[Frame, ...] = (use_frame,) if use_frame is not None else ()
     messages = build_slow_brain_messages(
         user_query=user_query,
         dialogue_history=dialogue_history,
         live_context=live_context,
         long_term_memory_block=long_term_memory_block,
+        agent_os_context=agent_os_context,
         has_frame=bool(images),
     )
     resolved_effort = effort if effort in _VALID_EFFORTS else slow_brain_effort()

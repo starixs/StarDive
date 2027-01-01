@@ -844,6 +844,20 @@ class Session:
         self.windows_speaker_store = None
         self.voice_context = VoiceContext()
         self._conversation_tasks = {}
+        self.agent_os_store = None
+        self.coordinator = None
+        self.context_views = None
+        self.consolidator = None
+        self.consolidator_scheduler = None
+        self.slow_brain_engine = None
+        self._codex_probe_result = None
+        self._active_slow_brain_task = None
+        self._resume_watchdog = None
+        self._yielded_resume_ctx = None
+        self._last_human_pointer = None
+        from freefall.stardive.agent_os.takeover_resume import TakeoverResumeController
+
+        self.takeover_resume = TakeoverResumeController()
         self.clock = SessionClock()
         self.ring = FrameRing(cfg.ring_size)
         self.roi_ring = FrameRing(4)
@@ -2228,14 +2242,27 @@ class Session:
                 kept_pointer = self._pointer_on_shared_display(self.state.get("pointer"))
                 if kept_pointer is not None:
                     self.state["pointer"] = kept_pointer
+                    px = float(kept_pointer["x"])
+                    py = float(kept_pointer["y"])
+                    psrc = str(kept_pointer.get("source", "human"))
+                    pinj = bool(kept_pointer.get("injected", False))
                     self.pointer_trail.record_pointer(
-                        float(kept_pointer["x"]),
-                        float(kept_pointer["y"]),
+                        px,
+                        py,
                         ts=self.state_t,
-                        source=str(kept_pointer.get("source", "human")),
-                        injected=bool(kept_pointer.get("injected", False)),
+                        source=psrc,
+                        injected=pinj,
                         from_client_state=True,
                     )
+                    if psrc == "human" and not pinj:
+                        prev_pt = self._last_human_pointer
+                        self._last_human_pointer = (px, py)
+                        if (
+                            self.takeover_resume.mode == "yielding"
+                            and prev_pt is not None
+                            and ((px - prev_pt[0]) ** 2 + (py - prev_pt[1]) ** 2) >= 16.0
+                        ):
+                            self.takeover_resume.on_human_activity(now=self.state_t)
                 else:
                     self.state.pop("pointer", None)
                     self.pointer_trail.clear_current(ts=self.state_t)
@@ -2253,6 +2280,12 @@ class Session:
                 if d["confirm_id"] != getattr(self, "cmd_id", None):
                     self.resolve(d["confirm_id"], d["approved"] is True)
             case "computer.input.nack":
+                from freefall.stardive.agent_os.takeover_resume import NackReason, parse_nack_reason
+
+                nack_reason = parse_nack_reason(d.get("scope"), d.get("reason"))
+                self.takeover_resume.on_interrupt(nack_reason)
+                if self.coordinator is not None:
+                    self.coordinator.invalidate_observations(f"input_nack:{nack_reason.value}")
                 scope = "escape" if d.get("scope") == "escape" else "input"
                 active_live = self.live or getattr(self, "_qwen_text_agent", None)
                 if (
@@ -2272,6 +2305,23 @@ class Session:
                     )
                     _log.debug("input_nack_preserved_readonly_slow_brain session_id=%s", self.id)
                     return
+                yield_goal = ""
+                yield_window = str(self.state.get("frontmost_app") or "")
+                yield_next_payment = False
+                if nack_reason == NackReason.USER_TAKEOVER:
+                    if active_live is not None and hasattr(active_live, "context"):
+                        yield_goal = str(getattr(active_live.context, "active_primary_goal_text", "") or "").strip()
+                        pending_cf = getattr(active_live, "_pending_confirm", None)
+                        if pending_cf is not None:
+                            from freefall.decide.local import payment_risky
+
+                            yield_next_payment = bool(payment_risky(str(getattr(pending_cf, "summary", "") or "")))
+                    if not yield_goal and self.current is not None:
+                        cur_task = self.tasks.get(self.current)
+                        if cur_task is not None:
+                            yield_goal = str(getattr(cur_task, "title", "") or "").strip()
+                else:
+                    self.cancel_yield_resume()
                 if isinstance(self.live, SeedRealtimeAgent):
                     await self.live.takeover(scope)
                 else:
@@ -2283,6 +2333,12 @@ class Session:
                         await self.stop(nack_id=nack_id)
                     else:
                         await self.stop()
+                    if nack_reason == NackReason.USER_TAKEOVER and yield_goal and not self._closed:
+                        self.arm_yield_resume(
+                            goal=yield_goal,
+                            window_identity=yield_window,
+                            next_action_is_payment=yield_next_payment,
+                        )
                     # Keep server text epoch monotonically aligned with client Gate 1
                     # even when a stop arrives before `_qwen_text_agent` is created or
                     # after an earlier agent has been closed.
@@ -2944,6 +3000,8 @@ class Session:
                 agent.revoke_memory()
                 if not memory_enabled and hasattr(agent, "_memory_suspended"):
                     agent._memory_suspended = True
+            if purge and self.coordinator is not None:
+                self.coordinator.purge_all_memory(purge_cold_store=False)
             if purge and not revoked_disk:
                 self._purge_managed_fastbrain_db()
         elif self.memory and changed:
@@ -3017,15 +3075,165 @@ class Session:
         self._history = [h for h in self._history if h[1] == self.mode and now - h[0] <= HISTORY_TTL_S]
         return [(q, a, user) for _, _, q, a, user in self._history]
 
+    def ensure_agent_os(
+        self,
+        *,
+        cold_store=None,
+        db_path: str | None = None,
+        markdown_dir: str | None = None,
+        start_scheduler: bool = True,
+    ):
+        """Attach or upgrade the session-scoped Agent OS v2 store, coordinator, Codex host, and scheduler."""
+        from pathlib import Path
+
+        from freefall.safety.gate import SafetyGate, resolve_risk_profile
+        from freefall.stardive.agent_os.context_view import ContextViewBuilder
+        from freefall.stardive.agent_os.conversation import ConversationCoordinator
+        from freefall.stardive.agent_os.memory_scope import (
+            AgentOSConsolidationScheduler,
+            DeepSeekMemoryConsolidator,
+        )
+        from freefall.stardive.agent_os.store import AgentOSStore
+        from freefall.stardive.engines.codex import CodexSlowBrainEngine
+
+        if (
+            self.coordinator is not None
+            and self.agent_os_store is not None
+            and self.context_views is not None
+            and (cold_store is None or self.agent_os_store.cold_store is cold_store)
+        ):
+            return self.coordinator
+
+        prev_matter = self.coordinator.current_matter_id if self.coordinator is not None else None
+        if self.consolidator_scheduler is not None:
+            self.consolidator_scheduler.stop()
+            self.consolidator_scheduler = None
+
+        eff_markdown_dir = markdown_dir
+        if eff_markdown_dir is None:
+            store_path = str(getattr(cold_store, "path", db_path or ":memory:"))
+            data_dir = getattr(self.cfg, "data_dir", "") or ""
+            if store_path != ":memory:" and data_dir:
+                eff_markdown_dir = str(Path(data_dir).expanduser() / "agent_os")
+
+        self.agent_os_store = AgentOSStore(
+            cold_store=cold_store,
+            db_path=db_path or ":memory:",
+            markdown_dir=eff_markdown_dir,
+        )
+        self.coordinator = ConversationCoordinator(self.agent_os_store, conversation_id=self.id)
+        if prev_matter:
+            self.coordinator.set_current_matter(prev_matter)
+        self.context_views = ContextViewBuilder(self.coordinator)
+        self.consolidator = DeepSeekMemoryConsolidator(self.agent_os_store)
+        self.consolidator_scheduler = AgentOSConsolidationScheduler(
+            self.consolidator,
+            is_idle=lambda: not self.stopping and self.job is None and self._active_slow_brain_task is None,
+            is_enabled=lambda: bool(self.memory_on and not self._closed),
+        )
+        self.slow_brain_engine = CodexSlowBrainEngine(
+            self.coordinator,
+            safety_gate=SafetyGate(risk_profile=resolve_risk_profile(self.cfg)),
+        )
+        if start_scheduler:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None:
+                sched_task = self.consolidator_scheduler.start(loop)
+                self._bg_tasks.add(sched_task)
+                sched_task.add_done_callback(self._bg_tasks.discard)
+        return self.coordinator
+
+    def cancel_yield_resume(self) -> None:
+        """Cancel any armed 2-second yield-and-resume watchdog."""
+        self._yielded_resume_ctx = None
+        task, self._resume_watchdog = self._resume_watchdog, None
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+
+    def arm_yield_resume(
+        self,
+        *,
+        goal: str,
+        window_identity: str = "",
+        next_action_is_payment: bool = False,
+        poll_interval_s: float = 0.25,
+    ) -> asyncio.Task | None:
+        """Watch a `USER_TAKEOVER` yield and either ask or re-observe and resume after idle window."""
+        self.cancel_yield_resume()
+        if not goal.strip() or not self.takeover_resume.auto_resume_allowed or self._closed:
+            return None
+        self._yielded_resume_ctx = {
+            "goal": goal.strip(),
+            "window_identity": window_identity.strip(),
+            "next_action_is_payment": bool(next_action_is_payment),
+            "conflict_detected": False,
+            "target_window_missing": False,
+        }
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+
+        async def _watch() -> None:
+            try:
+                while not self._closed and self.takeover_resume.auto_resume_allowed:
+                    await asyncio.sleep(max(0.05, float(poll_interval_s)))
+                    ctx = self._yielded_resume_ctx
+                    if ctx is None or self._closed:
+                        return
+                    decision = self.takeover_resume.evaluate_resume(
+                        conflict_detected=bool(ctx.get("conflict_detected")),
+                        target_window_missing=bool(ctx.get("target_window_missing")),
+                        next_action_is_payment=bool(ctx.get("next_action_is_payment")),
+                    )
+                    if decision.action == "stopped":
+                        self._yielded_resume_ctx = None
+                        return
+                    if decision.action == "ask_user":
+                        self._yielded_resume_ctx = None
+                        if decision.message:
+                            with suppress(Exception):
+                                await self.send("speech.say", {"text": decision.message})
+                        return
+                    if decision.action == "resume_after_reobserve":
+                        resume_goal = str(ctx.get("goal") or "").strip()
+                        self._yielded_resume_ctx = None
+                        if not resume_goal or self._closed:
+                            return
+                        if self.coordinator is not None:
+                            self.coordinator.invalidate_observations("resume_reobserve")
+                        self.fresh_after = self.clock.now()
+                        active_text = getattr(self, "_qwen_text_agent", None)
+                        if active_text is not None and not getattr(active_text, "_closed", True):
+                            await active_text.run_text_once(f"继续：{resume_goal}")
+                        else:
+                            await self.start(resume_goal, user=True)
+                        return
+            except asyncio.CancelledError:
+                return
+            finally:
+                if self._resume_watchdog is asyncio.current_task():
+                    self._resume_watchdog = None
+
+        task = loop.create_task(_watch(), name="agent-os-yield-resume")
+        self._resume_watchdog = task
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return task
+
     def live_preferences(self) -> str:
         return self.live_context(include_recent=False)
 
-    def live_context(self, *, include_recent: bool = True) -> str:
+    def live_context(self, *, include_recent: bool = True, matter_scoped: bool = False) -> str:
         """User memory and current-app notes formatted as fenced untrusted context for Live models."""
         parts: list[str] = []
         memory = self.memory
-        if not include_recent:
+        if not include_recent or matter_scoped:
             # MemoryStore.context sends preferences first, then one bounded task list.
+            # When matter_scoped=True, strip cross-task recent history to prevent cross-client bleed.
             memory = memory.partition("Recent tasks (newest first):")[0].strip()
         if memory:
             parts.append(memory_hint(memory))
@@ -3279,6 +3487,7 @@ class Session:
         remember them. Live delegation, MCP clients and model-added tasks are not."""
         # Take the request's point before waiting or checking for a busy session.
         self._clear_pending_self_quit()
+        self.cancel_yield_resume()
         pointer, self._start_pointer = self._start_pointer, None
         await self.wait_finishing_job()
         self.idle()
@@ -4925,6 +5134,10 @@ class Session:
                     tools = self.live.cancel_tools()
                 elif self._qwen_text_agent is not None:
                     tools = self._qwen_text_agent.cancel_tools()
+                if self.slow_brain_engine is not None and self._active_slow_brain_task is not None:
+                    active_sb = self._active_slow_brain_task
+                    with suppress(Exception):
+                        await self.slow_brain_engine.interrupt_task(active_sb)
                 self.fresh_after = self.clock.now()
                 for job in (self.transcription, self.job):
                     if job and not job.done() and job != asyncio.current_task():
@@ -5052,6 +5265,10 @@ class Session:
     async def close(self):
         self._closed = True
         self._clear_pending_self_quit()
+        self.cancel_yield_resume()
+        if self.consolidator_scheduler is not None:
+            self.consolidator_scheduler.stop()
+            self.consolidator_scheduler = None
         _log.info(
             "session_close session_id=%s task_id=%s mode=%s pending=%d",
             self.id,
@@ -5112,6 +5329,8 @@ class Session:
         async with AsyncExitStack() as cleanup:
             if self.telemetry:
                 cleanup.callback(self.telemetry.close)
+            if self.agent_os_store is not None:
+                cleanup.callback(self.agent_os_store.close)
             cleanup.callback(self.tasks.close)
             # LIFO: drain writers AFTER _close_qwen_text_agent and live_stop enqueue them.
             cleanup.push_async_callback(_drain_all_live_writes)

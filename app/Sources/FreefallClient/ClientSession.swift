@@ -82,6 +82,10 @@ public struct SessionConfig {
     /// The model sees its own drawings in the frames (Settings > Drawings,
     /// off by default to prevent annotations from contaminating model frames).
     public var drawingsVisible = false
+    /// Enable the symmetric 7-state main-screen real cursor aura (`CAP-UX-07` / `R-PROD-21`).
+    /// Off in bare `SessionConfig()` so `R-PROD-20` island isolation tests remain strict; enabled
+    /// by the desktop app session (`AppState.openSession`).
+    public var mainCursorAuraEnabled = false
     public init() {}
 }
 
@@ -170,6 +174,10 @@ public final class ClientSession {
         didSet { if !stopped { announcedStopHint = false } }
     }
     private var announcedStopHint = false
+    private var auraResumeTimer: DispatchSourceTimer?
+    private var auraYieldStartedAt: Double = 0
+    private var auraLastHumanPoint: CGPoint = .zero
+    private var auraLastHumanMoveAt: Double = 0
     private var planning = false
     private enum SeedReply { case idle, active, playbackCanceled, takingOver, interrupted, manual }
     private var seedReply = SeedReply.idle
@@ -669,6 +677,7 @@ public final class ClientSession {
         connection.onOpen = nil
         connection.onClose = nil
         if !alreadyHalted { halt(nack: nil) }
+        cancelYieldAuraCountdown(clearAura: true)
         stopCaptureRetries()
         capturing = true  // no more retries
         capturer?.stop()
@@ -1104,7 +1113,7 @@ public final class ClientSession {
             || initialRequest != nil
             || overlay?.model.confirm != nil || pendingConfirmApproval != nil
         if hasActiveWork {
-            halt(nack: .userInput, forceNack: true)
+            halt(nack: .userInput, reason: .sleep, forceNack: true)
         }
     }
 
@@ -2137,6 +2146,9 @@ public final class ClientSession {
                     directoryHint = nil
                 }
                 if t.state == "done", overlay?.model.state != .error { overlay?.model.set(state: .done) }
+                if t.state == "done" || t.state == "stopped" || t.state == "failed" {
+                    cancelYieldAuraCountdown(clearAura: true)
+                }
                 events.task(t)
             }
         case EventType.axQuery:
@@ -2259,6 +2271,7 @@ public final class ClientSession {
                 }
                 if !hasActiveLiveWork {
                     overlay?.model.set(state: l.on && config.sendsMicrophone ? .listening : .idle)
+                    if !l.on { cancelYieldAuraCountdown(clearAura: true) }
                 }
                 if let e = l.error { overlay?.model.showError(e) }
                 events.liveState(l)
@@ -2337,7 +2350,10 @@ public final class ClientSession {
                 // Doubao uses the on-device speaker for replies, separate from streamed PCM.
                 if a.interrupted == true, LiveProviders.isDoubao(live?.provider) { stopSpeaking() }
                 if a.interrupted == true { flushVoice() }
-                if a.who == "user", a.active, !busy, microphoneCapturing { overlay?.model.set(state: .listening) }
+                if a.who == "user", a.active, !busy, microphoneCapturing {
+                    overlay?.model.set(state: .listening)
+                    cancelYieldAuraCountdown(clearAura: true)
+                }
                 events.liveActivity(a)
             }
         case EventType.clockReport:
@@ -2439,6 +2455,16 @@ public final class ClientSession {
             o.model.requestConfirm(id: r.confirm_id, summary: r.summary,
                                    countdown: Self.confirmWait(requested: r.countdown_s, limit: limit), voice: spoken,
                                    requestWindow: r.countdown_s)
+            cancelYieldAuraCountdown(clearAura: false)
+            if config.mainCursorAuraEnabled {
+                let waitSeconds = Self.confirmWait(requested: r.countdown_s, limit: limit)
+                o.model.setMainCursorAura(.init(
+                    state: .asking,
+                    label: tr("请确认", "Confirm"),
+                    point: Displays.pointer,
+                    expiresAt: BuddyModel.now + waitSeconds
+                ))
+            }
         } else {
             let ok = config.autoConfirm ?? false
             events.log("confirmation \(ok ? "approved" : "denied") by --confirm policy")
@@ -3022,6 +3048,9 @@ public final class ClientSession {
             capturer?.endStarDiveVerification()
         }
         if command.element != nil {
+            if backend.mode == .drive {
+                updateMainCursorAura(for: command, mapping: mapping)
+            }
             runElement(cmd, command, backend: backend, ticket: ticket)
             return
         }
@@ -3640,7 +3669,133 @@ public final class ClientSession {
                 session.finish(cmd, out)
             }
         }
+        if backend.mode == .drive {
+            updateMainCursorAura(for: command, mapping: mapping)
+        }
         work.async { dispatch() }
+    }
+
+    /// Drive the symmetric 7-state main-screen real cursor aura (`CAP-UX-07` / `R-PROD-21`)
+    /// on macOS during drive-mode execution without replacing the OS cursor icon.
+    private func updateMainCursorAura(for command: Command, mapping: Mapping?) {
+        guard config.mainCursorAuraEnabled, let model = overlay?.model else { return }
+        cancelYieldAuraCountdown(clearAura: false)
+        let cur = Displays.pointer
+        let now = BuddyModel.now
+        let safetyExpiry = now + 4.0
+        let mapPt: (Int, Int) -> CGPoint = { x, y in
+            guard let m = mapping else { return cur }
+            let g = m.toGlobal(Double(x), Double(y))
+            return CGPoint(x: g.x, y: g.y)
+        }
+        switch command {
+        case .move(let x, let y):
+            let dst = mapPt(x, y)
+            model.setMainCursorAura(.init(
+                state: .moving,
+                label: tr("移动中", "Moving"),
+                point: dst,
+                trail: [cur, dst],
+                expiresAt: safetyExpiry
+            ))
+        case .click(let x, let y, _, _), .double(let x, let y):
+            let dst = mapPt(x, y)
+            model.setMainCursorAura(.init(
+                state: .clicking,
+                label: tr("点击", "Click"),
+                point: dst,
+                rippleStart: now,
+                expiresAt: safetyExpiry
+            ))
+        case .drag(let x1, let y1, let x2, let y2, let waypoints):
+            let start = mapPt(x1, y1)
+            let end = mapPt(x2, y2)
+            let path = [start] + waypoints.map { mapPt($0.x, $0.y) } + [end]
+            model.setMainCursorAura(.init(
+                state: .dragging,
+                label: tr("拖拽中", "Dragging"),
+                point: end,
+                dragPath: path,
+                expiresAt: safetyExpiry
+            ))
+        case .type, .press, .hold, .scroll, .open, .pressElement, .typeElement, .focusElement:
+            model.setMainCursorAura(.init(
+                state: .acting,
+                label: tr("操作中", "Acting"),
+                point: cur,
+                expiresAt: safetyExpiry
+            ))
+        default:
+            break
+        }
+    }
+
+    private func cancelYieldAuraCountdown(clearAura: Bool) {
+        auraResumeTimer?.cancel()
+        auraResumeTimer = nil
+        if clearAura {
+            overlay?.model.clearMainCursorAura()
+        }
+    }
+
+    private func startYieldAuraCountdown() {
+        guard config.mainCursorAuraEnabled, let model = overlay?.model else { return }
+        cancelYieldAuraCountdown(clearAura: false)
+        let now = BuddyModel.now
+        auraYieldStartedAt = now
+        auraLastHumanMoveAt = now
+        auraLastHumanPoint = Displays.pointer
+        model.setMainCursorAura(.init(
+            state: .yielding,
+            label: tr("你先用，我等着", "All yours, waiting"),
+            point: auraLastHumanPoint,
+            expiresAt: now + 15.0
+        ))
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + 0.1, repeating: 0.1)
+        timer.setEventHandler { [weak self] in
+            guard let self, let model = self.overlay?.model else { return }
+            let t = BuddyModel.now
+            if self.stopped || self.closed || (t - self.auraYieldStartedAt) >= 15.0 {
+                self.cancelYieldAuraCountdown(clearAura: true)
+                return
+            }
+            let curPt = Displays.pointer
+            if hypot(curPt.x - self.auraLastHumanPoint.x, curPt.y - self.auraLastHumanPoint.y) >= 4.0 {
+                self.auraLastHumanPoint = curPt
+                self.auraLastHumanMoveAt = t
+                let longYield = (t - self.auraYieldStartedAt) >= 10.0
+                model.setMainCursorAura(.init(
+                    state: .yielding,
+                    label: longYield
+                        ? tr("你先用，我等着（也可说「挪到旁边做」）", "All yours (or say move aside)")
+                        : tr("你先用，我等着", "All yours, waiting"),
+                    point: curPt,
+                    expiresAt: self.auraYieldStartedAt + 15.0
+                ))
+                return
+            }
+            let idle = max(0.0, t - self.auraLastHumanMoveAt)
+            if idle >= 2.0 {
+                model.setMainCursorAura(.init(
+                    state: .acting,
+                    label: tr("准备继续", "Resuming"),
+                    point: curPt,
+                    expiresAt: t + 1.2
+                ))
+                self.cancelYieldAuraCountdown(clearAura: false)
+                return
+            }
+            model.setMainCursorAura(.init(
+                state: .resuming,
+                label: tr("准备接着做", "Resuming soon"),
+                point: curPt,
+                countdownProgress: min(1.0, idle / 2.0),
+                expiresAt: self.auraYieldStartedAt + 15.0
+            ))
+        }
+        auraResumeTimer = timer
+        timer.resume()
     }
 
     // A stop can retire the command between the worker's check and the UI callback.
@@ -3763,6 +3918,8 @@ public final class ClientSession {
         events.commandDone(cmd, out)
         if !queue.isEmpty {
             DispatchQueue.main.async { [weak self] in self?.pump() }
+        } else {
+            overlay?.model.expireMainCursorAura(after: 0.55)
         }
     }
 
@@ -4117,11 +4274,11 @@ public final class ClientSession {
         switch d {
         case .ignore: return
         case .interrupt:
-            halt(nack: .userInput, at: eventTime, alreadyRecorded: alreadyRecorded,
+            halt(nack: .userInput, reason: .userTakeover, at: eventTime, alreadyRecorded: alreadyRecorded,
                  preReleased: preReleased, releaseHandle: releaseHandle)
         case .killAll:
             stopped = true
-            halt(nack: .escape, at: eventTime, alreadyRecorded: alreadyRecorded,
+            halt(nack: .escape, reason: .escape, at: eventTime, alreadyRecorded: alreadyRecorded,
                  preReleased: preReleased, releaseHandle: releaseHandle)
             showStoppedHint()
         }
@@ -4132,18 +4289,18 @@ public final class ClientSession {
     public func stopLiveTask() {
         stopSpeaking()
         flushVoice()
-        halt(nack: .userInput, forceNack: true)
+        halt(nack: .userInput, reason: .explicitStop, forceNack: true)
     }
 
     public func userStop() {
         stopped = true
-        halt(nack: .escape)
+        halt(nack: .escape, reason: .escape)
     }
 
     /// Cancel pending work, release held input, tell the brain.
     /// Never blocks the main thread indefinitely if `work` is stuck in a slow AX IPC call:
     /// waits briefly for in-flight execution to drain, then falls back to thread-safe direct release.
-    func halt(nack scope: NackScope?, forceNack: Bool = false, at interruptTs: Double? = nil,
+    func halt(nack scope: NackScope?, reason: NackReason? = nil, forceNack: Bool = false, at interruptTs: Double? = nil,
               alreadyRecorded: Bool = false, preReleased: [String] = [],
               preservePendingConfirm: Bool = false,
               releaseHandle: EmergencyReleaseHandle? = nil) {
@@ -4222,7 +4379,10 @@ public final class ClientSession {
             }
             released = preReleased + laterReleased
         }
-        guard let scope else { return }
+        guard let scope else {
+            overlay?.model.clearMainCursorAura(preservingYield: !stopped)
+            return
+        }
         if (stardiveSamplingActive || finalReviewGate.hasObservedEpoch), !stopped {
             // Force a fresh post-interrupt frame even on a static screen so subsequent
             // actions after takeover carry a capture timestamp after `fenceTs`.
@@ -4244,8 +4404,22 @@ public final class ClientSession {
             }
             let id = Envelope.newID()
             if scope == .escape && requiresAudioEndID { pendingEscapeID = id }
-            send(EventType.inputNack, InputNack(scope: scope, cmdIDs: ids, released: released), id: id)
-            events.log("nack \(scope.rawValue) cmds=\(ids) released=\(released)")
+            let resolvedReason: NackReason? = reason ?? {
+                switch scope {
+                case .escape: return .escape
+                case .permission: return .permission
+                case .userInput: return .explicitStop
+                }
+            }()
+            send(EventType.inputNack, InputNack(scope: scope, cmdIDs: ids, released: released, reason: resolvedReason), id: id)
+            events.log("nack \(scope.rawValue) reason=\(resolvedReason?.rawValue ?? "none") cmds=\(ids) released=\(released)")
+            if resolvedReason == .userTakeover {
+                startYieldAuraCountdown()
+            } else {
+                cancelYieldAuraCountdown(clearAura: true)
+            }
+        } else if reason != .userTakeover {
+            cancelYieldAuraCountdown(clearAura: true)
         }
     }
 

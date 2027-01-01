@@ -1662,6 +1662,35 @@ class ColdMemoryStore:
                 for table in ("history_items", "history_blobs", "files", "tasks"):
                     cur = self.db.execute(f"DELETE FROM {table}")
                     removed[table] = max(0, cur.rowcount or 0)
+                existing_os = {
+                    row[0]
+                    for row in self.db.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'os_%'"
+                    ).fetchall()
+                }
+                if "os_meta" in existing_os:
+                    row = self.db.execute("SELECT value FROM os_meta WHERE key = 'privacy_epoch'").fetchone()
+                    next_epoch = (int(row[0]) if row else 1) + 1
+                    self.db.execute(
+                        "INSERT INTO os_meta (key, value) VALUES ('privacy_epoch', ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        (str(next_epoch),),
+                    )
+                    self.db.execute(
+                        "INSERT INTO os_meta (key, value) VALUES ('pending_purge_epoch', '0') "
+                        "ON CONFLICT(key) DO UPDATE SET value = '0'"
+                    )
+                for os_tbl in (
+                    "os_events",
+                    "os_tasks",
+                    "os_artifacts",
+                    "os_memory_rules",
+                    "os_engine_runs",
+                    "os_matters",
+                ):
+                    if os_tbl in existing_os:
+                        cur = self.db.execute(f"DELETE FROM {os_tbl}")
+                        removed[os_tbl] = max(0, cur.rowcount or 0)
                 max_row = self.db.execute("SELECT COALESCE(MAX(revision), 0) FROM state_revisions").fetchone()
                 next_rev = int(max_row[0] or 0) + 1
                 self.db.execute("DELETE FROM state_revisions")
@@ -2884,6 +2913,7 @@ class ContextManager:
         query: str | None = None,
         frontmost_app: str | None = None,
         max_chars: int = 900,
+        matter_id: str | None = None,
     ) -> str:
         eff_query = self._ltm_recall_query if query is None else (query or "").strip()
         eff_app = self._ltm_recall_app if frontmost_app is None else (frontmost_app or "").strip()
@@ -2891,6 +2921,7 @@ class ContextManager:
             query=eff_query,
             frontmost_app=eff_app,
             max_chars=max_chars,
+            matter_id=matter_id,
         )
 
     def dialogue_payload(self) -> str:

@@ -265,9 +265,21 @@ pub enum NackScope {
     Permission,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NackReason {
+    UserTakeover,
+    ExplicitStop,
+    Escape,
+    Permission,
+    Sleep,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct InputNack {
     pub scope: NackScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<NackReason>,
     pub cmd_ids: Vec<String>,
     pub released: Vec<String>,
 }

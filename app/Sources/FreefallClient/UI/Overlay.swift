@@ -139,6 +139,17 @@ struct OverlayRootView: View {
         ZStack(alignment: .topLeading) {
             Color.clear
             if !model.ink.isEmpty { InkLayer(inks: model.ink, origin: origin, time: pose.time) }
+            if let aura = model.mainCursorAura {
+                let auraLocal = local(aura.point)
+                let auraOnThisScreen = displays.isEmpty
+                    ? screen.insetBy(dx: -48, dy: -48).contains(auraLocal)
+                    : (OverlayPlacement.owner(of: aura.point, among: displays) == global
+                        || screen.insetBy(dx: -48, dy: -48).contains(auraLocal))
+                if auraOnThisScreen {
+                    MainCursorAuraView(aura: aura, origin: origin, safeRect: safe, time: pose.time)
+                        .allowsHitTesting(false)
+                }
+            }
             if model.showsPointer && screen.insetBy(dx: -30, dy: -30).contains(tip) {
                 Group {
                     if model.islandMode {
@@ -184,6 +195,94 @@ struct OverlayRootView: View {
             }
         }
         .accessibilityHidden(model.confirm == nil && model.state == .idle)
+    }
+}
+
+/// Renders the symmetric 7-state main-screen cursor aura (`CAP-UX-07` / `R-PROD-21`) on top of
+/// `OverlayPanel` (`sharingType = .none`, click-through). Never alters the OS cursor icon.
+struct MainCursorAuraView: View {
+    let aura: BuddyModel.MainCursorAura
+    let origin: CGPoint
+    let safeRect: CGRect
+    let time: Double
+
+    private func local(_ p: CGPoint) -> CGPoint {
+        CGPoint(x: p.x - origin.x, y: p.y - origin.y)
+    }
+
+    private var ringColor: Color {
+        switch aura.state {
+        case .acting, .moving, .clicking, .dragging:
+            return Color(red: 0.16, green: 0.56, blue: 1.0)
+        case .yielding:
+            return Color.gray
+        case .resuming:
+            return Color(red: 0.22, green: 0.72, blue: 0.52)
+        case .asking:
+            return Color.orange
+        }
+    }
+
+    var body: some View {
+        let p = local(aura.point)
+        ZStack(alignment: .topLeading) {
+            Canvas { ctx, _ in
+                if aura.state == .moving, aura.trail.count >= 2 {
+                    var path = Path()
+                    path.move(to: local(aura.trail[0]))
+                    for pt in aura.trail.dropFirst() {
+                        path.addLine(to: local(pt))
+                    }
+                    ctx.stroke(path, with: .color(ringColor.opacity(0.45)),
+                               style: StrokeStyle(lineWidth: 3.0, lineCap: .round, lineJoin: .round))
+                }
+                if aura.state == .dragging, aura.dragPath.count >= 2 {
+                    var path = Path()
+                    path.move(to: local(aura.dragPath[0]))
+                    for pt in aura.dragPath.dropFirst() {
+                        path.addLine(to: local(pt))
+                    }
+                    ctx.stroke(path, with: .color(ringColor.opacity(0.75)),
+                               style: StrokeStyle(lineWidth: 2.5, lineCap: .round, dash: [6, 4]))
+                }
+                if aura.state == .clicking {
+                    let age = aura.rippleStart.map { max(0, min(0.5, time - $0)) } ?? 0.15
+                    let radius = 12 + CGFloat(age * 48)
+                    let rect = CGRect(x: p.x - radius, y: p.y - radius, width: radius * 2, height: radius * 2)
+                    ctx.stroke(Path(ellipseIn: rect), with: .color(ringColor.opacity(max(0.15, 0.85 - age))), lineWidth: 2.2)
+                }
+                let baseRadius: CGFloat = 15
+                let baseRect = CGRect(x: p.x - baseRadius, y: p.y - baseRadius, width: baseRadius * 2, height: baseRadius * 2)
+                ctx.stroke(Path(ellipseIn: baseRect), with: .color(ringColor.opacity(0.85)), lineWidth: 2.5)
+                if aura.state == .resuming, aura.countdownProgress > 0 {
+                    var arc = Path()
+                    arc.addArc(center: p, radius: baseRadius + 4,
+                               startAngle: .degrees(-90),
+                               endAngle: .degrees(-90 + 360 * aura.countdownProgress),
+                               clockwise: false)
+                    ctx.stroke(arc, with: .color(ringColor), style: StrokeStyle(lineWidth: 3.0, lineCap: .round))
+                }
+            }
+            if !aura.label.isEmpty {
+                let estWidth = min(220, max(64, CGFloat(aura.label.count) * 11 + 20))
+                let labelPos = BuddyModel.MainCursorAuraLayout.labelCenter(
+                    for: p,
+                    in: safeRect,
+                    labelSize: CGSize(width: estWidth, height: 24)
+                )
+                Text(aura.label)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7)
+                            .fill(aura.state == .asking ? Color.orange.opacity(0.92) : Color.black.opacity(0.76))
+                    )
+                    .position(x: labelPos.x, y: labelPos.y)
+            }
+        }
+        .allowsHitTesting(false)
     }
 }
 

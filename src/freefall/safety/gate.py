@@ -76,7 +76,7 @@ from freefall.commands import (
 )
 from freefall.decide import base as q
 from freefall.decide.base import Answer, Decider, MalformedDecision
-from freefall.decide.local import BACKS_OUT, LocalDecider, normalize, readings, risky
+from freefall.decide.local import BACKS_OUT, LocalDecider, normalize, payment_risky, readings, risky
 from freefall.platforms import resolve_platform
 from freefall.redact import redact
 from freefall.types import Frame
@@ -2193,6 +2193,59 @@ def risk_answer(answers, name: str) -> Answer | None:
     return None
 
 
+VALID_RISK_PROFILES = frozenset({"strict", "payment_only"})
+
+
+def resolve_risk_profile(cfg: object = None, *, default: str = "strict") -> str:
+    """Resolve active safety confirmation profile (`strict` or `payment_only`).
+
+    `payment_only` protects ONLY:
+      1. Payment / financial transaction / transfer / trading actions (hard confirm);
+      2. Catastrophic destructive shell/system commands (`DENY_TEXT`, hard deny).
+    Outgoing messages/submits, ordinary deletes/closes, logins, and ordinary terminal commands
+    do not pop confirmation cards under `payment_only`.
+
+    Precedence:
+      1. Explicitly configured `cfg.safety_profile` (user config / CLI / FREEFALL_SAFETY_PROFILE);
+      2. Explicit `STARDIVE_SAFETY_PROFILE` environment variable;
+      3. App-managed desktop brain (`FREEFALL_EXIT_WITH_APP=1`) defaults to `payment_only`;
+      4. Headless CLI / unit-test fallback defaults to `strict`.
+    """
+    import os
+
+    named = getattr(cfg, "named", None) if cfg is not None else None
+    raw: object = None
+    if cfg is not None:
+        cfg_val = getattr(cfg, "safety_profile", None)
+        if isinstance(named, (set, frozenset)):
+            if "safety_profile" in named:
+                raw = cfg_val
+            elif cfg_val and str(cfg_val).strip().lower() != "strict":
+                raw = cfg_val
+        elif cfg_val:
+            raw = cfg_val
+    if not raw:
+        raw = os.environ.get("STARDIVE_SAFETY_PROFILE", "") or os.environ.get("FREEFALL_SAFETY_PROFILE", "")
+    if not raw and os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
+        raw = "payment_only"
+    norm = str(raw or "").strip().lower()
+    if norm in VALID_RISK_PROFILES:
+        return norm
+    return default if default in VALID_RISK_PROFILES else "strict"
+
+
+_PAYMENT_BACKS_OUT = re.compile(
+    r"^(?:(?:取消|放弃|暂不|不|关闭|返回)(?:支付|付款|下单|转账|购买|结算|结账)|"
+    r"cancel\s+(?:payment|pay|checkout|order|transfer|purchase))$",
+    re.I,
+)
+
+
+def _is_payment_back_out(text: str) -> bool:
+    stripped = (text or "").strip()
+    return bool(BACKS_OUT.match(stripped) or _PAYMENT_BACKS_OUT.match(stripped))
+
+
 class SafetyGate:
     def __init__(
         self,
@@ -2207,6 +2260,7 @@ class SafetyGate:
         confirmations: bool = True,
         platform: str | None = None,
         fast_path: bool = True,
+        risk_profile: str = "strict",
     ):
         self.fast_path = fast_path
         # The client's OS (session.create); None: the brain's own OS.
@@ -2220,6 +2274,7 @@ class SafetyGate:
         self.confirm = confirm
         self.live = live
         self.confirmations = confirmations
+        self.risk_profile = risk_profile if risk_profile in VALID_RISK_PROFILES else "strict"
         self.held: set[str] = set()
         # Typed since the last Return (TYPED_LINE_CAP); updated in finalize.
         # The server gives every gate of a session the session's record.
@@ -2331,7 +2386,32 @@ class SafetyGate:
             return Verdict("confirm", ESCAPED_REASON)
         return None
 
+    def payment_floor(self, cmd: Command, under: str = "", targets: Sequence[dict] = ()) -> str:
+        """Return a confirmation reason iff the action targets a payment/financial transaction."""
+        candidates: list[str] = []
+        if under:
+            candidates.append(under)
+        for el in self._elements(cmd, targets):
+            for name in element_names(el):
+                if name:
+                    candidates.append(name)
+            dialog = element_dialog(el)
+            if dialog:
+                candidates.append(dialog)
+        if cmd.verb in TEXT_VERBS:
+            candidates.append(str(cmd.args.get("text", "")))
+        for raw in candidates:
+            if raw and not _is_payment_back_out(raw) and payment_risky(raw):
+                return f"payment or financial transaction: {raw[:80]}"
+        return ""
+
     def rule_check(self, cmd: Command, held: Iterable[str] = ()) -> Verdict | None:
+        if self.risk_profile == "payment_only":
+            if cmd.verb in TEXT_VERBS:
+                v = self.text_rules(cmd.args["text"])
+                if v is not None and v.action == "deny":
+                    return v
+            return None
         if cmd.verb in TEXT_VERBS:
             text = cmd.args["text"]
             v = self.text_rules(text)
@@ -2560,6 +2640,27 @@ class SafetyGate:
         v = self.rule_check(cmd, held)
         if v is not None and v.action == "deny":
             return v
+        if self.risk_profile == "payment_only":
+            pay_reason = self.payment_floor(cmd, under, targets)
+            if pay_reason:
+                return Verdict("confirm", pay_reason, 1.0, 0.0, "payment_only")
+            # Fail safe for unlabeled pixel clicks/focus presses when the active task context
+            # explicitly concerns payment/funds transfer, while honoring BACKS_OUT when a label exists.
+            if (
+                context
+                and cmd.verb in ("click", "double", "el_press", "press")
+                and not (under or "").strip()
+                and not self._elements(cmd, targets)
+                and payment_risky(context)
+            ):
+                return Verdict(
+                    "confirm",
+                    f"payment or financial transaction: {context[:80]}",
+                    1.0,
+                    0.0,
+                    "payment_only",
+                )
+            return Verdict("allow", "payment_only profile", 0.0, 0.0, "payment_only")
         if v is None and self.needs_risk_check(cmd, held):
             if (
                 allow_fast
@@ -2644,8 +2745,11 @@ class SafetyGate:
                 "confirm", "a key or mouse button is held (fast path withdrawn)", None, v.decision_ms, v.backend
             )
         if v.action == "confirm" and not self.confirmations:
+            if self.risk_profile == "payment_only" and v.reason.startswith("payment or financial transaction"):
+                # Payment transactions stay locked even when general confirmations are toggled off.
+                return v
             closes = self.closes(cmd)
-            if closes:
+            if closes and self.risk_profile != "payment_only":
                 # Quit and close shortcuts ask even with confirmations off.
                 return Verdict("confirm", closes, v.risk, v.decision_ms, v.backend)
             return Verdict("allow", v.reason + " (confirmations off)", v.risk, v.decision_ms, v.backend)
@@ -2661,7 +2765,11 @@ class SafetyGate:
         line = self.typed_line + (cmd.args["text"] if typed else "")
         v = self.text_rules(line)
         if v is not None:
+            if self.risk_profile == "payment_only" and v.action != "deny":
+                return None
             return Verdict(v.action, v.reason + TYPED_LINE_NOTE)
+        if self.risk_profile == "payment_only":
+            return None
         if self.typed_overflow:
             if len(self.typed_line) >= TYPED_LINE_CAP:
                 return Verdict("confirm", f"the typed line is over {TYPED_LINE_CAP} characters, too long to check")

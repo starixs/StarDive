@@ -440,6 +440,48 @@
       }
     },
     {
+      "id": "CAP-PROTO-04",
+      "area": "protocol",
+      "rule": "R-TAKE-24",
+      "summary": "Symmetric computer.input.nack.reason disambiguation (user_takeover vs explicit_stop/escape/permission/sleep) with fail-closed missing-reason semantics so explicit stops never auto-resume after a 2s idle window.",
+      "brain": {
+        "code": ["src/freefall/stardive/agent_os/takeover_resume.py", "src/freefall/server/session.py"],
+        "tests": ["tests/test_agent_os_v2.py"]
+      },
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallCore/Protocol.swift", "app/Sources/FreefallClient/ClientSession.swift"],
+        "tests": ["app/Tests/FreefallCoreTests/ProtocolSpecTests.swift", "app/Tests/FreefallClientTests/ClientContractClientTests.swift"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["clients/protocol/src/lib.rs", "clients/protocol/src/brain.rs", "clients/core/src/session.rs", "clients/core/src/cursor_aura.rs"],
+        "tests": ["clients/core/tests/spec.rs", "clients/core/src/cursor_aura.rs"]
+      }
+    },
+    {
+      "id": "CAP-UX-07",
+      "area": "ux",
+      "rule": "R-PROD-21",
+      "summary": "Symmetric 7-state main-screen real cursor aura overlay contract (acting, moving, clicking, dragging, yielding, resuming, asking) rendered click-through and excluded from AI captures without altering the OS cursor icon.",
+      "brain": {
+        "code": ["src/freefall/stardive/agent_os/takeover_resume.py"],
+        "tests": ["tests/test_agent_os_v2.py"]
+      },
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallClient/UI/BuddyModel.swift", "app/Sources/FreefallClient/UI/Overlay.swift", "app/Sources/FreefallClient/ClientSession.swift"],
+        "tests": ["app/Tests/FreefallClientTests/ClientContractClientTests.swift"]
+      },
+      "windows": {
+        "status": "pending",
+        "code": ["clients/core/src/cursor_aura.rs", "clients/core/src/lib.rs"],
+        "tests": ["clients/core/src/cursor_aura.rs"],
+        "reason": "Windows clients/core defines the shared 7-state MainCursorAura contract and fail-closed parser; clients/windows Direct2D/Win32 click-through overlay rendering for the 7-state aura is tracked as the next Windows parity follow-up.",
+        "tracking": "windows-main-cursor-aura-overlay"
+      }
+    },
+    {
       "id": "CAP-VISION-01",
       "area": "protocol",
       "rule": "R-TIME-11",

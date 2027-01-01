@@ -66,6 +66,7 @@ from freefall.safety.gate import (
     Verdict,
     _unside,
     has_line_break,
+    resolve_risk_profile,
     is_terminal_context,
     typed_key,
 )
@@ -415,6 +416,7 @@ class WireGate(SafetyGate):
             confirmations=not direct and getattr(session, "confirmations", True),
             platform=getattr(session, "platform", None),
             fast_path=cfg.risk_fast_path,
+            risk_profile=resolve_risk_profile(cfg),
         )
 
         self.held = session.held
@@ -647,6 +649,8 @@ class WireGate(SafetyGate):
         )
 
     async def assess(self, cmd, *args, **kwargs):
+        if self.risk_profile == "payment_only":
+            return await super().assess(cmd, *args, **kwargs)
         if not self._uses_local_approval_policy():
             verdict = await super().assess(cmd, *args, **kwargs)
             if verdict.action != "deny":

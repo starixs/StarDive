@@ -2858,6 +2858,7 @@ final class AppState: ObservableObject {
         cfg.confirmCountdown = confirmationWait
         cfg.pointerTolerance = pointerTolerance
         cfg.takeoverCooldownSeconds = 0.45
+        cfg.mainCursorAuraEnabled = ProcessInfo.processInfo.environment["STARDIVE_CURSOR_AURA"] != "0"
         cfg.drawingsVisible = drawingsVisible
         overlay.drawing.setVisibleToModel(drawingsVisible)
         cfg.speakLive = liveVoice

@@ -355,7 +355,7 @@ fn escape_twice_nacks_and_stops_every_later_command() {
     assert_eq!(c.on_user_event(esc(1.4)).unwrap(), Decision::KillAll);
     assert_eq!(
         brain.expect("computer.input.nack"),
-        json!({"scope": "escape", "cmd_ids": [], "released": []})
+        json!({"scope": "escape", "reason": "escape", "cmd_ids": [], "released": []})
     );
     assert!(c.stopped());
     let r = command(
@@ -750,7 +750,7 @@ fn takeover_fires_while_a_batch_runs_and_the_rest_never_runs() {
     let nack = brain.expect("computer.input.nack");
     assert_eq!(
         nack,
-        json!({"scope": "user-input", "cmd_ids": ["c2", "c3"], "released": ["shift"]})
+        json!({"scope": "user-input", "reason": "user_takeover", "cmd_ids": ["c2", "c3"], "released": ["shift"]})
     );
     let results = brain.expect("computer.command.results")["results"]
         .as_array()
@@ -781,7 +781,7 @@ fn escape_twice_mid_batch_stops_before_the_next_command_in_any_mode() {
     c.pump(T).unwrap();
     assert_eq!(
         brain.expect("computer.input.nack"),
-        json!({"scope": "escape", "cmd_ids": ["c2", "c3"], "released": []})
+        json!({"scope": "escape", "reason": "escape", "cmd_ids": ["c2", "c3"], "released": []})
     );
     let results = brain.expect("computer.command.results")["results"]
         .as_array()
@@ -1020,7 +1020,7 @@ fn stop_cuts_a_wait_short_and_drops_what_follows() {
     assert_eq!(c.on_user_event(CLICK).unwrap(), Decision::Interrupt);
     assert_eq!(
         brain.expect("computer.input.nack"),
-        json!({"scope": "user-input", "cmd_ids": ["c2", "c3"], "released": ["shift"]})
+        json!({"scope": "user-input", "reason": "user_takeover", "cmd_ids": ["c2", "c3"], "released": ["shift"]})
     );
     assert!(brain.idle(), "nack is the sole receipt for c2/c3");
 
@@ -2338,4 +2338,19 @@ fn command_result_at_uses_posted_timestamp_and_unverified_failures_report_posted
         "effect_unknown at={close_at} must reflect posted_at before delayed flush at={flush_at}"
     );
     assert!(c.take_action_posted_at().is_some());
+}
+
+#[test]
+fn display_sleep_halts_with_sleep_nack_reason() {
+    let (mut c, mut brain, _h) = session(Mode::Drive);
+    brain.say(
+        "computer.commands",
+        json!({ "cmds": [cmd("c_sleep_1", "wait 5000")] }),
+    );
+    c.pump(Duration::from_millis(50)).unwrap();
+    c.on_display_sleep().unwrap();
+    assert_eq!(
+        brain.expect("computer.input.nack"),
+        json!({"scope": "user-input", "reason": "sleep", "cmd_ids": ["c_sleep_1"], "released": []})
+    );
 }

@@ -657,14 +657,28 @@ class LongTermMemoryStore:
         top_k: int = DEFAULT_RECALL_TOP_K,
         core_prefs: int = DEFAULT_CORE_PREFS,
         now: float | None = None,
+        matter_id: str | None = None,
     ) -> list[MemoryEntry]:
-        """Hybrid local recall (<2 ms): exact entities + BM25/bi-gram + synonyms + recency."""
+        """Hybrid local recall (<2 ms): exact entities + BM25/bi-gram + synonyms + recency.
+
+        When `matter_id` is supplied, only entries explicitly tagged with that `matter_id`
+        or marked global (no client-scoped matter tag) are eligible, preventing cross-matter bleed.
+        """
         ts_now = time.time() if now is None else float(now)
         self.prune_expired(now=ts_now)
         if not self._entries:
             return []
 
         all_entries = list(self._entries.values())
+        if matter_id is not None:
+            tag = f"matter:{matter_id}"
+            all_entries = [
+                e
+                for e in all_entries
+                if tag in e.entities or not any(ent.startswith("matter:") for ent in e.entities)
+            ]
+            if not all_entries:
+                return []
         selected: list[MemoryEntry] = []
         selected_ids: set[str] = set()
 
@@ -764,6 +778,7 @@ class LongTermMemoryStore:
         core_prefs: int = DEFAULT_CORE_PREFS,
         max_chars: int = MAX_RECALL_BLOCK_CHARS,
         now: float | None = None,
+        matter_id: str | None = None,
     ) -> str:
         from freefall.stardive.context import sanitize_vfs_untrusted_text
 
@@ -773,6 +788,7 @@ class LongTermMemoryStore:
             top_k=top_k,
             core_prefs=core_prefs,
             now=now,
+            matter_id=matter_id,
         )
         if not recalled:
             return ""

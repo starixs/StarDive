@@ -123,6 +123,7 @@ from ..stardive.memory_policy import (
     resolve_managed_memory_policy,
     upgrade_context_to_managed_disk,
 )
+from freefall.stardive.agent_os.models import evidence_from_receipt
 from freefall.stardive.focus_policy import (
     classify_ax_focus,
     describe_crop_region_zh,
@@ -1181,10 +1182,16 @@ class _LiveContext(ContextManager):
         query: str | None = None,
         frontmost_app: str | None = None,
         max_chars: int = 900,
+        matter_id: str | None = None,
     ) -> str:
         if not self._dialogue_enabled:
             return ""
-        return super().long_term_memory_block(query=query, frontmost_app=frontmost_app, max_chars=max_chars)
+        return super().long_term_memory_block(
+            query=query,
+            frontmost_app=frontmost_app,
+            max_chars=max_chars,
+            matter_id=matter_id,
+        )
 
     def _queue_ltm(self, *, generation: int | None = None) -> None:
         if not self._stable_scope or self.store.path == ":memory:" or not self._can_write_store(generation):
@@ -1859,6 +1866,9 @@ class QwenDirectLiveAgent:
         self.context._dialogue_enabled = not self._memory_suspended
         self.context.system_prompt = self._effective_base_prompt()
         self._last_vfs_hint: str = ""
+        self._last_agent_os_seq: int = 0
+        self._last_ingested_agent_os_turn: tuple[int, str] | None = None
+        self._attach_agent_os()
         self.speaker_lock = speaker_lock or SpeakerExecutionLock(
             str(getattr(session, "voice_session_id", None) or uuid.uuid4()), None
         )
@@ -2075,10 +2085,35 @@ class QwenDirectLiveAgent:
             return None, "none"
 
         dialogue_history = self.context.dialogue_history if self.context._dialogue_enabled else ()
-        live_context = self.s.live_context() if getattr(self.s, "memory_on", False) else ""
+        self._sync_agent_os_store()
         state_for_ltm = getattr(self.s, "state", None)
         fg_for_ltm = str(state_for_ltm.get("frontmost_app") or "") if isinstance(state_for_ltm, dict) else ""
-        ltm_block = self.context.long_term_memory_block(query=query, frontmost_app=fg_for_ltm)
+        coord = getattr(self.s, "coordinator", None)
+        views = getattr(self.s, "context_views", None)
+        want_auto_insert = should_auto_insert_slow_reply(
+            query,
+            frontmost_app=fg_for_ltm,
+            dialogue_history=dialogue_history,
+        )
+        longform_view = (
+            views.build_longform_view(
+                query_text=query,
+                allow_screen=needs_hires_screen_for_qa(query),
+                allow_auto_insert=want_auto_insert,
+            )
+            if (coord is not None and views is not None)
+            else None
+        )
+        live_context = (
+            self.s.live_context(matter_scoped=bool(coord is not None and coord.current_matter_id))
+            if getattr(self.s, "memory_on", False)
+            else ""
+        )
+        ltm_block = self.context.long_term_memory_block(
+            query=query,
+            frontmost_app=fg_for_ltm,
+            matter_id=coord.current_matter_id if coord is not None else None,
+        )
         cfg_max_tokens = int(getattr(getattr(self.s, "cfg", None), "max_tokens", 2400) or 2400)
 
         async def _emit_partial(cumulative: str) -> None:
@@ -2095,13 +2130,25 @@ class QwenDirectLiveAgent:
                 dialogue_history=dialogue_history,
                 live_context=live_context,
                 long_term_memory_block=ltm_block,
+                agent_os_context=longform_view.context_block if longform_view is not None else "",
                 frame=frame,
+                allow_screen=longform_view.allow_screen if longform_view is not None else None,
                 max_tokens=max(2400, cfg_max_tokens),
                 cancel_event=self._cancel_event,
                 on_partial=None if text_input else _emit_partial,
             )
         finally:
             self._in_readonly_slow_brain = False
+        if reply and coord is not None:
+            coord.record_assistant_reply(
+                text=reply,
+                path_kind="longform",
+                referenced_artifact_ref=(
+                    longform_view.referenced_artifact.ref
+                    if (longform_view is not None and longform_view.referenced_artifact is not None)
+                    else ""
+                ),
+            )
 
         saw_input_takeover = self._slow_brain_saw_input_takeover
         self._slow_brain_saw_input_takeover = False
@@ -2131,6 +2178,7 @@ class QwenDirectLiveAgent:
             and frame is not None
             and self.s.frame_hold(frame) is None
             and not self._turn_block_reason(authority)
+            and (longform_view is None or longform_view.allow_auto_insert)
             and should_auto_insert_slow_reply(
                 query,
                 frontmost_app=frontmost_app,
@@ -2615,6 +2663,157 @@ class QwenDirectLiveAgent:
                 with suppress(Exception):
                     old_store.close()
         self._managed_disk_db = True
+        self._attach_agent_os()
+
+    def _attach_agent_os(self) -> None:
+        """Bind the session's Agent OS v2 coordinator/store/Codex host onto the managed ColdMemoryStore."""
+        ensure = getattr(self.s, "ensure_agent_os", None)
+        if not callable(ensure):
+            return
+        data_dir = getattr(getattr(self.s, "cfg", None), "data_dir", "") or ""
+        is_disk = str(getattr(self.context.store, "path", ":memory:")) != ":memory:"
+        md_dir = str(Path(data_dir).expanduser() / "agent_os") if (is_disk and data_dir) else None
+        try:
+            ensure(cold_store=self.context.store, markdown_dir=md_dir)
+        except Exception as exc:
+            _log.debug("agent_os_attach_skipped err=%s", type(exc).__name__)
+
+    def _sync_agent_os_store(self) -> None:
+        cur_store = getattr(self.s, "agent_os_store", None)
+        if cur_store is None or getattr(cur_store, "cold_store", None) is not self.context.store:
+            self._attach_agent_os()
+
+    def _ingest_agent_os_turn(self, text: str, *, source: str, modality: str) -> None:
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return
+        turn_idx = int(self.stats.get("turns", 0))
+        marker = (turn_idx, cleaned)
+        if self._last_ingested_agent_os_turn == marker:
+            return
+        self._last_ingested_agent_os_turn = marker
+        cancel_resume = getattr(self.s, "cancel_yield_resume", None)
+        if callable(cancel_resume):
+            cancel_resume()
+        self._sync_agent_os_store()
+        coord = getattr(self.s, "coordinator", None)
+        if coord is None:
+            return
+        ingest = coord.ingest_user_input(cleaned, source=source, modality=modality)
+        coord.scope.maybe_capture_explicit_rule(
+            cleaned,
+            matter_id=ingest.active_matter_id,
+            source_event_id=ingest.event_id,
+            expected_privacy_epoch=ingest.privacy_epoch,
+        )
+
+    async def _try_codex_slow_brain(
+        self,
+        query: str,
+        *,
+        authority: Any,
+        text_input: bool,
+    ) -> tuple[str | None, str]:
+        """Delegate heavy deliverable creation/editing to the Codex slow-brain host when available."""
+        cleaned = (query or "").strip()
+        if not cleaned or self._turn_block_reason(authority):
+            return None, "none"
+        self._sync_agent_os_store()
+        coord = getattr(self.s, "coordinator", None)
+        views = getattr(self.s, "context_views", None)
+        engine = getattr(self.s, "slow_brain_engine", None)
+        if coord is None or views is None or engine is None:
+            return None, "none"
+
+        from freefall.stardive.agent_os.models import EvidenceState, TaskRecord
+        from freefall.stardive.engines.codex import is_codex_slow_brain_intent
+
+        eff_matter = coord.current_matter_id
+        has_file_art = bool(
+            eff_matter
+            and any(
+                a.location for a in coord.store.list_artifacts(matter_id=eff_matter, latest_only=True, limit=6)
+            )
+        )
+        if not is_codex_slow_brain_intent(cleaned, has_matter_file_artifact=has_file_art):
+            return None, "none"
+
+        probe = getattr(self.s, "_codex_probe_result", None)
+        if probe is None:
+            probe = await engine.probe()
+            self.s._codex_probe_result = probe
+        if not getattr(probe, "callable", False):
+            return None, "none"
+
+        ref_res = coord.resolve_artifact_reference(cleaned, matter_id=eff_matter)
+        if ref_res.ambiguous and ref_res.clarification_prompt:
+            return ref_res.clarification_prompt, "done"
+
+        data_dir = getattr(getattr(self.s, "cfg", None), "data_dir", "") or ""
+        ws_root = (
+            Path(data_dir).expanduser() / "workspaces" / (eff_matter or "default")
+            if data_dir
+            else Path.home() / ".stardive" / "workspaces" / (eff_matter or "default")
+        )
+        prior_tasks = (
+            coord.store.list_tasks(matter_id=eff_matter, limit=5) if eff_matter else []
+        )
+        resumable = next(
+            (t for t in prior_tasks if t.engine_kind == "codex" and t.engine_thread_id),
+            None,
+        )
+        task_id = resumable.task_id if resumable is not None else f"T-{uuid.uuid4().hex[:8]}"
+        task = TaskRecord(
+            task_id=task_id,
+            matter_id=eff_matter,
+            goal=cleaned,
+            status="queued",
+            evidence_state=EvidenceState.PLANNED,
+            run_id=f"run-{uuid.uuid4().hex[:8]}",
+            revision=(resumable.revision + 1) if resumable is not None else 1,
+            engine_kind="codex",
+            engine_thread_id=resumable.engine_thread_id if resumable is not None else "",
+            privacy_epoch=coord.store.privacy_epoch(),
+        )
+        coord.store.upsert_task(task)
+        sb_view = views.build_slow_brain_view(
+            task=task,
+            raw_utterance=cleaned,
+            intent_hint=cleaned,
+            target_artifact_ref=ref_res.resolved.ref if ref_res.resolved is not None else None,
+        )
+        self.s._active_slow_brain_task = task
+        try:
+            if resumable is not None and resumable.engine_thread_id:
+                res = await engine.resume_task(
+                    task,
+                    sb_view,
+                    workdir=ws_root,
+                    followup_prompt=cleaned,
+                )
+            else:
+                res = await engine.start_task(
+                    task,
+                    sb_view,
+                    workdir=ws_root,
+                )
+        except Exception as exc:
+            _log.warning("codex_slow_brain_failed err=%s", type(exc).__name__)
+            return None, "none"
+        finally:
+            if getattr(self.s, "_active_slow_brain_task", None) is task:
+                self.s._active_slow_brain_task = None
+
+        parts: list[str] = []
+        if res.final_text:
+            parts.append(res.final_text)
+        if res.artifacts:
+            art_lines = [f"- `{a.ref}` {a.title} ({a.location})" for a in res.artifacts]
+            parts.append("已核实产出物：\n" + "\n".join(art_lines))
+        reply = "\n\n".join(parts).strip()
+        if not reply:
+            return None, "none"
+        return reply, "done"
 
     def _apply_vfs_write_state(self, rev: int, notes_seq: int, result: dict[str, Any], notes_text: str | None) -> None:
         """Apply hot-memory VFS updates strictly on the event loop even if the awaiting task cancelled."""
@@ -3919,6 +4118,7 @@ class QwenDirectLiveAgent:
                 self.stats["last_error"] = f"purge_err:{type(exc).__name__}"
                 if self._managed_disk_db and not preserve_disk:
                     self.s._pending_fastbrain_purge = True
+        self._attach_agent_os()
         if isinstance(self.adapter, QwenRealtimeAdapter):
             detached_ws = self.adapter.detach_socket(abort=True, preserve_goal=False)
             if detached_ws is not None:
@@ -4727,6 +4927,7 @@ class QwenDirectLiveAgent:
             pending is not None and _pending_confirm_verb(pending) == "quit_self" and not declining and confirm_reply
         )
         if not confirm_reply:
+            self._ingest_agent_os_turn(cleaned, source="text", modality="text")
             self._reset_replay_state()
             if pending is not None:
                 # An unrelated new request supersedes the paused confirmation before fast-lane runs.
@@ -5596,6 +5797,21 @@ class QwenDirectLiveAgent:
                     )
         elif text_input and references_history(user_note) and getattr(self.s, "memory_on", False):
             reference = self.s.live_context()
+        # Append incremental Agent OS state tail (rules / immediate facts / active tasks / focus artifact)
+        # without ever mutating the frozen KV-cache system prefix.
+        turn_query_for_os = (user_note if text_input else (voice_text or local_transcript or "")).strip()
+        if turn_query_for_os and not text_input:
+            self._ingest_agent_os_turn(turn_query_for_os, source="voice", modality="voice")
+        coord_for_fb = getattr(self.s, "coordinator", None)
+        views_for_fb = getattr(self.s, "context_views", None)
+        if coord_for_fb is not None and views_for_fb is not None and turn_query_for_os:
+            fb_view = views_for_fb.build_fast_brain_view(
+                query_text=turn_query_for_os,
+                since_state_seq=self._last_agent_os_seq,
+            )
+            if fb_view.effective_rules or fb_view.immediate_facts or fb_view.task_deltas or fb_view.focus_artifact:
+                reference = (reference + "\n" + fb_view.prompt_tail_block).strip()
+                self._last_agent_os_seq = fb_view.state_seq
         if check_voice:
             source = native_vad_turn or getattr(self.duplex, "active", None)
             self._emit_diag_trace(
@@ -6317,6 +6533,18 @@ class QwenDirectLiveAgent:
             if not early_confirm_done and pending_confirm_for_turn is None and not pending_options and not interrupted:
                 slow_query = user_note.strip() if text_input else (voice_text or "").strip()
                 if slow_query:
+                    codex_reply, codex_status = await self._try_codex_slow_brain(
+                        slow_query,
+                        authority=turn_authority,
+                        text_input=text_input,
+                    )
+                    if codex_status == "done" and codex_reply:
+                        active_native_turn = None
+                        turn_used_slow_brain = True
+                        await answer(codex_reply)
+                        outcome = "done"
+                        early_confirm_done = True
+                if not early_confirm_done and slow_query:
                     slow_reply, slow_status = await self._try_slow_brain_qa(
                         slow_query,
                         authority=turn_authority,
@@ -8460,7 +8688,8 @@ class QwenDirectLiveAgent:
                             if cmd.verb in ("open", "type", "key", "ui", "copy"):
                                 safe_act = sanitize_action_for_memory(cmd.raw)
                                 if safe_act:
-                                    turn_action_summaries.append(safe_act)
+                                    ev_state = evidence_from_receipt(ok=True, receipt=rcpt)
+                                    turn_action_summaries.append(f"{safe_act} [{ev_state.label_zh()}]")
                             if cmd.verb in _MUTATING_HIRES_VERIFY_VERBS:
                                 needs_hires_done_verify = True
                                 done_hires_verify_used = False
@@ -8971,21 +9200,28 @@ class QwenDirectLiveAgent:
                                 and step_native_turn.transcript
                             ):
                                 native_tx = step_native_turn.transcript.strip()
+                                self._ingest_agent_os_turn(native_tx, source="voice", modality="voice")
                                 native_slow_readonly = bool(
                                     readonly_intent
                                     or is_readonly_intent(native_tx)
                                     or is_user_meta_complaint_to_ai(native_tx)
                                 )
-                                native_slow_reply, native_slow_status = await self._try_slow_brain_qa(
+                                native_slow_reply, native_slow_status = await self._try_codex_slow_brain(
                                     native_tx,
                                     authority=turn_authority,
                                     text_input=False,
-                                    readonly=native_slow_readonly,
-                                    native_vad_turn=None,
-                                    prestreamed_audio=False,
-                                    generation=_turn_write_gen(),
-                                    turn_action_summaries=turn_action_summaries,
                                 )
+                                if native_slow_status == "none":
+                                    native_slow_reply, native_slow_status = await self._try_slow_brain_qa(
+                                        native_tx,
+                                        authority=turn_authority,
+                                        text_input=False,
+                                        readonly=native_slow_readonly,
+                                        native_vad_turn=None,
+                                        prestreamed_audio=False,
+                                        generation=_turn_write_gen(),
+                                        turn_action_summaries=turn_action_summaries,
+                                    )
                             if native_slow_status in ("done", "confirm_handoff"):
                                 if (
                                     step_native_turn is not None

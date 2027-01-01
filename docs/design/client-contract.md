@@ -170,9 +170,11 @@ Shared cases live in [`gate1_cases.json`](../../protocol/client-contract/gate1_c
 - **Full-Screen & ROI / `inspect` Parity**: Both full-screen capture and on-demand ROI / `inspect` capture honor these exact `0 ms` mask / `0 ms` hold guarantees before cropping, tiling, or encoding.
 - **Bounded Probe & Scan Safeguards (`platform_params.json`)**: Both macOS and Windows bound the single-flight focused-element check (`100 ms` caller wait, `80 ms` OS AX/UIA messaging timeout), cap background multi-window scans (`1500` nodes / `300 ms` deadline, prioritizing web/document subtrees), distinguish absent/unsupported attributes from real AX/UIA failures, and avoid invoking blocking focused probes at 30 FPS local sampling cadence (`250 ms` minimum sample-refresh interval).
 
-### 4.3 Physical Takeover & `InputArbiter` (`R-TAKE-01..23`)
+### 4.3 Physical Takeover & `InputArbiter` (`R-TAKE-01..24`)
 
 Shared cases live in [`arbiter_cases.json`](../../protocol/client-contract/arbiter_cases.json): self-event `0x05C7_D1FE` filtering, `1.0 s` double-Esc kill switch, busy takeover (`sensitive` 2/0.25s, `standard` 3/0.25s, `assistive` 3/0.50s >= 48 pt), exempt shortcuts (`LeftShift+Z`/`LeftShift+X`), and symmetric own-island drag exemption on both macOS and Windows.
+
+- **Interrupt Reason Disambiguation (`R-TAKE-24` / `CAP-PROTO-04`)**: `computer.input.nack` carries optional canonical `reason ∈ {"user_takeover", "explicit_stop", "escape", "permission", "sleep"}`. Physical bump/takeover emits `"user_takeover"`; explicit task stops (`stopLiveTask` / `stop_live_task`) emit `"explicit_stop"`; display sleep/lock emits `"sleep"`; double-Esc emits `"escape"`. Missing `reason` on `scope="user-input"` fails closed to `"explicit_stop"`. Only `"user_takeover"` may arm the 2 s idle yield-and-resume countdown, which still requires re-observation and asks first on conflicting edits, missing target windows, or payment actions.
 
 ---
 
@@ -197,6 +199,7 @@ Shared cases live in [`arbiter_cases.json`](../../protocol/client-contract/arbit
 - **Unified History & Global Memory (`R-PROD-06..08`)**: Single global per-user companion memory (`~/.stardive/memory.json` on macOS; DPAPI `~/.stardive/memory.bin` on Windows), disabling pauses read/write without erasing, explicit clear button purges; task history records both completed and failed steps while keeping non-terminal step failures silent on the Island/Corner Answer.
 - **Non-Blocking Settings & Draggable Island (`R-PROD-05`, `R-PROD-19`)**: Settings remain editable during Live standby (changing token limit defers restart cleanly without killing active Live listening and never overrides untouched `config.toml`). Floating Island drag reposition (`centerX + topInset` per stable display ID, live clamp, `8 pt` snap-back, double-click/menu reset, disabled during typing) is tracked symmetrically in `parity_matrix.json`.
 - **No Unilateral Animated Custom Pointer/Cursor Action VFX (`R-PROD-20`)**: Neither macOS nor Windows may unilaterally enable animated action-execution custom pointer/cursor VFX (glass cursor, synthetic wake/trail, click ripple); both clients keep animated custom pointer VFX disabled in island mode unless symmetrically designed, contracted, and enabled on both platforms. Existing static safety-preview and `point` annotation indicators (such as macOS `LandingPointer` / `$state.showBuddy`) and screen drawing annotations (`#drawingOn`) remain explicitly preserved.
+- **Symmetric 7-State Main-Screen Real Cursor Aura (`R-PROD-21` / `CAP-UX-07`)**: When main-screen visual cursor feedback is enabled, both macOS (`BuddyModel.MainCursorAura` / `MainCursorAuraView` driven by `ClientSession` on `OverlayPanel` with `sharingType = .none`, click-through, multi-monitor display containment, and edge-clamped labels) and Windows (`clients/core/src/cursor_aura.rs` `MainCursorAuraState` / `MainCursorAura`; Win32/D2D overlay rendering tracked under `windows-main-cursor-aura-overlay` in `parity_matrix.json`) share the exact 7-state contract (`acting`, `moving`, `clicking`, `dragging`, `yielding`, `resuming`, `asking`) without replacing the OS cursor icon or polluting AI screen captures.
 
 ---
 

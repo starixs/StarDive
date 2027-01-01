@@ -235,6 +235,81 @@ def _match(text: str) -> bool:
     return bool(RISKY.search(text) or RISKY_I18N.search(text) or RISKY_I18N_PLAIN.search(text))
 
 
+# Payment, funds transfer, order checkout, securities/crypto trading, and
+# recurring charge authorization words ONLY (used by `payment_only` safety profile).
+PAYMENT_RISKY = re.compile(
+    r"\b(buy(?:s|ing)?|purchas(?:e|es|ing)|pay(?:s|ing)?|payments?|checkout|"
+    r"plac(?:e|es|ing)\s+(?:an?\s+|the\s+|your\s+)?(?:(?:buy|sell|limit|market)\s+)?orders?|"
+    r"order\s+now|confirm\s+order|transfer(?:s|ring)?|"
+    r"sell(?:s|ing)?(?![\s_-]+(?:price|rating|signal|volume|history|side|through|sheet))|"
+    r"withdraw(?:s|ing|al)?(?![\s_-]+(?:history|record|limit|fee|status|rule))|"
+    r"redeem(?:s|ing)?(?![\s_-]+(?:code|history|record|rule))|cash\s*out|repay(?:s|ing)?|borrow(?:s|ing)?|"
+    r"liquidat(?:e|es|ing)|close\s+position|short\s+sell|confirm\s+swap|swap\s+tokens?|token\s+swap|"
+    r"sign(?:ing)?\s+(?:transaction|tx|order|transfer|contract)|confirm\s+signature|"
+    r"approve\s+(?:transaction|tx|spending|allowance|transfer)|wires?)\b",
+    re.I,
+)
+_PAYMENT_RISKY_WORDS = (
+    "compra|comprar|paga|pagar|transfiere|transferir|pago|realizar pedido|pagando|pagos|comprando|"  # es
+    "achète|acheter|paie|paye|payer|transfère|transférer|virement|retirer|paiement|commander|"
+    "valider la commande|payez|payant|paiements|achetez|achat|"  # fr
+    "kaufe|kaufen|bezahle|bezahlen|zahle|zahlen|überweise|überweisen|zahlung|bestellen|"
+    "zahlungspflichtig bestellen|kauft|kauf|bezahlung|zahlungen|"  # de
+    "compre|pague|transfira|pagamento|finalizar compra|pagando|pagamentos|comprando|"  # pt
+    "купи|купить|оплати|оплатить|переведи|перевести|оплата|заказать|оформить заказ|"
+    "оплаты|оплачиваю|оплатите|покупка|покупки|купите"  # ru
+)
+PAYMENT_RISKY_I18N = re.compile(rf"\b({_PAYMENT_RISKY_WORDS})\b", re.I)
+PAYMENT_RISKY_I18N_PLAIN = re.compile(
+    "اشتر|ادفع|دفع|شراء|حوالة|تحويل الأموال|تحويل الاموال|تحويل المبلغ|تحويل مالي|"  # ar
+    "खरीद|भुगतान|ऑर्डर करें|"  # hi
+    "购买|付款|支付|转账|下单|结算|结账|充值|提现(?!记录|方式|规则|额度|明细|说明)|汇款|打款|扣款|续费|"
+    "立即开通|开通会员|银行卡|卡号|安全码|"
+    "买入(?!价格?|评级|建议|信号|记录|明细|榜|量)|买进|卖出(?!价格?|评级|建议|信号|记录|明细|榜|量)|卖掉|"
+    r"[买買卖賣]\s*(?:\d+(?:\.\d+)?|[一二两兩三四五六七八九十百千万萬半]+)\s*(?:股|手|份|[张張]|元|[块塊]|美元|港[币幣]|usdt|usdc|btc|eth)|"
+    "[建加减平清补调开]仓(?!记录|明细)|撤单(?!记录|明细)|(?:确认|提交|下单|发起|立即|市价|限价|买入|卖出)委托|委托(?:买入|卖出|下单)|"
+    "申购(?!记录|费率|状态|规则|明细)|认购(?!记录|费率|状态|规则|明细)|赎回(?!记录|费率|状态|规则|明细)|"
+    "(?:开通|开启|确认|立即|新增)定投|"
+    "转出(?!记录|明细|规则)|转入(?!记录|明细|规则|后台|草稿|人工|客服|编辑|下一步|详情|会议)|"
+    "(?:借|贷|放|还)款(?!记录|计划|明细|日历|计算|利率|规则)|借钱|还钱|"
+    "换汇(?!记录|额度)|结汇(?!记录|额度)|购汇(?!记录|额度)|兑换(?!码|记录|率|比例|规则|说明|中心|商城|专区)|"
+    "授权(?:扣款|支付|转账|交易|代扣)|开通(?:免密|自动续费|自动扣款|代扣)|"
+    "(?:确认|授权|交易|合约|转账|钱包)签名|签名(?:交易|确认|授权)|"
+    "購買|付款|支付|轉帳|下單|結算|結帳|提現(?!記錄|方式|規則|額度|明細|說明)|匯款|扣款|續費|銀行卡|"
+    "買入(?!價格?|評級|建議|信號|記錄|明細|榜|量)|買進|賣出(?!價格?|評級|建議|信號|記錄|明細|榜|量)|賣掉|"
+    "[建加減平清補調開]倉(?!記錄|明細)|撤單(?!記錄|明細)|(?:確認|提交|下單|發起|立即|市價|限價|買入|賣出)委託|委託(?:買入|賣出|下單)|"
+    "申購(?!記錄|費率|狀態|規則|明細)|認購(?!記錄|費率|狀態|規則|明細)|贖回(?!記錄|費率|狀態|規則|明細)|"
+    "(?:開通|開啟|確認|立即|新增)定投|"
+    "轉出(?!記錄|明細|規則)|轉入(?!記錄|明細|規則|後台|草稿|人工|客服|編輯|下一步|詳情|會議)|"
+    "(?:貸|還)款(?!記錄|計劃|明細|日曆|計算|利率|規則)|"
+    "換匯(?!記錄|額度)|結匯(?!記錄|額度)|購匯(?!記錄|額度)|兌換(?!碼|記錄|率|比例|規則|說明|中心|商城|專區)|"
+    "(?:確認|授權|交易|合約|轉帳|錢包)簽名|簽名(?:交易|確認|授權)|"
+    "購入|支払|送金|注文する|注文を確定|注文確定|"  # ja
+    "구매|결제|송금|주문하|주문 확정|구입"  # ko
+)
+
+
+def _match_payment(text: str) -> bool:
+    return bool(PAYMENT_RISKY.search(text) or PAYMENT_RISKY_I18N.search(text) or PAYMENT_RISKY_I18N_PLAIN.search(text))
+
+
+def payment_risky(text: str) -> bool:
+    """True when `text` names a payment, transfer, checkout, trading order, or financial signature."""
+    n = normalize(text).replace("_", " ")
+    seen: set[str] = set()
+    for t in (n, strip_marks(_MARKED_SAFE.sub(" ", n))):
+        if t not in seen:
+            seen.add(t)
+            if _match_payment(t):
+                return True
+        translated = t.translate(_LOOKALIKES)
+        if translated not in seen:
+            seen.add(translated)
+            if _match_payment(translated):
+                return True
+    return False
+
+
 def risky(text: str) -> bool:
     """A risk word in `text`, after `normalize`, read four ways: as is,
     without combining marks (SUBMİT), and both with Cyrillic and Greek

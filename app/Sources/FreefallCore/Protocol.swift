@@ -474,12 +474,22 @@ public enum NackScope: String, Codable, Sendable {
     case permission
 }
 
+public enum NackReason: String, Codable, Sendable {
+    case userTakeover = "user_takeover"
+    case explicitStop = "explicit_stop"
+    case escape
+    case permission
+    case sleep
+}
+
 public struct InputNack: Codable, Equatable, Sendable {
     public var scope: NackScope
+    public var reason: NackReason?
     public var cmd_ids: [String]
     public var released: [String]
-    public init(scope: NackScope, cmdIDs: [String], released: [String]) {
+    public init(scope: NackScope, cmdIDs: [String], released: [String], reason: NackReason? = nil) {
         self.scope = scope
+        self.reason = reason
         self.cmd_ids = cmdIDs
         self.released = released
     }

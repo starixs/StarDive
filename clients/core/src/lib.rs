@@ -11,6 +11,7 @@ pub mod ax_guard;
 pub mod backend;
 pub mod backpressure;
 pub mod consent;
+pub mod cursor_aura;
 pub mod disclosure;
 pub mod fakes;
 pub mod final_gate;
