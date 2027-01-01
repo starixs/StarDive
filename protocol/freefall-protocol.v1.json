@@ -684,7 +684,7 @@
         {"on": true, "provider": "raixis-realtime:qwen3.8-omni-flash-realtime", "fps": 4, "audio_rate": 24000},
         {"on": false, "audio_on": false, "task_active": true, "provider": "qwen-direct:qwen3.8-omni-flash-realtime"},
         {"on": false, "audio_on": false, "task_active": false, "provider": "qwen-direct:qwen3.8-omni-flash-realtime"},
-        {"on": false, "provider": "raixis-realtime:qwen3.8-omni-flash-realtime", "error": "锐识积分不足，请充值后恢复监听。", "error_code": "insufficient_credits", "error_category": "credits"}
+        {"on": false, "provider": "raixis-realtime:qwen3.8-omni-flash-realtime", "error": "锐识积分不足，请充值后恢复聆听。", "error_code": "insufficient_credits", "error_category": "credits"}
       ]
     },
     "LiveTranscript": {
