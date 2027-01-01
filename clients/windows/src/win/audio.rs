@@ -7,11 +7,9 @@
 //! - Selects the capture endpoint strictly via `eConsole` (ordinary media role),
 //!   never `eCommunications`, avoiding Bluetooth HFP profile degradation or
 //!   unwanted re-routing when using a separate mic alongside Bluetooth output.
-//! - Requests `AudioCategory_Communications` via `IAudioClient2::SetClientProperties`
-//!   (best-effort, ignoring errors on unsupported/virtual drivers) before format
-//!   negotiation so Windows/hardware APOs enable voice noise suppression without
-//!   changing the `eConsole` capture endpoint. Note: on some Windows systems the
-//!   `mmsys.cpl` Communications auto-ducking setting may apply while recording.
+//! - Does NOT request `AudioCategory_Communications` / OS communication APOs;
+//!   relies strictly on our in-process adaptive `LocalAec` (macOS `PlaybackEcho`
+//!   parity) so hardware drivers never auto-duck or distort linear echo paths.
 //! - System loopback reference audio stays strictly in an ephemeral RAM ring
 //!   buffer and is explicitly zeroed on stop or device switch. It is never
 //!   written to disk and never transmitted off the machine.
@@ -26,16 +24,15 @@ use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, PROPERTYKEY, S_FALSE, S_OK, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_SHARED,
-    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMOPTIONS_NONE,
-    AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
-    AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, ActivateAudioInterfaceAsync, AudioCategory_Communications,
-    AudioClientProperties, DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole, IActivateAudioInterfaceAsyncOperation,
-    IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient,
-    IAudioClient, IAudioClient2, IAudioClient3, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator,
-    IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
-    PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
-    VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVE_FORMAT_PCM, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eCapture, eConsole,
-    eRender,
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK, AUDIOCLIENT_ACTIVATION_PARAMS,
+    AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
+    ActivateAudioInterfaceAsync, DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole,
+    IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
+    IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient, IAudioClient3,
+    IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl,
+    MMDeviceEnumerator, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVE_FORMAT_PCM,
+    WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eCapture, eConsole, eRender,
 };
 use windows::Win32::Media::KernelStreaming::{KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE};
 use windows::Win32::Media::Multimedia::WAVE_FORMAT_IEEE_FLOAT;
@@ -46,7 +43,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects};
 use windows::Win32::System::Variant::VT_BLOB;
-use windows::core::{BOOL, GUID, Interface, PCWSTR, PWSTR, Result as WinResult, implement};
+use windows::core::{GUID, Interface, PCWSTR, PWSTR, Result as WinResult, implement};
 
 /// `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT` (`{00000003-0000-0010-8000-00aa00389b71}`).
 const SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x0000_0003_0000_0010_8000_00aa_0038_9b71);
@@ -442,24 +439,6 @@ unsafe fn select_capture_device(
     Ok((dev, id, name))
 }
 
-fn capture_communications_properties() -> AudioClientProperties {
-    AudioClientProperties {
-        cbSize: std::mem::size_of::<AudioClientProperties>() as u32,
-        bIsOffload: BOOL(0),
-        eCategory: AudioCategory_Communications,
-        Options: AUDCLNT_STREAMOPTIONS_NONE,
-    }
-}
-
-fn try_set_capture_communications_category(client: &IAudioClient) {
-    if let Ok(client2) = client.cast::<IAudioClient2>() {
-        let props = capture_communications_properties();
-        // SAFETY: `props` has `cbSize == size_of::<AudioClientProperties>()` and
-        // stays valid for the duration of the synchronous COM call.
-        let _ = unsafe { client2.SetClientProperties(&props) };
-    }
-}
-
 unsafe fn open_capture_stream(
     enumerator: &IMMDeviceEnumerator,
     requested_id: Option<&str>,
@@ -469,7 +448,6 @@ unsafe fn open_capture_stream(
     let (device, device_id, device_name) = unsafe { select_capture_device(enumerator, requested_id, requested_label) }?;
     let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
         .map_err(|e| format!("wasapi: activate capture IAudioClient: {e}"))?;
-    try_set_capture_communications_category(&client);
     let mix_ptr = unsafe { client.GetMixFormat() }.map_err(|e| format!("wasapi: GetMixFormat: {e}"))?;
     let format = unsafe { parse_wave_format(mix_ptr) };
 
@@ -1481,16 +1459,6 @@ fn emergency_invalidates_pending_mic_start_without_opening_devices() {
     let result = service.start_current(generation, cfg, Arc::new(|_, _, _| unreachable!()), None);
     assert_eq!(result.unwrap_err(), "capture cancelled");
     assert!(service.state.lock().unwrap().active.is_none());
-}
-
-#[cfg(test)]
-#[test]
-fn capture_properties_requests_communications_category_without_offload() {
-    let props = capture_communications_properties();
-    assert_eq!(props.cbSize as usize, std::mem::size_of::<AudioClientProperties>());
-    assert_eq!(props.bIsOffload, BOOL(0));
-    assert_eq!(props.eCategory, AudioCategory_Communications);
-    assert_eq!(props.Options, AUDCLNT_STREAMOPTIONS_NONE);
 }
 
 struct PlaybackState {

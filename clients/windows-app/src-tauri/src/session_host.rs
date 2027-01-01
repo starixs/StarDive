@@ -476,13 +476,13 @@ impl LiveAudioBridge {
         }
     }
 
-    fn send_20ms(&self, stream_id: &str, pcm: &[u8]) {
+    fn send_20ms(&self, stream_id: &str, pcm: &[u8]) -> bool {
         if self.run.stopped()
             || stream_id != self.stream_id
             || !self.active.load(Ordering::Acquire)
             || pcm.len() != freefall_windows::audio::LIVE_PACKET_BYTES
         {
-            return;
+            return false;
         }
         let seq = self.seq.fetch_add(1, Ordering::Relaxed).wrapping_add(1).max(1);
         let has_signal = pcm
@@ -509,13 +509,15 @@ impl LiveAudioBridge {
             }
         }
         let Ok(sender) = self.sender.lock().map(|g| g.clone()) else {
-            return;
+            return false;
         };
         let ts = self.started.elapsed().as_secs_f64();
         if let Err(err) = sender.send_audio_pcm16(ts, seq, pcm) {
             self.active.store(false, Ordering::Release);
             let _ = self.error_tx.try_send(err);
+            return false;
         }
+        true
     }
 }
 
@@ -1779,7 +1781,7 @@ impl SessionHost {
     }
 
     /// Forward one raw 20 ms (960 B) PCM16LE mic frame straight to the WS audio lane.
-    /// Returns `true` if `stream_id` is currently owned by `SessionHost`.
+    /// Returns `true` if `stream_id` is currently active and owned by `SessionHost`.
     pub fn push_live_pcm20ms(&self, stream_id: &str, pcm: &[u8]) -> bool {
         // Serialize the final active check and the bounded enqueue with mute.
         // No network I/O occurs inside send_20ms.
@@ -1787,10 +1789,17 @@ impl SessionHost {
             && let Some(b) = guard.as_ref()
             && b.stream_id == stream_id
         {
-            b.send_20ms(stream_id, pcm);
-            return true;
+            return b.send_20ms(stream_id, pcm);
         }
         false
+    }
+
+    pub fn has_active_live_mic(&self) -> bool {
+        self.live_audio
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|b| b.active.load(Ordering::Acquire)))
+            .unwrap_or(false)
     }
 
     /// Revoke input and any pending confirmation before the worker can process replies.
@@ -4635,11 +4644,12 @@ fn execute_live(
         return Err(msg);
     }
 
+    let qwen_native_audio = crate::brain_manager::qwen_native_audio_enabled();
     let (live_provider, supports_voice, hosted) =
         if speech == "raixis-live" && profile.as_ref().is_some_and(|p| p.signed && p.realtime) {
             if profile.as_ref().is_some_and(|p| p.qwen_realtime) {
-                // Fast-brain (ADR 0002): Audio In Only (`speak: false`).
-                (RAIXIS_QWEN_LIVE, false, true)
+                // Fast-brain defaults to Audio In Only; opt-in `STARDIVE_QWEN_NATIVE_AUDIO=1` enables native playback.
+                (RAIXIS_QWEN_LIVE, qwen_native_audio, true)
             } else {
                 // Seed-Realtime: native WASAPI streaming downlink voice (`speak: true`).
                 (RAIXIS_REALTIME_LIVE, true, true)
@@ -4648,9 +4658,15 @@ fn execute_live(
             (RAIXIS_SEED, false, false)
         };
 
-    let speak_voice = negotiate_playback(official, supports_voice, req["read"].as_bool());
-    // Stay silent until the island rechecks the current preference on live.state.
-    voice_enabled.store(false, Ordering::Release);
+    let speak_voice = negotiate_playback(official, supports_voice, req["read"].as_bool())
+        || (live_provider == RAIXIS_QWEN_LIVE && qwen_native_audio);
+    crate::log_bridge_note(
+        "INFO",
+        "live_route",
+        Some(live_provider),
+        None,
+        Some(i64::from(speak_voice)),
+    );
     let _ = app.emit_to(
         "island",
         "live",
@@ -4755,17 +4771,27 @@ fn execute_live(
             return Err(msg);
         }
         run.check()?;
+        // Unlock playback AFTER `ensure_connected_session_coded` (which resets `voice_enabled` to false
+        // for generic single-shot tasks) so downlink `MediaKind::VoiceOut` frames actually reach WASAPI.
+        voice_enabled.store(speak_voice, Ordering::Release);
         let _ = app.emit(
             "progress",
             json!({"journalId": req["journalId"], "event": "status", "text": "正在启动语音"}),
         );
         if let Err(err) = session.client.start_live(Some(live_provider), speak_voice) {
+            voice_enabled.store(false, Ordering::Release);
             *slot = None;
             let msg = format!("实时语音启动失败：{err}");
             emit_live_terminal_error(app, &stream_id, "live_error", &msg, &service.provider);
             return Err(msg);
         }
-        crate::log_bridge_note("INFO", "live_start_sent", Some("live"), None, None);
+        crate::log_bridge_note(
+            "INFO",
+            "live_start_sent",
+            Some("live"),
+            None,
+            Some(i64::from(voice_enabled.load(Ordering::Acquire))),
+        );
         (sent, br, err_rx, session.client.last_frame_captured_at())
     };
 
@@ -4924,6 +4950,8 @@ fn execute_live(
                         turn_error = None;
                         pending_turn_error = None;
                         last_live_emitted_error = None;
+                        // Always flush speaker tail on LeftShift+X even if the task itself already settled.
+                        voice_player.flush();
                         if task_active || pending_confirm.is_some() || busy_label || handoff {
                             bridge.clear_decision_audio();
                             spoken_answer = None;
@@ -5412,6 +5440,7 @@ fn execute_live(
                                 report(crate::funnel::Stage::Command);
                             }
                             if act.interrupted == Some(true) && act.cancel_actions != Some(false) {
+                                voice_player.flush();
                                 let _ =
                                     app.emit_to("island", "live", json!({"stream": stream_id, "kind": "interrupted"}));
                             } else if act.who.as_deref() == Some("user") && act.manual_input != Some(true) {
@@ -5916,6 +5945,7 @@ fn execute_live(
                         audio = LiveMic::Listening;
                         saw_live_state = false;
                         live_state_started = Instant::now();
+                        voice_enabled.store(speak_voice, Ordering::Release);
                         re_session.client.start_live(Some(live_provider), speak_voice)?;
                         re_session.client.pump(Duration::from_millis(50))
                     }
@@ -5981,6 +6011,13 @@ fn execute_live(
         }));
     }
     if let Some(ref mut s) = *slot {
+        crate::log_bridge_note(
+            "INFO",
+            "live_voice_frames",
+            Some(live_provider),
+            None,
+            Some(s.client.voice_frames_received() as i64),
+        );
         sync_trace_command_results(&s.client, &mut recorded_results_total, &mut turn_trace);
         fail_closed_confirm(app, &mut s.client, &mut pending_confirm, Some(&mut turn_trace));
         let _ = s.client.release_input();
@@ -10113,4 +10150,25 @@ fn app_quit_host_gating_handoff_and_idle_tracker_parity() {
     assert!(!should_settle_on_listening(true, true, Some("active")));
     assert!(!should_settle_on_listening(false, true, Some("active")));
     assert!(!should_settle_on_listening(false, true, Some("stopped")));
+}
+
+#[test]
+fn shared_voice_output_respects_direct_negotiated_unlock() {
+    let player = Arc::new(NativeVoicePlayer::new());
+    let enabled = Arc::new(AtomicBool::new(false));
+    let mut output = SharedVoiceOutput::new(Arc::clone(&player), Arc::clone(&enabled));
+    let pcm = [0x11u8, 0x22u8].repeat(240);
+
+    // Before arming (e.g., right after `ensure_connected_session_coded` resets `voice_enabled` to false),
+    // downlink PCM is dropped cleanly.
+    freefall_client_core::session::VoiceOutput::push_pcm16(&mut output, 0.0, 1, &pcm);
+    assert_eq!(player.queued_samples(), 0);
+
+    // Arming `voice_enabled` after session connection enables downlink PCM delivery immediately.
+    enabled.store(true, Ordering::Release);
+    assert!(enabled.load(Ordering::Acquire));
+    freefall_client_core::session::VoiceOutput::push_pcm16(&mut output, 0.02, 2, &pcm);
+    freefall_client_core::session::VoiceOutput::flush(&mut output);
+    enabled.store(false, Ordering::Release);
+    assert!(!enabled.load(Ordering::Acquire));
 }

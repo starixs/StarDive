@@ -1006,12 +1006,6 @@ impl Drop for RunningSlotGuard<'_> {
     }
 }
 
-#[derive(Default)]
-struct NativeMicGate {
-    open: Arc<AtomicBool>,
-    stream: Mutex<Option<String>>,
-}
-
 static ASR_INSTALL: Mutex<()> = Mutex::new(());
 static UPDATE_DOWNLOAD: Mutex<()> = Mutex::new(());
 
@@ -1323,12 +1317,7 @@ fn stop(app: &AppHandle) {
 }
 
 fn cancel_local(app: &AppHandle, reason: Option<&str>) {
-    let gate = app.state::<NativeMicGate>();
-    let mut stream = gate.stream.lock().unwrap_or_else(|e| e.into_inner());
-    gate.open.store(false, Ordering::Release);
-    *stream = None;
     app.state::<native_audio::NativeAudioService>().interrupt();
-    drop(stream);
     if !is_silent_quit() {
         let _ = app.emit_to("island", "confirm_dismiss", json!({}));
         let _ = app.emit_to("island", "ui_surface_escape", json!({}));
@@ -1352,12 +1341,6 @@ fn shutdown_app_services(app: &AppHandle) {
     session_lock::shutdown();
     voice_shortcut::shutdown();
     island::shutdown();
-    {
-        let gate = app.state::<NativeMicGate>();
-        let mut stream = gate.stream.lock().unwrap_or_else(|e| e.into_inner());
-        gate.open.store(false, Ordering::Release);
-        *stream = None;
-    }
     app.state::<session_host::SessionHost>().stop_active();
     if !silent {
         let _ = app.emit_to("island", "confirm_dismiss", json!({}));
@@ -1389,12 +1372,6 @@ fn begin_quit_inner(app: &AppHandle, silent: bool) {
     // Immediately abort any 30 s resident Brain startup wait and gate UI/audio
     // before handing blocking joins off the main UI thread.
     app.state::<brain_manager::BrainManager>().request_shutdown();
-    {
-        let gate = app.state::<NativeMicGate>();
-        let mut stream = gate.stream.lock().unwrap_or_else(|e| e.into_inner());
-        gate.open.store(false, Ordering::Release);
-        *stream = None;
-    }
     app.state::<native_audio::NativeAudioService>().interrupt();
     let app_ui = app.clone();
     let _ = app.run_on_main_thread(move || {
@@ -1977,7 +1954,6 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
     let task_exec = host.is_task_executing();
     let exclusive_job = check_bridge_op_allowed(op, lock.is_some(), task_exec).map_err(str::to_string)?;
     if exclusive_job && host.is_busy() {
-        app.state::<NativeMicGate>().open.store(false, Ordering::Release);
         host.pause_live_audio_for_exclusive_op();
         if host.is_task_executing() {
             return Err("请先停止当前任务".into());
@@ -2275,16 +2251,8 @@ async fn native_mic_start(
     if window.label() != "island" || stream.len() != 36 {
         return Err("拒绝请求".into());
     }
-    let generation = {
-        let gate = app.state::<NativeMicGate>();
-        let mut current = gate.stream.lock().unwrap_or_else(|e| e.into_inner());
-        gate.open.store(false, Ordering::Release);
-        *current = Some(stream.clone());
-        app.state::<native_audio::NativeAudioService>().generation()
-    };
+    let generation = app.state::<native_audio::NativeAudioService>().generation();
     tauri::async_runtime::spawn_blocking(move || {
-        let gate_state = app.state::<NativeMicGate>();
-        let gate_open = gate_state.open.clone();
         let app_pkt = app.clone();
         let app_status = app.clone();
         let last_emit = Arc::new(AtomicU64::new(0));
@@ -2297,21 +2265,12 @@ async fn native_mic_start(
             process_loopback: None,
         };
         let on_pcm: native_audio::RawPcmCallback = Arc::new(move |sid, pcm, rms| {
-            if !gate_open.load(Ordering::Acquire)
-                || app_pkt
-                    .state::<NativeMicGate>()
-                    .stream
-                    .lock()
-                    .ok()
-                    .and_then(|s| s.clone())
-                    .as_deref()
-                    != Some(sid)
+            if !app_pkt
+                .state::<session_host::SessionHost>()
+                .push_live_pcm20ms(sid, &pcm)
             {
                 return;
             }
-            app_pkt
-                .state::<session_host::SessionHost>()
-                .push_live_pcm20ms(sid, &pcm);
             let elapsed_ms = started_at.elapsed().as_millis() as u64;
             let prev = last_emit.load(Ordering::Relaxed);
             if elapsed_ms.saturating_sub(prev) >= 85 {
@@ -2354,32 +2313,11 @@ async fn native_mic_start(
 }
 
 #[tauri::command]
-fn native_mic_gate(app: AppHandle, window: WebviewWindow, stream: String, open: bool) {
-    if window.label() != "island" || stream.len() != 36 || is_shutting_down() {
-        return;
-    }
-    let gate = app.state::<NativeMicGate>();
-    if let Ok(current) = gate.stream.lock()
-        && current.as_deref() == Some(stream.as_str())
-    {
-        gate.open.store(open, Ordering::Release);
-    }
-}
-
-#[tauri::command]
 async fn native_mic_stop(app: AppHandle, window: WebviewWindow, stream: Option<String>) {
     if !matches!(window.label(), "island" | "main") {
         return;
     }
     let _ = tauri::async_runtime::spawn_blocking(move || {
-        let gate = app.state::<NativeMicGate>();
-        {
-            let mut current = gate.stream.lock().unwrap_or_else(|e| e.into_inner());
-            if stream.is_none() || *current == stream {
-                gate.open.store(false, Ordering::Release);
-                *current = None;
-            }
-        }
         app.state::<native_audio::NativeAudioService>().stop(stream.as_deref());
     })
     .await;
@@ -2737,7 +2675,6 @@ fn main() {
         .manage(OverlayVisibility::default())
         .manage(overlay_service.clone())
         .manage(session_host::SessionHost::new(official_build(), overlay_service))
-        .manage(NativeMicGate::default())
         .manage(native_audio::NativeAudioService::new())
         .manage(answer::Answer::default())
         .manage(island::HitArea::default())
@@ -2801,7 +2738,6 @@ fn main() {
             live_text,
             native_mic_devices,
             native_mic_start,
-            native_mic_gate,
             native_mic_stop,
         ])
         .setup(move |app| {
@@ -2906,7 +2842,7 @@ fn main() {
                             .stop_active_with_reason(Some(normalized));
                         if !active {
                             let local_active = lock_handle.state::<IslandActivity>().0.load(Ordering::Acquire)
-                                || lock_handle.state::<NativeMicGate>().open.load(Ordering::Acquire)
+                                || lock_handle.state::<session_host::SessionHost>().has_active_live_mic()
                                 || lock_handle
                                     .state::<TrayStore>()
                                     .0

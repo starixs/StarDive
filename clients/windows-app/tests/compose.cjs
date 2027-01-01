@@ -587,7 +587,6 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
           if(name==="island_focus")return Promise.resolve();
           if(name==="native_mic_start"){nativeCalls.push(["start",payload.stream]);return Promise.resolve({ok:true});}
           if(name==="native_mic_stop"){nativeCalls.push(["stop",payload.stream]);return Promise.resolve();}
-          if(name==="native_mic_gate"){nativeCalls.push(["gate",payload.open]);return Promise.resolve();}
           if(name==="live_audio"){liveAudio.push(payload);return Promise.resolve();}
           if(name==="request"){tasks.push(payload.req);return new Promise(()=>{});}
         }},
@@ -621,9 +620,7 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     events.live({payload:{stream,kind:"audio_paused",paused:true,taskActive:true}});
     await ids.mic.onclick({isTrusted:true});
     assert.equal(nativeCalls.filter(([k])=>k==="start").length,2,"unmute must restart native WASAPI mic");
-    assert.equal(nativeCalls.filter(([k,v])=>k==="gate"&&v).length,1);
     events.live({payload:{stream,kind:"state",on:true}});
-    assert.equal(nativeCalls.filter(([k,v])=>k==="gate"&&v).length,2);
     events.live({payload:{stream,kind:"status",label:"Listening"}});
     assert.equal(JSON.stringify(liveAudio),JSON.stringify([{stream,active:false},{stream,active:true}]));
     const idleTimers=[...timers].filter(([,ms])=>ms===5*60*1000);

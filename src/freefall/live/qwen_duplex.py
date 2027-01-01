@@ -1510,6 +1510,7 @@ class QwenDuplex:
                     user_text=kwargs["user_text"]
                     or ("" if pcm else a.context.latest_turn_text() or "Inspect the latest screen and act."),
                     on_delta=deliver,
+                    tool_outputs=kwargs.get("tool_outputs"),
                 )
             finally:
                 still_owner_epoch = epoch == self.wire_epoch and not getattr(a, "_closed", False)

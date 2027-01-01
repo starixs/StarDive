@@ -21,7 +21,7 @@ import unicodedata
 import weakref
 from contextlib import suppress
 from dataclasses import dataclass
-from typing import AsyncIterator, Awaitable, Callable
+from typing import AsyncIterator, Awaitable, Callable, Sequence
 
 import certifi
 from websockets.asyncio.client import ClientConnection
@@ -547,18 +547,72 @@ def _is_session_param_rejection(error: object) -> bool:
     )
 
 
+QWEN_RUN_DSL_TOOL: dict[str, object] = {
+    "type": "function",
+    "name": "run_dsl",
+    "description": (
+        "执行 StarDive 桌面操控、视觉聚焦、屏幕标注、多选确认或高危确认命令。"
+        "把一行或多行原有 DSL 指令填入 dsl 字段（每行一条命令，如 'open 飞书' 或 'click 500 500'）。"
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "dsl": {
+                "type": "string",
+                "description": "一行或多行 StarDive DSL 操控指令，每行一条。",
+            }
+        },
+        "required": ["dsl"],
+    },
+}
+
+
+def _decode_audio_delta(ev: dict[str, object]) -> bytes:
+    raw = ev.get("delta") or ev.get("audio") or ""
+    if not isinstance(raw, str) or not raw:
+        return b""
+    try:
+        return base64.b64decode(raw)
+    except Exception:
+        return b""
+
+
+def _extract_dsl_from_tool_args(raw_args: str) -> str:
+    text = (raw_args or "").strip()
+    if not text:
+        return ""
+    try:
+        parsed = json.loads(text)
+    except Exception:
+        return ""
+    if isinstance(parsed, dict):
+        dsl = parsed.get("dsl")
+        if isinstance(dsl, str):
+            return dsl.strip()
+    return ""
+
+
 def _session_update(
     prompt: str,
     *,
     turn_detection: dict[str, object] | None = None,
     input_audio_transcription: dict[str, object] | None = None,
+    speak: bool = False,
+    voice: str = "Tina",
 ) -> str:
     session: dict[str, object] = {
-        "modalities": ["text"],
+        "modalities": ["text", "audio"] if speak else ["text"],
         "instructions": prompt,
         "input_audio_format": "pcm16",
         "turn_detection": turn_detection,
     }
+    if speak:
+        session["audio"] = {
+            "input": {"format": {"type": "pcm", "sample_rate": 16000}},
+            "output": {"format": {"type": "pcm", "sample_rate": 24000}, "voice": voice},
+        }
+        session["tools"] = [QWEN_RUN_DSL_TOOL]
+        session["tool_choice"] = "auto"
     if input_audio_transcription is not None:
         session["input_audio_transcription"] = input_audio_transcription
     return json.dumps({"type": "session.update", "session": session})
@@ -669,6 +723,8 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         max_prestreamed_bytes: int = MAX_PRESTREAMED_BYTES,
         send_timeout_s: float = WS_SEND_TIMEOUT_S,
         close_timeout_s: float = WS_CLOSE_TIMEOUT_S,
+        speak: bool = False,
+        voice: str = "Tina",
     ) -> None:
         self.hosted_session = hosted_session
         self._authorization: _Authorization | None = None
@@ -676,6 +732,11 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         self.model = model
         self.host = host
         self.timeout_s = timeout_s
+        self.speak = bool(speak)
+        self.voice = (voice or "Tina").strip() or "Tina"
+        self.on_audio_delta: Callable[[bytes], Awaitable[None] | None] | None = None
+        self.last_tool_calls: list[tuple[str, str]] = []
+        self._ws_active_call_ids: set[str] = set()
         if prune_high_water is not None and not (max_hot_ws_turns and 0 < max_hot_ws_turns < prune_high_water):
             raise ValueError("prune_high_water requires a smaller positive max_hot_ws_turns")
         self.max_hot_ws_turns = max_hot_ws_turns
@@ -763,6 +824,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         self._ws_observed_image_tokens = 0
         self._ws_base_compactions = None
         self._ws_seen_item_ids.clear()
+        self._ws_active_call_ids.clear()
         self._goal_item_id = None
         self._pinned_audio_item_id = None
         self._stale_pinned_ids.clear()
@@ -918,7 +980,13 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
 
         await self._ws_send(
             ws,
-            _session_update(prompt, turn_detection=turn_detection, input_audio_transcription=transcription),
+            _session_update(
+                prompt,
+                turn_detection=turn_detection,
+                input_audio_transcription=transcription,
+                speak=self.speak,
+                voice=self.voice,
+            ),
         )
         ev = await wait_for_qwen_session(ws, "session.updated", timeout_s, on_error=check)
         if turn_detection is not None and isinstance(ev, dict):
@@ -1175,7 +1243,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             # Publish only after the latest instructions have been acknowledged.
             while self._handshake_ws is ws:
                 prompt = self._system_prompt
-                await self._ws_send(ws, _session_update(prompt))
+                await self._ws_send(ws, _session_update(prompt, speak=self.speak, voice=self.voice))
                 await wait_for_qwen_session(ws, "session.updated", on_error=check)
                 if self._handshake_ws is ws and prompt == self._system_prompt:
                     self._acked_system_prompt = prompt
@@ -1702,6 +1770,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         on_transcript_delta: Callable[[str], None] | None = None,
         on_transcript_completed: Callable[[str], None] | None = None,
         on_delta: Callable[[str], Awaitable[None] | None] | None = None,
+        on_audio_delta: Callable[[bytes], Awaitable[None] | None] | None = None,
         wait_for_transcript_s: float = 0.0,
     ) -> TurnTelemetry:
         """Read one DashScope native-VAD turn while audio/images stream concurrently."""
@@ -1729,6 +1798,12 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         t0: float | None = None
         first_tok_at: float | None = None
         acc: list[str] = []
+        spoken_acc: list[str] = []
+        pending_calls: dict[str, dict[str, str]] = {}
+        turn_tool_calls: list[tuple[str, str]] = []
+        emitted_call_ids: set[str] = set()
+        self.last_tool_calls = []
+        audio_cb = on_audio_delta or self.on_audio_delta
         cur_item_ids: list[str] = []
         seen_item_ids: set[str] = set()
         prior_item_ids: set[str] = set(self._ws_seen_item_ids)
@@ -1900,6 +1975,83 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     item = ev.get("item") or {}
                     if isinstance(item, dict):
                         _record_item(item.get("id"), output=True)
+                        if item.get("type") == "function_call":
+                            cid = str(item.get("call_id") or item.get("id") or "")
+                            if cid:
+                                entry = pending_calls.setdefault(cid, {"name": "", "args": ""})
+                                name = str(item.get("name") or "")
+                                if name:
+                                    entry["name"] = name
+                                raw_args = item.get("arguments")
+                                if isinstance(raw_args, str) and raw_args:
+                                    entry["args"] = raw_args
+                elif et == "response.function_call_arguments.delta":
+                    response_started = True
+                    _mark_stopped()
+                    cid = str(ev.get("call_id") or ev.get("item_id") or "")
+                    delta = str(ev.get("delta") or "")
+                    if cid and delta:
+                        entry = pending_calls.setdefault(cid, {"name": str(ev.get("name") or ""), "args": ""})
+                        entry["args"] += delta
+                    remaining = min(self.timeout_s, max(0.0, max_stream_budget - stream_elapsed))
+                elif et == "response.function_call_arguments.done":
+                    response_started = True
+                    _mark_stopped()
+                    cid = str(ev.get("call_id") or ev.get("item_id") or "")
+                    entry = pending_calls.pop(cid, {"name": "", "args": ""}) if cid else {"name": "", "args": ""}
+                    name = str(ev.get("name") or entry.get("name") or "")
+                    raw_args = str(ev.get("arguments") or entry.get("args") or "")
+                    if (not name or name == "run_dsl") and (not cid or cid not in emitted_call_ids):
+                        dsl = _extract_dsl_from_tool_args(raw_args)
+                        if dsl:
+                            if cid:
+                                emitted_call_ids.add(cid)
+                                self._ws_active_call_ids.add(cid)
+                            turn_tool_calls.append((cid, dsl))
+                            self.last_tool_calls = list(turn_tool_calls)
+                            if first_tok_at is None:
+                                first_tok_at = time.monotonic()
+                                tel.ttft_ms = (first_tok_at - (t0 or first_tok_at)) * 1000.0
+                                if not steering and not self._active_voice_goal and self._prestreamed:
+                                    self._pinned_voice_pcm = bytes(self._prestreamed[:_MAX_GOAL_PCM])
+                                    self._goal_context = weakref.ref(context)
+                                    self._goal_step = context.step_count
+                            chunk = dsl + "\n"
+                            acc.append(chunk)
+                            remaining = min(self.timeout_s, max(0.0, max_stream_budget - stream_elapsed))
+                            if on_delta is not None:
+                                pending_cb = on_delta(chunk)
+                                if pending_cb is not None:
+                                    await pending_cb
+                elif et in ("response.audio.delta", "response.output_audio.delta"):
+                    response_started = True
+                    _mark_stopped()
+                    pcm = _decode_audio_delta(ev)
+                    if pcm:
+                        remaining = min(self.timeout_s, max(0.0, max_stream_budget - stream_elapsed))
+                        if audio_cb is not None and not (cancel_event is not None and cancel_event.is_set()):
+                            pending_audio = audio_cb(pcm)
+                            if inspect.isawaitable(pending_audio):
+                                await pending_audio
+                elif et in ("response.audio_transcript.delta", "response.output_audio_transcript.delta"):
+                    response_started = True
+                    _mark_stopped()
+                    t_delta = str(ev.get("delta") or "")
+                    if t_delta:
+                        if first_tok_at is None:
+                            first_tok_at = time.monotonic()
+                            tel.ttft_ms = (first_tok_at - (t0 or first_tok_at)) * 1000.0
+                            if not steering and not self._active_voice_goal and self._prestreamed:
+                                self._pinned_voice_pcm = bytes(self._prestreamed[:_MAX_GOAL_PCM])
+                                self._goal_context = weakref.ref(context)
+                                self._goal_step = context.step_count
+                        spoken_acc.append(t_delta)
+                        remaining = min(self.timeout_s, max(0.0, max_stream_budget - stream_elapsed))
+                elif et in ("response.audio_transcript.done", "response.output_audio_transcript.done"):
+                    if not spoken_acc:
+                        final_tr = str(ev.get("transcript") or ev.get("text") or "")
+                        if final_tr:
+                            spoken_acc.append(final_tr)
                 elif et == "response.text.delta":
                     response_started = True
                     _mark_stopped()
@@ -1921,15 +2073,45 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                                 await pending_cb
                 elif et == "response.done":
                     resp = ev.get("response") or {}
+                    status = resp.get("status")
                     for out_item in resp.get("output") or ():
                         if isinstance(out_item, dict):
                             _record_item(out_item.get("id"), output=True)
-                    status = resp.get("status")
+                            if out_item.get("type") == "function_call" and status not in (
+                                "cancelled",
+                                "canceled",
+                                "failed",
+                                "incomplete",
+                            ):
+                                cid = str(out_item.get("call_id") or out_item.get("id") or "")
+                                name = str(out_item.get("name") or "")
+                                if (not name or name == "run_dsl") and (not cid or cid not in emitted_call_ids):
+                                    dsl = _extract_dsl_from_tool_args(str(out_item.get("arguments") or ""))
+                                    if dsl:
+                                        if cid:
+                                            emitted_call_ids.add(cid)
+                                            self._ws_active_call_ids.add(cid)
+                                        turn_tool_calls.append((cid, dsl))
+                                        chunk = dsl + "\n"
+                                        acc.append(chunk)
+                                        if on_delta is not None:
+                                            pending_cb = on_delta(chunk)
+                                            if pending_cb is not None:
+                                                await pending_cb
+                    self.last_tool_calls = list(turn_tool_calls)
                     if status in ("cancelled", "canceled"):
                         tel.cancelled = True
                         tel.error = "response_cancelled"
                     elif status in ("failed", "incomplete"):
                         tel.error = f"response_{status}"
+                    elif not turn_tool_calls and not acc and spoken_acc:
+                        spoken_text = "".join(spoken_acc).strip()
+                        if spoken_text:
+                            acc.append(spoken_text)
+                            if on_delta is not None:
+                                pending_cb = on_delta(spoken_text)
+                                if pending_cb is not None:
+                                    await pending_cb
                     usage = resp.get("usage") or {}
                     tel.input_tokens = int(usage.get("input_tokens") or 0)
                     tel.output_tokens = int(usage.get("output_tokens") or 0)
@@ -2101,6 +2283,8 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         prestreamed_audio: bool = False,
         recalled_frame: ScaledFrame | None = None,
         required_prefix_bytes: int | None = None,
+        tool_outputs: Sequence[tuple[str, str]] | None = None,
+        on_audio_delta: Callable[[bytes], Awaitable[None] | None] | None = None,
     ) -> AsyncIterator[str]:
         if required_prefix_bytes is not None:
             if self._ws is None or len(self._prestreamed) != required_prefix_bytes:
@@ -2151,7 +2335,16 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         recoverable_drop = False
         try:
             async for delta in self._stream(
-                ws, context, frame, user_text, audio_pcm, cancel_event, prestreamed_audio, recalled_frame
+                ws,
+                context,
+                frame,
+                user_text,
+                audio_pcm,
+                cancel_event,
+                prestreamed_audio,
+                recalled_frame,
+                tool_outputs=tool_outputs,
+                on_audio_delta=on_audio_delta,
             ):
                 yield delta
             completed = not (self.last_telemetry.cancelled or self.last_telemetry.error)
@@ -2188,6 +2381,9 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         cancel_event: asyncio.Event | None,
         prestreamed_audio: bool,
         recalled_frame: ScaledFrame | None,
+        *,
+        tool_outputs: Sequence[tuple[str, str]] | None = None,
+        on_audio_delta: Callable[[bytes], Awaitable[None] | None] | None = None,
     ) -> AsyncIterator[str]:
         if recalled_frame is None:
             recalled_frame = context.latest_recalled_frame()
@@ -2643,6 +2839,32 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 base_text = user_text or context.latest_turn_text() or "Inspect the latest screen and act."
                 turn_text = f"{anchor}\n{base_text}"
             else:
+                turn_text = user_text or context.latest_turn_text() or "Inspect the latest screen and act."
+                valid_tool_outputs = [
+                    (str(cid), str(out))
+                    for cid, out in (tool_outputs or ())
+                    if cid and str(cid) in self._ws_active_call_ids
+                ]
+                if valid_tool_outputs:
+                    for idx_out, (cid, out_text) in enumerate(valid_tool_outputs):
+                        self._ws_active_call_ids.discard(cid)
+                        payload_obj: dict[str, object] = {"ok": True, "receipt": out_text}
+                        if idx_out == len(valid_tool_outputs) - 1 and turn_text and turn_text != out_text:
+                            payload_obj["context"] = turn_text
+                        await self._ws_send(
+                            ws,
+                            json.dumps(
+                                {
+                                    "type": "conversation.item.create",
+                                    "item": {
+                                        "type": "function_call_output",
+                                        "call_id": cid,
+                                        "output": json.dumps(payload_obj, ensure_ascii=False),
+                                    },
+                                },
+                                ensure_ascii=False,
+                            ),
+                        )
                 silence = b"\x00" * (CHUNK_BYTES * 2)
                 await self._ws_send(
                     ws,
@@ -2655,26 +2877,49 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     await _send_image(recalled_frame)
                 if frame is not None:
                     await _send_image(frame)
-                turn_text = user_text or context.latest_turn_text() or "Inspect the latest screen and act."
-            await self._ws_send(
-                ws,
-                json.dumps(
-                    {
-                        "type": "conversation.item.create",
-                        "item": {
-                            "type": "message",
-                            "role": "user",
-                            "content": [{"type": "input_text", "text": turn_text}],
-                        },
-                    }
-                ),
-            )
-            t0 = time.monotonic()
-            await self._ws_send(ws, json.dumps({"type": "input_audio_buffer.commit"}))
-            await self._ws_send(ws, json.dumps({"type": "response.create"}))
+                if not valid_tool_outputs:
+                    await self._ws_send(
+                        ws,
+                        json.dumps(
+                            {
+                                "type": "conversation.item.create",
+                                "item": {
+                                    "type": "message",
+                                    "role": "user",
+                                    "content": [{"type": "input_text", "text": turn_text}],
+                                },
+                            }
+                        ),
+                    )
+                t0 = time.monotonic()
+                await self._ws_send(ws, json.dumps({"type": "input_audio_buffer.commit"}))
+                await self._ws_send(ws, json.dumps({"type": "response.create"}))
+            if replay_pinned_pcm:
+                await self._ws_send(
+                    ws,
+                    json.dumps(
+                        {
+                            "type": "conversation.item.create",
+                            "item": {
+                                "type": "message",
+                                "role": "user",
+                                "content": [{"type": "input_text", "text": turn_text}],
+                            },
+                        }
+                    ),
+                )
+                t0 = time.monotonic()
+                await self._ws_send(ws, json.dumps({"type": "input_audio_buffer.commit"}))
+                await self._ws_send(ws, json.dumps({"type": "response.create"}))
 
         first_tok_at: float | None = None
         acc: list[str] = []
+        spoken_acc: list[str] = []
+        pending_calls: dict[str, dict[str, str]] = {}
+        turn_tool_calls: list[tuple[str, str]] = []
+        emitted_call_ids: set[str] = set()
+        self.last_tool_calls = []
+        audio_cb = on_audio_delta or self.on_audio_delta
         cur_item_ids: list[str] = []
         seen_item_ids: set[str] = set()
         audio_item = ""
@@ -2754,6 +2999,84 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 item = ev.get("item") or {}
                 if isinstance(item, dict):
                     _record_item(item.get("id"))
+                    if item.get("type") == "function_call":
+                        cid = str(item.get("call_id") or item.get("id") or "")
+                        if cid:
+                            entry = pending_calls.setdefault(cid, {"name": "", "args": ""})
+                            name = str(item.get("name") or "")
+                            if name:
+                                entry["name"] = name
+                            raw_args = item.get("arguments")
+                            if isinstance(raw_args, str) and raw_args:
+                                entry["args"] = raw_args
+            elif et == "response.function_call_arguments.delta":
+                cid = str(ev.get("call_id") or ev.get("item_id") or "")
+                delta = str(ev.get("delta") or "")
+                if cid and delta:
+                    entry = pending_calls.setdefault(cid, {"name": str(ev.get("name") or ""), "args": ""})
+                    entry["args"] += delta
+                remaining = min(self.timeout_s, max(0.0, max_stream_budget - stream_elapsed))
+            elif et == "response.function_call_arguments.done":
+                cid = str(ev.get("call_id") or ev.get("item_id") or "")
+                entry = pending_calls.pop(cid, {"name": "", "args": ""}) if cid else {"name": "", "args": ""}
+                name = str(ev.get("name") or entry.get("name") or "")
+                raw_args = str(ev.get("arguments") or entry.get("args") or "")
+                if (not name or name == "run_dsl") and (not cid or cid not in emitted_call_ids):
+                    dsl = _extract_dsl_from_tool_args(raw_args)
+                    if dsl:
+                        if cid:
+                            emitted_call_ids.add(cid)
+                            self._ws_active_call_ids.add(cid)
+                        turn_tool_calls.append((cid, dsl))
+                        self.last_tool_calls = list(turn_tool_calls)
+                        if first_tok_at is None:
+                            first_tok_at = time.monotonic()
+                            tel.ttft_ms = (first_tok_at - t0) * 1000.0
+                            if (
+                                has_audio
+                                and not getattr(context, "steering", False)
+                                and not self._active_voice_goal
+                                and not replayed_as_goal_item
+                                and turn_audio_pcm
+                            ):
+                                self._pinned_voice_pcm = turn_audio_pcm[:_MAX_GOAL_PCM]
+                                self._goal_context = weakref.ref(context)
+                                self._goal_step = context.step_count
+                        chunk = dsl + "\n"
+                        acc.append(chunk)
+                        remaining = min(self.timeout_s, max(0.0, max_stream_budget - stream_elapsed))
+                        yield chunk
+            elif et in ("response.audio.delta", "response.output_audio.delta"):
+                pcm = _decode_audio_delta(ev)
+                if pcm:
+                    remaining = min(self.timeout_s, max(0.0, max_stream_budget - stream_elapsed))
+                    if audio_cb is not None and not (cancel_event is not None and cancel_event.is_set()):
+                        pending_audio = audio_cb(pcm)
+                        if inspect.isawaitable(pending_audio):
+                            await pending_audio
+            elif et in ("response.audio_transcript.delta", "response.output_audio_transcript.delta"):
+                t_delta = str(ev.get("delta") or "")
+                if t_delta:
+                    if first_tok_at is None:
+                        first_tok_at = time.monotonic()
+                        tel.ttft_ms = (first_tok_at - t0) * 1000.0
+                        if (
+                            has_audio
+                            and not getattr(context, "steering", False)
+                            and not self._active_voice_goal
+                            and not replayed_as_goal_item
+                            and turn_audio_pcm
+                        ):
+                            self._pinned_voice_pcm = turn_audio_pcm[:_MAX_GOAL_PCM]
+                            self._goal_context = weakref.ref(context)
+                            self._goal_step = context.step_count
+                    spoken_acc.append(t_delta)
+                    remaining = min(self.timeout_s, max(0.0, max_stream_budget - stream_elapsed))
+            elif et in ("response.audio_transcript.done", "response.output_audio_transcript.done"):
+                if not spoken_acc:
+                    final_tr = str(ev.get("transcript") or ev.get("text") or "")
+                    if final_tr:
+                        spoken_acc.append(final_tr)
             elif et == "response.text.delta":
                 delta = ev.get("delta") or ""
                 if delta:
@@ -2777,15 +3100,39 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     yield delta
             elif et == "response.done":
                 resp = ev.get("response") or {}
+                status = resp.get("status")
                 for out_item in resp.get("output") or ():
                     if isinstance(out_item, dict):
                         _record_item(out_item.get("id"))
-                status = resp.get("status")
+                        if out_item.get("type") == "function_call" and status not in (
+                            "cancelled",
+                            "canceled",
+                            "failed",
+                            "incomplete",
+                        ):
+                            cid = str(out_item.get("call_id") or out_item.get("id") or "")
+                            name = str(out_item.get("name") or "")
+                            if (not name or name == "run_dsl") and (not cid or cid not in emitted_call_ids):
+                                dsl = _extract_dsl_from_tool_args(str(out_item.get("arguments") or ""))
+                                if dsl:
+                                    if cid:
+                                        emitted_call_ids.add(cid)
+                                        self._ws_active_call_ids.add(cid)
+                                    turn_tool_calls.append((cid, dsl))
+                                    chunk = dsl + "\n"
+                                    acc.append(chunk)
+                                    yield chunk
+                self.last_tool_calls = list(turn_tool_calls)
                 if status in ("cancelled", "canceled"):
                     tel.cancelled = True
                     tel.error = "response_cancelled"
                 elif status in ("failed", "incomplete"):
                     tel.error = f"response_{status}"
+                elif not turn_tool_calls and not acc and spoken_acc:
+                    spoken_text = "".join(spoken_acc).strip()
+                    if spoken_text:
+                        acc.append(spoken_text)
+                        yield spoken_text
                 usage = resp.get("usage") or {}
                 tel.input_tokens = int(usage.get("input_tokens") or 0)
                 tel.output_tokens = int(usage.get("output_tokens") or 0)

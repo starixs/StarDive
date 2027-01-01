@@ -3880,7 +3880,6 @@ function island(){
           return false;
         }
         if(connected&&!call.pendingAudio){
-          Promise.resolve(invoke("native_mic_gate",{stream:id,open:true})).catch(()=>{});
           voiceSignal("listening");
           startAudioWatchdog();
         }
@@ -4079,7 +4078,6 @@ function island(){
         }
         call.pendingAudio=null;
         syncPlayback();
-        if(mut_native.active)Promise.resolve(invoke("native_mic_gate",{stream:id,open:Boolean(connected&&!muted)})).catch(()=>{});
         syncMicButton();
         signal?.update();
         if(connected&&!muted){voiceSignal("listening");scheduleIdlePause(true);if(mut_native.active)startAudioWatchdog();view?.status("正在聆听","","listening");}
@@ -4094,7 +4092,6 @@ function island(){
         live.pausedByIdleSilence=pausedByIdleSilence;
         if(muted){clearIdlePauseTimer();stopMicCapture();}
         else {
-          if(mut_native.active)Promise.resolve(invoke("native_mic_gate",{stream:id,open:Boolean(connected)})).catch(()=>{});
           signal?.update();
           scheduleIdlePause(true);
         }

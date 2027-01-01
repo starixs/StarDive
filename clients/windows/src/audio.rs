@@ -295,16 +295,16 @@ impl LinearResampler {
 
 /// Local real-time Acoustic Echo Canceller (AEC):
 ///
-/// 1. Tracks coarse speaker-to-mic acoustic/driver latency up to 120 ms via a
-///    decimated cross-correlation lag estimator so laptop speaker paths align
-///    automatically even when WASAPI capture and loopback clocks start apart.
+/// 1. Tracks coarse speaker-to-mic acoustic/driver latency up to 250 ms via a
+///    decimated cross-correlation lag estimator so laptop, USB, and Bluetooth
+///    speaker paths align automatically without relying on OS APOs.
 /// 2. Runs a 768-tap (32 ms @ 24 kHz) Normalized LMS adaptive filter centered
 ///    around the estimated lag to subtract linear speaker echo.
-/// 3. Uses a correlation + energy double-talk detector to freeze filter
-///    adaptation during user speech so the owner's CAM++ voiceprint is never
-///    distorted.
-/// 4. Applies gentle residual echo suppression only when far-end speaker audio
-///    is active and no near-end double-talk is present.
+/// 3. Uses a correlation + energy double-talk detector (gated by a convergence
+///    latch so cold start never self-freezes) to freeze filter adaptation
+///    during user speech so owner voice is never distorted.
+/// 4. Aligns with macOS `PlaybackEcho`: 100% unity pass-through of near-end
+///    residual (no 0.18 gain ducking) so quiet barge-in survives dominant echo.
 pub struct LocalAec {
     filter_len: usize,
     max_delay: usize,
@@ -320,13 +320,14 @@ pub struct LocalAec {
     decim_far: VecDeque<f32>,
     decim_near: VecDeque<f32>,
     samples_since_lag: usize,
-    /// Smoothed power envelopes for double-talk detection and residual gating.
+    /// Smoothed power envelopes for double-talk detection.
     far_env: f32,
+    delayed_far_env: f32,
     near_env: f32,
     err_env: f32,
     echo_env: f32,
-    /// Residual suppression gain smoothed to avoid pumping artifacts.
-    gain: f32,
+    /// Latches once NLMS achieves real echo reduction so cold convergence cannot self-freeze.
+    converged: bool,
     /// Diagnostic counters.
     processed_samples: u64,
     far_active_samples: u64,
@@ -339,11 +340,11 @@ impl Default for LocalAec {
 }
 
 impl LocalAec {
-    /// 768 taps @ 24 kHz = 32 ms linear tail; up to 2400 samples (100 ms) coarse lag.
+    /// 768 taps @ 24 kHz = 32 ms linear tail; up to 6000 samples (250 ms) coarse lag.
     pub const FILTER_LEN: usize = 768;
-    pub const MAX_DELAY_SAMPLES: usize = 2400;
+    pub const MAX_DELAY_SAMPLES: usize = 6000;
     const DECIM: usize = 4;
-    const LAG_WINDOW_DECIM: usize = 1200; // 200 ms @ 6 kHz
+    const LAG_WINDOW_DECIM: usize = 2000; // 333 ms @ 6 kHz (> 250 ms max lag + eval margin)
     const LAG_UPDATE_INTERVAL: usize = 4800; // every 200 ms @ 24 kHz
 
     pub fn new() -> Self {
@@ -360,10 +361,11 @@ impl LocalAec {
             decim_near: VecDeque::with_capacity(Self::LAG_WINDOW_DECIM + 64),
             samples_since_lag: 0,
             far_env: 0.0,
+            delayed_far_env: 0.0,
             near_env: 0.0,
             err_env: 0.0,
             echo_env: 0.0,
-            gain: 1.0,
+            converged: false,
             processed_samples: 0,
             far_active_samples: 0,
         }
@@ -386,10 +388,11 @@ impl LocalAec {
         self.decim_near.clear();
         self.samples_since_lag = 0;
         self.far_env = 0.0;
+        self.delayed_far_env = 0.0;
         self.near_env = 0.0;
         self.err_env = 0.0;
         self.echo_env = 0.0;
-        self.gain = 1.0;
+        self.converged = false;
     }
 
     pub fn estimated_delay_samples(&self) -> usize {
@@ -428,7 +431,7 @@ impl LocalAec {
         self.samples_since_lag += len;
         if self.samples_since_lag >= Self::LAG_UPDATE_INTERVAL
             && self.decim_far.len() >= Self::LAG_WINDOW_DECIM
-            && self.far_env > 1e-5
+            && self.far_env.max(self.delayed_far_env) > 1e-5
         {
             self.samples_since_lag = 0;
             self.update_coarse_delay();
@@ -445,24 +448,26 @@ impl LocalAec {
             let d = near[i];
             self.far_hist[self.far_pos] = x;
 
+            let start = (self.far_pos + hist_len - delay) % hist_len;
+            let x_delayed = self.far_hist[start];
             self.far_env = 0.995 * self.far_env + 0.005 * (x * x);
+            self.delayed_far_env = 0.995 * self.delayed_far_env + 0.005 * (x_delayed * x_delayed);
             self.near_env = 0.995 * self.near_env + 0.005 * (d * d);
             self.processed_samples += 1;
 
-            let far_active = self.far_env > FAR_ACTIVE_THRESH;
+            let ref_env = self.far_env.max(self.delayed_far_env);
+            let far_active = ref_env > FAR_ACTIVE_THRESH;
             if !far_active {
-                // Unity pass-through when speakers are silent: zero impact on voiceprint.
-                self.gain = 0.95 * self.gain + 0.05 * 1.0;
+                // Unity pass-through when speakers are silent.
                 self.err_env = 0.995 * self.err_env + 0.005 * (d * d);
                 self.echo_env *= 0.99;
-                near[i] = d * self.gain;
+                near[i] = d;
                 self.far_pos = (self.far_pos + 1) % hist_len;
                 continue;
             }
             self.far_active_samples += 1;
 
             // Compute predicted echo `y = w^T x_delayed` and reference energy `norm`.
-            let start = (self.far_pos + hist_len - delay) % hist_len;
             let mut y = 0.0f32;
             let mut norm = EPS;
             let mut p = start;
@@ -476,13 +481,18 @@ impl LocalAec {
             let err = d - y;
             self.echo_env = 0.995 * self.echo_env + 0.005 * (y * y);
             self.err_env = 0.995 * self.err_env + 0.005 * (err * err);
+            if !self.converged && self.echo_env > 1e-5 && self.err_env < 0.35 * self.echo_env {
+                self.converged = true;
+            }
 
             // Double-talk detector: freeze adaptation if residual power strongly
-            // exceeds far-end energy or predicted echo energy (user speaking over audio).
-            let near_much_louder = self.near_env > 4.0 * self.far_env.max(1e-5);
-            let strong_double_talk = self.echo_env > 1e-5 && self.err_env > 2.2 * self.echo_env && self.err_env > 1e-4;
+            // exceeds time-aligned far-end energy or (once converged) predicted echo energy.
+            let near_much_louder = self.near_env > 4.0 * ref_env.max(1e-5);
+            let strong_double_talk =
+                self.converged && self.echo_env > 1e-5 && self.err_env > 2.2 * self.echo_env && self.err_env > 1e-4;
             if !near_much_louder && !strong_double_talk {
-                let step = (MU * err) / norm;
+                let mu = if self.converged { 0.15 } else { MU };
+                let step = (mu * err) / norm;
                 let mut p = start;
                 for w in &mut self.weights {
                     let xv = self.far_hist[p];
@@ -491,17 +501,9 @@ impl LocalAec {
                 }
             }
 
-            // Gentle residual echo suppressor (only when filter has locked onto echo
-            // and near-end user is not speaking over it).
-            let target_gain = if !strong_double_talk && self.echo_env > 2e-5 {
-                let ratio = self.err_env / (self.err_env + 1.8 * self.echo_env + 1e-6);
-                ratio.clamp(0.18, 1.0)
-            } else {
-                1.0
-            };
-            let coeff = if target_gain < self.gain { 0.02 } else { 0.08 };
-            self.gain += coeff * (target_gain - self.gain);
-            near[i] = (err * self.gain).clamp(-1.0, 1.0);
+            // macOS PlaybackEcho parity: pure linear echo subtraction with 100% unity
+            // pass-through of near-end residual (no 0.18 residual gain ducking).
+            near[i] = err.clamp(-1.0, 1.0);
 
             self.far_pos = (self.far_pos + 1) % hist_len;
         }
@@ -554,6 +556,7 @@ impl LocalAec {
             if desired.abs_diff(self.delay_samples) > 192 {
                 self.delay_samples = desired;
                 self.weights.fill(0.0);
+                self.converged = false;
             }
         }
     }
@@ -1018,6 +1021,116 @@ mod tests {
         assert!(
             tail_err < 0.02,
             "silent far-end must pass owner voice without distortion, max err={tail_err}"
+        );
+    }
+
+    #[test]
+    fn local_aec_cancels_long_delay_and_preserves_double_talk() {
+        let mut aec = LocalAec::new();
+        let n = TARGET_SAMPLE_RATE as usize * 3; // 3.0 seconds
+        let mut rng = 0x9876_5432u32;
+        let far: Vec<f32> = (0..n)
+            .map(|i| {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                let white = ((rng >> 16) as f32 / 32768.0) - 1.0;
+                let env = 0.5 + 0.5 * (2.0 * std::f32::consts::PI * 2.5 * i as f32 / TARGET_SAMPLE_RATE as f32).sin();
+                white * 0.35 * env
+            })
+            .collect();
+
+        // 120 ms acoustic lag (2880 samples @ 24 kHz) — exceeds legacy 100 ms limit.
+        let acoustic_delay = 2880usize;
+        let mut mic = vec![0.0f32; n];
+        let double_talk_start = n * 2 / 3;
+        let mut near_voice = vec![0.0f32; n];
+        for i in acoustic_delay + 64..n {
+            let echo = 0.55 * far[i - acoustic_delay] - 0.18 * far[i - acoustic_delay - 29]
+                + 0.09 * far[i - acoustic_delay - 61];
+            let voice = if i >= double_talk_start {
+                0.35 * (2.0 * std::f32::consts::PI * 280.0 * i as f32 / TARGET_SAMPLE_RATE as f32).sin()
+            } else {
+                0.0
+            };
+            near_voice[i] = voice;
+            mic[i] = echo + voice;
+        }
+        let echo_window = (n / 3)..double_talk_start;
+        let mic_echo_pow: f32 = mic[echo_window.clone()].iter().map(|v| v * v).sum::<f32>() / echo_window.len() as f32;
+
+        for start in (0..n).step_by(240) {
+            let end = (start + 240).min(n);
+            aec.process_in_place(&mut mic[start..end], &far[start..end]);
+        }
+        let residual_pow: f32 = mic[echo_window.clone()].iter().map(|v| v * v).sum::<f32>() / echo_window.len() as f32;
+        let erle_db = 10.0 * (mic_echo_pow / residual_pow.max(1e-9)).log10();
+        assert!(
+            erle_db > 12.0,
+            "expected >12 dB ERLE at 120 ms lag, got {erle_db:.2} dB (delay={})",
+            aec.estimated_delay_samples()
+        );
+        // Verify near-end double-talk energy survives strongly.
+        let dt_out_pow: f32 =
+            mic[double_talk_start..].iter().map(|v| v * v).sum::<f32>() / (n - double_talk_start) as f32;
+        let dt_voice_pow: f32 =
+            near_voice[double_talk_start..].iter().map(|v| v * v).sum::<f32>() / (n - double_talk_start) as f32;
+        assert!(
+            dt_out_pow > 0.35 * dt_voice_pow,
+            "double-talk speech must not be gated out: out={dt_out_pow:.5} voice={dt_voice_pow:.5}"
+        );
+    }
+
+    #[test]
+    fn local_aec_preserves_quiet_barge_in_under_dominant_echo() {
+        // Mirrors macOS `quietBargeInSurvivesDominantEcho`: quiet near-end barge-in
+        // during loud playback must pass through without 0.18 residual gain ducking.
+        let mut aec = LocalAec::new();
+        let train_n = TARGET_SAMPLE_RATE as usize * 2; // 2.0 s echo lock
+        let talk_n = TARGET_SAMPLE_RATE as usize / 2; // 0.5 s simultaneous quiet barge-in
+        let total = train_n + talk_n;
+        let mut rng = 0x51a7_d10eu32;
+        let far: Vec<f32> = (0..total)
+            .map(|i| {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                let white = ((rng >> 16) as f32 / 32768.0) - 1.0;
+                let env = 0.6 + 0.4 * (2.0 * std::f32::consts::PI * 2.5 * i as f32 / TARGET_SAMPLE_RATE as f32).sin();
+                white * 0.4 * env
+            })
+            .collect();
+
+        let delay = 840usize; // 35 ms
+        let mut mic = vec![0.0f32; total];
+        for i in delay + 48..total {
+            mic[i] = 0.65 * far[i - delay] - 0.2 * far[i - delay - 19];
+        }
+        let quiet_user: Vec<f32> = (0..talk_n)
+            .map(|k| (2.0 * std::f32::consts::PI * 320.0 * k as f32 / TARGET_SAMPLE_RATE as f32).sin() * 0.05)
+            .collect();
+        for (k, &u) in quiet_user.iter().enumerate() {
+            mic[train_n + k] += u;
+        }
+
+        for start in (0..total).step_by(240) {
+            let end = (start + 240).min(total);
+            aec.process_in_place(&mut mic[start..end], &far[start..end]);
+        }
+
+        let user_pow: f32 = quiet_user.iter().map(|v| v * v).sum::<f32>() / talk_n as f32;
+        let out_pow: f32 = mic[train_n..].iter().map(|v| v * v).sum::<f32>() / talk_n as f32;
+        let err_pow: f32 = mic[train_n..]
+            .iter()
+            .zip(&quiet_user)
+            .map(|(out, u)| {
+                let d = out - u;
+                d * d
+            })
+            .sum::<f32>()
+            / talk_n as f32;
+        let rms_ratio = (out_pow / user_pow.max(1e-9)).sqrt();
+        assert!(
+            err_pow < user_pow * 0.20,
+            "quiet barge-in must survive dominant echo without gain ducking (err/user={:.3}, rms_kept={:.1}%)",
+            err_pow / user_pow,
+            rms_ratio * 100.0
         );
     }
 

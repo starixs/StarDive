@@ -59,6 +59,64 @@ pub const OWNER_TOKEN_ENV: &str = "FREEFALL_OWNER_TOKEN";
 pub const SECRETS_STDIN_ENV: &str = "FREEFALL_SECRETS_STDIN";
 /// Environment variable instructing the Brain to exit immediately on stdin EOF.
 pub const EXIT_WITH_APP_ENV: &str = "FREEFALL_EXIT_WITH_APP";
+/// Optional non-secret opt-in enabling Qwen native voice output (`STARDIVE_QWEN_NATIVE_AUDIO=1`).
+pub const QWEN_NATIVE_AUDIO_ENV: &str = "STARDIVE_QWEN_NATIVE_AUDIO";
+const VOICE_OPT_IN_FILE: &str = "voice-ab.env";
+
+fn parse_env_bool(raw: &str) -> bool {
+    matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+}
+
+/// Read whitelisted non-secret voice opt-in flags from an optional local `<root_dir>/voice-ab.env`.
+/// Refuses symlinks/reparse points and ignores any non-whitelisted or secret keys.
+pub(crate) fn load_voice_opt_in_env(root_dir: &Path) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let path = root_dir.join(VOICE_OPT_IN_FILE);
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return out;
+    };
+    if meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || !meta.is_file()
+    {
+        return out;
+    }
+    if meta.len() > 8 * 1024 {
+        return out;
+    }
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return out;
+    };
+    for line in raw.trim_start_matches('\u{feff}').lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if key.eq_ignore_ascii_case(QWEN_NATIVE_AUDIO_ENV) && parse_env_bool(val) {
+            out.insert(QWEN_NATIVE_AUDIO_ENV.to_string(), "1".to_string());
+        }
+    }
+    out
+}
+
+/// Whether Qwen native voice output is enabled via process env or `<exe_dir>/voice-ab.env`.
+pub(crate) fn qwen_native_audio_enabled() -> bool {
+    if std::env::var(QWEN_NATIVE_AUDIO_ENV).is_ok_and(|v| parse_env_bool(&v)) {
+        return true;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(root) = exe.parent() else {
+        return false;
+    };
+    load_voice_opt_in_env(root)
+        .get(QWEN_NATIVE_AUDIO_ENV)
+        .is_some_and(|v| parse_env_bool(v))
+}
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
@@ -1267,6 +1325,10 @@ pub fn build_child_env(
         }
     }
 
+    for (k, v) in load_voice_opt_in_env(&paths.root_dir) {
+        env.entry(k).or_insert(v);
+    }
+
     for (k, v) in &fingerprint.extra_env {
         let name = k.trim();
         let val = v.trim();
@@ -1304,6 +1366,9 @@ fn build_command(
 
 fn should_scrub_inherited_env(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
+    if upper == QWEN_NATIVE_AUDIO_ENV {
+        return false;
+    }
     ["STARDIVE_", "FREEFALL_", "SEEDDIVE_", "RAIXIS_", "PYTHON"]
         .iter()
         .any(|prefix| upper.starts_with(prefix))
@@ -2823,6 +2888,19 @@ mod tests {
             env_oss.get("FREEFALL_ARK_BASE_URL").map(String::as_str),
             Some("https://custom.example/v1")
         );
+
+        // Optional local voice-ab.env (with or without UTF-8 BOM) may ONLY set whitelisted
+        // non-secret Qwen native voice opt-in; secrets & edition overrides are strictly ignored.
+        std::fs::write(
+            paths.root_dir.join(VOICE_OPT_IN_FILE),
+            "\u{feff}STARDIVE_QWEN_NATIVE_AUDIO=1\nSTARDIVE_EDITION=opensource\nARK_API_KEY=leak\nSTARDIVE_NATIVE_VOICE_ROUTE=seed\n",
+        )
+        .unwrap();
+        let env_voiced = build_child_env(&inherited, &paths, &fp_official, &t1, &keys, true);
+        assert_eq!(env_voiced.get(QWEN_NATIVE_AUDIO_ENV).map(String::as_str), Some("1"));
+        assert_eq!(env_voiced.get("STARDIVE_EDITION").map(String::as_str), Some("official"));
+        assert!(!env_voiced.contains_key("ARK_API_KEY"));
+        assert!(!env_voiced.contains_key("STARDIVE_NATIVE_VOICE_ROUTE"));
         let payload_oss: serde_json::Value =
             serde_json::from_str(build_secrets_stdin_payload(&t2, &keys, &fp_official, false).trim()).unwrap();
         assert_eq!(payload_oss["owner_token"].as_str(), Some(t2.as_str()));

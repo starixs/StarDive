@@ -189,6 +189,7 @@ class NativeVoiceTurn:
     transcript: str = ""
     transcript_partial: str = ""
     output_ids: set[str] = field(default_factory=set)
+    tool_calls: list[tuple[str, str]] = field(default_factory=list)
     response_ready: asyncio.Event = field(default_factory=asyncio.Event)
     telemetry: TurnTelemetry | None = None
     error: BaseException | None = None
@@ -1278,8 +1279,9 @@ class QwenNativeVadDuplex:
             await self._discard(c, "stale_confirm")
             return
         actually_busy = self._is_agent_busy()
+        voice_playing = bool(getattr(a, "is_voice_playing", False))
         if (
-            actually_busy
+            (actually_busy or voice_playing)
             and not allow_short_barge_in
             and not c.audio_only_confirm
             and c.voiced_ms < self.barge_in_min_voiced_ms
@@ -1320,6 +1322,8 @@ class QwenNativeVadDuplex:
                 prev_turn_task = a._active_turn
                 a._interrupt_reason = "superseded"
                 a._discard_queued_turns("superseded")
+                if voice_playing:
+                    a._flush_voice_playback(cancel_actions=False)
                 a._cancel_event.set()
                 if prev_turn_task is not None and not prev_turn_task.done():
                     prev_turn_task.cancel()
@@ -1357,6 +1361,10 @@ class QwenNativeVadDuplex:
         else:
             c.barge_in = False
             c.steering = False
+            if voice_playing:
+                # Task/model already finished, but WASAPI speaker is still playing reply tail:
+                # flush speaker immediately on confirmed user speech onset without canceling actions.
+                a._flush_voice_playback(cancel_actions=False)
 
         # Enqueue all audio buffered since onset (pre-roll + onset + speaker-lock wait).
         buffered = bytes(c.pcm_buf)
@@ -1825,6 +1833,11 @@ class QwenNativeVadDuplex:
                 with suppress(asyncio.QueueFull):
                     c.delta_queue.put_nowait(delta)
 
+            async def _on_audio_delta(pcm: bytes) -> None:
+                if c.cancel_event.is_set() or self._closed:
+                    return
+                await a._on_native_audio_delta(pcm, ignore_cancel=True)
+
             read_extra: dict[str, Any] = {}
             if c.audio_only_confirm and self.enable_transcription and c.pending_confirm_verb == "quit_self":
                 read_extra["wait_for_transcript_s"] = 0.45
@@ -1846,12 +1859,14 @@ class QwenNativeVadDuplex:
                     on_transcript_delta=_on_transcript_delta,
                     on_transcript_completed=_on_transcript_completed,
                     on_delta=_on_delta,
+                    on_audio_delta=_on_audio_delta if getattr(a, "speak", False) else None,
                     output_ids=c.output_ids,
                     **read_extra,
                 )
             finally:
                 c.reading_response = False
             c.telemetry = tel
+            c.tool_calls = list(getattr(adapter, "last_tool_calls", ()))
 
             # Stop TX pump cleanly once reader finishes.
             c.stop_tx()
