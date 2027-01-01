@@ -1760,7 +1760,7 @@ class QwenDirectLiveAgent:
         policy = CompactionPolicy(max_hot_images=4, max_turns_before_compact=16)
         if hosted:
             if not session.voice_session_id:
-                raise ProviderError("缺少锐识语音会话，请重新启动监听。")
+                raise ProviderError("缺少锐识语音会话，请重新启动聆听。")
             self.adapter = QwenRealtimeAdapter(
                 "",
                 model=self.model,

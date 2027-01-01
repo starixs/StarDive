@@ -251,7 +251,7 @@ def test_hosted_text_input_emits_error_event_instead_of_say_on_hosted_and_teleme
         client = RecordingClient()
         client.frame(1)
         agent = make_hosted_agent(
-            client, RefusingAdapter(exc=wire.GatewayRefusal("锐识积分不足，请充值后恢复监听。", "turn", 402))
+            client, RefusingAdapter(exc=wire.GatewayRefusal("锐识积分不足，请充值后恢复聆听。", "turn", 402))
         )
         await agent._run_utterance(b"", user_note="帮我点按钮", text_input=True)
         says = [d for kind, d in client.events if kind == "say"]
