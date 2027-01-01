@@ -94,16 +94,19 @@ function islandMotion(mark,wave){
     }
     return (curveCache[key]=resample(raw,POINT_COUNT));
   }
-  // RoseInk: opaque #11171b -> #ffffff 64-tone LUT (exact IslandMark.swift).
-  const palette=(()=>{
-    const bg=[17,23,27],fg=[255,255,255],out=[];
+  // RoseInk: adaptive light (#fafbff -> #535a91) & dark (#1a1c28 -> #9ba6fa) 64-tone LUTs (exact IslandMark.swift).
+  const makeLut=(bg,fg)=>{
+    const out=[];
     for(let i=0;i<=64;i++){
       const k=i/64;
       out.push(`rgb(${Math.round(bg[0]+(fg[0]-bg[0])*k)},${Math.round(bg[1]+(fg[1]-bg[1])*k)},${Math.round(bg[2]+(fg[2]-bg[2])*k)})`);
     }
     return out;
-  })();
-  const tone=v=>palette[Math.min(64,Math.max(0,Math.round(v*64)))];
+  };
+  const lightPalette=makeLut([250,251,255],[83,90,145]);
+  const darkPalette=makeLut([26,28,40],[155,166,250]);
+  const darkMedia=matchMedia("(prefers-color-scheme:dark)");
+  const tone=v=>(darkMedia.matches?darkPalette:lightPalette)[Math.min(64,Math.max(0,Math.round(v*64)))];
 
   // RoseClock state (exact RosePath.swift).
   const clock={
@@ -392,6 +395,8 @@ function islandMotion(mark,wave){
     draw(performance.now());
   }
   reduced.onchange=()=>{const next=signal;signal="";update(next,active);};
+  if(darkMedia.addEventListener)darkMedia.addEventListener("change",()=>draw(performance.now()));
+  else darkMedia.onchange=()=>draw(performance.now());
   return {update,volume:rms=>{level=Math.max(0,Math.min(1,(Number(rms)||0)*5));}};
 }
 

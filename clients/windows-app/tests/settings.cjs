@@ -1291,22 +1291,22 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
     if(group===1&&tab){
       assert.equal((await page.locator("aside").boundingBox()).width,217);
       assert.ok((await page.locator("#tabs").boundingBox()).width>=248);
-      // Mac Theme.Palette's default paper variant, checked after the CSS cascade.
+      // Mac Theme.Palette's default paper variant (Lavender-Indigo), checked after the CSS cascade.
       const samples=[
-        ["#settings","backgroundColor","#ffffff","#16181d"],
-        ["aside","backgroundColor","#f5f6f8","#1e2128"],
-        ["nav .active","backgroundColor","#ffffff","#2b303b"],
-        ["nav .active svg","color","#0055d4","#6ba6ff"],
-        ["h1","color","#111318","#f5f6fa"],
-        ["#tabs","backgroundColor","#e8ebf1","#12141a"],
-        ["#tabs .active","backgroundColor","#ffffff","#2b303b"],
-        ["#voicePreferences .voiceCard","backgroundColor","#f5f6f8","#1e2128"],
-        ["#voicePreferences .voiceCard","borderTopColor","#e7e9ee","#2a2e38"],
-        ["#micDevice","backgroundColor","#ffffff","#2b303b"],
-        ["#micDevice","borderTopColor","#d2d6df","#3d4352"],
-        ["#micGuide","color","#525866","#b4bac6"],
-        ["#micMode","backgroundColor","#e8ebf1","#12141a"],
-        ["#pace","accentColor","#0066ff","#0d62e6"],
+        ["#settings","backgroundColor","#ffffff","#16171f"],
+        ["aside","backgroundColor","#f8f9fe","#1d1f2b"],
+        ["nav .active","backgroundColor","#ffffff","#282b3a"],
+        ["nav .active svg","color","#535a91","#9ba6fa"],
+        ["h1","color","#17171e","#f5f6fa"],
+        ["#tabs","backgroundColor","#efeff8","#12131b"],
+        ["#tabs .active","backgroundColor","#ffffff","#282b3a"],
+        ["#voicePreferences .voiceCard","backgroundColor","#f8f9fe","#1d1f2b"],
+        ["#voicePreferences .voiceCard","borderTopColor","#e7e7ef","#2c2f40"],
+        ["#micDevice","backgroundColor","#ffffff","#282b3a"],
+        ["#micDevice","borderTopColor","#d7d9e8","#3e4258"],
+        ["#micGuide","color","#5e5d6e","#b4b7c9"],
+        ["#micMode","backgroundColor","#efeff8","#12131b"],
+        ["#pace","accentColor","#56569d","#5d63b8"],
       ];
       for(const colorScheme of ["dark","light"]){
         await page.emulateMedia({colorScheme});

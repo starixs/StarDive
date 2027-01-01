@@ -31,48 +31,64 @@ public enum Theme {
     }
 
     public enum Palette {
-        // 10% Single-brightest accent family
+        // 10% Single-brightest accent family (Lavender-Indigo brand tokens aligned with StarDive Island)
         // Successive ink fragments compare their color before joining a stroke.
         private static let teal = dynamic(0x005D78, 0x007590)
-        private static let blue = dynamic(0x0066FF, 0x0D62E6)
-        public static var brand: Color { variant == .paper ? blue : teal }
-        public static var accent: Color { pair(brand: (0x005E78, 0x6AD6F7), paper: (0x0055D4, 0x6BA6FF)) }
-        public static var cyan: Color { pair(brand: (0x007D9D, 0x42D4FF), paper: (0x0066FF, 0x4D94FF)) }
-        public static var indigo: Color { pair(brand: (0x534B83, 0xB9B5E2), paper: (0x4F46E5, 0xA5B4FC)) }
-        public static var sky: Color { pair(brand: (0x006886, 0x76DBF8), paper: (0x0055D4, 0x6BA6FF)) }
-        public static var tint: Color { pair(brand: (0xE3F4F8, 0x133843), paper: (0xEBF3FF, 0x152B4D)) }
+        private static let indigoBrand = dynamic(0x56569D, 0x5D63B8)
+        public static var brand: Color { variant == .paper ? indigoBrand : teal }
+        public static var accent: Color { pair(brand: (0x005E78, 0x6AD6F7), paper: (0x535A91, 0x9BA6FA)) }
+        public static var cyan: Color { pair(brand: (0x007D9D, 0x42D4FF), paper: (0x666DA5, 0x8FB4FF)) }
+        public static var indigo: Color { pair(brand: (0x534B83, 0xB9B5E2), paper: (0x514283, 0xA894FF)) }
+        public static var sky: Color { pair(brand: (0x006886, 0x76DBF8), paper: (0x535A91, 0x9BA6FA)) }
+        public static var tint: Color { pair(brand: (0xE3F4F8, 0x133843), paper: (0xECEEFD, 0x25294A)) }
 
         // Semantic statuses
-        public static var hold: Color { pair(brand: (0x8C5000, 0xFFC56D), paper: (0x8F4F00, 0xFFBF66)) }
+        public static var hold: Color { pair(brand: (0x8C5000, 0xFFC56D), paper: (0x996023, 0xFFBF66)) }
         public static var holdDeep: Color { pair(brand: (0x7D4400, 0xF6BC58), paper: (0x7A4200, 0xF5B454)) }
-        public static var danger: Color { pair(brand: (0xB62D40, 0xFF8D9C), paper: (0xC22538, 0xFF8594)) }
-        public static var success: Color { pair(brand: (0x13694F, 0x7ED4B4), paper: (0x0E6B48, 0x6FD4A8)) }
+        public static var danger: Color { pair(brand: (0xB62D40, 0xFF8D9C), paper: (0xBC4257, 0xFF8594)) }
+        public static var success: Color { pair(brand: (0x13694F, 0x7ED4B4), paper: (0x217353, 0x6FD4A8)) }
 
         // 3-tier Ink hierarchy
-        public static var ink: Color { pair(brand: (0x161B1E, 0xF5F7F8), paper: (0x111318, 0xF5F6FA)) }
-        public static var ink2: Color { pair(brand: (0x4E575C, 0xBAC2C6), paper: (0x525866, 0xB4BAC6)) }
-        public static var ink3: Color { pair(brand: (0x646D72, 0x95A0A5), paper: (0x6B7280, 0x8C93A3)) }
-        public static var inkInverse: Color { pair(brand: (0xFFFFFF, 0x161B1E), paper: (0xFFFFFF, 0x111318)) }
+        public static var ink: Color { pair(brand: (0x161B1E, 0xF5F7F8), paper: (0x17171E, 0xF5F6FA)) }
+        public static var ink2: Color { pair(brand: (0x4E575C, 0xBAC2C6), paper: (0x5E5D6E, 0xB4B7C9)) }
+        public static var ink3: Color { pair(brand: (0x646D72, 0x95A0A5), paper: (0x6E7085, 0x8E92A8)) }
+        public static var inkInverse: Color { pair(brand: (0xFFFFFF, 0x161B1E), paper: (0xFFFFFF, 0x16171F)) }
 
         // Borders (Tier 1 subtle hairline, Tier 2 interactive control stroke)
-        public static var hairline: Color { pair(brand: (0xE5E3DD, 0x2F353A), paper: (0xE7E9EE, 0x2A2E38)) }
-        public static var hairlineStrong: Color { pair(brand: (0xCCCAC3, 0x475056), paper: (0xD2D6DF, 0x3D4352)) }
+        public static var hairline: Color { pair(brand: (0xE5E3DD, 0x2F353A), paper: (0xE7E7EF, 0x2C2F40)) }
+        public static var hairlineStrong: Color { pair(brand: (0xCCCAC3, 0x475056), paper: (0xD7D9E8, 0x3E4258)) }
 
         // 60% Canvas / 30% Tactile Paper Surface / Elevated Control / Recessed Tray
-        public static var surface: Color { pair(brand: (0xFCFBF8, 0x1B2023), paper: (0xFFFFFF, 0x16181D)) }
-        public static var surfaceSunken: Color { pair(brand: (0xF3F2EE, 0x14181B), paper: (0xF5F6F8, 0x1E2128)) }
-        public static var elevated: Color { pair(brand: (0xFFFFFF, 0x262D31), paper: (0xFFFFFF, 0x2B303B)) }
-        public static var tray: Color { pair(brand: (0xE6E4DD, 0x101316), paper: (0xE8EBF1, 0x12141A)) }
+        public static var surface: Color { pair(brand: (0xFCFBF8, 0x1B2023), paper: (0xFFFFFF, 0x16171F)) }
+        public static var surfaceSunken: Color { pair(brand: (0xF3F2EE, 0x14181B), paper: (0xF8F9FE, 0x1D1F2B)) }
+        public static var elevated: Color { pair(brand: (0xFFFFFF, 0x262D31), paper: (0xFFFFFF, 0x282B3A)) }
+        public static var tray: Color { pair(brand: (0xE6E4DD, 0x101316), paper: (0xEFEFF8, 0x12131B)) }
         public static var materialTint: Color { surface }
         public static let midnight = Color(nsColor: NSColor(hex: 0x11171B))
-        public static var shadow: Color { pair(brand: (0x161B1E, 0x000000), paper: (0x111318, 0x000000), la: 0.08, da: 0.28) }
-        public static var shadowPaper: Color { pair(brand: (0x161B1E, 0x000000), paper: (0x111318, 0x000000), la: 0.06, da: 0.24) }
-        public static var shadowFloat: Color { pair(brand: (0x161B1E, 0x000000), paper: (0x111318, 0x000000), la: 0.12, da: 0.36) }
-        public static var quiet: Color { pair(brand: (0xEAE9E4, 0x262C30), paper: (0xECEEF2, 0x252932)) }
-        public static var positive: Color { pair(brand: (0xE6F4ED, 0x19342B), paper: (0xE8F6EF, 0x153127)) }
-        public static var warning: Color { pair(brand: (0xFDF3E1, 0x352B1E), paper: (0xFEF4E3, 0x342A1B)) }
-        public static var negative: Color { pair(brand: (0xFDECEF, 0x3D1F28), paper: (0xFDECEE, 0x3B1E26)) }
+        public static var shadow: Color { pair(brand: (0x161B1E, 0x000000), paper: (0x262949, 0x000000), la: 0.08, da: 0.28) }
+        public static var shadowPaper: Color { pair(brand: (0x161B1E, 0x000000), paper: (0x262949, 0x000000), la: 0.06, da: 0.24) }
+        public static var shadowFloat: Color { pair(brand: (0x161B1E, 0x000000), paper: (0x3D3E79, 0x000000), la: 0.16, da: 0.38) }
+        public static var quiet: Color { pair(brand: (0xEAE9E4, 0x262C30), paper: (0xF3F4FC, 0x242736)) }
+        public static var positive: Color { pair(brand: (0xE6F4ED, 0x19342B), paper: (0xEAF7F0, 0x153127)) }
+        public static var warning: Color { pair(brand: (0xFDF3E1, 0x352B1E), paper: (0xFFF4E7, 0x342A1B)) }
+        public static var negative: Color { pair(brand: (0xFDECEF, 0x3D1F28), paper: (0xFFF1F3, 0x3B1E26)) }
         public static var primaryFill: LinearGradient { LinearGradient(colors: [brand], startPoint: .leading, endPoint: .trailing) }
+
+        // Adaptive Frosted-Pearl Agent Island tokens (light pearl-lavender in Light Mode, indigo-obsidian in Dark Mode)
+        public static var islandSurfaceStart: Color { dynamic(0xFFFFFF, 0x1E2030) }
+        public static var islandSurfaceEnd: Color { dynamic(0xF2F3FD, 0x141620) }
+        public static var islandSurface: Color { dynamic(0xFAFBFF, 0x1A1C28) }
+        public static var islandBorder: Color { dynamic(0x64669C, 0x9BA6FA, la: 0.22, da: 0.24) }
+        public static var islandInk: Color { dynamic(0x212235, 0xF5F6FA) }
+        public static var islandInk2: Color { dynamic(0x64667C, 0xB4B7C9) }
+        public static var islandAccent: Color { dynamic(0x535A91, 0x9BA6FA) }
+        public static var islandAccentFill: Color { dynamic(0x656394, 0x5D63B8) }
+        public static var islandControlBg: Color { dynamic(0xE6E8F8, 0x2A2E45) }
+        public static var islandControlBorder: Color { dynamic(0x676D9D, 0x9BA6FA, la: 0.16, da: 0.22) }
+        public static var islandInputBg: Color { dynamic(0x535A91, 0xFFFFFF, la: 0.06, da: 0.08) }
+        public static var islandInputBorder: Color { dynamic(0x64669C, 0xFFFFFF, la: 0.22, da: 0.18) }
+        public static var islandChipBg: Color { dynamic(0xECEEFD, 0xFFFFFF, la: 0.85, da: 0.10) }
+        public static var islandChipBorder: Color { dynamic(0x64669C, 0xFFFFFF, la: 0.18, da: 0.20) }
     }
 
     public enum Gradient {

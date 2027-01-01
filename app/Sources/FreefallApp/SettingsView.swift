@@ -161,7 +161,7 @@ struct SettingsView: View {
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
-                SeedMark(size: 22)
+                SeedMark(size: 26, animated: !preview)
                 Text(tr("设置", "Settings"))
                     .font(.system(size: 18, weight: .semibold))
                     .tracking(-0.2)
