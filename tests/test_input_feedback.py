@@ -519,3 +519,11 @@ def test_folder_menu_diagnostics_distinguish_failed_read_and_disabled():
         fields = dict(menu_state=state, ax_result=reason, row_verified="1", front="0", window_main="0")
         assert input_diagnostics(fields) == dict(fields, row_verified=1, front=0, window_main=0)
     assert input_diagnostics({"row_verified": "2", "window_main": "app", "menu_state": "private"}) == {}
+
+
+def test_quit_diagnostics_allow_only_closed_vocabulary():
+    from freefall.server.dispatch import input_diagnostics
+
+    for state in ("exited", "dialog_shown", "unverified"):
+        assert input_diagnostics({"quit": state, "title": "private"}) == {"quit": state}
+    assert input_diagnostics({"quit": "Save changes?"}) == {}

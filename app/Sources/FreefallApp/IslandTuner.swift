@@ -127,7 +127,7 @@ struct TuningView: View {
         switch signal {
         case .idle: return tr("空闲", "Idle")
         case .waking: return tr("唤起", "Waking")
-        case .listening: return tr("倾听", "Listening")
+        case .listening: return tr("聆听", "Listening")
         case .thinking: return tr("思考", "Thinking")
         case .working: return tr("执行", "Working")
         case .waiting: return tr("等待", "Waiting")
