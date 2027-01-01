@@ -24,8 +24,8 @@ pub const DRIVE_TYPE_READBACK_STEP: Duration = Duration::from_millis(15);
 pub const QUIT_SETTLE_TIMEOUT: Duration = Duration::from_secs(4);
 /// Poll interval while waiting for a foreground window/process to close after `Alt+F4`.
 pub const QUIT_POLL_STEP: Duration = Duration::from_millis(40);
-/// Minimum elapsed time before treating a same-PID modal popup (e.g. "Save changes?")
-/// in front of a still-open window as early `effect_unknown`.
+/// Minimum elapsed time before treating a newly shown same-PID modal popup
+/// (e.g. "Save changes?") in front of a still-open window as `dialog_shown`.
 pub const QUIT_MODAL_EARLY_DETECT: Duration = Duration::from_millis(250);
 
 /// Normalize line endings and non-breaking spaces before comparing UIA field
