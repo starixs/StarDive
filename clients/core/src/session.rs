@@ -118,6 +118,20 @@ pub const NOT_OURS: &str = "brain not verified: the program at the brain's addre
 /// (in the brain's server/__init__.py).
 const OWNER_ONLY_REASON: &str = "serves only the app that started it";
 
+/// Normalizes internal zero-delivery refusal sentinels into canonical wire
+/// `(error, observed.reason)` pairs without ever forging a zero-delivery
+/// reason on partial-delivery failures.
+fn normalize_zero_delivery_error(error: String, zero_delivery: bool) -> (String, Option<&'static str>) {
+    if zero_delivery && error == crate::backend::OFF_TARGET_OWN_FLOATING_WINDOW {
+        (
+            "off_target_window".into(),
+            Some(crate::backend::OWN_FLOATING_WINDOW_REASON),
+        )
+    } else {
+        (error, None)
+    }
+}
+
 /// Said instead of a bare close when another StarDive's brain holds the port.
 pub const ANOTHER_FREEFALL: &str = "another StarDive is running, and its brain serves only the StarDive that started it, \
      so this run sent nothing. Close that StarDive first (on Windows, the \"StarDive brain\" window on the taskbar), \
@@ -2584,6 +2598,7 @@ impl<T: Transport> Client<T> {
                 // (`input_posted.is_none() && ax_posted.is_none()`) so the brain never mistakes
                 // a client-side zero-delivery veto for an executed action in the replay lock.
                 let zero_delivery = input_posted.is_none() && ax_posted.is_none();
+                let (error, refusal_reason) = normalize_zero_delivery_error(error, zero_delivery);
                 let observed = if zero_delivery {
                     if error == "local_ax_guard_confirm" {
                         if let Some(d) = &self.dialogue_confirm {
@@ -2591,6 +2606,8 @@ impl<T: Transport> Client<T> {
                         } else {
                             json!({"via":"none","posted":"0"})
                         }
+                    } else if let Some(reason) = refusal_reason {
+                        json!({"via":"none","posted":"0","reason":reason})
                     } else {
                         json!({"via":"none","posted":"0"})
                     }
@@ -3075,6 +3092,27 @@ impl<T: Transport> Client<T> {
                     self.gate3_animated_memo = None;
                 }
             }
+        }
+        // Drive own-window safety (`CAP-UX-04`, 1:1 with macOS
+        // `ClientSession.swift` / `Executor.driveHitsBlockingOwnWindow`):
+        // registered non-dragging floating overlays (Island / Corner Answer)
+        // pass clicks through to the underlying window so Gate 4 reviews the
+        // real target; only non-pass-through own windows (e.g. Settings) or an
+        // actively user-dragged Island refuse here before Gate 4 with
+        // zero-delivery `off_target_window` + `observed.reason = "own_floating_window"`.
+        let has_drive_blocking_pointer = matches!(
+            &line,
+            Line::Click { .. } | Line::Double { .. } | Line::Drag { .. } | Line::Scroll { .. }
+        ) || matches!(
+            &line,
+            Line::Hold { key } if plan::mouse_button(key).is_some()
+        ) || (matches!(&line, Line::Move { .. })
+            && (!self.unreported_buttons.is_empty()
+                || self.b.input.held().iter().any(|h| plan::mouse_button(h).is_some())));
+        if self.cfg.mode == Mode::Drive && has_drive_blocking_pointer && self.b.input.hits_blocking_own_window(&events)
+        {
+            self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
+            return Err(crate::backend::OFF_TARGET_OWN_FLOATING_WINDOW.into());
         }
         // Gate 4 (50 ms local single-point UIA/AX high-risk review, strictly aligned
         // with macOS `reviewAct = acting && config.confirmations`).
