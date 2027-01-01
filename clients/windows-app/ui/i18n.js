@@ -186,7 +186,7 @@
     "俄语": "Russian",
     "下载声纹模型（约 68 MB）": "Download Voiceprint Model (~68 MB)",
     "文字任务和按句语音使用 Windows 本机声音。豆包实时音视频使用服务返回的声音，通话前请先开启。关闭后仍显示文字。": "Text tasks and single-utterance voice use Windows system voices. Doubao real-time audio/video uses the service's voice; enable before starting a call. Text is still shown when off.",
-    "开启后，连续语音时直接语音回复；关闭后仅显示文字。通话前开启生效，通话中关闭会立即静音。": "When on, StarDive replies by voice during live calls; when off, replies appear as text only. Turn on before starting a call; turning off mid-call mutes immediately.",
+    "开启后，连续语音时同时显示文字并语音回复；关闭后仅显示文字。通话前开启生效，通话中关闭会立即静音。": "When on, live calls show text replies and play voice together; when off, replies appear as text only. Turn on before starting a call; turning off mid-call mutes immediately.",
     "本机诊断版记录转写、操作与回复的时间，不保存对话正文、录音或截图。": "Diagnostic mode logs timestamps only—never transcripts, audio, or screenshots.",
     "普通桌面可操作；管理员或 UAC 窗口会自动暂停。": "Works on the normal desktop; automatically pauses on elevated or UAC windows.",
     "小岛显示当前共享的屏幕和模型。仅查看和操作你选定的这一块屏幕，其他屏幕上的内容与操作会被完全忽略。": "The island shows your shared screen and model. Only the selected screen is viewed and operated on; other screens are completely ignored.",

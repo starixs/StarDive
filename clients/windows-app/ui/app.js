@@ -1387,7 +1387,7 @@ function settings(){
       document.querySelectorAll("#voiceOutputSection .replyRow").forEach(row=>{row.hidden=official;});
       if($("voiceStatus"))$("voiceStatus").hidden=official;
       if($("replyHint"))$("replyHint").textContent=official
-        ?"开启后，连续语音时直接语音回复；关闭后仅显示文字。通话前开启生效，通话中关闭会立即静音。"
+        ?"开启后，连续语音时同时显示文字并语音回复；关闭后仅显示文字。通话前开启生效，通话中关闭会立即静音。"
         :"文字任务和按句语音使用 Windows 本机声音。豆包实时音视频使用服务返回的声音，通话前请先开启。关闭后仍显示文字。";
     }
     if($("overlayVisibleSection"))$("overlayVisibleSection").hidden=official;
