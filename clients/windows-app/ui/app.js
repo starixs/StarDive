@@ -1179,7 +1179,8 @@ function settings(){
     {id:"qwen3-asr:1.7b",name:"千问 Qwen3-ASR 1.7B",hint:"约 2.4 GB，自动识别语言。"}
   ];
   const modelNote=$("asrStatus"), installed=new Set([models[0].id]);
-  let requestId=0, downloading="";
+  const modelChecks=new Map();
+  let downloading="";
   function drawModels(){
     const selected=p.speech==="local"?p.asrModel:"";
     const picker=$("speech");
@@ -1227,7 +1228,7 @@ function settings(){
   }
   async function removeModel(id){
     if(downloading||id===models[0].id)return;
-    ++requestId;
+    modelChecks.delete(id);
     downloading=id;
     render();
     modelNote.textContent="正在移除模型…";
@@ -1244,21 +1245,25 @@ function settings(){
     }catch(e){modelNote.textContent=String(e);}
     finally{downloading="";render();}
   }
-  async function updateModel(){
-    if(official||downloading)return;
-    const current=++requestId;
-    modelNote.textContent="";
-    for(const {id} of models.slice(1)){
-      try{
-        const result=await request("asr_model",{action:"status",asrModel:id});
-        if(current!==requestId)return;
-        if(result.installed)installed.add(id);else installed.delete(id);
-      }catch(e){
-        if(current!==requestId)return;
-        modelNote.textContent=String(e);
-      }
+  async function checkModel(id){
+    if(modelChecks.has(id))return;
+    const check={};
+    modelChecks.set(id,check);
+    try{
+      const result=await request("asr_model",{action:"status",asrModel:id});
+      if(modelChecks.get(id)!==check||installed.has(id)===result.installed)return;
+      if(result.installed)installed.add(id);else installed.delete(id);
+      drawModels();
+    }catch(e){
+      if(modelChecks.get(id)===check&&!downloading&&!modelNote.textContent)modelNote.textContent=String(e);
+    }finally{
+      if(modelChecks.get(id)===check)modelChecks.delete(id);
     }
-    drawModels();
+  }
+  function updateModel(){
+    if(official||downloading)return;
+    modelNote.textContent="";
+    for(const {id} of models.slice(1))checkModel(id);
   }
   listen("asr-progress",({payload})=>{
     if(downloading&&payload.model===downloading)
@@ -1266,7 +1271,7 @@ function settings(){
   });
   async function installModel(id){
     if(downloading)return;
-    ++requestId;
+    modelChecks.delete(id); // Only this model can have a stale pre-install result.
     const previous=JSON.stringify([p.provider,p.speech,p.asrModel]);
     downloading=id;
     render();
@@ -2333,14 +2338,20 @@ function settings(){
     return "https://github.com/starixs/StarDive/releases";
   }
   let updateBusy=false, pendingInstaller=null, downloadedInstaller=null, updateNotesUrl=null;
-  async function loadVersion(){
+  let versionRead=null, revealUpdateCheck=null;
+  async function loadVersion({afterUpdate=false}={}){
+    // Re-entering About can share a pending read. A successful update cannot.
+    if(versionRead&&!afterUpdate)return;
+    const read=versionRead={};
     try{
       const info=await request("version_info");
-      if(info?.version){
+      if(versionRead===read&&info?.version){
         $("appVersion").textContent=info.patch_version?info.version+"（热更新）":info.version;
         if($("startupVersionBadge"))$("startupVersionBadge").textContent="v"+info.version;
       }
-    }catch{}
+    }catch{}finally{
+      if(versionRead===read)versionRead=null;
+    }
   }
   listen("update-progress",({payload})=>{
     if(!updateBusy||!payload)return;
@@ -2359,9 +2370,15 @@ function settings(){
     globalThis.StarDiveI18n?.applyDocument?.(document,p.uiLanguage);
   }
   async function runUpdateCheck({silent=false}={}){
-    if(updateBusy)return;
+    if(updateBusy){
+      // Let a manual request see the check already in flight, without starting another.
+      if(!silent)revealUpdateCheck?.();
+      return;
+    }
     updateBusy=true;
-    if(!silent){
+    function showCheck(){
+      silent=false;
+      revealUpdateCheck=null;
       pendingInstaller=null;
       downloadedInstaller=null;
       updateNotesUrl=null;
@@ -2371,6 +2388,8 @@ function settings(){
       $("updateNote").textContent="正在检查更新…";
       syncUpdateNotesUI("正在检查更新…",true);
     }
+    if(silent)revealUpdateCheck=showCheck;
+    else showCheck();
     try{
       const r=await request("update_check");
       try{localStorage.setItem(UPDATE_LAST_CHECK_KEY,String(Date.now()));}catch{}
@@ -2413,6 +2432,7 @@ function settings(){
     }catch(e){
       if(!silent){$("updateNote").textContent=String(e);syncUpdateNotesUI(String(e),false);}
     }finally{
+      revealUpdateCheck=null;
       updateBusy=false;
       if(!silent)$("checkUpdate").disabled=false;
       syncUpdateNotesUI($("startupUpdateNote")?.textContent||"",false);
@@ -2453,7 +2473,7 @@ function settings(){
       const msg="已更新到 "+r.version+"，下一次任务将直接使用新版本。";
       $("updateNote").textContent=msg;
       syncUpdateNotesUI(msg,false);
-      await loadVersion();
+      await loadVersion({afterUpdate:true});
     }catch(e){
       $("updateNote").textContent=String(e);
       syncUpdateNotesUI(String(e),false);

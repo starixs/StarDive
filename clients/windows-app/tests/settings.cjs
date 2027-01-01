@@ -150,7 +150,10 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
         return {saved:!!store[provider],...(op==="verify"?{status:200,visible:true}:{})};
       }
       if(req.op==="asr_model"){
+        if(req.action==="status"&&window.asrChecks)
+          return new Promise(resolve=>window.asrChecks.push({id:req.asrModel,resolve}));
         if(req.action==="install")window.downloaded=req.asrModel;
+        if(req.action==="remove"&&window.downloaded===req.asrModel)window.downloaded=null;
         return {installed:window.downloaded===req.asrModel};
       }
       if(req.op==="speaker"){
@@ -225,7 +228,17 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
       if(req.op==="login")return window.account={signed:true,name:"示例账号",credits:0,debt:0};
       if(req.op==="apps")return window.apps||[{key:"one",label:"记事本"}];
       if(req.op==="screens")return window.screens||[{key:"one",label:"显示器 1"}];
-      if(req.op==="version_info")return window.versionInfo||{version:"0.0.25",bundled_version:"0.0.25",patch_version:null,patch_healthy:false};
+      if(req.op==="version_info"){
+        const info=window.versionInfo||{version:"0.0.25",bundled_version:"0.0.25",patch_version:null,patch_healthy:false};
+        if(window.holdVersion)await new Promise(resolve=>{window.holdVersion=false;window.releaseVersion=resolve;});
+        return info;
+      }
+      if(req.op==="update_check"&&window.holdUpdate){
+        window.holdUpdate=false;
+        return new Promise((resolve,reject)=>{
+          window.finishUpdate=fail=>fail?reject(Error("模拟检查失败")):resolve({status:"up_to_date",current:"0.0.25.1"});
+        });
+      }
       if(req.op==="update_check")return window.updateCheckResp||{status:"available",kind:"brain_patch",current:"0.0.25",version:"0.0.25.1",size:1048576};
       if(req.op==="update_download")return {status:"downloaded",version:req.version||"0.0.30",path:"C:\\Temp\\StarDive-windows-x64.exe",sha256:"0".repeat(64)};
       if(req.op==="update_apply"){
@@ -842,8 +855,22 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   assert.equal(await page.isVisible("#updateNotesLink"),true);
   await page.click("#updateNotesLink");
   assert.equal(await page.evaluate(()=>window.externalUrls.at(-1)),"https://github.com/starixs/StarDive/releases/tag/v0.0.25.1");
+  const versionCount=()=>page.evaluate(()=>calls.filter(op=>op==="version_info").length);
+  await page.evaluate(()=>{window.holdVersion=true;});
+  await page.click("#showHistory");
+  await page.click("#historyBack");
+  await page.waitForFunction(()=>typeof window.releaseVersion==="function");
+  const pendingVersions=await versionCount();
+  await page.click("#showHistory");
+  await page.click("#historyBack");
+  const beforeApply=await versionCount();
   await page.click("#applyUpdate");
+  await page.waitForSelector("#checkUpdate:enabled");
+  await page.evaluate(()=>window.releaseVersion());
+  assert.equal(await page.textContent("#startupVersionBadge"),"v0.0.25.1");
   assert.equal(await page.textContent("#appVersion"),"0.0.25.1（热更新）");
+  assert.equal(beforeApply,pendingVersions);
+  assert.equal(await versionCount(),pendingVersions+1);
   // Implemented UI language switcher is visible; dailyUpdates triggers silent check after >=24h without auto-applying.
   await page.click('[data-page="0"]');
   assert.equal(await page.isVisible("#uiLanguage"),true);
@@ -871,6 +898,32 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.evaluate(()=>{delete window.updateCheckResp;});
   assert.equal(await page.evaluate(()=>calls.filter(x=>x==="update_check").length),checksBeforeDaily+2);
   assert.equal(await page.evaluate(()=>calls.filter(x=>x==="update_apply").length),1);
+  // A tray or button request during the automatic check should reveal its result.
+  for(const tray of [false,true]){
+    const before=await page.evaluate(()=>{
+      localStorage.removeItem("updateLastCheck");
+      window.holdUpdate=true;
+      return calls.filter(op=>op==="update_check").length;
+    });
+    const previous=await page.textContent("#updateNote");
+    await page.check("#dailyUpdates");
+    await page.waitForFunction(()=>typeof window.finishUpdate==="function");
+    assert.equal(await page.textContent("#updateNote"),previous);
+    if(tray)await page.evaluate(()=>window.handlers["open-update"]());
+    else{
+      await page.click('[data-page="3"]');
+      await page.click("#checkUpdate");
+    }
+    assert.equal(await page.isDisabled("#checkUpdate"),true);
+    assert.match(await page.textContent("#updateNote"),/正在检查更新/);
+    await page.evaluate(fail=>{window.finishUpdate(fail);delete window.finishUpdate;},tray);
+    await page.waitForSelector("#checkUpdate:enabled");
+    assert.match(await page.textContent("#updateNote"),tray?/模拟检查失败/:/已是最新版本/);
+    assert.equal(await page.evaluate(()=>calls.filter(op=>op==="update_check").length),before+1);
+    await page.click('[data-page="0"]');
+    await page.uncheck("#dailyUpdates");
+  }
+  assert.equal(await page.evaluate(()=>calls.filter(op=>op==="update_apply").length),1);
   assert.deepEqual(errors,[]);
   console.log("PASS memory default on, opt-out, display, deletion, clear, notes, privacy and draft reset");
   console.log("PASS Raixis-only account startup, login/logout, refresh, expiry, offline, legacy migration, voice modes, minimum layout");
@@ -987,11 +1040,40 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.selectOption("#speechLanguage","zh");
   await page.uncheck("#voiceLocal");
   assert.equal(await page.inputValue("#speech"),"sensevoice:small");
+  // Reopening Voice shares in-flight reads. Installing one model only invalidates its own read.
+  await page.evaluate(()=>{window.asrChecks=[];});
+  await page.click("#tabs button:last-child");
+  await page.click("#tabs button:last-child");
+  assert.deepEqual(await page.evaluate(()=>window.asrChecks.map(q=>q.id).sort()),["qwen3-asr:0.6b","qwen3-asr:1.7b"]);
   await page.locator("#speechModels button").first().click();
   await page.waitForFunction(()=>document.querySelector("#asrStatus").textContent.includes("已安装"));
   assert.equal(await page.inputValue("#speech"),"qwen3-asr:0.6b");
   assert.equal(await page.isDisabled("#speechLanguage"),true);
+  await page.evaluate(()=>{
+    for(const q of window.asrChecks)q.resolve({installed:q.id==="qwen3-asr:1.7b"});
+    delete window.asrChecks;
+  });
+  await page.waitForSelector('#speech option[value="qwen3-asr:1.7b"]',{state:"attached"});
+  assert.equal(await page.inputValue("#speech"),"qwen3-asr:0.6b");
   await page.selectOption("#speech","sensevoice:small");
+  assert.equal(await page.locator('#speech option[value="qwen3-asr:0.6b"]').count(),1);
+  // Once settled, recheck on entry and pick up an external removal.
+  await page.click("#tabs button:last-child");
+  await page.waitForSelector('#speech option[value="qwen3-asr:1.7b"]',{state:"detached"});
+  // Discard the pre-removal check, while retaining a second model's reply.
+  await page.evaluate(()=>{window.asrChecks=[];});
+  await page.click("#tabs button:last-child");
+  await page.getByRole("button",{name:"移除千问 Qwen3-ASR 0.6B"}).click();
+  await page.waitForFunction(()=>document.querySelector("#asrStatus").textContent.includes("已移除"));
+  await page.evaluate(()=>{
+    for(const q of window.asrChecks)q.resolve({installed:true});
+    delete window.asrChecks;
+  });
+  await page.waitForSelector('#speech option[value="qwen3-asr:1.7b"]',{state:"attached"});
+  assert.equal(await page.locator('#speech option[value="qwen3-asr:0.6b"]').count(),0);
+  assert.equal(await page.inputValue("#speech"),"sensevoice:small");
+  await page.click("#tabs button:last-child");
+  await page.waitForSelector('#speech option[value="qwen3-asr:1.7b"]',{state:"detached"});
   await page.locator("article").evaluate(el=>el.scrollTop=0);
   await snap("voice-oss");
   const viewport=page.viewportSize();
