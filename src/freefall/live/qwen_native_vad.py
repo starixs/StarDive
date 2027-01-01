@@ -1626,21 +1626,28 @@ class QwenNativeVadDuplex:
                 if controls_task is not None:
                     if not controls_task.done():
                         cancel_wait = asyncio.create_task(c.cancel_event.wait())
-                        done_set, _ = await asyncio.wait(
-                            {controls_task, cancel_wait},
-                            return_when=asyncio.FIRST_COMPLETED,
-                        )
-                        if not cancel_wait.done():
-                            cancel_wait.cancel()
-                            with suppress(asyncio.CancelledError):
-                                await cancel_wait
+                        try:
+                            done_set, _ = await asyncio.wait(
+                                {controls_task, cancel_wait},
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                        finally:
+                            if not cancel_wait.done():
+                                cancel_wait.cancel()
+                                with suppress(asyncio.CancelledError, Exception):
+                                    await cancel_wait
+                            elif not cancel_wait.cancelled():
+                                with suppress(Exception):
+                                    cancel_wait.exception()
                         if controls_task not in done_set:
                             return
-                    with suppress(Exception):
+                    with suppress(asyncio.CancelledError, Exception):
                         sensed_table = controls_task.result()
                     controls_task = None
                     if self._closed or c.cancel_event.is_set():
                         return
+                base_extra_parts = list(extra_parts)
+                latest_ctrl_target = a.s.ring.newest() or a._latest_frame or cand_ctrl_frame
                 if (
                     sensed_table is not None
                     and cand_ctrl_frame is not None
@@ -1649,6 +1656,14 @@ class QwenNativeVadDuplex:
                     and a.s.mode in ("drive", "background")
                     and not a.s.local
                     and self._can_upload_turn(c, frame=cand_ctrl_frame)
+                    and (
+                        not hasattr(a, "_controls_table_compatible_with_frame")
+                        or a._controls_table_compatible_with_frame(
+                            sensed_table,
+                            cand_ctrl_frame,
+                            latest_ctrl_target,
+                        )
+                    )
                 ):
                     from freefall.server.controls import format_live_controls_context
 
@@ -1658,15 +1673,32 @@ class QwenNativeVadDuplex:
                         c.controls_frame = cand_ctrl_frame
                         extra_parts.append(controls_note)
             finally:
-                if controls_task is not None and not controls_task.done():
-                    controls_task.cancel()
-                    with suppress(asyncio.CancelledError, Exception):
-                        await controls_task
+                if controls_task is not None:
+                    if not controls_task.done():
+                        controls_task.cancel()
+                        with suppress(asyncio.CancelledError, Exception):
+                            await controls_task
+                    elif not controls_task.cancelled():
+                        with suppress(Exception):
+                            controls_task.exception()
             fg_app = str(state_dict.get("frontmost_app") or "") if isinstance(state_dict, dict) else ""
             if hasattr(a.context, "set_recall_hint"):
                 recall_query = a.context.active_primary_goal_text if continuing else c.preempted_fragment
                 a.context.set_recall_hint(query=recall_query, frontmost_app=fg_app)
+            if self._closed or c.cancel_event.is_set() or c.has_discarded_frame() or not self._can_upload_turn(c):
+                return
+
+            def _record_controls_upload(ws_obj: Any, frame_obj: Frame) -> None:
+                if not any(f is frame_obj for f in c.uploaded_frames):
+                    c.uploaded_frames.append(frame_obj)
+                if ws_obj is not None:
+                    self._record_uploaded_frame(ws_obj, frame_obj)
+                    if hasattr(a, "_record_uploaded_frame"):
+                        a._record_uploaded_frame(ws_obj, frame_obj)
+
             extra_text = "\n".join(extra_parts)
+            if c.controls_frame is not None:
+                _record_controls_upload(getattr(adapter, "_ws", None), c.controls_frame)
             try:
                 prep = await adapter.prepare_native_vad_turn(
                     a.context,
@@ -1680,6 +1712,7 @@ class QwenNativeVadDuplex:
                     or c.first_audio_sent
                     or c.cancel_event.is_set()
                     or self._closed
+                    or c.has_discarded_frame()
                     or not _is_retryable_warm_drop(exc)
                 ):
                     raise
@@ -1697,7 +1730,7 @@ class QwenNativeVadDuplex:
                     with suppress(Exception):
                         await adapter.retire_socket(abort=True, preserve_goal=True)
                 c.session_ws = None
-                if c.cancel_event.is_set() or self._closed:
+                if c.cancel_event.is_set() or self._closed or c.has_discarded_frame():
                     return
                 await adapter.open_native_vad(
                     a.context.system_prompt,
@@ -1707,17 +1740,45 @@ class QwenNativeVadDuplex:
                 if adapter._ws is not None:
                     self.connected = True
                     c.session_ws = adapter._ws
-                if self._closed:
+                if self._closed or c.cancel_event.is_set() or c.has_discarded_frame() or not self._can_upload_turn(c):
                     if (
-                        c.session_ws is not None
+                        (self._closed or c.has_discarded_frame())
+                        and c.session_ws is not None
                         and getattr(adapter, "_ws", None) is c.session_ws
                         and hasattr(adapter, "retire_socket")
                     ):
                         with suppress(Exception):
-                            await adapter.retire_socket(abort=True, preserve_goal=False)
+                            await adapter.retire_socket(
+                                abort=True,
+                                preserve_goal=not a._memory_revoked and not self._closed,
+                            )
                     return
-                if c.cancel_event.is_set():
-                    return
+                if c.controls_frame is not None:
+                    retry_target = a.s.ring.newest() or a._latest_frame or c.controls_frame
+                    still_valid_controls = (
+                        c.controls_table is not None
+                        and not c.audio_only_confirm
+                        and a._pending_confirm is None
+                        and a.s.mode in ("drive", "background")
+                        and not a.s.local
+                        and self._can_upload_turn(c, frame=c.controls_frame)
+                        and (
+                            not hasattr(a, "_controls_table_compatible_with_frame")
+                            or a._controls_table_compatible_with_frame(
+                                c.controls_table,
+                                c.controls_frame,
+                                retry_target,
+                            )
+                        )
+                    )
+                    if still_valid_controls:
+                        _record_controls_upload(getattr(adapter, "_ws", None), c.controls_frame)
+                    else:
+                        old_ctrl = c.controls_frame
+                        c.uploaded_frames = [f for f in c.uploaded_frames if f is not old_ctrl]
+                        c.controls_table = None
+                        c.controls_frame = None
+                        extra_text = "\n".join(base_extra_parts)
                 prep = await adapter.prepare_native_vad_turn(
                     a.context,
                     steering=c.steering,
@@ -1727,6 +1788,24 @@ class QwenNativeVadDuplex:
             prep_ws = prep.get("ws") if isinstance(prep, dict) else getattr(prep, "ws", None)
             if prep_ws is not None:
                 c.session_ws = prep_ws
+                if c.controls_frame is not None:
+                    _record_controls_upload(prep_ws, c.controls_frame)
+            if c.controls_frame is not None and c.controls_frame.meta.get("discarded"):
+                c.frame_discarded = True
+                c.controls_table = None
+                c.cancel_event.set()
+                c.stop_tx()
+                if (
+                    c.session_ws is not None
+                    and getattr(adapter, "_ws", None) is c.session_ws
+                    and hasattr(adapter, "retire_socket")
+                ):
+                    with suppress(Exception):
+                        await adapter.retire_socket(
+                            abort=True,
+                            preserve_goal=not a._memory_revoked and not self._closed,
+                        )
+                return
 
             async def _arm_eof_watchdog() -> None:
                 nonlocal eof_watchdog

@@ -1220,7 +1220,7 @@ async def test_native_vad_first_turn_injects_controls_overlaps_open_and_reuses_o
 
     # Also verify frame_hold blocks controls sensing on normal native_vad turn!
     prepared_extra_texts.clear()
-    session.frames_held = True
+    session.note_frames_held("password")
     turn_held = NativeVoiceTurn(
         authority=agent._capture_authority(),
         key=(1, "3"),
@@ -1231,19 +1231,21 @@ async def test_native_vad_first_turn_injects_controls_overlaps_open_and_reuses_o
     turn_held.tx_queue.put_nowait(("audio", b"\x01\x02" * 400))
     turn_held.tx_queue.put_nowait(None)
     await ctrl._run_native_vad_session(turn_held)
-    session.frames_held = False
+    session.note_frames_held(None)
+    assert session.frames_held is None
     assert len(ax_queries) == ax_queries_before
     assert turn_held.controls_table is None
-    assert prepared_extra_texts and "当前窗口可见原生控件" not in prepared_extra_texts[0]
+    assert prepared_extra_texts == []
 
     await agent.close()
 
 
 @pytest.mark.asyncio
 async def test_sense_step_controls_overlaps_frame_scaling_and_cancels_on_frame_hold(monkeypatch) -> None:
-    """Optimization A (parallel latency hiding): `_sense_step_controls(raw_frame)` overlaps `_run_vision(scale_frame)`
-    in `qwen_direct.py`, and cleanly cancels if frame_hold triggers during scaling."""
-    import time
+    """Optimization A (parallel latency hiding + P1-2 fail-closed): `_sense_step_controls(raw_frame)`
+    synchronously overlaps `_run_vision(scale_frame)` (verified via deterministic events, no sleep races),
+    cancels cleanly on mid-scale discard, and blocks frame upload when `frame_hold` trips during controls wait."""
+    import threading
 
     from test_qwen_direct_session import _FakeWS, _StubAdapter, _jpeg
 
@@ -1259,23 +1261,23 @@ async def test_sense_step_controls_overlaps_frame_scaling_and_cancels_on_frame_h
         "elements": [{"n": 1, "id": "p1", "role": "AXButton", "title": "提交", "x": 400, "y": 300, "w": 80, "h": 32}],
     }
 
-    query_started_t: list[float] = []
-    scale_started_t: list[float] = []
-    scale_finished_t: list[float] = []
+    query_entered = threading.Event()
+    scale_entered = threading.Event()
+    overlap_confirmed = False
     orig_scale_frame = qd_mod.scale_frame
 
-    def _slow_scale_frame(*args, **kwargs):
-        scale_started_t.append(time.monotonic())
-        time.sleep(0.08)
-        res = orig_scale_frame(*args, **kwargs)
-        scale_finished_t.append(time.monotonic())
-        return res
+    def _sync_scale_frame(*args, **kwargs):
+        nonlocal overlap_confirmed
+        scale_entered.set()
+        if query_entered.wait(timeout=1.0):
+            overlap_confirmed = True
+        return orig_scale_frame(*args, **kwargs)
 
-    monkeypatch.setattr(qd_mod, "scale_frame", _slow_scale_frame)
+    monkeypatch.setattr(qd_mod, "scale_frame", _sync_scale_frame)
     # Force passthrough_jpeg -> None so `_run_vision(scale_frame, ...)` always executes!
     monkeypatch.setattr(qd_mod, "passthrough_jpeg", lambda *args, **kwargs: None)
 
-    class _SlowControlsWS(_FakeWS):
+    class _SyncControlsWS(_FakeWS):
         async def send(self, raw) -> None:
             msg = json.loads(raw) if isinstance(raw, str) else {"binary": len(raw)}
             self.messages.append(msg)
@@ -1285,15 +1287,10 @@ async def test_sense_step_controls_overlaps_frame_scaling_and_cancels_on_frame_h
             mtype = msg.get("type")
             data = msg.get("data") or {}
             if mtype == "ax.query" and "controls_frame" in data:
-                query_started_t.append(time.monotonic())
+                query_entered.set()
+                s.resolve(data["query_id"], dict(controls_payload))
 
-                async def _delayed() -> None:
-                    await asyncio.sleep(0.08)
-                    s.resolve(data["query_id"], dict(controls_payload))
-
-                asyncio.create_task(_delayed())
-
-    ws = _SlowControlsWS(holder)
+    ws = _SyncControlsWS(holder)
     cfg = Config(stt="none", provider="fake:scripted", decider="local")
     session = Session(cfg, ws)
     holder[0] = session
@@ -1326,11 +1323,8 @@ async def test_sense_step_controls_overlaps_frame_scaling_and_cancels_on_frame_h
     await agent.run_text_once("看看按钮")
 
     assert captured_prompts and '#1 button "提交"' in captured_prompts[0]
-    assert query_started_t and scale_started_t and scale_finished_t
-    # Controls query MUST have started BEFORE scale_frame finished (true parallel overlap)!
-    assert query_started_t[0] < scale_finished_t[0], (
-        f"Expected ax.query ({query_started_t[0]:.4f}) to start before scale_frame finished ({scale_finished_t[0]:.4f})"
-    )
+    assert scale_entered.is_set() and query_entered.is_set()
+    assert overlap_confirmed is True, "Expected ax.query to run concurrently while scale_frame was in worker thread"
 
     # Part 2: Verify controls_task is cancelled cleanly when frame becomes discarded during scale_frame!
     cancelled_seen = asyncio.Event()
@@ -1356,6 +1350,25 @@ async def test_sense_step_controls_overlaps_frame_scaling_and_cancels_on_frame_h
 
     await agent.run_text_once("测试隐私遮罩取消")
     await asyncio.wait_for(cancelled_seen.wait(), timeout=0.5)
+
+    # Part 3 (P1-2): If `frame_hold` activates WHILE awaiting controls_task (e.g. on passthrough_jpeg path),
+    # the step MUST abort before uploading `scaled` to `adapter.stream_turn`!
+    monkeypatch.setattr(qd_mod, "scale_frame", orig_scale_frame)
+    captured_prompts.clear()
+
+    async def _hold_during_sense(raw_frame):
+        await asyncio.sleep(0.01)
+        session.note_frames_held("password")
+        return None
+
+    monkeypatch.setattr(agent, "_sense_step_controls", _hold_during_sense)
+    session.media(HEADER.pack(1, 0.3, 3) + _jpeg(1280, 800, color=(205, 205, 205)))
+    await agent.run_text_once("密码框出现")
+    session.note_frames_held(None)
+    assert captured_prompts == [], (
+        f"Expected zero model uploads after frame_hold during controls wait, got: {captured_prompts}"
+    )
+
     await agent.close()
 
 
@@ -1580,3 +1593,417 @@ async def test_pre_click_roi_bypasses_for_ax_no_effect_prefer_hid_fallback_only_
     assert len(region_reqs) == 3, f"Expected 3 region ROI requests (click_loop + step4 + step7), got: {region_reqs}"
 
     await agent.close()
+
+
+@pytest.mark.asyncio
+async def test_review_hardening_controls_discard_warm_retry_drift_reference_preview_and_stale_page(
+    monkeypatch,
+) -> None:
+    """Regression suite closing P0-1, P1-1, P1-3, P1-4, P1-5, and P2-2 from Round 1 review."""
+    from types import SimpleNamespace
+
+    from test_qwen_direct_session import _FakeWS, _jpeg
+
+    from freefall.live.qwen_native_vad import NativeVoiceTurn, QwenNativeVadDuplex
+    from freefall.live.speaker_lock import SpeakerExecutionLock
+    from freefall.stardive.adapters.base import TurnTelemetry
+    from freefall.stardive.adapters.qwen_realtime import QwenRealtimeAdapter
+
+    brain_host.as_brain_host(monkeypatch, "macos")
+    holder: list[Session | None] = [None]
+    controls_payload = {
+        "controls_table": "ui_rev-1",
+        "frame": [1280, 800],
+        "truncated": False,
+        "elements": [
+            {"n": 1, "id": "r1|btn_ok", "role": "AXButton", "title": "确认", "x": 400, "y": 300, "w": 80, "h": 32}
+        ],
+    }
+    ax_queries: list[dict] = []
+    retired_calls: list[dict] = []
+    prepared_extras: list[str] = []
+
+    class _RevWS(_FakeWS):
+        async def send(self, raw) -> None:
+            msg = json.loads(raw) if isinstance(raw, str) else {"binary": len(raw)}
+            self.messages.append(msg)
+            s = self._session_holder[0]
+            if s is None:
+                return
+            mtype = msg.get("type")
+            data = msg.get("data") or {}
+            if mtype == "ax.query" and "controls_frame" in data:
+                ax_queries.append(dict(data))
+                s.resolve(data["query_id"], dict(controls_payload))
+
+    ws = _RevWS(holder)
+    cfg = Config(stt="none", provider="fake:scripted", decider="local")
+    session = Session(cfg, ws)
+    holder[0] = session
+    session.mode = "drive"
+    session.modes.add("drive")
+    session.platform = "macos"
+    session.owner = True
+    session.owner_proof = True
+    session.capabilities.add("ax.controls")
+
+    class _HardeningNativeAdapter(QwenRealtimeAdapter):
+        def __init__(self) -> None:
+            super().__init__(api_key="test-key", model="qwen3.8-omni-flash-realtime")
+            self._ws = object()
+            self._active_voice_goal = ""
+            self.timeout_s = 5.0
+            self.fail_first_prepare = False
+            self.on_reconnect_open = None
+            self.discard_after_prepare_frame: Frame | None = None
+            self.stream_calls: list[dict] = []
+
+        async def open_session(self, system_prompt: str) -> None:
+            pass
+
+        async def close(self) -> None:
+            pass
+
+        async def stream_turn(self, **kwargs):
+            self.stream_calls.append(dict(kwargs))
+            yield "done 已处理。\n"
+
+        def needs_clean_reset_for_independent_turn(self) -> bool:
+            return False
+
+        async def open_native_vad(self, system_prompt: str, **kwargs) -> None:
+            if self._ws is None:
+                self._ws = object()
+            if callable(self.on_reconnect_open):
+                cb = self.on_reconnect_open
+                self.on_reconnect_open = None
+                cb()
+
+        async def prepare_native_vad_turn(self, context, **kwargs) -> dict:
+            if self.fail_first_prepare:
+                self.fail_first_prepare = False
+                raise ConnectionError("warm socket dropped")
+            prepared_extras.append(str(kwargs.get("extra_text") or ""))
+            if self.discard_after_prepare_frame is not None:
+                self.discard_after_prepare_frame.meta["discarded"] = True
+                self.discard_after_prepare_frame = None
+            return {"ws": self._ws}
+
+        async def push_live_audio(self, pcm: bytes) -> bool:
+            return True
+
+        async def push_native_vad_image(self, scaled) -> bool:
+            return True
+
+        async def read_native_vad_turn(self, **kwargs):
+            return TurnTelemetry(
+                model="qwen3.8-omni-flash-realtime",
+                arch="realtime_ws",
+                audio_mode="native_vad",
+                ttft_ms=5.0,
+            )
+
+        async def discard_native_output(self, ids) -> None:
+            pass
+
+        async def retire_socket(self, **kwargs) -> None:
+            retired_calls.append(dict(kwargs))
+            self._ws = None
+
+    adapter = _HardeningNativeAdapter()
+    agent = QwenDirectLiveAgent(
+        session,
+        "qwen-direct:qwen3.8-omni-flash-realtime",
+        adapter=adapter,
+        max_steps=4,
+        heartbeat_s=0.15,
+    )
+    session.live = agent
+    await agent.start()
+    session.media(HEADER.pack(1, 0.1, 1) + _jpeg(1280, 800, color=(20, 20, 20)))
+    f1 = session.ring.newest()
+    assert f1 is not None
+
+    ctrl = QwenNativeVadDuplex(agent, SpeakerExecutionLock("s1", None), None)
+    agent.native_vad = ctrl
+
+    # --- P0-1: Late discard of `controls_frame` right after prepare_native_vad_turn aborts & retires WS,
+    # and `discard_roi_frame(f1)` aborts an active turn whose `controls_frame is f1` ---
+    adapter.discard_after_prepare_frame = f1
+    t_p0 = NativeVoiceTurn(authority=agent._capture_authority(), key=(1, "10"), onset_ts=0.2, barge_in=False)
+    t_p0.authorized = lambda: True  # type: ignore[method-assign]
+    t_p0.tx_queue.put_nowait(("audio", b"\x01\x02" * 200))
+    t_p0.tx_queue.put_nowait(None)
+    await ctrl._run_native_vad_session(t_p0)
+    assert t_p0.frame_discarded is True
+    assert t_p0.controls_table is None
+    assert retired_calls, "Expected warm WS retirement when controls_frame is discarded after prepare_native_vad_turn"
+
+    # Also verify discard_roi_frame aborts active turn matching controls_frame even if uploaded_frames lacks it.
+    f1.meta["discarded"] = False
+    t_active = NativeVoiceTurn(authority=agent._capture_authority(), key=(1, "11"), onset_ts=0.2, barge_in=False)
+    t_active.controls_frame = f1
+    t_active.controls_table = object()
+    ctrl.active = t_active
+    agent.discard_roi_frame(f1)
+    assert t_active.frame_discarded is True
+    assert t_active.controls_table is None
+    assert t_active.cancel_event.is_set()
+    ctrl.active = None
+
+    # --- P1-1: Warm-socket retry under frame_hold fails closed (never re-uploads controls_note on new WS) ---
+    session.media(HEADER.pack(1, 0.2, 2) + _jpeg(1280, 800, color=(30, 30, 30)))
+    prepared_extras.clear()
+    adapter._ws = object()
+    adapter.fail_first_prepare = True
+    adapter.on_reconnect_open = lambda: session.note_frames_held("password")
+    t_p1 = NativeVoiceTurn(authority=agent._capture_authority(), key=(1, "12"), onset_ts=0.3, barge_in=False)
+    t_p1.authorized = lambda: True  # type: ignore[method-assign]
+    t_p1.tx_queue.put_nowait(("audio", b"\x01\x02" * 200))
+    t_p1.tx_queue.put_nowait(None)
+    await ctrl._run_native_vad_session(t_p1)
+    session.note_frames_held(None)
+    assert prepared_extras == [], (
+        f"Expected warm retry under frame_hold to abort without uploading, got: {prepared_extras}"
+    )
+
+    # --- P1-5: Frame drift (large screen change between controls_frame and latest ring frame) rejects stale table ---
+    session.media(HEADER.pack(1, 0.3, 3) + _jpeg(1280, 800, color=(15, 15, 15)))
+    f_dark = session.ring.newest()
+    session.media(HEADER.pack(1, 0.4, 4) + _jpeg(1280, 800, color=(245, 245, 245)))
+    f_bright = session.ring.newest()
+    assert f_dark is not None and f_bright is not None
+    tbl_dark = read_live_controls(dict(controls_payload), f_dark)
+    assert tbl_dark is not None
+    assert agent._controls_table_compatible_with_frame(tbl_dark, f_dark, f_dark) is True
+    assert agent._controls_table_compatible_with_frame(tbl_dark, f_dark, f_bright) is False
+    # Dimension mismatch also rejected:
+    f_other_dim = Frame(seq=99, t=0.5, jpeg=_jpeg(800, 600, color=(15, 15, 15)), width=800, height=600)
+    assert agent._controls_table_compatible_with_frame(tbl_dark, f_dark, f_other_dim) is False
+
+    # --- P1-3: `reference and step_native_turn is not None` includes fresh controls_note alongside reference ---
+    adapter._ws = object()
+    adapter.stream_calls.clear()
+    agent.context.voice_floor = 0
+    monkeypatch.setattr(Session, "memory_on", property(lambda self: True))
+    monkeypatch.setattr(session, "live_context", lambda: "[参考记录：刚才提到了确认]")
+    t_ref = NativeVoiceTurn(authority=agent._capture_authority(), key=(1, "13"), onset_ts=0.5, barge_in=False)
+    t_ref.raw_frame = f_bright
+    t_ref.transcript = "继续刚才上次那个任务"
+    t_ref.session_ws = adapter._ws
+    t_ref.delta_queue.put_nowait("done 旧预测\n")
+    t_ref.delta_queue.put_nowait(None)
+    await agent._run_utterance(b"\x01\x02" * 200, native_vad_turn=t_ref)
+    assert adapter.stream_calls, "Expected reference retry stream_turn call"
+    ref_text = str(adapter.stream_calls[0].get("user_text") or "")
+    assert "[参考记录：刚才提到了确认]" in ref_text
+    assert '#1 button "确认"' in ref_text
+
+    # --- P1-4: Duplex speculative preview (`preview_speech is not None`) skips `should_sense_controls` ---
+    ax_before_preview = len(ax_queries)
+    fake_preview = SimpleNamespace(
+        frame=f_bright,
+        text="",
+        pcm=b"\x01\x02" * 200,
+        preview=object(),
+        sent=True,
+        key=(1, "14"),
+        uploaded_frames=(),
+        frame_discarded=False,
+        authorized=lambda: True,
+        has_discarded_frame=lambda: False,
+    )
+
+    class _FakeDuplex:
+        active = fake_preview
+        keep_live_connection = True
+        wire_epoch = 1
+
+        async def prepare_preview(self, **kwargs) -> None:
+            pass
+
+        async def stream(self, **kwargs):
+            yield "done 预览回复。\n"
+
+        def on_turn_end(self, *args, **kwargs) -> None:
+            pass
+
+    agent.duplex = _FakeDuplex()  # type: ignore[assignment]
+    await agent._run_utterance(b"\x01\x02" * 200, local_transcript="")
+    agent.duplex = None
+    assert len(ax_queries) == ax_before_preview, "Expected zero ax.query calls when replaying duplex preview_speech"
+    await agent.close()
+
+    # --- P2-2: Delayed page transition prunes stale `non_responsive_points` at Step 2 start ---
+    sent_cmds_p2: list[dict] = []
+    roi_reqs_p2: list[dict] = []
+    seq_p2 = [1]
+    page_a_jpg = _jpeg(1120, 728, color=(20, 20, 20))
+    page_b_jpg = _jpeg(1120, 728, color=(240, 240, 240))
+    p2_controls = {
+        "controls_table": "ui_p2-1",
+        "frame": [1120, 728],
+        "truncated": False,
+        "elements": [
+            {"n": 1, "id": "p2b1", "role": "AXButton", "title": "旧按钮", "x": 200, "y": 200, "w": 72, "h": 32}
+        ],
+    }
+    holder_p2: list[Session | None] = [None]
+
+    class _P2WS(_FakeWS):
+        async def send(self, raw) -> None:
+            msg = json.loads(raw) if isinstance(raw, str) else {"binary": len(raw)}
+            s = self._session_holder[0]
+            if s is None:
+                return
+            mtype = msg.get("type")
+            data = msg.get("data") or {}
+            if mtype == "ax.query" and "controls_frame" in data:
+                s.resolve(data["query_id"], dict(p2_controls))
+                return
+            if mtype == "frame.request":
+                roi_reqs_p2.append(dict(data))
+                seq_p2[0] += 1
+                sq = seq_p2[0]
+                s.media(HEADER.pack(1, float(sq), sq) + page_b_jpg)
+                asyncio.create_task(
+                    s.receive(
+                        json.dumps(
+                            {
+                                "type": "media.frame.meta",
+                                "id": f"m_{sq}",
+                                "session": s.id,
+                                "ts": float(sq),
+                                "data": {
+                                    "seq": sq,
+                                    "width": 1120,
+                                    "height": 728,
+                                    "display": 1,
+                                    "scale": 2.0,
+                                    "region": [0, 0, 1470, 956],
+                                    "crop_region": [0.0, 0.0, 500.0, 500.0],
+                                    **(
+                                        {"inspect_id": data["inspect_id"]} if data.get("inspect_id") is not None else {}
+                                    ),
+                                },
+                            }
+                        )
+                    )
+                )
+                return
+            if mtype == "computer.commands":
+                for item in data.get("cmds") or []:
+                    sent_cmds_p2.append(dict(item))
+                    s.resolve(item["cmd_id"], {"ok": True, "observed": {"via": "ax-press", "posted": "1"}})
+                    # Emit IDENTICAL Page A frame during observation window so Step 1 records `ax_no_effect`.
+                    seq_p2[0] += 1
+                    sq = seq_p2[0]
+                    s.media(HEADER.pack(1, float(sq), sq) + page_a_jpg)
+
+    ws_p2 = _P2WS(holder_p2)
+    sess_p2 = Session(Config(stt="none", provider="fake:scripted", decider="local"), ws_p2)
+    holder_p2[0] = sess_p2
+    sess_p2.mode = "drive"
+    sess_p2.modes.add("drive")
+    sess_p2.platform = "macos"
+    sess_p2.owner = True
+    sess_p2.owner_proof = True
+    sess_p2.capabilities.update({"live", "ax.controls", "frame.inspect", "frame.inspect.region", "frame.inspect.id"})
+    sess_p2.displays = {1: {"id": 1, "width_pt": 1470, "height_pt": 956, "scale": 2.0}}
+    sess_p2.active_display = 1
+    sess_p2.state = {"frontmost_app": "PageA", "window_title": "A"}
+
+    step_idx_box = [0]
+
+    class _DelayedPageAdapter(QwenRealtimeAdapter):
+        def __init__(self) -> None:
+            super().__init__(api_key="test-key", model="qwen3.8-omni-flash-realtime")
+            self._ws = object()
+            self._ws_turn_items = [SimpleNamespace(is_voice_source=False, item_ids=[])]
+
+        async def open_session(self, system_prompt: str) -> None:
+            pass
+
+        async def close(self) -> None:
+            pass
+
+        async def discard_last_output(self) -> list[str]:
+            return []
+
+        async def stream_turn(self, **kwargs):
+            idx = step_idx_box[0]
+            step_idx_box[0] += 1
+            if idx == 0:
+                yield "click #1\n"
+            elif idx == 1:
+                yield "click 211 297\n"
+            else:
+                yield "done ok\n"
+
+    agent_p2 = QwenDirectLiveAgent(
+        sess_p2,
+        "qwen-direct:qwen3.8-omni-flash-realtime",
+        adapter=_DelayedPageAdapter(),
+        max_steps=5,
+        heartbeat_s=0.15,
+    )
+    sess_p2.live = agent_p2
+    await agent_p2.start()
+    sess_p2.media(HEADER.pack(1, 0.1, 1) + page_a_jpg)
+    await sess_p2.receive(
+        json.dumps(
+            {
+                "type": "media.frame.meta",
+                "id": "m_1",
+                "session": sess_p2.id,
+                "ts": 0.1,
+                "data": {
+                    "seq": 1,
+                    "width": 1120,
+                    "height": 728,
+                    "display": 1,
+                    "scale": 2.0,
+                    "region": [0, 0, 1470, 956],
+                },
+            }
+        )
+    )
+
+    orig_get_latest = agent_p2._get_latest_frame
+
+    async def _inject_delayed_page_b(*args, **kwargs):
+        if step_idx_box[0] == 1:
+            # Delayed page transition completes right before Step 2 starts!
+            sess_p2.state = {"frontmost_app": "PageB", "window_title": "B"}
+            seq_p2[0] += 1
+            sq = seq_p2[0]
+            sess_p2.media(HEADER.pack(1, float(sq), sq) + page_b_jpg)
+            await sess_p2.receive(
+                json.dumps(
+                    {
+                        "type": "media.frame.meta",
+                        "id": f"m_{sq}",
+                        "session": sess_p2.id,
+                        "ts": float(sq),
+                        "data": {
+                            "seq": sq,
+                            "width": 1120,
+                            "height": 728,
+                            "display": 1,
+                            "scale": 2.0,
+                            "region": [0, 0, 1470, 956],
+                        },
+                    }
+                )
+            )
+        return await orig_get_latest(*args, **kwargs)
+
+    monkeypatch.setattr(agent_p2, "_get_latest_frame", _inject_delayed_page_b)
+
+    await agent_p2.run_text_once("点击按钮")
+    # Only Step 1 `press #1` was dispatched; Step 2 `click 211 297` on Page B MUST NOT bypass `pre_click_roi`!
+    assert len(sent_cmds_p2) == 1 and sent_cmds_p2[0]["line"] == "press #1", (
+        f"Stale Page A ax_no_effect wrongfully bypassed pre_click_roi on Page B: {sent_cmds_p2}"
+    )
+    assert any(r.get("region") is not None for r in roi_reqs_p2), "Expected pre_click_roi on Page B"
+    await agent_p2.close()

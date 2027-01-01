@@ -3755,8 +3755,14 @@ class QwenDirectLiveAgent:
                 if getattr(cur, "pending_frame", None) is frame:
                     cur.pending_frame = None
                 uploaded = getattr(cur, "uploaded_frames", ())
-                if getattr(cur, "raw_frame", None) is frame or any(f is frame for f in uploaded):
+                if (
+                    getattr(cur, "raw_frame", None) is frame
+                    or getattr(cur, "controls_frame", None) is frame
+                    or any(f is frame for f in uploaded)
+                ):
                     cur.frame_discarded = True
+                    if getattr(cur, "controls_frame", None) is frame:
+                        cur.controls_table = None
                     if hasattr(cur, "cancel_event"):
                         cur.cancel_event.set()
                     if hasattr(cur, "stop_tx"):
@@ -5677,6 +5683,8 @@ class QwenDirectLiveAgent:
         sticky_roi_steps = 0
         sticky_roi_no_change_streak = 0
         non_responsive_points: list[_NonResponsivePoint] = []
+        prev_step_page_key: tuple[str, str] | None = None
+        prev_step_frame: Frame | None = None
         self._next_type_prefer_hid = False
         last_step_dead_click = False
         prev_step_crop_active = False
@@ -6960,6 +6968,7 @@ class QwenDirectLiveAgent:
                     max_bytes = REALTIME_MAX_IMAGE_BYTES if is_realtime_ws else None
                     should_sense_controls = (
                         not audio_only_confirm_step
+                        and preview_speech is None
                         and self.s.mode in ("drive", "background")
                         and not (step_native_turn is not None and not reference)
                         and not self.s.local
@@ -7064,8 +7073,9 @@ class QwenDirectLiveAgent:
                                         turn_err = reason
                                         await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
                                     break
+
                         active_frame = native_roi_frame if native_roi_frame is not None else raw_frame
-                        if (
+                        active_blocked = bool(
                             active_frame.meta.get("discarded")
                             or (
                                 has_displays
@@ -7073,7 +7083,9 @@ class QwenDirectLiveAgent:
                                 and active_frame.meta.get("display") not in displays
                             )
                             or self.s.frame_hold(active_frame) is not None
-                        ):
+                        )
+                        if active_blocked:
+                            step_controls_table = None
                             if step_native_turn is not None:
                                 step_native_turn.frame_discarded = True
                                 if hasattr(step_native_turn, "cancel_event"):
@@ -7094,13 +7106,41 @@ class QwenDirectLiveAgent:
                         if controls_task is not None:
                             step_controls_table = await self._await_step_controls_task(controls_task, raw_frame)
                             controls_task = None
+                            if reason := self._turn_block_reason(turn_authority):
+                                step_controls_table = None
+                                if reason != "cancelled":
+                                    outcome = "error"
+                                    turn_err = reason
+                                    await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
+                                break
                             if self._cancel_event.is_set() or self._closed:
+                                step_controls_table = None
+                                break
+                            if (
+                                active_frame.meta.get("discarded")
+                                or (
+                                    has_displays
+                                    and active_frame.meta.get("meta_received")
+                                    and active_frame.meta.get("display") not in displays
+                                )
+                                or self.s.frame_hold(active_frame) is not None
+                            ):
+                                step_controls_table = None
+                                if _can_notify_frame_held():
+                                    reason = "frame_held"
+                                    outcome = "error"
+                                    turn_err = reason
+                                    await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
                                 break
                     finally:
-                        if controls_task is not None and not controls_task.done():
-                            controls_task.cancel()
-                            with suppress(asyncio.CancelledError, Exception):
-                                await controls_task
+                        if controls_task is not None:
+                            if not controls_task.done():
+                                controls_task.cancel()
+                                with suppress(asyncio.CancelledError, Exception):
+                                    await controls_task
+                            elif not controls_task.cancelled():
+                                with suppress(Exception):
+                                    controls_task.exception()
                     step_crop_box = scaled.crop_box
                     step_crop_region = scaled.crop_region
                     step_crop_active = step_crop_region is not None or step_crop_box is not None
@@ -7245,19 +7285,11 @@ class QwenDirectLiveAgent:
                         and not native_turn_no_frame
                         and self.s.mode in ("drive", "background")
                         and not self.s.local
-                        and not raw_frame.meta.get("discarded")
-                        and self.s.frame_hold(raw_frame) is None
-                        and (
-                            native_ctrl_frame is None
-                            or (
-                                not native_ctrl_frame.meta.get("discarded")
-                                and self.s.frame_hold(native_ctrl_frame) is None
-                            )
-                        )
                         and not getattr(step_native_turn, "frame_discarded", False)
                         and not (
                             hasattr(step_native_turn, "has_discarded_frame") and step_native_turn.has_discarded_frame()
                         )
+                        and self._controls_table_compatible_with_frame(native_tbl, native_ctrl_frame, raw_frame)
                     ):
                         step_controls_table = native_tbl
                 controls_crop_region = _effective_crop_region(step_crop_region, step_crop_box, step_crop_src_dim)
@@ -7347,6 +7379,23 @@ class QwenDirectLiveAgent:
                         "5) 除非用户明确要求批准/同意/驳回，否则只核对汇报，严禁擅自点击「同意/批准/驳回/拒绝」等终审按钮。]"
                     )
                 step_start_page_key = self._current_page_key()
+                if not audio_only_confirm_step and non_responsive_points and prev_step_frame is not None:
+                    page_shifted = bool(
+                        prev_step_page_key is not None
+                        and step_start_page_key != prev_step_page_key
+                        and (step_start_page_key[0] != prev_step_page_key[0] or bool(step_start_page_key[1]))
+                    )
+                    geom_shifted = (
+                        bool(raw_frame.meta.get("meta_received")) or not prev_step_frame.meta.get("meta_received")
+                    ) and not same_surface_geometry(prev_step_frame, raw_frame)
+                    if page_shifted or geom_shifted or self._has_large_screen_change(prev_step_frame, raw_frame):
+                        non_responsive_points.clear()
+                        self._next_type_prefer_hid = False
+                    elif raw_frame is not prev_step_frame:
+                        _prune_changed_non_responsive_points(non_responsive_points, frame_tile_grid_luma(raw_frame))
+                if not audio_only_confirm_step:
+                    prev_step_page_key = step_start_page_key
+                    prev_step_frame = raw_frame
                 turn_rec = self.context.start_turn(
                     user_text=pending_text,
                     frame=scaled,
@@ -9330,7 +9379,8 @@ class QwenDirectLiveAgent:
                             break
                         if self._turn_block_reason(turn_authority) or self.adapter._ws is not turn_ws:
                             break
-                        stream_kwargs.update(audio_pcm=None, prestreamed_audio=False, user_text=reference)
+                        ref_user_text = "\n".join(filter(None, (reference, controls_note)))
+                        stream_kwargs.update(audio_pcm=None, prestreamed_audio=False, user_text=ref_user_text)
                         step_native_turn = None
                         step_native_ws_box[0] = None
                     if _step_frame_discarded():
@@ -11484,6 +11534,41 @@ class QwenDirectLiveAgent:
             return None
         return await live_visible_controls(self.s, raw_frame, timeout_s=_LIVE_CONTROLS_QUERY_TIMEOUT_S)
 
+    def _controls_table_compatible_with_frame(
+        self,
+        table: ElementTable | None,
+        controls_frame: Frame | None,
+        target_frame: Frame | None,
+    ) -> bool:
+        """Verify an `ax.controls` table still matches `target_frame` in size, surface geometry, display, and content."""
+        if table is None or target_frame is None:
+            return False
+        if target_frame.meta.get("discarded") or self.s.frame_hold(target_frame) is not None:
+            return False
+        displays = getattr(self.s, "displays", None)
+        has_displays = isinstance(displays, dict) and bool(displays)
+        if has_displays and target_frame.meta.get("meta_received") and target_frame.meta.get("display") not in displays:
+            return False
+        if not table.fits(target_frame.width, target_frame.height):
+            return False
+        if controls_frame is not None:
+            if controls_frame.meta.get("discarded") or self.s.frame_hold(controls_frame) is not None:
+                return False
+            if (
+                has_displays
+                and controls_frame.meta.get("meta_received")
+                and controls_frame.meta.get("display") not in displays
+            ):
+                return False
+            if controls_frame is not target_frame:
+                if (
+                    bool(target_frame.meta.get("meta_received")) or not controls_frame.meta.get("meta_received")
+                ) and not same_surface_geometry(controls_frame, target_frame):
+                    return False
+                if self._has_large_screen_change(controls_frame, target_frame):
+                    return False
+        return True
+
     async def _await_step_controls_task(
         self,
         task: asyncio.Task[ElementTable | None] | None,
@@ -11494,14 +11579,19 @@ class QwenDirectLiveAgent:
             return None
         if not task.done():
             cancel_wait = asyncio.create_task(self._cancel_event.wait())
-            done_set, _ = await asyncio.wait(
-                {task, cancel_wait},
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if not cancel_wait.done():
-                cancel_wait.cancel()
-                with suppress(asyncio.CancelledError):
-                    await cancel_wait
+            try:
+                done_set, _ = await asyncio.wait(
+                    {task, cancel_wait},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                if not cancel_wait.done():
+                    cancel_wait.cancel()
+                    with suppress(asyncio.CancelledError, Exception):
+                        await cancel_wait
+                elif not cancel_wait.cancelled():
+                    with suppress(Exception):
+                        cancel_wait.exception()
             if task not in done_set:
                 task.cancel()
                 with suppress(asyncio.CancelledError, Exception):
@@ -11509,7 +11599,7 @@ class QwenDirectLiveAgent:
                 return None
         try:
             table = task.result()
-        except Exception:
+        except (asyncio.CancelledError, Exception):
             return None
         if (
             table is None
