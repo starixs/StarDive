@@ -2122,6 +2122,38 @@ public final class Executor {
         canonicalAppPath(URL(fileURLWithPath: path))
     }
 
+    static func sameAppPath(_ lhs: String, _ rhs: String) -> Bool {
+        canonicalAppPath(lhs).lowercased() == canonicalAppPath(rhs).lowercased()
+    }
+
+    static func defaultSecurityPromptActive() -> Bool {
+        IsSecureEventInputEnabled() || Apps.frontmost?.bundleIdentifier == "com.apple.SecurityAgent"
+    }
+
+    /// Hook to detect an active macOS security/password prompt (Secure Input or SecurityAgent)
+    /// so Drive `open` window restoration never steals focus from system authentication dialogs.
+    /// Replaceable in tests; defaults to live OS check only when posting real events.
+    var isSecurityPromptActive: (() -> Bool)?
+
+    private func securityPromptIsActive() -> Bool {
+        if let custom = isSecurityPromptActive { return custom() }
+        return poster is CGEventPoster ? Self.defaultSecurityPromptActive() : false
+    }
+
+    /// Multi-display fail-closed pre-check before `performOpen`: when an already-running
+    /// Drive target app has visible windows exclusively outside `sharedArea` (and none on
+    /// `sharedArea`), refuse with `off_target_window` without activating it (1:1 with
+    /// Windows `clients/windows/src/win/launch.rs`).
+    static func shouldRefuseUnsharedMultiDisplayOpen(
+        onScreenWindows: [CGRect],
+        sharedArea: CGRect?
+    ) -> Bool {
+        guard let sharedArea else { return false }
+        let valid = onScreenWindows.filter(isValidBounds)
+        guard !valid.isEmpty else { return false }
+        return !valid.contains { sharedArea.contains(CGPoint(x: $0.midX, y: $0.midY)) }
+    }
+
     /// Test hook overriding post-open Drive window restoration.
     var restoreOpenedApp: ((pid_t) -> Void)?
 
@@ -2280,7 +2312,7 @@ public final class Executor {
         guard pid > 0, pid != ownPID else { return }
         guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else { return }
         guard let bundleURL = app.bundleURL,
-              Self.canonicalAppPath(bundleURL) == Self.canonicalAppPath(expectedPath) else { return }
+              Self.sameAppPath(bundleURL.path, expectedPath) else { return }
         guard let identity = processIdentity(pid), targetAlive(identity) else { return }
 
         let (initialDisplay, initialRequired) = stateLock.withLock { (_sharedDisplay, _requireSharedDisplay) }
@@ -2298,6 +2330,7 @@ public final class Executor {
 
         let canProceed: () -> Bool = { [self] in
             guard !cancelled, activePreDispatchCheck?() == nil,
+                  !securityPromptIsActive(),
                   !app.isTerminated, targetAlive(identity) else { return false }
             let (curDisplay, curRequired) = stateLock.withLock { (_sharedDisplay, _requireSharedDisplay) }
             if curDisplay != initialDisplay || curRequired != initialRequired { return false }
@@ -2308,16 +2341,23 @@ public final class Executor {
         }
         guard canProceed() else { return }
 
-        let deadline = DispatchTime.now().uptimeNanoseconds &+ 250_000_000
-        let remainingTimeout: () -> Float = {
+        // Separate read enumeration budget (200 ms) from per-write action budgets (120 ms each,
+        // capped by a 450 ms hard ceiling) so enumerating a heavy app never starves raise/frontmost.
+        let startedAt = DispatchTime.now().uptimeNanoseconds
+        let readDeadline = startedAt &+ 200_000_000
+        let hardDeadline = startedAt &+ 450_000_000
+        let timeoutUntil: (UInt64) -> Float = { limit in
             let now = DispatchTime.now().uptimeNanoseconds
-            guard now < deadline else { return 0 }
-            return Float(min(0.1, Double(deadline - now) / 1_000_000_000))
+            let capped = min(limit, hardDeadline)
+            guard now < capped else { return 0 }
+            return Float(min(0.12, Double(capped - now) / 1_000_000_000))
         }
+        let readTimeout: () -> Float = { timeoutUntil(readDeadline) }
+        let writeTimeout: () -> Float = { timeoutUntil(DispatchTime.now().uptimeNanoseconds &+ 120_000_000) }
 
         let readAXWindows: () -> [RestorableWindow] = {
             guard canProceed(), AXPermission.trusted else { return [] }
-            let t0 = remainingTimeout()
+            let t0 = readTimeout()
             guard t0 > 0 else { return [] }
             let axApp = AXNode.application(pid: pid)
             AXUIElementSetMessagingTimeout(axApp.element, t0)
@@ -2325,12 +2365,22 @@ public final class Executor {
             if rawWindows.isEmpty {
                 for attrName in [kAXMainWindowAttribute, kAXFocusedWindowAttribute] {
                     guard canProceed() else { return [] }
-                    let wt = remainingTimeout()
+                    let wt = readTimeout()
                     guard wt > 0 else { break }
                     AXUIElementSetMessagingTimeout(axApp.element, wt)
                     if let extra = axApp.node(attrName),
                        !rawWindows.contains(where: { CFEqual($0.element, extra.element) }) {
                         rawWindows.append(extra)
+                    }
+                }
+                if rawWindows.isEmpty, canProceed() {
+                    let wt = readTimeout()
+                    if wt > 0 {
+                        AXUIElementSetMessagingTimeout(axApp.element, wt)
+                        if let focusedWin = axApp.focused?.node(kAXWindowAttribute),
+                           !rawWindows.contains(where: { CFEqual($0.element, focusedWin.element) }) {
+                            rawWindows.append(focusedWin)
+                        }
                     }
                 }
             }
@@ -2339,14 +2389,14 @@ public final class Executor {
             for win in rawWindows {
                 guard canProceed() else { return [] }
                 guard win.pid == pid else { continue }
-                let wt = remainingTimeout()
+                let wt = readTimeout()
                 guard wt > 0 else { break }
                 AXUIElementSetMessagingTimeout(win.element, wt)
                 let attrs = win.attributes(
                     [kAXRoleAttribute, kAXSubroleAttribute, kAXMinimizedAttribute, kAXPositionAttribute, kAXSizeAttribute],
                     beforeRead: {
                         guard canProceed() else { return false }
-                        let stepTimeout = remainingTimeout()
+                        let stepTimeout = readTimeout()
                         guard stepTimeout > 0 else { return false }
                         AXUIElementSetMessagingTimeout(win.element, stepTimeout)
                         return true
@@ -2364,19 +2414,19 @@ public final class Executor {
                     frame: classified.frame,
                     unminimize: {
                         guard canProceed() else { return false }
-                        let ut = remainingTimeout()
+                        let ut = writeTimeout()
                         guard ut > 0 else { return false }
                         AXUIElementSetMessagingTimeout(win.element, ut)
                         return win.set(kAXMinimizedAttribute, kCFBooleanFalse)
                     },
                     raise: {
                         guard canProceed() else { return }
-                        let rt1 = remainingTimeout()
+                        let rt1 = writeTimeout()
                         guard rt1 > 0 else { return }
                         AXUIElementSetMessagingTimeout(win.element, rt1)
                         _ = win.set(kAXMainAttribute, kCFBooleanTrue)
                         guard canProceed() else { return }
-                        let rt2 = remainingTimeout()
+                        let rt2 = writeTimeout()
                         guard rt2 > 0 else { return }
                         AXUIElementSetMessagingTimeout(win.element, rt2)
                         _ = win.perform(kAXRaiseAction)
@@ -2400,7 +2450,7 @@ public final class Executor {
             activate: {
                 guard canProceed() else { return }
                 if AXPermission.trusted {
-                    let at = remainingTimeout()
+                    let at = writeTimeout()
                     if at > 0 {
                         let axApp = AXNode.application(pid: pid)
                         AXUIElementSetMessagingTimeout(axApp.element, at)
@@ -2408,7 +2458,11 @@ public final class Executor {
                     }
                 }
                 guard canProceed() else { return }
-                _ = app.activate()
+                if !app.activate() || !app.isActive {
+                    // On macOS 14+, cooperative `activate()` from a non-activating floating
+                    // overlay can be silently ignored; reinforce with ignoring-other-apps bit.
+                    _ = app.activate(options: NSApplication.ActivationOptions(rawValue: 1 << 1))
+                }
             }
         )
     }
@@ -2467,6 +2521,29 @@ public final class Executor {
             kind = "folder"
         }
         if let veto = activePreDispatchCheck?() { return fail(veto) }
+        if mode == .drive, case .app(let path) = target,
+           let prePID = runningPID(path), prePID > 0, prePID != ownPID {
+            let (sharedDisplay, requireShared) = stateLock.withLock { (_sharedDisplay, _requireSharedDisplay) }
+            if sharedDisplay != nil {
+                let displays = activeDisplays()
+                let active = sharedDisplay.map {
+                    (poster is CGEventPoster || !displays.isEmpty) ? displays.contains($0) : true
+                } ?? false
+                let policy = Self.sharedAreaForRestore(
+                    sharedDisplay: sharedDisplay,
+                    requireSharedDisplay: requireShared,
+                    allDisplays: displays,
+                    isSharedDisplayActive: active
+                )
+                if policy.allowed,
+                   Self.shouldRefuseUnsharedMultiDisplayOpen(
+                       onScreenWindows: windowBoundsForPID(prePID),
+                       sharedArea: policy.sharedArea
+                   ) {
+                    return fail("off_target_window")
+                }
+            }
+        }
         let t = clock.now()
         if let err = performOpen(target, mode == .drive) { return fail(err) }
         switch target {
@@ -2498,16 +2575,15 @@ public final class Executor {
         if mode == .drive, case .app(let path) = target {
             if bindLive { observed["opened_bundle"] = Bundle(path: path)?.bundleIdentifier }
             if let pid = runningPID(path) {
-                if pid > 0, pid != ownPID, !cancelled, activePreDispatchCheck?() == nil {
+                if pid > 0, pid != ownPID, !cancelled, activePreDispatchCheck?() == nil, !securityPromptIsActive() {
                     if let customRestore = restoreOpenedApp {
                         customRestore(pid)
                     } else if !hasCustomPerformOpen, poster is CGEventPoster {
                         defaultRestoreOpenedApp(pid, expectedPath: path)
                     }
                 }
-                let expectedPath = Self.canonicalAppPath(path)
                 if pid > 0, let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated,
-                   let bundleURL = app.bundleURL, Self.canonicalAppPath(bundleURL) == expectedPath {
+                   let bundleURL = app.bundleURL, Self.sameAppPath(bundleURL.path, path) {
                     observed["opened_app"] = app.localizedName
                 }
             }

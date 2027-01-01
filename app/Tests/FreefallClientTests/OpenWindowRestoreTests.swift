@@ -688,4 +688,54 @@ import Testing
         #expect(livePosterExec.execute(.open(target: "Calculator"), mapping: nil).ok)
         #expect(!probedDisplays)
     }
+
+    @Test func multiDisplayPreOpenRefusesUnsharedRunningAppBeforePerformOpen() {
+        let d1 = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1440, heightPt: 900, scale: 2)
+        let d2 = DisplayGeometry(id: 2, x: 1440, y: 0, widthPt: 1440, heightPt: 900, scale: 2)
+        let calcPID = ProcessInfo.processInfo.processIdentifier + 301
+
+        let e = makeExecutor(.drive)
+        e.sharedDisplay = d1
+        e.requireSharedDisplay = true
+        e.activeDisplays = { [d1, d2] }
+        e.runningPID = { $0 == "/System/Applications/Calculator.app" ? calcPID : nil }
+        e.windowBoundsForPID = { _ in [CGRect(x: 1600, y: 120, width: 300, height: 400)] }
+        var performCalled = false
+        e.performOpen = { _, _ in
+            performCalled = true
+            return nil
+        }
+
+        let out = e.execute(.open(target: "Calculator"), mapping: nil)
+        #expect(!out.ok)
+        #expect(out.error == "off_target_window")
+        #expect(out.via == "none")
+        #expect(!performCalled, "must fail closed before performOpen activates an unshared-display app")
+
+        // When a window exists on the shared display, open proceeds normally.
+        e.windowBoundsForPID = { _ in
+            [CGRect(x: 1600, y: 120, width: 300, height: 400), CGRect(x: 120, y: 120, width: 300, height: 400)]
+        }
+        let okOut = e.execute(.open(target: "Calculator"), mapping: nil)
+        #expect(okOut.ok)
+        #expect(performCalled)
+    }
+
+    @Test func securityPromptActiveSkipsDrivePostOpenWindowRestore() {
+        let e = makeExecutor(.drive)
+        let calcPID = ProcessInfo.processInfo.processIdentifier + 302
+        var restored = false
+        e.runningPID = { _ in calcPID }
+        e.isSecurityPromptActive = { true }
+        e.restoreOpenedApp = { _ in restored = true }
+
+        let out = e.execute(.open(target: "Calculator"), mapping: nil)
+        #expect(out.ok)
+        #expect(!restored, "must yield to active SecurityAgent / Secure Event Input")
+    }
+
+    @Test func sameAppPathMatchesCaseInsensitively() {
+        #expect(Executor.sameAppPath("/System/Applications/Calculator.app", "/system/applications/calculator.app"))
+        #expect(!Executor.sameAppPath("/System/Applications/Calculator.app", "/System/Applications/Notes.app"))
+    }
 }
