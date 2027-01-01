@@ -25,15 +25,15 @@ window.STARDIVE_CONFIG = {
       sumsUrl: "https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/SHA256SUMS"
     },
     win: {
-      version: "0.0.33",
-      tag: "vwindows-0.0.33",
-      published: "2026-12-31",
+      version: "0.0.34",
+      tag: "vwindows-0.0.34",
+      published: "2027-01-01",
       name: "StarDive-windows-x64.exe",
-      sizeBytes: 224840448,
-      sha256: "4598d205dc289d208c74e595711c9e5b3e2045c1a51936e11d9ef75887efb7a4",
+      sizeBytes: 225053336,
+      sha256: "b5522b89ccbddaf88e0a3a72b83f6f3b35dfc262595a46d7472b0613c58d2e06",
       publisher: "Beijing Starixs Technology Co., Ltd",
       ossUrl: "https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/windows/StarDive-windows-x64.exe",
-      githubUrl: "https://github.com/starixs/StarDive/releases/download/vwindows-0.0.33/StarDive-windows-x64.exe",
+      githubUrl: "https://github.com/starixs/StarDive/releases/download/vwindows-0.0.34/StarDive-windows-x64.exe",
       manifestUrl: "https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/windows/stardive-update.json",
       sigUrl: "https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/windows/stardive-update.json.sig",
       sumsUrl: "https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/windows/SHA256SUMS"
@@ -65,7 +65,7 @@ window.STARDIVE_I18N = {
     ghStarLabel: "Star",
 
     /* Homepage */
-    heroPill: "macOS v0.0.32 · Windows v0.0.33 · Open Source",
+    heroPill: "macOS v0.0.32 · Windows v0.0.34 · Open Source",
     heroTitle: "Control your desktop with one sentence.",
     heroSub: "Share the window for your current task and ask StarDive by voice or text. It points out controls, explains steps, or executes in the background without hijacking your cursor.",
     heroPrimaryDefault: "Download StarDive",
@@ -243,7 +243,7 @@ window.STARDIVE_I18N = {
     prodFaqs: [
       {
         q: "Do I need a ChatGPT subscription to use StarDive?",
-        a: "No. Official desktop installers (macOS v0.0.32, Windows v0.0.33) use a Raixis account with credits. When built from source, StarDive runs directly on your own API keys or local Ollama with no Raixis account required."
+        a: "No. Official desktop installers (macOS v0.0.32, Windows v0.0.34) use a Raixis account with credits. When built from source, StarDive runs directly on your own API keys or local Ollama with no Raixis account required."
       },
       {
         q: "Screen Recording is enabled on Mac — why am I still prompted?",
@@ -491,7 +491,7 @@ window.STARDIVE_I18N = {
     ghStarLabel: "Star",
 
     /* Homepage */
-    heroPill: "Mac v0.0.32 · Win v0.0.33 · 源码全部公开",
+    heroPill: "Mac v0.0.32 · Win v0.0.34 · 源码全部公开",
     heroTitle: "用语音或文字，让电脑帮你把活干完。",
     heroSub: "共享当前任务的应用窗口后，StarDive 可以指出按钮、解释操作步骤，也可以在您授权后后台静默点击或输入，不抢鼠标、模型全开放。",
     heroPrimaryDefault: "下载 StarDive",
@@ -669,7 +669,7 @@ window.STARDIVE_I18N = {
     prodFaqs: [
       {
         q: "使用 StarDive 需要订阅 ChatGPT 吗？",
-        a: "不需要。官方桌面版（macOS v0.0.32、Windows v0.0.33）使用锐识账号，按积分计费。从源码自行编译时，可以使用自己的 API 密钥或本机 Ollama，无需登录锐识账号。"
+        a: "不需要。官方桌面版（macOS v0.0.32、Windows v0.0.34）使用锐识账号，按积分计费。从源码自行编译时，可以使用自己的 API 密钥或本机 Ollama，无需登录锐识账号。"
       },
       {
         q: "Mac 已开启录屏，为什么还弹出授权提示？",
