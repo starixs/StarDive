@@ -28,11 +28,6 @@ def _reference_scores(opts, text):
         overlap = len(words & _choice_tokens(name))
         bonus = len(words) if _whole_label(text, name) else 0
         scores.append(overlap + bonus + 0.01)
-    top = max(scores, default=0.0)
-    if top > 0 and scores.count(top) > 1:
-        # The caller applies the clarification tie-break with the full option
-        # name; mirror it here only for the score comparison.
-        pass
     return scores
 
 
