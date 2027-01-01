@@ -213,6 +213,8 @@ def action_command_signature(cmd: ActionCommand) -> str:
     if verb in _CLICK_VERBS or verb == "move":
         if "x" in cmd.args and "y" in cmd.args:
             return f"{verb}@{int(cmd.args['x']) // 16},{int(cmd.args['y']) // 16}"
+        if "element" in cmd.args:
+            return f"{verb}#{int(cmd.args['element'])}"
         return ""
     if verb == "drag":
         if all(k in cmd.args for k in ("x1", "y1", "x2", "y2")):
@@ -1129,7 +1131,7 @@ class TaskProgress:
                 progressed=False, stall_delta=stall_delta, is_cycle=False, is_observe_only=False
             )
 
-        no_visual_change = "dispatched_no_visual_change" in statuses
+        no_visual_change = "dispatched_no_visual_change" in statuses or "ax_no_effect" in statuses
 
         # Case 3: Pure wait step.
         if all(v in (_INTERNAL_VERBS | {"wait"}) for v in norm_verbs):
@@ -1691,7 +1693,7 @@ class TaskProgress:
         verified_pixel_change: bool = False,
     ) -> ClickZoneState | None:
         """Track click/double_click/right_click outcomes inside a 16px pixel radius."""
-        if action.verb not in _CLICK_VERBS:
+        if action.verb not in _CLICK_VERBS or "x" not in action.args or "y" not in action.args:
             return None
 
         x_norm = int(action.args["x"])
@@ -1707,7 +1709,7 @@ class TaskProgress:
             and after_jpeg is not None
             and not _frame_stalled(frame_jpeg, after_jpeg, before_luma=frame_luma, after_luma=after_luma)
         )
-        if frame_changed and receipt != "dispatched_no_visual_change":
+        if frame_changed and receipt not in ("dispatched_no_visual_change", "ax_no_effect"):
             self.click_zones.clear()
             return None
 

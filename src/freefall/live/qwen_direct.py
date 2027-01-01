@@ -32,7 +32,7 @@ from ..agent_trace import emit_agent_trace, format_dim
 from ..audio import local_speech
 from ..audio.utterance import clean_transcript, is_stop
 from ..capture.ring import shows_after
-from ..commands import Command, MUTATING, parse_line, quote
+from ..commands import Command, MUTATING, element_name, parse_line, quote
 from ..platforms import resolve_platform
 from ..config import (
     LIVE_DEFAULT_CHECKPOINT_SECONDS,
@@ -69,8 +69,10 @@ from ..stardive.audio import (
     VADUtterance,
     is_filler_transcript,
 )
+from ..elements import ElementTable
 from ..server.action_approval import sensitive_intent as is_sensitive_intent
 from ..server.app_quit import APP_QUIT_REASON_USER, can_quit_self, emit_app_quit
+from ..server.controls import format_live_controls_context, live_visible_controls
 from ..stardive.action_barrier import (
     PostActionBarrier,
     ReplayLockState,
@@ -459,18 +461,25 @@ _MAX_STICKY_ROI_STEPS = 64
 _MAX_STICKY_ROI_NO_CHANGE_STREAK = 2
 _MAX_NON_RESPONSIVE_POINTS = 6
 _NON_RESPONSIVE_MERGE_NORM = 16
+_PREFER_HID_MATCH_NORM = 28
 _NON_RESPONSIVE_LOCAL_TILE_DIFF = 12
+_LIVE_CONTROLS_QUERY_TIMEOUT_S = 0.16
 
 
 @dataclass
 class _NonResponsivePoint:
-    """Viewport-agnostic record of a screen point that produced no effect (mouse zero-change or future AX disabled)."""
+    """Viewport-agnostic 3-state record of a non-responsive screen point:
+    - `ax_disabled`: disabled native control -> immediate dead point (never promotes `prefer_hid`).
+    - `ax_no_effect`: `via=ax-*` zero change -> single automatic promotion to `prefer_hid=True`.
+    - `no_visual_change`: `via=hid-*` (or post-promotion) zero change -> dead point with local coord feedback.
+    """
 
     x_norm: int
     y_norm: int
     source: str = "no_visual_change"
     hits: int = 1
     anchor_luma: bytes | None = None
+    prefer_hid_promoted: bool = False
 
 
 def _project_point_to_viewport(
@@ -499,16 +508,29 @@ def _record_non_responsive_point(
     source: str = "no_visual_change",
     anchor_luma: bytes | None = None,
 ) -> _NonResponsivePoint:
-    """Record or increment a non-responsive screen point (shared interface for mouse & future AX)."""
+    """Record or update a non-responsive screen point across mouse HID & AX 3-state transitions."""
     for idx, existing in enumerate(points):
         if (
             abs(existing.x_norm - x_norm) <= _NON_RESPONSIVE_MERGE_NORM
             and abs(existing.y_norm - y_norm) <= _NON_RESPONSIVE_MERGE_NORM
         ):
             existing.hits += 1
-            existing.x_norm = x_norm
-            existing.y_norm = y_norm
-            existing.source = source
+            existing.x_norm = int(x_norm)
+            existing.y_norm = int(y_norm)
+            if existing.source == "ax_disabled":
+                # Keep disabled classification until the underlying UI actually mutates.
+                existing.prefer_hid_promoted = True
+            elif source == "ax_disabled":
+                existing.source = "ax_disabled"
+                existing.prefer_hid_promoted = True
+            elif source == "no_visual_change":
+                existing.source = "no_visual_change"
+                existing.prefer_hid_promoted = True
+            elif source == "ax_no_effect":
+                # Never reset `prefer_hid_promoted` back to False once promoted (anti-loop).
+                existing.source = "ax_no_effect" if not existing.prefer_hid_promoted else "no_visual_change"
+            else:
+                existing.source = source
             if anchor_luma is not None:
                 existing.anchor_luma = anchor_luma
             points.append(points.pop(idx))
@@ -519,11 +541,82 @@ def _record_non_responsive_point(
         source=source,
         hits=1,
         anchor_luma=anchor_luma,
+        prefer_hid_promoted=(source in ("ax_disabled", "no_visual_change")),
     )
     points.append(entry)
     if len(points) > _MAX_NON_RESPONSIVE_POINTS:
         del points[:-_MAX_NON_RESPONSIVE_POINTS]
     return entry
+
+
+def _peek_prefer_hid_promotion(
+    points: list[_NonResponsivePoint],
+    x_norm: int,
+    y_norm: int,
+) -> _NonResponsivePoint | None:
+    """Inspect whether a coordinate retry near `(x_norm, y_norm)` qualifies for single-shot `prefer_hid=True`.
+
+    Safety & precedence invariants:
+    - If ANY `ax_disabled` point sits within `_PREFER_HID_MATCH_NORM`, return None (never waste HID on a disabled control).
+    - Otherwise pick the NEAREST matching point within `_PREFER_HID_MATCH_NORM` (breaking ties by most recent)
+      and return it ONLY when `source == "ax_no_effect"` and `not prefer_hid_promoted`.
+    """
+    for existing in points:
+        if (
+            existing.source == "ax_disabled"
+            and abs(existing.x_norm - x_norm) <= _PREFER_HID_MATCH_NORM
+            and abs(existing.y_norm - y_norm) <= _PREFER_HID_MATCH_NORM
+        ):
+            return None
+    best: _NonResponsivePoint | None = None
+    best_dist: float = float("inf")
+    for existing in points:
+        dx = abs(existing.x_norm - x_norm)
+        dy = abs(existing.y_norm - y_norm)
+        if dx <= _PREFER_HID_MATCH_NORM and dy <= _PREFER_HID_MATCH_NORM:
+            dist = math.hypot(dx, dy)
+            # Prefer strictly closer point; break ties in favor of the newer record (later in `points`).
+            if best is None or dist < best_dist - 1e-6 or abs(dist - best_dist) <= 1e-6:
+                best = existing
+                best_dist = dist
+    if best is not None and best.source == "ax_no_effect" and not best.prefer_hid_promoted:
+        return best
+    return None
+
+
+def _consume_prefer_hid_promotion(
+    points: list[_NonResponsivePoint],
+    x_norm: int,
+    y_norm: int,
+) -> bool:
+    """Consume a single-shot `prefer_hid=True` promotion for a coordinate retry near an `ax_no_effect` point."""
+    cand = _peek_prefer_hid_promotion(points, x_norm, y_norm)
+    if cand is None:
+        return False
+    cand.prefer_hid_promoted = True
+    return True
+
+
+def _effective_crop_region(
+    crop_region: tuple[float, float, float, float] | None,
+    crop_box: tuple[int, int, int, int] | None,
+    crop_src_dim: tuple[int, int] | None,
+) -> tuple[float, float, float, float] | None:
+    """Return active 0..1000 viewport crop region for both native ROI and software fallback crops."""
+    if crop_region is not None and crop_region[2] > 0 and crop_region[3] > 0:
+        return crop_region
+    if (
+        crop_box is not None
+        and crop_src_dim is not None
+        and crop_src_dim[0] > 0
+        and crop_src_dim[1] > 0
+        and crop_box[2] > crop_box[0]
+        and crop_box[3] > crop_box[1]
+    ):
+        sw, sh = float(crop_src_dim[0]), float(crop_src_dim[1])
+        x0, y0, x1, y1 = crop_box
+        return (x0 / sw * 1000.0, y0 / sh * 1000.0, (x1 - x0) / sw * 1000.0, (y1 - y0) / sh * 1000.0)
+    return None
 
 
 def _prune_changed_non_responsive_points(
@@ -602,6 +695,7 @@ _STICKY_ROI_HARD_EXIT_RCPTS = (
     "->stale_context",
     "->target_not_frontmost",
     "->focus_mismatch_app",
+    "->quit_dialog_shown",
     "->focus_in_recipient_field",
     "->focus_in_subject_field",
     "->no_change_done_retry",
@@ -739,6 +833,8 @@ class _PendingConfirm:
     crop_region: tuple[float, float, float, float] | None = None
     crop_box: tuple[int, int, int, int] | None = None
     crop_src_dim: tuple[int, int] | None = None
+    elements: ElementTable | None = None
+    prefer_hid: bool = False
 
 
 def _replay_norm_key(cmd: ActionCommand) -> str | None:
@@ -1026,6 +1122,8 @@ def dsl_to_stardive_line(
         return origin_y + max(0, min(max(0, height - 1), round(_global_frac_y(y_norm) * height)))
 
     if v == "click":
+        if "element" in cmd.args:
+            return f"press #{int(cmd.args['element'])}"
         return f"click {px(int(cmd.args['x']))} {py(int(cmd.args['y']))}"
     if v == "double_click":
         return f"double {px(int(cmd.args['x']))} {py(int(cmd.args['y']))}"
@@ -1046,6 +1144,8 @@ def dsl_to_stardive_line(
         return f"scroll {px(int(cmd.args['x']))} {py(int(cmd.args['y']))} {int(cmd.args['dx'])} {int(cmd.args['dy'])}"
     if v in ("type", "open"):
         text = str(cmd.args.get("text", ""))
+        if v == "type" and "element" in cmd.args:
+            return f"type #{int(cmd.args['element'])} {quote(text)}"
         return f"{v} {quote(text)}"
     if v == "key":
         raw = str(cmd.args.get("combo", "")).strip()
@@ -2009,6 +2109,7 @@ class QwenDirectLiveAgent:
         self.context.system_prompt = self._effective_base_prompt()
         self._last_vfs_hint: str = ""
         self._last_focus_gate_decision: FocusGateDecision | None = None
+        self._next_type_prefer_hid: bool = False
         self.speaker_lock = speaker_lock or SpeakerExecutionLock(
             str(getattr(session, "voice_session_id", None) or uuid.uuid4()), None
         )
@@ -3654,8 +3755,14 @@ class QwenDirectLiveAgent:
                 if getattr(cur, "pending_frame", None) is frame:
                     cur.pending_frame = None
                 uploaded = getattr(cur, "uploaded_frames", ())
-                if getattr(cur, "raw_frame", None) is frame or any(f is frame for f in uploaded):
+                if (
+                    getattr(cur, "raw_frame", None) is frame
+                    or getattr(cur, "controls_frame", None) is frame
+                    or any(f is frame for f in uploaded)
+                ):
                     cur.frame_discarded = True
+                    if getattr(cur, "controls_frame", None) is frame:
+                        cur.controls_table = None
                     if hasattr(cur, "cancel_event"):
                         cur.cancel_event.set()
                     if hasattr(cur, "stop_tx"):
@@ -5576,6 +5683,9 @@ class QwenDirectLiveAgent:
         sticky_roi_steps = 0
         sticky_roi_no_change_streak = 0
         non_responsive_points: list[_NonResponsivePoint] = []
+        prev_step_page_key: tuple[str, str] | None = None
+        prev_step_frame: Frame | None = None
+        self._next_type_prefer_hid = False
         last_step_dead_click = False
         prev_step_crop_active = False
         pre_click_roi_failed_seq: int | None = None
@@ -6362,12 +6472,16 @@ class QwenDirectLiveAgent:
                                     crop_box=approved_item.crop_box,
                                     crop_src_dim=approved_item.crop_src_dim,
                                     goal_text=approved_item.goal_text,
+                                    elements=approved_item.elements,
+                                    prefer_hid_override=approved_item.prefer_hid,
                                 )
                                 dispatched_ok = ctrl in ("observe", "continue") and rcpt in (
                                     "ok",
                                     "dispatched",
                                     "dispatched_check_new_frame",
                                     "dispatched_no_visual_change",
+                                    "ax_no_effect",
+                                    "quit_dialog_shown",
                                     "field_value_verified",
                                     "already_open_foreground",
                                 )
@@ -6657,6 +6771,8 @@ class QwenDirectLiveAgent:
                 step_remapped_lines: list[str] = []
                 step_verbs: list[str] = []
                 step_action_sigs: list[str] = []
+                step_controls_table: ElementTable | None = None
+                step_start_page_key = self._current_page_key()
                 turn_steps += 1
                 scaled: ScaledFrame | None = None
                 if audio_only_confirm_step:
@@ -6851,125 +6967,181 @@ class QwenDirectLiveAgent:
                             await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
                         break
                     max_bytes = REALTIME_MAX_IMAGE_BYTES if is_realtime_ws else None
-                    if (
-                        step_native_turn is not None
-                        and step_native_turn.scaled_frame is not None
-                        and step_native_turn.raw_frame is raw_frame
-                        and step_roi_request is None
-                    ):
-                        scaled = step_native_turn.scaled_frame
-                    elif native_roi_frame is not None:
-                        raw_crop = native_roi_frame.meta.get("crop_region")
-                        client_crop_region = (
-                            float(raw_crop[0]),
-                            float(raw_crop[1]),
-                            float(raw_crop[2]),
-                            float(raw_crop[3]),
-                        )
-                        scaled = passthrough_jpeg(
-                            native_roi_frame.jpeg,
-                            native_roi_frame.width,
-                            native_roi_frame.height,
-                            frame_ts=native_roi_frame.t,
-                            seq=native_roi_frame.seq,
-                            tier=next_tier,
-                            budget_tokens=budget,
-                            max_bytes=max_bytes,
-                        )
-                        if scaled is None:
-                            scaled = await self._run_vision(
-                                scale_frame,
+                    should_sense_controls = (
+                        not audio_only_confirm_step
+                        and preview_speech is None
+                        and self.s.mode in ("drive", "background")
+                        and not (step_native_turn is not None and not reference)
+                        and not self.s.local
+                        and "ax.controls" in getattr(self.s, "capabilities", ())
+                        and not raw_frame.meta.get("discarded")
+                        and self.s.frame_hold(raw_frame) is None
+                    )
+                    controls_task: asyncio.Task[ElementTable | None] | None = (
+                        asyncio.create_task(self._sense_step_controls(raw_frame)) if should_sense_controls else None
+                    )
+                    try:
+                        if (
+                            step_native_turn is not None
+                            and step_native_turn.scaled_frame is not None
+                            and step_native_turn.raw_frame is raw_frame
+                            and step_roi_request is None
+                        ):
+                            scaled = step_native_turn.scaled_frame
+                        elif native_roi_frame is not None:
+                            raw_crop = native_roi_frame.meta.get("crop_region")
+                            client_crop_region = (
+                                float(raw_crop[0]),
+                                float(raw_crop[1]),
+                                float(raw_crop[2]),
+                                float(raw_crop[3]),
+                            )
+                            scaled = passthrough_jpeg(
                                 native_roi_frame.jpeg,
-                                cursor_norm=None,
+                                native_roi_frame.width,
+                                native_roi_frame.height,
                                 frame_ts=native_roi_frame.t,
                                 seq=native_roi_frame.seq,
                                 tier=next_tier,
                                 budget_tokens=budget,
                                 max_bytes=max_bytes,
                             )
-                            if reason := self._turn_block_reason(turn_authority):
-                                if reason != "cancelled":
-                                    outcome = "error"
-                                    turn_err = reason
-                                    await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
-                                break
-                        scaled = replace(scaled, crop_region=client_crop_region)
-                        if step_requested_region is None or any(
-                            abs(float(client_crop_region[i]) - float(step_requested_region[i])) > 2.0 for i in range(4)
-                        ):
-                            step_requested_region = _freeze_crop_region(client_crop_region)
-                    else:
-                        if step_roi_request is None and marker is None:
-                            scaled = passthrough_jpeg(
-                                raw_frame.jpeg,
-                                raw_frame.width,
-                                raw_frame.height,
-                                frame_ts=raw_frame.t,
-                                seq=raw_frame.seq,
-                                tier=next_tier,
-                                budget_tokens=budget,
-                                max_bytes=max_bytes,
-                            )
-                        if scaled is None:
-                            fb_focus = step_roi_request.focus if step_roi_request is not None else None
-                            fb_region = (
-                                step_roi_request.exact_region
-                                if (step_roi_request is not None and step_roi_request.exact_region is not None)
-                                else (
-                                    compute_padded_bbox_region_norm(
-                                        raw_frame.width, raw_frame.height, step_roi_request.bbox
+                            if scaled is None:
+                                scaled = await self._run_vision(
+                                    scale_frame,
+                                    native_roi_frame.jpeg,
+                                    cursor_norm=None,
+                                    frame_ts=native_roi_frame.t,
+                                    seq=native_roi_frame.seq,
+                                    tier=next_tier,
+                                    budget_tokens=budget,
+                                    max_bytes=max_bytes,
+                                )
+                                if reason := self._turn_block_reason(turn_authority):
+                                    if reason != "cancelled":
+                                        outcome = "error"
+                                        turn_err = reason
+                                        await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
+                                    break
+                            scaled = replace(scaled, crop_region=client_crop_region)
+                            if step_requested_region is None or any(
+                                abs(float(client_crop_region[i]) - float(step_requested_region[i])) > 2.0
+                                for i in range(4)
+                            ):
+                                step_requested_region = _freeze_crop_region(client_crop_region)
+                        else:
+                            if step_roi_request is None and marker is None:
+                                scaled = passthrough_jpeg(
+                                    raw_frame.jpeg,
+                                    raw_frame.width,
+                                    raw_frame.height,
+                                    frame_ts=raw_frame.t,
+                                    seq=raw_frame.seq,
+                                    tier=next_tier,
+                                    budget_tokens=budget,
+                                    max_bytes=max_bytes,
+                                )
+                            if scaled is None:
+                                fb_focus = step_roi_request.focus if step_roi_request is not None else None
+                                fb_region = (
+                                    step_roi_request.exact_region
+                                    if (step_roi_request is not None and step_roi_request.exact_region is not None)
+                                    else (
+                                        compute_padded_bbox_region_norm(
+                                            raw_frame.width, raw_frame.height, step_roi_request.bbox
+                                        )
+                                        if (step_roi_request is not None and step_roi_request.bbox is not None)
+                                        else None
                                     )
-                                    if (step_roi_request is not None and step_roi_request.bbox is not None)
-                                    else None
                                 )
+                                scaled = await self._run_vision(
+                                    scale_frame,
+                                    raw_frame.jpeg,
+                                    cursor_norm=marker,
+                                    # The session clock timestamps receipt of this exact image.
+                                    # Keep wait credit and interruption ordering on the monotonic clock.
+                                    frame_ts=raw_frame.t,
+                                    seq=raw_frame.seq,
+                                    tier=next_tier,
+                                    budget_tokens=budget,
+                                    max_bytes=max_bytes,
+                                    crop_focus_norm=None if fb_region is not None else fb_focus,
+                                    crop_region_norm=fb_region,
+                                )
+                                if reason := self._turn_block_reason(turn_authority):
+                                    if reason != "cancelled":
+                                        outcome = "error"
+                                        turn_err = reason
+                                        await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
+                                    break
+
+                        active_frame = native_roi_frame if native_roi_frame is not None else raw_frame
+                        active_blocked = bool(
+                            active_frame.meta.get("discarded")
+                            or (
+                                has_displays
+                                and active_frame.meta.get("meta_received")
+                                and active_frame.meta.get("display") not in displays
                             )
-                            scaled = await self._run_vision(
-                                scale_frame,
-                                raw_frame.jpeg,
-                                cursor_norm=marker,
-                                # The session clock timestamps receipt of this exact image.
-                                # Keep wait credit and interruption ordering on the monotonic clock.
-                                frame_ts=raw_frame.t,
-                                seq=raw_frame.seq,
-                                tier=next_tier,
-                                budget_tokens=budget,
-                                max_bytes=max_bytes,
-                                crop_focus_norm=None if fb_region is not None else fb_focus,
-                                crop_region_norm=fb_region,
-                            )
+                            or self.s.frame_hold(active_frame) is not None
+                        )
+                        if active_blocked:
+                            step_controls_table = None
+                            if step_native_turn is not None:
+                                step_native_turn.frame_discarded = True
+                                if hasattr(step_native_turn, "cancel_event"):
+                                    step_native_turn.cancel_event.set()
+                                if hasattr(step_native_turn, "stop_tx"):
+                                    step_native_turn.stop_tx()
+                                turn_discard_retired = True
+                                if _should_retire_for_discard(step_native_turn):
+                                    await self.adapter.retire_socket(
+                                        abort=True, preserve_goal=not self._memory_revoked and not self._closed
+                                    )
+                            if _can_notify_frame_held():
+                                reason = "frame_held"
+                                outcome = "error"
+                                turn_err = reason
+                                await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
+                            break
+                        if controls_task is not None:
+                            step_controls_table = await self._await_step_controls_task(controls_task, raw_frame)
+                            controls_task = None
                             if reason := self._turn_block_reason(turn_authority):
+                                step_controls_table = None
                                 if reason != "cancelled":
                                     outcome = "error"
                                     turn_err = reason
                                     await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
                                 break
-                    active_frame = native_roi_frame if native_roi_frame is not None else raw_frame
-                    if (
-                        active_frame.meta.get("discarded")
-                        or (
-                            has_displays
-                            and active_frame.meta.get("meta_received")
-                            and active_frame.meta.get("display") not in displays
-                        )
-                        or self.s.frame_hold(active_frame) is not None
-                    ):
-                        if step_native_turn is not None:
-                            step_native_turn.frame_discarded = True
-                            if hasattr(step_native_turn, "cancel_event"):
-                                step_native_turn.cancel_event.set()
-                            if hasattr(step_native_turn, "stop_tx"):
-                                step_native_turn.stop_tx()
-                            turn_discard_retired = True
-                            if _should_retire_for_discard(step_native_turn):
-                                await self.adapter.retire_socket(
-                                    abort=True, preserve_goal=not self._memory_revoked and not self._closed
+                            if self._cancel_event.is_set() or self._closed:
+                                step_controls_table = None
+                                break
+                            if (
+                                active_frame.meta.get("discarded")
+                                or (
+                                    has_displays
+                                    and active_frame.meta.get("meta_received")
+                                    and active_frame.meta.get("display") not in displays
                                 )
-                        if _can_notify_frame_held():
-                            reason = "frame_held"
-                            outcome = "error"
-                            turn_err = reason
-                            await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
-                        break
+                                or self.s.frame_hold(active_frame) is not None
+                            ):
+                                step_controls_table = None
+                                if _can_notify_frame_held():
+                                    reason = "frame_held"
+                                    outcome = "error"
+                                    turn_err = reason
+                                    await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
+                                break
+                    finally:
+                        if controls_task is not None:
+                            if not controls_task.done():
+                                controls_task.cancel()
+                                with suppress(asyncio.CancelledError, Exception):
+                                    await controls_task
+                            elif not controls_task.cancelled():
+                                with suppress(Exception):
+                                    controls_task.exception()
                     step_crop_box = scaled.crop_box
                     step_crop_region = scaled.crop_region
                     step_crop_active = step_crop_region is not None or step_crop_box is not None
@@ -7054,6 +7226,23 @@ class QwenDirectLiveAgent:
                             )
                             else _NO_VISUAL_CHANGE_HINT
                         )
+                    step_start_page_key = self._current_page_key()
+                    if (non_responsive_points or self._next_type_prefer_hid) and prev_step_frame is not None:
+                        page_shifted = bool(
+                            prev_step_page_key is not None
+                            and step_start_page_key != prev_step_page_key
+                            and (step_start_page_key[0] != prev_step_page_key[0] or bool(step_start_page_key[1]))
+                        )
+                        geom_shifted = (
+                            bool(raw_frame.meta.get("meta_received")) or not prev_step_frame.meta.get("meta_received")
+                        ) and not same_surface_geometry(prev_step_frame, raw_frame)
+                        if page_shifted or geom_shifted or self._has_large_screen_change(prev_step_frame, raw_frame):
+                            non_responsive_points.clear()
+                            self._next_type_prefer_hid = False
+                        elif raw_frame is not prev_step_frame and non_responsive_points:
+                            _prune_changed_non_responsive_points(non_responsive_points, frame_tile_grid_luma(raw_frame))
+                    prev_step_page_key = step_start_page_key
+                    prev_step_frame = raw_frame
                     if (
                         step_crop_active
                         and last_step_dead_click
@@ -7104,6 +7293,28 @@ class QwenDirectLiveAgent:
                         mode=self.s.mode,
                         background_target=getattr(self.s, "background_target", None),
                     )
+                )
+                if step_controls_table is None and step_native_turn is not None and not reference:
+                    native_tbl = getattr(step_native_turn, "controls_table", None)
+                    native_ctrl_frame = getattr(step_native_turn, "controls_frame", None)
+                    if (
+                        native_tbl is not None
+                        and not audio_only_confirm_step
+                        and not native_turn_no_frame
+                        and self.s.mode in ("drive", "background")
+                        and not self.s.local
+                        and not getattr(step_native_turn, "frame_discarded", False)
+                        and not (
+                            hasattr(step_native_turn, "has_discarded_frame") and step_native_turn.has_discarded_frame()
+                        )
+                        and self._controls_table_compatible_with_frame(native_tbl, native_ctrl_frame, raw_frame)
+                    ):
+                        step_controls_table = native_tbl
+                controls_crop_region = _effective_crop_region(step_crop_region, step_crop_box, step_crop_src_dim)
+                controls_note = (
+                    format_live_controls_context(step_controls_table, crop_region=controls_crop_region)
+                    if step_controls_table is not None
+                    else ""
                 )
                 focus_note = (
                     ""
@@ -7185,7 +7396,6 @@ class QwenDirectLiveAgent:
                         "4) 全部附件核对完毕后将各张金额求和并与申报总额逐项比对，再在 done 中清晰列出每张金额、合计、差异与风险点；"
                         "5) 除非用户明确要求批准/同意/驳回，否则只核对汇报，严禁擅自点击「同意/批准/驳回/拒绝」等终审按钮。]"
                     )
-                step_start_page_key = self._current_page_key()
                 turn_rec = self.context.start_turn(
                     user_text=pending_text,
                     frame=scaled,
@@ -7197,6 +7407,7 @@ class QwenDirectLiveAgent:
                                 crop_hint,
                                 frontmost_note,
                                 focus_note,
+                                controls_note,
                                 calc_note,
                                 schedule_note,
                                 audit_note,
@@ -7232,6 +7443,7 @@ class QwenDirectLiveAgent:
                         or bool(crop_hint)
                         or bool(frontmost_note)
                         or (bool(focus_note) and pending_pcm is None)
+                        or bool(controls_note)
                         or bool(calc_note)
                         or bool(schedule_note)
                         or bool(audit_note)
@@ -7462,6 +7674,7 @@ class QwenDirectLiveAgent:
                     step_prev_roi_no_change_click=prev_step_was_roi_no_change_click,
                     step_goal_text=step_goal_text,
                     resuming_pure_voice_goal=resuming_pure_voice_goal,
+                    step_controls_table=step_controls_table,
                     _is_realtime_ws=is_realtime_ws,
                 ):
                     nonlocal \
@@ -7814,6 +8027,8 @@ class QwenDirectLiveAgent:
                                         crop_box=approved_item.crop_box,
                                         crop_src_dim=approved_item.crop_src_dim,
                                         goal_text=approved_item.goal_text,
+                                        elements=approved_item.elements,
+                                        prefer_hid_override=approved_item.prefer_hid,
                                     )
                             else:
                                 rcpt, control = "ignored", "continue"
@@ -7893,10 +8108,17 @@ class QwenDirectLiveAgent:
                                 and cmd.verb in ("click", "double_click", "right_click")
                                 and "x" in cmd.args
                                 and "y" in cmd.args
+                                and "element" not in cmd.args
                                 and self._can_native_roi()
                                 and isinstance(self.adapter, QwenRealtimeAdapter)
                                 and self.adapter._ws is not None
                                 and step_pre_click_roi_failed_seq != raw_frame.seq
+                                and _peek_prefer_hid_promotion(
+                                    non_responsive_points,
+                                    int(cmd.args["x"]),
+                                    int(cmd.args["y"]),
+                                )
+                                is None
                                 and any(
                                     phys > dim * 1.15
                                     for phys, dim in zip(
@@ -8029,6 +8251,7 @@ class QwenDirectLiveAgent:
                                 rcpt, control = "hollow_done_retry", "observe"
                             elif (
                                 cmd.verb == "type"
+                                and "element" not in cmd.args
                                 and pre_click_type_retries < 2
                                 and not readonly_intent
                                 and not self.bypass_gate
@@ -8258,7 +8481,22 @@ class QwenDirectLiveAgent:
                                 and not self.bypass_gate
                                 and step_has_verify_budget
                                 and self.s.mode in ("drive", "background")
-                                and (cur_focus := classify_ax_focus(self._current_ax_focus())).is_recipient
+                                and (
+                                    cur_focus := classify_ax_focus(
+                                        (
+                                            {"role": el_rec.get("role"), "title": element_name(el_rec)}
+                                            if (
+                                                "element" in cmd.args
+                                                and step_controls_table is not None
+                                                and isinstance(
+                                                    (el_rec := step_controls_table.get(int(cmd.args["element"]))),
+                                                    dict,
+                                                )
+                                            )
+                                            else self._current_ax_focus()
+                                        )
+                                    )
+                                ).is_recipient
                                 and should_block_type_in_recipient_field(
                                     str(cmd.args.get("text", "")),
                                     prior_recipient_selected=turn_recipient_selected,
@@ -8286,7 +8524,23 @@ class QwenDirectLiveAgent:
                                 and not self.bypass_gate
                                 and step_has_verify_budget
                                 and self.s.mode in ("drive", "background")
-                                and (cur_focus := classify_ax_focus(self._current_ax_focus())).kind == "subject"
+                                and (
+                                    cur_focus := classify_ax_focus(
+                                        (
+                                            {"role": el_sub.get("role"), "title": element_name(el_sub)}
+                                            if (
+                                                "element" in cmd.args
+                                                and step_controls_table is not None
+                                                and isinstance(
+                                                    (el_sub := step_controls_table.get(int(cmd.args["element"]))),
+                                                    dict,
+                                                )
+                                            )
+                                            else self._current_ax_focus()
+                                        )
+                                    )
+                                ).kind
+                                == "subject"
                                 and should_block_type_in_subject_field(
                                     str(cmd.args.get("text", "")),
                                     goal_text=(
@@ -8421,7 +8675,11 @@ class QwenDirectLiveAgent:
                                 rcpt, control = "done_needs_hires_verify", "inspect"
                             else:
                                 dispatch_goal = live_native_tx or step_goal_text
-                                if not dispatch_goal and resuming_pure_voice_goal and isinstance(self.adapter, QwenRealtimeAdapter):
+                                if (
+                                    not dispatch_goal
+                                    and resuming_pure_voice_goal
+                                    and isinstance(self.adapter, QwenRealtimeAdapter)
+                                ):
                                     dispatch_goal = str(
                                         getattr(self.adapter, "_active_voice_goal", "")
                                         or getattr(self.adapter, "_pinned_voice_transcript", "")
@@ -8445,6 +8703,8 @@ class QwenDirectLiveAgent:
                                     crop_box=step_crop_box,
                                     crop_src_dim=step_crop_src_dim,
                                     goal_text=dispatch_goal,
+                                    elements=step_controls_table,
+                                    non_responsive_points=non_responsive_points,
                                 )
                                 if rcpt == "focus_mismatch_app" and control == "observe":
                                     roi_origin_global_point = None
@@ -8463,11 +8723,13 @@ class QwenDirectLiveAgent:
                                             hint_combo = str(
                                                 cmd.args.get("combo")
                                                 or cmd.args.get("key")
-                                                or (f"type {cmd.args.get('text', '')[:12]}" if cmd.verb == "type" else "")
+                                                or (
+                                                    f"type {cmd.args.get('text', '')[:12]}"
+                                                    if cmd.verb == "type"
+                                                    else ""
+                                                )
                                             )
-                                            input_hint = format_focus_mismatch_hint(
-                                                dec, hint_combo, mode=self.s.mode
-                                            )
+                                            input_hint = format_focus_mismatch_hint(dec, hint_combo, mode=self.s.mode)
                                     else:
                                         control = "failed"
                         if rcpt == "own_floating_window" and control == "failed" and own_floating_window_retries < 2:
@@ -8543,84 +8805,171 @@ class QwenDirectLiveAgent:
                                 "按键名称无效，未执行。请改用标准键名（如 enter、tab、escape、backspace、minus、cmd+c），"
                                 '或改用 type 直接输入符号/文字（如 type "+"）。'
                             )
+                        elif control == "observe" and rcpt == "element_disabled":
+                            el_id = cmd.args.get("element")
+                            el_label = f"#{el_id}" if el_id is not None else "目标控件"
+                            input_hint = (
+                                f"[控件已禁用(element_disabled)：{el_label} 当前处于不可点击/禁用状态，未执行操作。"
+                                "切勿重复点击该禁用控件或在同一位置盲点，请先完成前置条件或改选其他有效控件。]"
+                            )
+                            last_step_dead_click = True
+                        elif control == "observe" and rcpt == "element_not_found":
+                            el_id = cmd.args.get("element")
+                            input_hint = (
+                                f"[控件编号无效：当前画面控件表中不存在 #{el_id}，未执行操作。"
+                                "请核对最新原生控件表重新选择有效 #N，或直接使用视觉像素坐标 click X Y。]"
+                            )
+                        elif control == "observe" and rcpt == "element_cannot_type":
+                            el_id = cmd.args.get("element")
+                            input_hint = (
+                                f"[控件不支持直接注入文本：#{el_id} 标记为 [no_type]，未执行输入。"
+                                f"请先 click #{el_id} 或点击该输入框获取焦点后，再使用普通 type TEXT 输入。]"
+                            )
+                        elif control == "observe" and rcpt == "quit_dialog_shown":
+                            roi_origin_global_point = None
+                            roi_echo_retries = 0
+                            viewport_stack.clear()
+                            last_roi_region = None
+                            input_hint = (
+                                "[退出确认弹窗已出现(quit=dialog_shown)：刚才的退出快捷键触发了应用的确认弹窗。"
+                                "请核对最新画面与 [dialog] 原生控件列表，按用户意图选择对应按钮"
+                                "（如 click #N 点击「退出」或「取消」），或使用像素坐标完成操作。]"
+                            )
+                        elif control == "observe" and rcpt == "ax_no_effect":
+                            action_pt_ax: tuple[int, int] | None = None
+                            if "x" in cmd.args and "y" in cmd.args:
+                                action_pt_ax = (int(cmd.args["x"]), int(cmd.args["y"]))
+                            elif (
+                                "element" in cmd.args
+                                and step_controls_table is not None
+                                and int(cmd.args["element"]) in step_controls_table.elements
+                            ):
+                                action_pt_ax = step_controls_table.center(int(cmd.args["element"]), "norm1000")
+                            if action_pt_ax is not None:
+                                _record_non_responsive_point(
+                                    non_responsive_points,
+                                    action_pt_ax[0],
+                                    action_pt_ax[1],
+                                    source="ax_no_effect",
+                                    anchor_luma=frame_tile_grid_luma(raw_frame),
+                                )
+                            if cmd.verb == "type":
+                                unverified_typing = True
+                                if self.s.mode == "background":
+                                    input_hint = (
+                                        "[原生控件无生效(ax_no_effect)：刚才在后台模式下通过原生接口输入文本后画面零变化。"
+                                        "请核对目标输入控件是否可写，或先切回前台模式再改用物理键盘输入。]"
+                                    )
+                                else:
+                                    input_hint = (
+                                        "[原生控件无生效(ax_no_effect)：刚才通过原生接口输入文本后画面零变化。"
+                                        "请改用普通 type TEXT 或先点击输入框像素坐标再输入，系统将自动以物理键盘方式执行一次。]"
+                                    )
+                            else:
+                                eff_crop = (
+                                    _effective_crop_region(step_crop_region, step_crop_box, step_crop_src_dim)
+                                    if step_crop_active
+                                    else None
+                                )
+                                hint_pt = (
+                                    _project_point_to_viewport(action_pt_ax[0], action_pt_ax[1], eff_crop)
+                                    if action_pt_ax is not None
+                                    else None
+                                )
+                                pt_desc = f" ({hint_pt[0]}, {hint_pt[1]})" if hint_pt is not None else ""
+                                input_hint = (
+                                    f"[原生控件无生效(ax_no_effect)：刚才通过原生控件操作{pt_desc}后画面零变化"
+                                    "（该控件可能仅响应物理鼠标事件）。请改用像素坐标 click X Y（或键盘快捷键）操作，"
+                                    "系统将自动以物理鼠标(prefer_hid)方式执行一次；切勿重复调用同一个 #N。]"
+                                )
                         elif control == "observe" and rcpt == "dispatched_no_visual_change":
                             input_hint = _CHECK_TYPING if cmd.verb == "type" else _no_visual_change_hint(cmd)
                             if cmd.verb == "type":
                                 unverified_typing = True
-                            elif (
-                                cmd.verb in ("click", "double_click", "right_click")
-                                and "x" in cmd.args
-                                and "y" in cmd.args
-                                and self._can_native_roi()
-                            ):
-                                click_pt = (int(cmd.args["x"]), int(cmd.args["y"]))
-                                _record_non_responsive_point(
-                                    non_responsive_points,
-                                    click_pt[0],
-                                    click_pt[1],
-                                    source="no_visual_change",
-                                    anchor_luma=frame_tile_grid_luma(raw_frame),
-                                )
-                                last_step_dead_click = True
-                                if not step_crop_active:
-                                    next_tier = "inspect"
-                                    next_inspect_src = "click_loop"
-                                    viewport_stack.clear()
-                                    viewport_stack.append(None)
-                                    roi_origin_global_point = click_pt
-                                    roi_echo_retries = 0
-                                    next_inspect_roi = _InspectROIRequest(
-                                        focus=roi_origin_global_point,
-                                        funnel_level=1,
+                            elif cmd.verb in ("click", "double_click", "right_click"):
+                                click_pt: tuple[int, int] | None = None
+                                if "x" in cmd.args and "y" in cmd.args:
+                                    click_pt = (int(cmd.args["x"]), int(cmd.args["y"]))
+                                elif (
+                                    "element" in cmd.args
+                                    and step_controls_table is not None
+                                    and int(cmd.args["element"]) in step_controls_table.elements
+                                ):
+                                    click_pt = step_controls_table.center(int(cmd.args["element"]), "norm1000")
+                                if click_pt is not None:
+                                    _record_non_responsive_point(
+                                        non_responsive_points,
+                                        click_pt[0],
+                                        click_pt[1],
+                                        source="no_visual_change",
+                                        anchor_luma=frame_tile_grid_luma(raw_frame),
                                     )
-                                    input_hint = _ROI_AUTO_FOCUS_HINT
-                                else:
-                                    # Model-owned L1 viewport: on a 1st no-change click in L1, stay in crisp L1
-                                    # with exact local dead-click coordinates instead of hijacking into L2.
-                                    # Only assist with a one-shot L1->L2 drill when the model retries the exact
-                                    # same missed spot (`prior_zone.hits >= 1`) and context width/height stay healthy.
-                                    prior_zone = progress._find_zone(click_pt, (raw_frame.width, raw_frame.height))
-                                    same_spot_retry = prior_zone is not None and prior_zone.hits >= 1
-                                    if (
-                                        same_spot_retry
-                                        and step_crop_region is not None
-                                        and len(viewport_stack) < 2
-                                        and sticky_roi_no_change_streak <= 1
-                                    ):
-                                        phys_w, phys_h = self._physical_surface_size(raw_frame)
-                                        drill_region = compute_funnel_drill_region_norm(
-                                            phys_w, phys_h, click_pt, step_crop_region
+                                    last_step_dead_click = True
+                                if (
+                                    click_pt is not None
+                                    and "x" in cmd.args
+                                    and "y" in cmd.args
+                                    and self._can_native_roi()
+                                ):
+                                    if not step_crop_active:
+                                        next_tier = "inspect"
+                                        next_inspect_src = "click_loop"
+                                        viewport_stack.clear()
+                                        viewport_stack.append(None)
+                                        roi_origin_global_point = click_pt
+                                        roi_echo_retries = 0
+                                        next_inspect_roi = _InspectROIRequest(
+                                            focus=roi_origin_global_point,
+                                            funnel_level=1,
                                         )
-                                        preserves_context = (
-                                            drill_region[2] >= 200
-                                            and drill_region[3] >= 200
-                                            and (drill_region[2] / max(1.0, float(step_crop_region[2]))) >= 0.40
-                                            and (drill_region[3] / max(1.0, float(step_crop_region[3]))) >= 0.40
-                                        )
-                                        if preserves_context and (
-                                            drill_region[2] < math.floor(step_crop_region[2])
-                                            or drill_region[3] < math.floor(step_crop_region[3])
+                                        input_hint = _ROI_AUTO_FOCUS_HINT
+                                    else:
+                                        # Model-owned L1 viewport: on a 1st no-change click in L1, stay in crisp L1
+                                        # with exact local dead-click coordinates instead of hijacking into L2.
+                                        # Only assist with a one-shot L1->L2 drill when the model retries the exact
+                                        # same missed spot (`prior_zone.hits >= 1`) and context width/height stay healthy.
+                                        prior_zone = progress._find_zone(click_pt, (raw_frame.width, raw_frame.height))
+                                        same_spot_retry = prior_zone is not None and prior_zone.hits >= 1
+                                        if (
+                                            same_spot_retry
+                                            and step_crop_region is not None
+                                            and len(viewport_stack) < 2
+                                            and sticky_roi_no_change_streak <= 1
                                         ):
-                                            parent_box = (
-                                                step_requested_region
-                                                if step_requested_region is not None
-                                                else _freeze_crop_region(step_crop_region)
+                                            phys_w, phys_h = self._physical_surface_size(raw_frame)
+                                            drill_region = compute_funnel_drill_region_norm(
+                                                phys_w, phys_h, click_pt, step_crop_region
                                             )
-                                            viewport_stack.append(parent_box)
-                                            next_tier = "inspect"
-                                            next_inspect_src = "click_loop"
-                                            roi_origin_global_point = None
-                                            roi_echo_retries = 0
-                                            sticky_roi_no_change_streak += 1
-                                            next_inspect_roi = _InspectROIRequest(
-                                                exact_region=drill_region,
-                                                funnel_level=max(2, len(viewport_stack)),
+                                            preserves_context = (
+                                                drill_region[2] >= 200
+                                                and drill_region[3] >= 200
+                                                and (drill_region[2] / max(1.0, float(step_crop_region[2]))) >= 0.40
+                                                and (drill_region[3] / max(1.0, float(step_crop_region[3]))) >= 0.40
                                             )
-                                            input_hint = _ROI_LOCAL_NO_CHANGE_HINT
+                                            if preserves_context and (
+                                                drill_region[2] < math.floor(step_crop_region[2])
+                                                or drill_region[3] < math.floor(step_crop_region[3])
+                                            ):
+                                                parent_box = (
+                                                    step_requested_region
+                                                    if step_requested_region is not None
+                                                    else _freeze_crop_region(step_crop_region)
+                                                )
+                                                viewport_stack.append(parent_box)
+                                                next_tier = "inspect"
+                                                next_inspect_src = "click_loop"
+                                                roi_origin_global_point = None
+                                                roi_echo_retries = 0
+                                                sticky_roi_no_change_streak += 1
+                                                next_inspect_roi = _InspectROIRequest(
+                                                    exact_region=drill_region,
+                                                    funnel_level=max(2, len(viewport_stack)),
+                                                )
+                                                input_hint = _ROI_LOCAL_NO_CHANGE_HINT
+                                            else:
+                                                input_hint = _ROI_LOCAL_NO_CHANGE_HINT
                                         else:
                                             input_hint = _ROI_LOCAL_NO_CHANGE_HINT
-                                    else:
-                                        input_hint = _ROI_LOCAL_NO_CHANGE_HINT
                         elif control == "observe" and rcpt == "target_not_frontmost":
                             input_hint = (
                                 "先前打开的目标应用当前已不在前台，未发送操作。"
@@ -8701,6 +9050,8 @@ class QwenDirectLiveAgent:
                             "ok",
                             "dispatched_check_new_frame",
                             "dispatched_no_visual_change",
+                            "ax_no_effect",
+                            "quit_dialog_shown",
                             "field_value_verified",
                             "clipboard_copied",
                             "waited",
@@ -8710,15 +9061,24 @@ class QwenDirectLiveAgent:
                             "ok",
                             "dispatched_check_new_frame",
                             "dispatched_no_visual_change",
+                            "ax_no_effect",
+                            "quit_dialog_shown",
                             "field_value_verified",
                             "clipboard_copied",
                         ):
                             action_pixel_changed = bool(
-                                self._last_action_pixel_changed
-                                and rcpt in ("dispatched_check_new_frame", "field_value_verified")
+                                (
+                                    self._last_action_pixel_changed
+                                    and rcpt in ("dispatched_check_new_frame", "field_value_verified")
+                                )
+                                or rcpt == "quit_dialog_shown"
                             )
                             if action_pixel_changed:
                                 step_pixel_changed = True
+                            if (
+                                cmd.verb == "type" and (action_pixel_changed or rcpt == "field_value_verified")
+                            ) or cmd.verb == "open":
+                                self._next_type_prefer_hid = False
                             self.context.remember_action(cmd.raw, rcpt)
                             if cmd.verb in ("open", "type", "key", "ui", "copy"):
                                 safe_act = sanitize_action_for_memory(cmd.raw)
@@ -8750,22 +9110,45 @@ class QwenDirectLiveAgent:
                                     recipient_type_guard_retries = 0
                                     if post_focus.kind != "subject":
                                         subject_type_guard_retries = 0
+                                eff_pt: tuple[int, int] | None = None
                                 if "x" in cmd.args and "y" in cmd.args:
-                                    mx, my = int(cmd.args["x"]), int(cmd.args["y"])
+                                    eff_pt = (int(cmd.args["x"]), int(cmd.args["y"]))
+                                elif (
+                                    "element" in cmd.args
+                                    and step_controls_table is not None
+                                    and int(cmd.args["element"]) in step_controls_table.elements
+                                ):
+                                    eff_pt = step_controls_table.center(int(cmd.args["element"]), "norm1000")
+                                if eff_pt is not None:
+                                    mx, my = eff_pt
                                     last_mutating_point = (mx, my)
                                     if last_roi_region is not None:
                                         rx, ry, rw, rh = last_roi_region
                                         if not (rx <= mx <= rx + rw and ry <= my <= ry + rh):
                                             last_roi_region = None
                             if cmd.verb in ("click", "double_click", "right_click"):
+                                click_obs_pt: tuple[int, int] | None = None
                                 if "x" in cmd.args and "y" in cmd.args:
-                                    step_click_points.append((int(cmd.args["x"]), int(cmd.args["y"])))
+                                    click_obs_pt = (int(cmd.args["x"]), int(cmd.args["y"]))
+                                elif (
+                                    "element" in cmd.args
+                                    and step_controls_table is not None
+                                    and int(cmd.args["element"]) in step_controls_table.elements
+                                ):
+                                    click_obs_pt = step_controls_table.center(int(cmd.args["element"]), "norm1000")
+                                if click_obs_pt is not None:
+                                    step_click_points.append(click_obs_pt)
                                 newest = self.s.ring.newest() or self._latest_frame
                                 newer_frame = newest if (newest is not None and newest.seq > raw_frame.seq) else None
                                 after_jpeg = newer_frame.jpeg if newer_frame is not None else None
                                 raw_luma = frame_tile_grid_luma(raw_frame)
+                                obs_cmd = (
+                                    ActionCommand("click", {"x": click_obs_pt[0], "y": click_obs_pt[1]}, raw=cmd.raw)
+                                    if ("element" in cmd.args and click_obs_pt is not None)
+                                    else cmd
+                                )
                                 zone = progress.observe_click(
-                                    cmd,
+                                    obs_cmd,
                                     frame_jpeg=raw_frame.jpeg,
                                     frame_w=raw_frame.width,
                                     frame_h=raw_frame.height,
@@ -8786,14 +9169,28 @@ class QwenDirectLiveAgent:
                             ("effect_unknown", "no_ack", "rejected", "open_unavailable", "draw_failed", "frame_held")
                         ):
                             raw_luma = frame_tile_grid_luma(raw_frame)
-                            zone = progress.observe_click(
-                                cmd,
-                                frame_jpeg=raw_frame.jpeg,
-                                frame_w=raw_frame.width,
-                                frame_h=raw_frame.height,
-                                receipt=rcpt,
-                                failed=True,
-                                frame_luma=raw_luma,
+                            fail_obs_cmd: ActionCommand | None = cmd
+                            if "element" in cmd.args and cmd.verb in ("click", "double_click", "right_click"):
+                                if (
+                                    step_controls_table is not None
+                                    and int(cmd.args["element"]) in step_controls_table.elements
+                                ):
+                                    fx, fy = step_controls_table.center(int(cmd.args["element"]), "norm1000")
+                                    fail_obs_cmd = ActionCommand("click", {"x": fx, "y": fy}, raw=cmd.raw)
+                                else:
+                                    fail_obs_cmd = None
+                            zone = (
+                                progress.observe_click(
+                                    fail_obs_cmd,
+                                    frame_jpeg=raw_frame.jpeg,
+                                    frame_w=raw_frame.width,
+                                    frame_h=raw_frame.height,
+                                    receipt=rcpt,
+                                    failed=True,
+                                    frame_luma=raw_luma,
+                                )
+                                if fail_obs_cmd is not None
+                                else None
                             )
                             x_norm = y_norm = x_px = y_px = None
                             frame_hash = ""
@@ -8982,7 +9379,8 @@ class QwenDirectLiveAgent:
                             break
                         if self._turn_block_reason(turn_authority) or self.adapter._ws is not turn_ws:
                             break
-                        stream_kwargs.update(audio_pcm=None, prestreamed_audio=False, user_text=reference)
+                        ref_user_text = "\n".join(filter(None, (reference, controls_note)))
+                        stream_kwargs.update(audio_pcm=None, prestreamed_audio=False, user_text=ref_user_text)
                         step_native_turn = None
                         step_native_ws_box[0] = None
                     if _step_frame_discarded():
@@ -9964,7 +10362,8 @@ class QwenDirectLiveAgent:
                 #    consecutive actions and verifies results in high-res; the model exits via bare `inspect`.
                 step_transient_retry = bool(executed) and all("->stale_target" in entry for entry in executed)
                 step_no_visual_change = bool(executed) and (
-                    any("->dispatched_no_visual_change" in entry for entry in executed) and not step_pixel_changed
+                    any(("->dispatched_no_visual_change" in entry or "->ax_no_effect" in entry) for entry in executed)
+                    and not step_pixel_changed
                 )
                 prev_step_was_roi_no_change_click = bool(
                     step_crop_active
@@ -9975,6 +10374,9 @@ class QwenDirectLiveAgent:
                                 "click->dispatched_no_visual_change",
                                 "double_click->dispatched_no_visual_change",
                                 "right_click->dispatched_no_visual_change",
+                                "click->ax_no_effect",
+                                "double_click->ax_no_effect",
+                                "right_click->ax_no_effect",
                             )
                         )
                         for entry in executed
@@ -10020,6 +10422,7 @@ class QwenDirectLiveAgent:
                     or (after_frame is not None and self._has_large_screen_change(raw_frame, after_frame))
                 ):
                     non_responsive_points.clear()
+                    self._next_type_prefer_hid = False
                 elif after_frame is not None and non_responsive_points:
                     _prune_changed_non_responsive_points(non_responsive_points, frame_tile_grid_luma(after_frame))
                 if click_loop_pending_in_roi and not step_hard_reset:
@@ -11119,6 +11522,98 @@ class QwenDirectLiveAgent:
             if not cancel_task.done():
                 cancel_task.cancel()
 
+    async def _sense_step_controls(self, raw_frame: Frame | None) -> ElementTable | None:
+        """Fail-soft per-step `ax.controls v2` query bounded to keep the live loop responsive."""
+        if (
+            raw_frame is None
+            or self.s.local
+            or self.s.mode not in ("drive", "background")
+            or "ax.controls" not in getattr(self.s, "capabilities", ())
+            or self.s.frame_hold(raw_frame) is not None
+        ):
+            return None
+        return await live_visible_controls(self.s, raw_frame, timeout_s=_LIVE_CONTROLS_QUERY_TIMEOUT_S)
+
+    def _controls_table_compatible_with_frame(
+        self,
+        table: ElementTable | None,
+        controls_frame: Frame | None,
+        target_frame: Frame | None,
+    ) -> bool:
+        """Verify an `ax.controls` table still matches `target_frame` in size, surface geometry, display, and content."""
+        if table is None or target_frame is None:
+            return False
+        if target_frame.meta.get("discarded") or self.s.frame_hold(target_frame) is not None:
+            return False
+        displays = getattr(self.s, "displays", None)
+        has_displays = isinstance(displays, dict) and bool(displays)
+        if has_displays and target_frame.meta.get("meta_received") and target_frame.meta.get("display") not in displays:
+            return False
+        if not table.fits(target_frame.width, target_frame.height):
+            return False
+        if controls_frame is not None:
+            if controls_frame.meta.get("discarded") or self.s.frame_hold(controls_frame) is not None:
+                return False
+            if (
+                has_displays
+                and controls_frame.meta.get("meta_received")
+                and controls_frame.meta.get("display") not in displays
+            ):
+                return False
+            if controls_frame is not target_frame:
+                if (
+                    bool(target_frame.meta.get("meta_received")) or not controls_frame.meta.get("meta_received")
+                ) and not same_surface_geometry(controls_frame, target_frame):
+                    return False
+                if self._has_large_screen_change(controls_frame, target_frame):
+                    return False
+        return True
+
+    async def _await_step_controls_task(
+        self,
+        task: asyncio.Task[ElementTable | None] | None,
+        raw_frame: Frame | None,
+    ) -> ElementTable | None:
+        """Await an in-flight controls query with immediate cancel wakeup and post-wait privacy re-check."""
+        if task is None:
+            return None
+        if not task.done():
+            cancel_wait = asyncio.create_task(self._cancel_event.wait())
+            try:
+                done_set, _ = await asyncio.wait(
+                    {task, cancel_wait},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                if not cancel_wait.done():
+                    cancel_wait.cancel()
+                    with suppress(asyncio.CancelledError, Exception):
+                        await cancel_wait
+                elif not cancel_wait.cancelled():
+                    with suppress(Exception):
+                        cancel_wait.exception()
+            if task not in done_set:
+                task.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await task
+                return None
+        try:
+            table = task.result()
+        except (asyncio.CancelledError, Exception):
+            return None
+        if (
+            table is None
+            or self._cancel_event.is_set()
+            or self._closed
+            or raw_frame is None
+            or raw_frame.meta.get("discarded")
+            or self.s.frame_hold(raw_frame) is not None
+            or self.s.mode not in ("drive", "background")
+            or self.s.local
+        ):
+            return None
+        return table
+
     async def _dispatch_dsl(
         self,
         cmd: ActionCommand,
@@ -11140,8 +11635,12 @@ class QwenDirectLiveAgent:
         crop_box: tuple[int, int, int, int] | None = None,
         crop_src_dim: tuple[int, int] | None = None,
         goal_text: str | None = None,
+        elements: ElementTable | None = None,
+        non_responsive_points: list[_NonResponsivePoint] | None = None,
+        prefer_hid_override: bool = False,
     ) -> tuple[str, str]:
-        is_click = cmd.verb in ("click", "double_click", "right_click")
+        is_element_cmd = "element" in cmd.args and cmd.verb in ("click", "type")
+        is_click = cmd.verb in ("click", "double_click", "right_click") and not is_element_cmd
         if not is_click:
             self._roi_reobserved_target = None
         if frame_ts < self._last_interrupt_ts or self._cancel_event.is_set():
@@ -11324,6 +11823,29 @@ class QwenDirectLiveAgent:
                 return "frame_held", "failed"
             return ("ok", "continue") if drawn else ("draw_failed", "failed")
 
+        # Pre-dispatch validation for `#N` native element commands against the step's `ui_*` table.
+        effective_click_pt: tuple[int, int] | None = None
+        if is_element_cmd:
+            el_n = int(cmd.args["element"])
+            el = elements.get(el_n) if elements is not None else None
+            if elements is None or el is None:
+                return "element_not_found", "observe"
+            effective_click_pt = elements.center(el_n, "norm1000")
+            if el.get("enabled") is False:
+                if non_responsive_points is not None:
+                    _record_non_responsive_point(
+                        non_responsive_points,
+                        effective_click_pt[0],
+                        effective_click_pt[1],
+                        source="ax_disabled",
+                        anchor_luma=frame_tile_grid_luma(raw_frame),
+                    )
+                return "element_disabled", "observe"
+            if cmd.verb == "type" and el.get("can_type") is False:
+                return "element_cannot_type", "observe"
+        elif is_click and "x" in cmd.args and "y" in cmd.args:
+            effective_click_pt = (int(cmd.args["x"]), int(cmd.args["y"]))
+
         # The native mapping applies desktop origin and scale exactly once.
         # When executing from an ROI crop, map directly from crop-local 0-1000 coords
         # to full-screen frame pixels in a single float->pixel rounding step.
@@ -11336,7 +11858,7 @@ class QwenDirectLiveAgent:
             and crop_box[2] > crop_box[0]
             and crop_box[3] > crop_box[1]
         )
-        if source_cmd is not None and (has_valid_crop_region or has_valid_crop_box):
+        if not is_element_cmd and source_cmd is not None and (has_valid_crop_region or has_valid_crop_box):
             line = dsl_to_stardive_line(
                 source_cmd,
                 raw_frame.width,
@@ -11353,7 +11875,12 @@ class QwenDirectLiveAgent:
                 return "unsupported_key", "observe"
             return "ignored", "continue"
 
-        parsed = parse_line(line, width=raw_frame.width, height=raw_frame.height)
+        parsed = parse_line(
+            line,
+            width=raw_frame.width,
+            height=raw_frame.height,
+            elements=elements if is_element_cmd else None,
+        )
         if not isinstance(parsed, Command):
             return "invalid_line", "failed"
 
@@ -11458,6 +11985,21 @@ class QwenDirectLiveAgent:
         if not self.bypass_gate:
             from ..server.dispatch import LiveStep
 
+            step_prefer_hid = bool(prefer_hid_override and not is_element_cmd and not readonly)
+            promoted_nr_point: _NonResponsivePoint | None = None
+            promoted_type_hid = False
+            if confirm_token is None and not step_prefer_hid and not is_element_cmd and not readonly:
+                if is_click and effective_click_pt is not None and non_responsive_points is not None:
+                    promoted_nr_point = _peek_prefer_hid_promotion(
+                        non_responsive_points,
+                        effective_click_pt[0],
+                        effective_click_pt[1],
+                    )
+                    step_prefer_hid = promoted_nr_point is not None
+                elif cmd.verb == "type" and self._next_type_prefer_hid and self._clicked_field is None:
+                    step_prefer_hid = True
+                    promoted_type_hid = True
+
             step = LiveStep(
                 raw_frame,
                 mode,
@@ -11475,6 +12017,8 @@ class QwenDirectLiveAgent:
                     else None
                 ),
                 confirm_token=confirm_token,
+                elements=elements if is_element_cmd else None,
+                prefer_hid=step_prefer_hid,
             )
             if authority is not None or cmd.verb == "open" or self._opened:
                 check_open = cmd.verb == "open"
@@ -11491,7 +12035,10 @@ class QwenDirectLiveAgent:
             self._clicked_field = None
             self._last_action_pixel_changed = False
             self._last_action_local_roi_mutated = False
-            key = line.casefold() if parsed.verb == "open" else line
+            if is_element_cmd and elements is not None:
+                key = f"{elements.table}:{line}"
+            else:
+                key = line.casefold() if parsed.verb == "open" else line
             norm_key = _replay_norm_key(cmd)
             if confirm_token is None and self._replay_lock.is_locked(key, norm_key):
                 return "effect_unknown", "failed"
@@ -11528,6 +12075,11 @@ class QwenDirectLiveAgent:
                         )
                     self.stats["commands_dispatched"] += int(step.sent)
                     actually_moved = bool(step.sent and not getattr(step, "not_executed", False))
+                    if actually_moved:
+                        if promoted_nr_point is not None:
+                            promoted_nr_point.prefer_hid_promoted = True
+                        if promoted_type_hid:
+                            self._next_type_prefer_hid = False
                     if began_ai:
                         self._finish_ai_pointer_move(parsed.verb, parsed.args, raw_frame, sent=actually_moved)
                     elif actually_moved:
@@ -11560,6 +12112,8 @@ class QwenDirectLiveAgent:
                             crop_region=crop_region,
                             crop_box=crop_box,
                             crop_src_dim=crop_src_dim,
+                            elements=elements if is_element_cmd else None,
+                            prefer_hid=step_prefer_hid,
                         )
                         self._checkpoint_paused = True
                         self._pending_ask_options.clear()
@@ -11592,6 +12146,17 @@ class QwenDirectLiveAgent:
                     ):
                         self._replay_lock.clear_unconfirmed()
                         return "own_floating_window", "failed"
+                    if (not step.sent or step.not_executed) and step.error == "element_disabled":
+                        self._replay_lock.clear_unconfirmed()
+                        if effective_click_pt is not None and non_responsive_points is not None:
+                            _record_non_responsive_point(
+                                non_responsive_points,
+                                effective_click_pt[0],
+                                effective_click_pt[1],
+                                source="ax_disabled",
+                                anchor_luma=frame_tile_grid_luma(raw_frame),
+                            )
+                        return "element_disabled", "observe"
                     if (not step.sent or step.not_executed) and step.error in ("stale_target", "stale_context"):
                         if raw_frame.meta.get("discarded"):
                             return "frame_held", "cancelled"
@@ -11642,6 +12207,45 @@ class QwenDirectLiveAgent:
                         f, source_seq=raw_frame.seq, client_at=step.client_at
                     )
 
+                if step.quit_outcome == "exited":
+                    # Client explicitly confirmed the quit shortcut exited the target app.
+                    # Clear latched `_opened` so post-action `_target_valid()` never fails with effect_unknown.
+                    self._opened = None
+                    self._opened_windows_wire = None
+
+                if step.quit_outcome == "dialog_shown":
+                    # Client explicitly confirmed the quit shortcut opened a confirmation modal.
+                    # Wait briefly for the post-modal frame so the next step's screenshot and
+                    # `ax.controls v2` table reflect the modal's buttons, never reporting effect_unknown.
+                    modal_frame = await self.s.ring.wait_for(
+                        lambda f: (
+                            f.seq > raw_frame.seq
+                            and shows_after(f, acknowledged_at, step.client_at)
+                            and (step.client_at is None or bool(f.meta.get("meta_received")))
+                            and self.s.frame_hold(f) is None
+                        ),
+                        min(self.heartbeat_s, 0.35),
+                    )
+                    if self._cancel_event.is_set() or self._closed or self.s.stopping:
+                        return "skipped_stale_context", "cancelled"
+                    if self.s.frame_hold(raw_frame) is not None or (
+                        modal_frame is not None and self.s.frame_hold(modal_frame) is not None
+                    ):
+                        return "effect_unknown", "failed"
+                    self._replay_lock.clear_unconfirmed()
+                    record_barrier()
+                    if modal_frame is not None and self.flywheel is not None:
+                        self.flywheel.record_image(
+                            "evidence", self.context.step_count, modal_frame.seq, modal_frame.jpeg
+                        )
+                    self._trace(
+                        "receipt",
+                        step=self.context.step_count,
+                        status="dispatched",
+                        **({"evidence_seq": modal_frame.seq} if modal_frame is not None else {}),
+                    )
+                    return "quit_dialog_shown", "observe"
+
                 saw_reverted_flash = False
                 if step.text_target or step.text_verified:
                     # A bound field may look identical even after AX readback. Still
@@ -11686,10 +12290,12 @@ class QwenDirectLiveAgent:
                             and not any(f.seq == candidate.seq for f in post_frames)
                         ):
                             post_frames.append(candidate)
-                        is_click = parsed.verb in ("click", "double")
+                        is_click_diff = (
+                            parsed.verb in ("click", "double", "el_press") and effective_click_pt is not None
+                        )
                         now_ts = self.s.clock.now()
-                        click_pt = (cmd.args["x"], cmd.args["y"]) if is_click else None
-                        ptr_before = pointer_before if is_click else None
+                        click_pt = effective_click_pt if is_click_diff else None
+                        ptr_before = pointer_before if is_click_diff else None
                         if self.pixel_diff.may_decode_jpeg(post_frames, raw_frame):
                             classified = await self._run_vision(
                                 self.pixel_diff.classify_change,
@@ -11712,15 +12318,15 @@ class QwenDirectLiveAgent:
                             if meaningful_pd:
                                 verified_local_pixel_diff = True
                             return meaningful_pd, False
-                        if not is_click:
+                        if not is_click_diff or click_pt is None:
                             return True, False
                         # Prefer client grids when present. The JPEG fallback still
                         # checks the click area before considering changes elsewhere.
                         roi = check_frame_roi_mutation(
                             raw_frame,
                             candidate,
-                            cmd.args["x"],
-                            cmd.args["y"],
+                            click_pt[0],
+                            click_pt[1],
                             mode="post_click",
                             mean_diff_threshold=4.0,
                         )
@@ -12055,7 +12661,7 @@ class QwenDirectLiveAgent:
                     # changes only a 1-pixel caret (below the tile pixel-diff threshold). If client AX
                     # focus provably moved to a different control, report the action as effective so the
                     # model does not misread it as a failed click and keep clicking in place.
-                    if parsed.verb in ("click", "double", "press"):
+                    if parsed.verb in ("click", "double", "press", "el_press"):
                         post_focus_sig = self._ax_focus_signature()
                         if (
                             post_focus_sig == pre_focus_sig
@@ -12091,6 +12697,10 @@ class QwenDirectLiveAgent:
                         self._trace(
                             "receipt", step=self.context.step_count, status="dispatched", evidence_seq=post_frame.seq
                         )
+                    if step.via.startswith("ax-") and not step_prefer_hid:
+                        if parsed.verb in ("type", "el_type"):
+                            self._next_type_prefer_hid = True
+                        return "ax_no_effect", "observe"
                     return "dispatched_no_visual_change", "observe"
                 if parsed.verb == "open" and confirm_token is None:
                     self._replay_lock.unlock(key, norm_key, clear_unconfirmed=True)

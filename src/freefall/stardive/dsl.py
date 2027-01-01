@@ -401,12 +401,15 @@ _THINK_NEGATION_RE = re.compile(r"(?:不要|别|勿|切勿|禁止|不用|无需|
 _NEVER_SPLIT_THINK_VERBS = frozenset({"confirm_allow", "confirm_deny", "quit_self"})
 _EMBEDDED_ACTION_AFTER_THINK_RE = re.compile(
     r"(?:^|\s+)("
+    r"(?:click|press)\s+#[1-9]\d{0,3}[.。]?|"
     r"(?:click|double_click|right_click|move|drag|scroll|copy)(?:\s*[\[\(]\s*-?\d+(?:[\s,]+-?\d+)+\s*[\]\)]|\s+-?\d+(?:[\s,]+-?\d+)+)[.。]?|"
     r"inspect(?:\s*[\[\(]\s*\d+(?:[\s,]+\d+){1,3}\s*[\]\)]|\s+\d+(?:[\s,]+\d+){1,3})?[.。]?|"
     r"wait\s+\d+[.。]?|"
     r"key\s+[A-Za-z0-9_+.-]+"
     r")$"
 )
+_ELEMENT_REF_RE = re.compile(r"^#([1-9][0-9]{0,3})$")
+_ELEMENT_TYPE_HEAD_RE = re.compile(r"^#([0-9]+)\s*(?:[:：]\s*)?(.+)$")
 _EMBEDDED_CJK_TEXT_ACTION_RE = re.compile(
     r"^(.+?)\s+((?:type|open|done|ask|note|clear|hold_key|release_key|draw_box|draw_circle|draw_arrow|draw_line|draw_label|callout)(?:\s+.*|$))$"
 )
@@ -669,6 +672,9 @@ def parse_dsl_line(line: str) -> ActionCommand | None:
         return ActionCommand("drag", args, raw=raw)
 
     if verb in ("click", "double_click", "right_click", "move", "draw_line"):
+        if verb == "click" and rest.startswith("#"):
+            el_m = _ELEMENT_REF_RE.fullmatch(rest.rstrip(".。"))
+            return ActionCommand("click", {"element": int(el_m.group(1))}, raw=raw) if el_m else None
         keys = ("x1", "y1", "x2", "y2") if verb == "draw_line" else ("x", "y")
         nums = _coordinates(_SEPARATOR.split(_unwrap_coord_brackets(rest)), len(keys))
         if nums is None:
@@ -726,6 +732,15 @@ def parse_dsl_line(line: str) -> ActionCommand | None:
         return ActionCommand("copy", {"x": x, "y": y, "w": w, "h": h}, raw=raw)
 
     if verb == "type":
+        if rest.startswith("#") and (el_tm := _ELEMENT_TYPE_HEAD_RE.match(rest)):
+            tail = el_tm.group(2).strip()
+            if tail[:1].translate(_SMART) in "\"'":
+                raw_num = el_tm.group(1)
+                el_n = int(raw_num)
+                if raw_num.startswith("0") or not (1 <= el_n <= 9999):
+                    return None
+                el_text = _parse_single_quoted(tail)
+                return ActionCommand("type", {"element": el_n, "text": el_text}, raw=raw) if el_text else None
         if rest[:1].translate(_SMART) in "\"'":
             text = _parse_single_quoted(rest)
             if text is None:
@@ -744,6 +759,9 @@ def parse_dsl_line(line: str) -> ActionCommand | None:
         return ActionCommand("type", {"text": text}, raw=raw) if text else None
 
     if verb == "key":
+        if verb_word.lower() == "press" and rest.startswith("#"):
+            el_m = _ELEMENT_REF_RE.fullmatch(rest.rstrip(".。"))
+            return ActionCommand("click", {"element": int(el_m.group(1))}, raw=raw) if el_m else None
         if rest[:1].translate(_SMART) in "\"'":
             combo = _parse_single_quoted(rest)
         else:
@@ -1051,6 +1069,10 @@ class DSLStreamParser:
             verb = _VERB_ALIASES.get(m.group(1).lower(), m.group(1).lower())
             if verb not in STREAMABLE_TEXT_VERBS:
                 return events
+            if verb == "type":
+                rest_partial = stripped[len(m.group(0)) :].lstrip()
+                if not rest_partial or rest_partial.startswith("#"):
+                    return events
             self._active_id = self._next_id
             self._next_id += 1
             self._active_verb = verb
