@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import stat
+import subprocess
 import sys
 import tomllib
 from datetime import datetime, timezone
@@ -335,6 +336,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Wrote Ed25519 signature: {s_path}")
         return 0
     if args.cmd == "pack-brain":
+        subprocess.run(
+            [sys.executable, "-I", "-B", "-S", str(ROOT / "scripts/ci/benchmark_gate.py"), "smoke"],
+            check=True,
+            stdout=sys.stderr,
+        )
         version = args.version or _project_version()
         archive = args.out_dir / f"stardive-brain-{version}.tar.gz"
         info = hotfix.build_brain_archive(ROOT, archive, version)
