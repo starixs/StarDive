@@ -22,8 +22,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let state = AppState.shared
     var statusItem: NSStatusItem?
     private lazy var island = IslandSession(state: state)
-    private lazy var islandPanel = IslandPanel(session: island)
+    private lazy var islandPanel: IslandPanel = makeIslandPanel()
     private lazy var pinnedSurfaces = PinnedSurfaceController(store: state.surfaceStore)
+
+    private func makeIslandPanel() -> IslandPanel {
+        let panel = IslandPanel(session: island)
+        panel.onNeedsSharingRebuild = { [weak self] in
+            guard let self else { return }
+            self.islandPanel = IslandPanel.rebuildForSharingType(replacing: self.islandPanel)
+        }
+        return panel
+    }
     private var permissionGuide: PermissionGuideController?
     var windows: [String: NSWindow] = [:]
     var hotkey: Hotkey?
