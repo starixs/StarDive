@@ -2575,7 +2575,7 @@ class QwenNativeVadDuplex:
                 if not c.enqueued:
                     c.stop_tx()
                     self._enqueue_for_execution(c)
-                if getattr(a, "speak", False) and not c.suppress_voice_audio and hasattr(a, "_note_spoken_text"):
+                if getattr(a, "_exec_speak", getattr(a, "speak", False)) and not c.suppress_voice_audio and hasattr(a, "_note_spoken_text"):
                     a._note_spoken_text(delta)
                 with suppress(asyncio.QueueFull):
                     c.delta_queue.put_nowait(delta)
@@ -2615,7 +2615,7 @@ class QwenNativeVadDuplex:
                     on_transcript_delta=_on_transcript_delta,
                     on_transcript_completed=_on_transcript_completed,
                     on_delta=_on_delta,
-                    on_audio_delta=_on_audio_delta if getattr(a, "speak", False) else None,
+                    on_audio_delta=_on_audio_delta if getattr(a, "_exec_speak", getattr(a, "speak", False)) else None,
                     output_ids=c.output_ids,
                     **read_extra,
                 )

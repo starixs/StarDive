@@ -1,0 +1,512 @@
+"""Offline TDD tests for dual-channel async Qwen native voice + A/B mode switch."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+from io import BytesIO
+from typing import Any
+
+from PIL import Image
+
+from freefall import raixis_auth
+from freefall.agent_trace import format_agent_trace
+from freefall.config import Config
+from freefall.live.qwen_direct import QWEN_NATIVE_VOICE_RULES, QwenDirectLiveAgent
+from freefall.live.qwen_voice_channel import QwenVoiceChannel
+from freefall.server.session import HEADER, Session
+from freefall.stardive.adapters.qwen_realtime import QwenRealtimeAdapter
+from freefall.stardive.adapters.base import TurnTelemetry
+
+
+def _jpeg(w: int = 1152, h: int = 640, color: tuple[int, int, int] = (210, 225, 240)) -> bytes:
+    buf = BytesIO()
+    Image.new("RGB", (w, h), color).save(buf, format="JPEG", quality=80)
+    return buf.getvalue()
+
+
+class _FakeClientWS:
+    def __init__(self, holder: list[Session | None] | None = None, *, cmd_delay_s: float = 0.0) -> None:
+        self.events: list[dict[str, Any]] = []
+        self.media: list[tuple[int, bytes]] = []
+        self._holder = holder
+        self._cmd_delay_s = cmd_delay_s
+
+    async def send(self, raw) -> None:
+        if isinstance(raw, (bytes, bytearray)):
+            self.media.append((raw[0], bytes(raw[13:])))
+            return
+        msg = json.loads(raw)
+        self.events.append(msg)
+        if msg.get("type") == "computer.commands" and self._holder and self._holder[0] is not None:
+            s = self._holder[0]
+
+            async def _resolve_later(items: list[dict[str, Any]]) -> None:
+                if self._cmd_delay_s > 0:
+                    await asyncio.sleep(self._cmd_delay_s)
+                for item in items:
+                    s.resolve(item["cmd_id"], {"ok": True, "at": 10.1, "observed": {"via": "workspace"}})
+                    seq = max(s.ring.seq, s.roi_ring.seq) + 1
+                    s.media(HEADER.pack(1, float(seq), seq) + _jpeg(color=(30, 190, 90)))
+
+            asyncio.create_task(_resolve_later(list((msg.get("data") or {}).get("cmds") or [])))
+
+
+class _ScriptedExecAdapter:
+    """Pure-text execution channel stub (never emits audio)."""
+
+    arch = "realtime_ws"
+    model = "qwen3.8-omni-flash-realtime"
+
+    def __init__(self, replies: list[str], *, step_delay_s: float = 0.0) -> None:
+        self._replies = list(replies)
+        self._step_delay_s = step_delay_s
+        self.last_telemetry = TurnTelemetry(model=self.model, arch=self.arch, audio_mode="text")
+        self.calls: list[dict[str, Any]] = []
+        self._ws = None
+        self.speak = False
+
+    async def open(self, system_prompt: str) -> None:
+        return None
+
+    async def close(self, *, abort: bool = False) -> None:
+        return None
+
+    async def retire_socket(self, *, abort: bool = False, preserve_goal: bool = True) -> None:
+        return None
+
+    async def stream_turn(
+        self,
+        *,
+        context,
+        frame,
+        user_text,
+        audio_pcm=None,
+        audio_wav=None,
+        cancel_event=None,
+        **kwargs,
+    ):
+        self.calls.append({"user_text": user_text, "kwargs": dict(kwargs)})
+        if self._step_delay_s > 0:
+            await asyncio.sleep(self._step_delay_s)
+        text = self._replies.pop(0) if self._replies else "done 已完成\n"
+        tel = TurnTelemetry(
+            model=self.model,
+            arch=self.arch,
+            audio_mode="text",
+            ttft_ms=120.0,
+            input_tokens=3600,
+            output_tokens=10,
+            image_tokens=594,
+            raw_text=text,
+        )
+        self.last_telemetry = tel
+        yield text
+
+    def remember(self, rec: Any) -> None:
+        return None
+
+
+class _FakeVoiceSocket:
+    """Deterministic fake Qwen Realtime voice-only socket."""
+
+    def __init__(
+        self,
+        *,
+        first_audio_delay_s: float = 0.01,
+        chunk_delay_s: float = 0.01,
+        chunks_per_turn: int = 2,
+    ) -> None:
+        self.first_audio_delay_s = first_audio_delay_s
+        self.chunk_delay_s = chunk_delay_s
+        self.chunks_per_turn = chunks_per_turn
+        self.sent: list[dict[str, Any]] = []
+        self.user_prompts: list[str] = []
+        self.deleted_items: list[str] = []
+        self.cancel_requests: int = 0
+        self._incoming: asyncio.Queue[str] = asyncio.Queue()
+        self._turn_seq = 0
+        self._responder: asyncio.Task[None] | None = None
+        self.closed = False
+        self._incoming.put_nowait(json.dumps({"type": "session.created"}))
+
+    async def send(self, raw: str | bytes) -> None:
+        ev = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+        self.sent.append(ev)
+        et = ev.get("type")
+        if et == "session.update":
+            self._incoming.put_nowait(json.dumps({"type": "session.updated"}))
+        elif et == "conversation.item.create":
+            item = ev.get("item") or {}
+            text = ""
+            for part in item.get("content") or []:
+                if isinstance(part, dict) and part.get("type") == "input_text":
+                    text += str(part.get("text") or "")
+            self.user_prompts.append(text)
+            self._turn_seq += 1
+            self._incoming.put_nowait(
+                json.dumps({"type": "conversation.item.created", "item": {"id": f"u_{self._turn_seq}"}})
+            )
+        elif et == "conversation.item.delete":
+            iid = str(ev.get("item_id") or "")
+            if iid:
+                self.deleted_items.append(iid)
+        elif et == "response.cancel":
+            self.cancel_requests += 1
+            if self._responder is not None and not self._responder.done():
+                self._responder.cancel()
+            self._incoming.put_nowait(
+                json.dumps(
+                    {
+                        "type": "response.done",
+                        "response": {
+                            "status": "cancelled",
+                            "output": [],
+                            "usage": {
+                                "input_tokens": 760,
+                                "output_tokens": 0,
+                                "output_tokens_details": {"text_tokens": 0, "audio_tokens": 0},
+                            },
+                        },
+                    }
+                )
+            )
+        elif et == "response.create":
+            prompt = self.user_prompts[-1] if self.user_prompts else ""
+            seq = self._turn_seq
+            self._responder = asyncio.create_task(self._emit_response(seq, prompt))
+
+    async def _emit_response(self, seq: int, prompt: str) -> None:
+        try:
+            if self.first_audio_delay_s > 0:
+                await asyncio.sleep(self.first_audio_delay_s)
+            out_id = f"a_{seq}"
+            self._incoming.put_nowait(json.dumps({"type": "response.output_item.added", "item": {"id": out_id}}))
+            if "[开始执行]" in prompt:
+                spoken = "好的，这就为您打开。"
+            elif "[中途问题]" in prompt:
+                spoken = "没找到按钮，请确认一下。"
+            else:
+                spoken = "已经为您完成了。"
+            pcm = b"\x01\x02" * 2400  # 100 ms @ 24 kHz mono PCM16
+            b64 = base64.b64encode(pcm).decode("ascii")
+            for idx in range(self.chunks_per_turn):
+                if idx > 0 and self.chunk_delay_s > 0:
+                    await asyncio.sleep(self.chunk_delay_s)
+                self._incoming.put_nowait(json.dumps({"type": "response.audio.delta", "delta": b64}))
+            self._incoming.put_nowait(json.dumps({"type": "response.audio_transcript.delta", "delta": spoken}))
+            self._incoming.put_nowait(
+                json.dumps(
+                    {
+                        "type": "response.done",
+                        "response": {
+                            "status": "completed",
+                            "output": [{"id": out_id}],
+                            "usage": {
+                                "input_tokens": 760,
+                                "output_tokens": 42,
+                                "input_tokens_details": {"text_tokens": 760, "cached_tokens": 0},
+                                "output_tokens_details": {"text_tokens": 10, "audio_tokens": 32},
+                            },
+                        },
+                    }
+                )
+            )
+        except asyncio.CancelledError:
+            return
+
+    async def recv(self) -> str:
+        return await self._incoming.get()
+
+    async def close(self) -> None:
+        self.closed = True
+        if self._responder is not None and not self._responder.done():
+            self._responder.cancel()
+
+
+def _make_session(
+    holder: list[Session | None], monkeypatch, *, cmd_delay_s: float = 0.0
+) -> tuple[Session, _FakeClientWS]:
+    import brain_host
+
+    brain_host.as_brain_host(monkeypatch, "windows")
+    ws = _FakeClientWS(holder, cmd_delay_s=cmd_delay_s)
+    s = holder[0] = Session(Config(provider="fake:scripted", decider="local", stt="none"), ws)
+    s.owner = True
+    s.owner_proof = "test-proof"
+    s.local = False
+    s.consent = True
+    s.mode = "drive"
+    s.modes.add("drive")
+    s.platform = "windows"
+    s.capabilities.update({"seed.direct", "input.open_app"})
+    s.media(HEADER.pack(1, 1.0, 1) + _jpeg())
+    return s, ws
+
+
+def test_dual_mode_keeps_execution_adapter_pure_text_and_single_mode_keeps_legacy(monkeypatch):
+    monkeypatch.setattr(raixis_auth, "is_official_build", lambda: False)
+    monkeypatch.setattr(Config, "api_key", lambda self, vendor: "test-key" if vendor == "dashscope" else "")
+    holder: list[Session | None] = [None]
+    s, _ = _make_session(holder, monkeypatch)
+
+    dual_agent = QwenDirectLiveAgent(
+        s,
+        speak=True,
+        native_audio_out=True,
+        voice_ab_mode="dual",
+    )
+    assert dual_agent.voice_ab_mode == "dual"
+    assert isinstance(dual_agent.adapter, QwenRealtimeAdapter)
+    assert dual_agent.adapter.speak is False
+    assert dual_agent.adapter.on_audio_delta is None
+    assert dual_agent._voice_channel is not None
+    assert QWEN_NATIVE_VOICE_RULES not in dual_agent._effective_base_prompt()
+
+    single_agent = QwenDirectLiveAgent(
+        s,
+        speak=True,
+        native_audio_out=True,
+        voice_ab_mode="single",
+    )
+    assert single_agent.voice_ab_mode == "single"
+    assert isinstance(single_agent.adapter, QwenRealtimeAdapter)
+    assert single_agent.adapter.speak is True
+    assert single_agent.adapter.on_audio_delta is not None
+    assert single_agent._voice_channel is None
+    assert QWEN_NATIVE_VOICE_RULES in single_agent._effective_base_prompt()
+
+    off_agent = QwenDirectLiveAgent(s, speak=False, native_audio_out=True, voice_ab_mode="dual")
+    assert off_agent.speak is False
+    assert off_agent._voice_channel is None
+    assert isinstance(off_agent.adapter, QwenRealtimeAdapter)
+    assert off_agent.adapter.speak is False
+
+
+def test_dual_channel_async_ack_and_verified_completion_and_pruning(monkeypatch):
+    monkeypatch.setattr(raixis_auth, "is_official_build", lambda: False)
+
+    async def run():
+        holder: list[Session | None] = [None]
+        s, ws = _make_session(holder, monkeypatch, cmd_delay_s=0.06)
+        fake_voice_ws = _FakeVoiceSocket(first_audio_delay_s=0.01, chunk_delay_s=0.01, chunks_per_turn=2)
+        voice_channel = QwenVoiceChannel(
+            ws_factory=lambda: asyncio.sleep(0, result=fake_voice_ws),
+        )
+        exec_adapter = _ScriptedExecAdapter(
+            [
+                "click 200 200\n",
+                "click 500 500\n",
+                "done 已经为您打开网页了。\n",
+            ],
+            step_delay_s=0.03,
+        )
+        agent = s.live = QwenDirectLiveAgent(
+            s,
+            adapter=exec_adapter,
+            speak=True,
+            native_audio_out=True,
+            voice_ab_mode="dual",
+            voice_channel=voice_channel,
+            stream_dsl_deltas=False,
+        )
+        await agent.start()
+        try:
+            await agent._run_utterance(bytes(640), local_transcript="帮我打开网页")
+            await voice_channel.wait_idle(timeout=3.0)
+
+            # Top-right text card preserved AND voice audio streamed!
+            transcripts = [
+                m for m in ws.events if m.get("type") == "live.transcript" and m["data"].get("role") == "agent"
+            ]
+            assert any("已经为您打开网页了" in m["data"]["text"] for m in transcripts)
+            voice_media = [payload for kind, payload in ws.media if kind == 3]
+            assert len(voice_media) >= 4  # 2 chunks for ack + 2 chunks for verified completion
+
+            # Exactly 1 opening ack + 1 verified completion (intermediate click stayed silent!)
+            assert voice_channel.stats.acks_triggered == 1
+            assert voice_channel.stats.completions_spoken == 1
+            assert voice_channel.stats.calls == 2
+            assert voice_channel.stats.input_tokens == 1520
+            assert voice_channel.stats.output_tokens == 84
+            assert voice_channel.stats.audio_output_tokens == 64
+            assert len(voice_channel.stats.first_audio_ms_list) == 2
+
+            # Session configured with audio output, NO tools, NO images!
+            updates = [m for m in fake_voice_ws.sent if m.get("type") == "session.update"]
+            assert len(updates) == 1
+            assert updates[0]["session"]["modalities"] == ["text", "audio"]
+            assert "tools" not in updates[0]["session"]
+            assert not any(m.get("type") == "input_image_buffer.append" for m in fake_voice_ws.sent)
+
+            # Prior items pruned before the second voice call so token usage stays flat!
+            assert "u_1" in fake_voice_ws.deleted_items
+            assert "a_1" in fake_voice_ws.deleted_items
+            # Second prompt knows opening ack was already spoken!
+            assert any("刚才已说过开场白" in p for p in fake_voice_ws.user_prompts)
+        finally:
+            await agent.close()
+        assert fake_voice_ws.closed is True
+
+    asyncio.run(run())
+
+
+def test_dual_channel_fast_task_cancels_unstarted_ack_before_audio():
+    async def run():
+        fake_ws = _FakeVoiceSocket(first_audio_delay_s=0.35, chunk_delay_s=0.01, chunks_per_turn=2)
+        emitted: list[bytes] = []
+        spoken_texts: list[str] = []
+
+        async def _emit(pcm: bytes) -> None:
+            emitted.append(pcm)
+
+        vc = QwenVoiceChannel(
+            ws_factory=lambda: asyncio.sleep(0, result=fake_ws),
+            on_audio_delta=_emit,
+            on_spoken_text=spoken_texts.append,
+        )
+        await vc.prewarm()
+        vc.begin_turn(1, goal_hint="帮我打开网页")
+        vc.notify_action_started(1, goal_hint="帮我打开网页", verb="open", target="浏览器")
+        # Task finishes in 20 ms — well before ack's 350 ms first audio!
+        await asyncio.sleep(0.02)
+        vc.speak_reply(1, "已经为您打开网页了。", kind="done", is_action_task=True)
+        await vc.wait_idle(timeout=3.0)
+        await vc.close()
+
+        assert vc.stats.acks_triggered == 1
+        assert vc.stats.acks_cancelled_before_audio == 1
+        assert vc.stats.completions_spoken == 1
+        assert fake_ws.cancel_requests >= 1
+        # Only the completion audio played — zero ack audio!
+        assert len(emitted) == 2
+        assert spoken_texts == ["已经为您完成了。"]
+
+    asyncio.run(run())
+
+
+def test_dual_channel_fast_task_waits_smoothly_when_ack_already_started_audio():
+    async def run():
+        fake_ws = _FakeVoiceSocket(first_audio_delay_s=0.01, chunk_delay_s=0.08, chunks_per_turn=2)
+        spoken_texts: list[str] = []
+
+        vc = QwenVoiceChannel(
+            ws_factory=lambda: asyncio.sleep(0, result=fake_ws),
+            on_spoken_text=spoken_texts.append,
+        )
+        await vc.prewarm()
+        vc.begin_turn(1, goal_hint="帮我打开网页")
+        vc.notify_action_started(1, goal_hint="帮我打开网页", verb="open", target="浏览器")
+        # Wait until first ack audio chunk has arrived, while second chunk is still streaming.
+        await asyncio.sleep(0.03)
+        vc.speak_reply(1, "已经为您打开网页了。", kind="done", is_action_task=True)
+        await vc.wait_idle(timeout=3.0)
+        await vc.close()
+
+        assert vc.stats.acks_cancelled_before_audio == 0
+        assert vc.stats.completions_spoken == 1
+        assert fake_ws.cancel_requests == 0
+        assert spoken_texts == ["好的，这就为您打开。", "已经为您完成了。"]
+
+    asyncio.run(run())
+
+
+def test_dual_channel_pure_qa_and_mid_task_issue_and_barge_in_and_text_isolation(monkeypatch):
+    monkeypatch.setattr(raixis_auth, "is_official_build", lambda: False)
+
+    async def run():
+        holder: list[Session | None] = [None]
+        s, ws = _make_session(holder, monkeypatch)
+        fake_voice_ws = _FakeVoiceSocket(first_audio_delay_s=0.01, chunk_delay_s=0.01, chunks_per_turn=2)
+        vc = QwenVoiceChannel(ws_factory=lambda: asyncio.sleep(0, result=fake_voice_ws))
+        exec_adapter = _ScriptedExecAdapter(
+            [
+                "done 今天是星期四。\n",
+                "ask 要打开哪一个浏览器？ | Edge | Chrome\n",
+                "done 文本回复不触发语音。\n",
+            ]
+        )
+        agent = s.live = QwenDirectLiveAgent(
+            s,
+            adapter=exec_adapter,
+            speak=True,
+            native_audio_out=True,
+            voice_ab_mode="dual",
+            voice_channel=vc,
+            stream_dsl_deltas=False,
+        )
+        await agent.start()
+        try:
+            # 1) Pure Q&A -> no ack, direct qa speech
+            await agent._run_utterance(bytes(640), local_transcript="今天星期几")
+            await vc.wait_idle(timeout=3.0)
+            assert vc.stats.acks_triggered == 0
+            assert vc.stats.qa_spoken == 1
+
+            # 2) Mid-task question -> speaks issue/question
+            await agent._run_utterance(bytes(640), local_transcript="帮我打开浏览器")
+            await vc.wait_idle(timeout=3.0)
+            assert vc.stats.issues_spoken == 1
+
+            # 3) Typed text input -> NEVER calls voice channel
+            calls_before = vc.stats.calls
+            await agent._run_utterance(None, user_note="纯文字提问", text_input=True)
+            await vc.wait_idle(timeout=1.0)
+            assert vc.stats.calls == calls_before
+
+            # 4) Barge-in cancels in-flight voice cleanly
+            fake_voice_ws.first_audio_delay_s = 0.5
+            vc.begin_turn(99, goal_hint="帮我打开设置")
+            vc.notify_action_started(99, goal_hint="帮我打开设置", verb="open", target="设置")
+            await asyncio.sleep(0.02)
+            vc.interrupt(reason="barge_in")
+            await vc.wait_idle(timeout=1.0)
+            assert vc.stats.barge_cancels >= 1
+            assert fake_voice_ws.cancel_requests >= 1
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_dual_channel_privacy_redacts_typed_text_and_trace_allowlist():
+    async def run():
+        fake_ws = _FakeVoiceSocket(first_audio_delay_s=0.01, chunk_delay_s=0.01, chunks_per_turn=1)
+        vc = QwenVoiceChannel(ws_factory=lambda: asyncio.sleep(0, result=fake_ws))
+        await vc.prewarm()
+        vc.begin_turn(1, goal_hint="输入密码 sk-secret123456", sensitive=True)
+        vc.notify_action_started(
+            1,
+            goal_hint="输入密码 sk-secret123456",
+            verb="type",
+            target="sk-secret123456",
+            sensitive=True,
+        )
+        await vc.wait_idle(timeout=2.0)
+        await vc.close()
+        assert fake_ws.user_prompts
+        assert "sk-secret123456" not in fake_ws.user_prompts[0]
+        assert "密码" not in fake_ws.user_prompts[0]
+
+    asyncio.run(run())
+
+    for src in ("dual_ack", "dual_issue", "dual_done", "dual_qa"):
+        line = format_agent_trace(
+            agent="stardive",
+            sid="a1b2c3d4",
+            turn=1,
+            ev="voice_out",
+            voice_src=src,
+            voice_frames=9,
+            voice_ms=2640,
+            voice_overlap_ms=0,
+            spoken_chars=12,
+            in_tok=760,
+            out_tok=42,
+            ttft_ms=610,
+            dur_ms=860,
+        )
+        assert f"voice_src={src}" in line
+        assert "in_tok=760" in line
+        assert "out_tok=42" in line

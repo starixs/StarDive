@@ -200,6 +200,7 @@ from ..audio.mic_calibration import AudioEvalLog
 from ..stardive.audio_gate import AudioGate
 from .qwen_duplex import QwenDuplex
 from freefall.live.qwen_native_vad import NativeVoiceTurn, QwenNativeVadDuplex, analyze_fragment_safety
+from freefall.live.qwen_voice_channel import QwenVoiceChannel
 from .speaker_lock import SpeakerExecutionLock
 from . import spoken_decision
 from .agent import live_platform, offers_open, windows_desktop_open
@@ -213,6 +214,30 @@ INSPECT_FRAME_WAIT_S = 1.5
 _TurnAuthority = tuple[tuple[Any, ...], int, bool]
 _SPEECH_SKIP_REASONS = frozenset(
     {"filler", "superseded", "cancelled", "frame_held", "sharing_disabled", "scope_changed"}
+)
+_DUAL_VOICE_ACK_VERBS = frozenset(
+    {
+        "open",
+        "click",
+        "double_click",
+        "right_click",
+        "type",
+        "key",
+        "press",
+        "drag",
+        "scroll",
+        "move",
+        "inspect",
+        "draw_box",
+        "draw_circle",
+        "draw_arrow",
+        "draw_line",
+        "draw_label",
+        "draw_ink",
+        "highlight",
+        "copy",
+        "ui",
+    }
 )
 # DSL names differ from wire verbs (e.g. key -> press). Keep confirm_allow
 # and any new actions behind the input gate until explicitly classified.
@@ -1739,6 +1764,8 @@ class QwenDirectLiveAgent:
         *,
         speak: bool = False,
         native_audio_out: bool = False,
+        voice_ab_mode: str | None = None,
+        voice_channel: QwenVoiceChannel | None = None,
         adapter: ModelSessionAdapter | None = None,
         bypass_gate: bool = False,
         max_steps: int | None = None,
@@ -1779,6 +1806,19 @@ class QwenDirectLiveAgent:
         # Fast-brain defaults to Audio In Only; native audio output is enabled only when
         # both `speak=True` and explicit native-audio opt-in are set.
         self.speak = bool(speak) and (bool(native_audio_out) or os.environ.get("STARDIVE_QWEN_NATIVE_AUDIO") == "1")
+        raw_ab = (voice_ab_mode or os.environ.get("STARDIVE_VOICE_AB_MODE") or "").strip().lower()
+        if not self.speak:
+            self.voice_ab_mode = "off"
+        elif raw_ab in ("single", "dual"):
+            self.voice_ab_mode = raw_ab
+        elif voice_channel is not None:
+            self.voice_ab_mode = "dual"
+        else:
+            self.voice_ab_mode = "dual"
+        self._exec_speak = bool(self.speak and self.voice_ab_mode == "single")
+        self._voice_channel: QwenVoiceChannel | None = None
+        self._active_voice_turn_id: int = 0
+        self._active_voice_turn_had_action: bool = False
         self._playback_until: float = 0.0
         self._active_spoken_text: str = ""
         self._spoken_text_at: float = 0.0
@@ -1843,7 +1883,7 @@ class QwenDirectLiveAgent:
                 hosted_session=session.voice_session_id,
                 max_hot_ws_turns=policy.max_hot_images,
                 prune_high_water=policy.max_turns_before_compact,
-                speak=self.speak,
+                speak=self._exec_speak,
             )
         elif adapter is not None:
             self.adapter = adapter
@@ -1868,13 +1908,52 @@ class QwenDirectLiveAgent:
                 host=host,
                 max_hot_ws_turns=policy.max_hot_images,
                 prune_high_water=policy.max_turns_before_compact,
-                speak=self.speak,
+                speak=self._exec_speak,
             )
 
         if isinstance(self.adapter, QwenRealtimeAdapter):
             self.adapter.live_context = self._current_live_context
-            if self.speak:
+            if self._exec_speak:
                 self.adapter.on_audio_delta = self._on_native_audio_delta
+
+        if self.speak and self.voice_ab_mode == "dual":
+            if voice_channel is not None:
+                self._voice_channel = voice_channel
+                if self._voice_channel.on_audio_delta is None:
+                    self._voice_channel.on_audio_delta = self._on_dual_voice_audio_delta
+                if self._voice_channel.on_spoken_text is None:
+                    self._voice_channel.on_spoken_text = self._note_spoken_text
+                if self._voice_channel.on_trace is None:
+                    self._voice_channel.on_trace = self._emit_dual_voice_trace
+            elif hosted:
+                self._voice_channel = QwenVoiceChannel(
+                    hosted_session=session.voice_session_id,
+                    model=self.model,
+                    rate=self.rate,
+                    on_audio_delta=self._on_dual_voice_audio_delta,
+                    on_spoken_text=self._note_spoken_text,
+                    on_trace=self._emit_dual_voice_trace,
+                )
+            else:
+                vc_key = (
+                    session.cfg.api_key("dashscope")
+                    or os.environ.get("QWEN_API_KEY")
+                    or os.environ.get("DASHSCOPE_API_KEY")
+                    or ""
+                )
+                vc_host = "dashscope.aliyuncs.com"
+                if hasattr(session.cfg, "qwen_host"):
+                    with suppress(Exception):
+                        vc_host = session.cfg.qwen_host()
+                self._voice_channel = QwenVoiceChannel(
+                    api_key=vc_key,
+                    host=vc_host,
+                    model=self.model,
+                    rate=self.rate,
+                    on_audio_delta=self._on_dual_voice_audio_delta,
+                    on_spoken_text=self._note_spoken_text,
+                    on_trace=self._emit_dual_voice_trace,
+                )
 
         self.backend = SimpleNamespace(name=spec if hosted else f"qwen-direct:{self.model}", max_fps=4.0)
 
@@ -2126,7 +2205,7 @@ class QwenDirectLiveAgent:
 
         Returns `(reply_text, status)` where `status` is `"none"`, `"done"`, or `"confirm_handoff"`.
         """
-        if self.speak:
+        if self._exec_speak:
             return None, "none"
         if not is_slow_brain_qa_intent(query):
             return None, "none"
@@ -2486,7 +2565,7 @@ class QwenDirectLiveAgent:
                 prompt = prompt.replace("- done REASON", f"{cmd_line}\n- done REASON")
             if rule_tpl:
                 prompt += rule_tpl.format(next_rule=next_rule)
-        if self.speak:
+        if self._exec_speak:
             prompt += "\n" + QWEN_NATIVE_VOICE_RULES + "\n"
         return prompt
 
@@ -2510,6 +2589,8 @@ class QwenDirectLiveAgent:
         self._spoken_text_at = 0.0
         if not self.speak or self._closed:
             return
+        if self._voice_channel is not None:
+            self._voice_channel.interrupt(reason=reason)
         self._emit_diag_trace(
             turn=self.stats["turns"],
             ev="voice_flush",
@@ -2552,6 +2633,31 @@ class QwenDirectLiveAgent:
         self, pcm: bytes, *, ignore_cancel: bool = False, voice_turn: Any | None = None
     ) -> None:
         await self._emit_voice_pcm(pcm, ignore_cancel=ignore_cancel, voice_turn=voice_turn)
+
+    async def _on_dual_voice_audio_delta(self, pcm: bytes) -> None:
+        await self._emit_voice_pcm(pcm, ignore_cancel=True)
+
+    def _emit_dual_voice_trace(self, fields: dict[str, Any]) -> None:
+        self._emit_diag_trace(**fields)
+
+    def _trigger_dual_voice_ack(
+        self,
+        *,
+        turn_id: int,
+        goal_hint: str,
+        verb: str,
+        target: str = "",
+        sensitive: bool = False,
+    ) -> None:
+        self._active_voice_turn_had_action = True
+        if self._voice_channel is not None:
+            self._voice_channel.notify_action_started(
+                turn_id,
+                goal_hint=goal_hint,
+                verb=verb,
+                target=target,
+                sensitive=sensitive,
+            )
 
     def _can_quit_self(self) -> bool:
         return can_quit_self(self.s)
@@ -2972,6 +3078,8 @@ class QwenDirectLiveAgent:
         if self._worker is None:
             self._worker = asyncio.create_task(self._loop(), name="qwen-direct-live")
             self._worker.add_done_callback(self._worker_finished)
+        if self._voice_channel is not None:
+            self._track_bg_task(asyncio.create_task(self._voice_channel.prewarm(), name="qwen-voice-prewarm"))
 
     def _worker_finished(self, worker: asyncio.Task[None]) -> None:
         """A dead consumer must not leave a listening session accepting more input."""
@@ -3177,6 +3285,8 @@ class QwenDirectLiveAgent:
                 self._retiring_writer = writer
                 self._write_queue.put_nowait(None)
             try:
+                if self._voice_channel is not None:
+                    await self._voice_channel.close()
                 if self.native_vad:
                     await self.native_vad.close()
                 elif self.duplex:
@@ -5014,7 +5124,7 @@ class QwenDirectLiveAgent:
             # a failed action as a successful answer in the desktop journal.
             await self.s.emit("error", code="task", message=message)
         else:
-            await self._emit_reply(message, text_input=text_input)
+            await self._emit_reply(message, text_input=text_input, kind="issue")
 
     async def _emit_reply(
         self,
@@ -5039,6 +5149,18 @@ class QwenDirectLiveAgent:
             await self.s.emit("say", text=text, **extra)
         else:
             await self.s.emit("live.transcript", role="agent", text=text, final=True, **extra)
+            if self._voice_channel is not None and not self._closed:
+                v_kind = (
+                    "issue"
+                    if kind in ("question", "issue")
+                    else ("done" if self._active_voice_turn_had_action else "qa")
+                )
+                self._voice_channel.speak_reply(
+                    self._active_voice_turn_id or self.stats["turns"],
+                    text,
+                    kind=v_kind,
+                    is_action_task=self._active_voice_turn_had_action,
+                )
 
     async def _loop(self) -> None:
         interrupted_seq = None
@@ -5792,6 +5914,14 @@ class QwenDirectLiveAgent:
                     turn_has_secret = True
         self.context._turn_sensitive = sensitive_intent
         self.context._turn_sensitive_secret = turn_has_secret
+        self._active_voice_turn_id = self.stats["turns"]
+        self._active_voice_turn_had_action = False
+        if self._voice_channel is not None and not text_input:
+            self._voice_channel.begin_turn(
+                self._active_voice_turn_id,
+                goal_hint=voice_text or local_transcript or "",
+                sensitive=bool(sensitive_intent or turn_has_secret),
+            )
 
         if (
             audio_pcm
@@ -6173,7 +6303,7 @@ class QwenDirectLiveAgent:
                 self._checkpoint_paused = False
                 self._takeover_paused = False
                 self._paused_voice_ask_goal = ""
-                if not sensitive_intent:
+                if not turn_has_secret:
                     self.context.queue_goal(voice_goal, "active", source="text", generation=_turn_write_gen())
             new_task = (had_failures and not self.context.failures) or (
                 bool(prev_goal_text) and self.context.active_primary_goal_text != prev_goal_text
@@ -8058,6 +8188,17 @@ class QwenDirectLiveAgent:
                             ):
                                 next_tier = "inspect"
                                 next_inspect_src = "pre_click_roi"
+                                if not text_input and not self._active_voice_turn_had_action:
+                                    self._trigger_dual_voice_ack(
+                                        turn_id=self._active_voice_turn_id,
+                                        goal_hint=live_native_tx
+                                        or local_transcript
+                                        or voice_goal
+                                        or self.context.active_primary_goal_text
+                                        or "",
+                                        verb=cmd.verb,
+                                        sensitive=bool(sensitive_intent or turn_has_secret),
+                                    )
                                 viewport_stack.clear()
                                 viewport_stack.append(None)
                                 roi_origin_global_point = (int(cmd.args["x"]), int(cmd.args["y"]))
@@ -8115,7 +8256,7 @@ class QwenDirectLiveAgent:
                                     "请核对当前高清画面实际状态（例如输入框内文字若尚未发送），"
                                     + (
                                         "立即调用 run_dsl 按本图 0-1000 局部坐标 click 目标输入框或按钮中心（或 key enter）完成用户指令；"
-                                        if self.speak
+                                        if self._exec_speak
                                         else "立即按本图 0-1000 局部坐标点击目标按钮中心或使用 key enter 等快捷键完成用户指令；"
                                     )
                                     + "若按钮不在本框内，输出不带坐标的 inspect 返回整屏。若核对高清画面确已完成或目标不存在，请在下一步输出 done 如实说明。]"
@@ -8167,7 +8308,7 @@ class QwenDirectLiveAgent:
                                 and (
                                     looks_like_hollow_promise_done(str(cmd.args.get("text", "")))
                                     or (
-                                        self.speak
+                                        self._exec_speak
                                         and looks_like_hollow_promise_done(
                                             str(getattr(self.adapter, "last_spoken_text", "") or "")
                                         )
@@ -8185,7 +8326,7 @@ class QwenDirectLiveAgent:
                                     "[提醒：done 是终止指令，输出后任务会立刻停止、不会自动执行任何后续操作！"
                                     + (
                                         "若还需要操作桌面、输入搜索或打开页面，请立刻调用 run_dsl 执行下一步操作（如 click / type / key / open），切勿提前调用 done；"
-                                        if self.speak
+                                        if self._exec_speak
                                         else "若需要操作桌面或搜索资料，请立刻输出第一步操作指令（如 open 浏览器 / open 应用名 / click）；"
                                     )
                                     + "若可直接回答或制定行程/方案，请在 done 后直接写出完整详实的多行 Markdown 正文，"
@@ -8585,6 +8726,22 @@ class QwenDirectLiveAgent:
                                     )
                                 rcpt, control = "done_needs_hires_verify", "inspect"
                             else:
+                                if (
+                                    not text_input
+                                    and not self._active_voice_turn_had_action
+                                    and cmd.verb in _DUAL_VOICE_ACK_VERBS
+                                ):
+                                    self._trigger_dual_voice_ack(
+                                        turn_id=self._active_voice_turn_id,
+                                        goal_hint=live_native_tx
+                                        or local_transcript
+                                        or voice_goal
+                                        or self.context.active_primary_goal_text
+                                        or "",
+                                        verb=cmd.verb,
+                                        target=str(cmd.args.get("text", "")) if cmd.verb == "open" else "",
+                                        sensitive=bool(sensitive_intent or turn_has_secret),
+                                    )
                                 rcpt, control = await self._dispatch_dsl(
                                     cmd,
                                     raw_frame,
@@ -9873,7 +10030,7 @@ class QwenDirectLiveAgent:
                         # the pre-click zoom and hollow-promise loop guards so transition speech
                         # like "已点开搜索框，正在帮您搜索..." never terminates an unfinished task.
                         if (
-                            self.speak
+                            self._exec_speak
                             and pre_click_done_retries < 2
                             and not readonly_intent
                             and not self.bypass_gate
@@ -9921,7 +10078,7 @@ class QwenDirectLiveAgent:
                             executed.append("pre_click_not_executed")
                             control = "observe"
                         elif (
-                            self.speak
+                            self._exec_speak
                             and hollow_done_retries < 2
                             and not self.bypass_gate
                             and step_has_verify_budget
@@ -9941,7 +10098,7 @@ class QwenDirectLiveAgent:
                             executed.append("hollow_done_retry")
                             control = "observe"
                         elif (
-                            self.speak
+                            self._exec_speak
                             and mid_task_plain_reply_retries < 2
                             and not readonly_intent
                             and not self.bypass_gate
@@ -9998,7 +10155,7 @@ class QwenDirectLiveAgent:
                                 self.s.mode in ("drive", "background")
                                 and not readonly_intent
                                 and not turn_acted
-                                and not self.speak
+                                and not self._exec_speak
                             ):
                                 control = "incomplete"
                                 zero_action_plain_reply = True
@@ -10095,7 +10252,7 @@ class QwenDirectLiveAgent:
                 if tel.error:
                     step_trace_fields["err"] = tel.error
                 self._emit_diag_trace(**step_trace_fields)
-                if self.speak:
+                if self._exec_speak:
                     if step_native_turn is not None:
                         nv_frames = step_native_turn.voice_frames
                         nv_ms = step_native_turn.voice_ms
@@ -10146,7 +10303,7 @@ class QwenDirectLiveAgent:
                         outcome = "unknown" if control == "done" and typing_unverified else control
                     break
 
-                if self.speak and isinstance(self.adapter, QwenRealtimeAdapter):
+                if self._exec_speak and isinstance(self.adapter, QwenRealtimeAdapter):
                     step_tool_calls = (
                         list(step_native_turn.tool_calls)
                         if step_native_turn is not None
@@ -10487,12 +10644,12 @@ class QwenDirectLiveAgent:
                     safe_paused_tx = _sanitize_internal_voice_goal(paused_voice_tx or "")
                     if safe_paused_tx and not self.adapter._pinned_voice_transcript:
                         self.adapter._pinned_voice_transcript = safe_paused_tx
-            if self_quit_emitted or sensitive_intent:
+            if self_quit_emitted or turn_has_secret:
                 voice_goal = ""
-                if sensitive_intent and isinstance(self.adapter, QwenRealtimeAdapter):
+                if turn_has_secret and isinstance(self.adapter, QwenRealtimeAdapter):
                     self.adapter._active_voice_goal = ""
                     self.adapter._pinned_voice_transcript = ""
-            if voice_goal and not revoked_mid_turn and not self_quit_emitted and not sensitive_intent:
+            if voice_goal and not revoked_mid_turn and not self_quit_emitted and not turn_has_secret:
                 self.context.queue_goal(
                     voice_goal,
                     goal_status,

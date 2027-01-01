@@ -31,6 +31,12 @@ def _jpeg(w: int = 640, h: int = 400, color: tuple[int, int, int] = (220, 230, 2
     return buf.getvalue()
 
 
+@pytest.fixture(autouse=True)
+def _force_single_channel_ab_mode(monkeypatch):
+    """Legacy single-channel (Group A) native-voice tests pin STARDIVE_VOICE_AB_MODE=single."""
+    monkeypatch.setenv("STARDIVE_VOICE_AB_MODE", "single")
+
+
 class _FakeClientWS:
     def __init__(self, holder: list[Session | None] | None = None) -> None:
         self.events: list[dict] = []
