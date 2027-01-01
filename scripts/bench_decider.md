@@ -14,6 +14,25 @@ or external providers are involved. These fixtures exercise a scoring
 contract. They are neither a safety certification nor a representative
 sample of user requests.
 
+## Local evidence
+
+The offline decider compares complete surface names. For a requested
+destination, equality supports completion. For a plan bound to a particular
+surface, a different identity calls for replanning. A partial name, a
+missing observation or a conflicting pair cannot prove a match.
+
+Text-only calls can provide a complete pair of labeled fields. During a
+live request the local decision path ignores free text as evidence. It uses
+the existing foreground identity readback after an application open, only
+for a single explicit application request and a newer frame. An open alone
+cannot certify a multi-step task. The stale-plan watcher compares the
+foreground identity from planning with the subsequent client report.
+Background work never assumes the user's foreground window is its target.
+
+These comparisons address explicit identity changes. They cannot recognize
+arbitrary changes inside screenshots or verify the contents of a saved
+document. Use a separate readback for the requested deliverable.
+
 ## Compare another decider
 
 The export contains an opaque id, question and context text. Send only the
