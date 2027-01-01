@@ -1017,9 +1017,10 @@ _EN_VERB_LIFECYCLE_RE = re.compile(
 )
 _CONJUNCTION_SPLIT_RE = re.compile(r"\s*(?:以及|和|与|跟|\band\b)\s*", re.I)
 _CLAUSE_BREAK_PREFIX_RE = re.compile(
-    r"^(?:then|close|quit|exit|minimize|minimise|hide|open|launch|start|switch|focus|activate|"
+    r"^(?:(?:then|close|quit|exit|minimize|minimise|hide|open|launch|start|switch|focus|activate|"
     r"go|use|check|click|type|send|search|find|run|create|edit|read|write|show|"
-    r"don'?t|do\s+not|never|not\s+to|再|然后|关闭|关掉|退出|打开|切到|切换|启动|使用|不要|别)\b",
+    r"don'?t|do\s+not|never|not\s+to)\b|"
+    r"(?:再|然后|关闭|关掉|退出|打开|切到|切换|启动|使用|不要|别))",
     re.I,
 )
 
@@ -1228,8 +1229,6 @@ def _split_target_candidates(raw_candidate: str) -> list[str]:
         stripped = part.strip()
         if idx > 0 and _CLAUSE_BREAK_PREFIX_RE.match(stripped):
             break
-        if _CLAUSE_BREAK_PREFIX_RE.match(stripped):
-            continue
         target = _clean_extracted_target(stripped)
         if target is not None:
             out.append(target)

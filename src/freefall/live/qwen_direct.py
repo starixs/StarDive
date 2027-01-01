@@ -11554,7 +11554,7 @@ class QwenDirectLiveAgent:
                             line=line,
                             mode=mode,
                             sensitive_intent=bool(sensitive_intent),
-                            goal_text=effective_goal or self.context.active_primary_goal_text,
+                            goal_text=effective_goal,
                             created_at=time.monotonic(),
                             source_cmd=source_cmd,
                             crop_region=crop_region,

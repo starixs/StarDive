@@ -750,3 +750,93 @@ def test_matches_windows_uwp_aumid_and_hyphenated_bundle_ids() -> None:
     assert matches_frontmost_app("飞书", "Feishu", "com.electron.lark-helper")
     assert not matches_frontmost_app("Music", "YouTube Music", "com.github.th-ch.youtube-music")
     assert not matches_frontmost_app("音乐", "YouTube Music", "com.github.th-ch.youtube-music")
+    # PR 1A Round 3 P2 regressions: CJK clause-break boundary + idx==0 verb-prefixed app names
+    assert extract_lifecycle_target_apps("close Find My") == ("Find My",)
+    assert extract_lifecycle_target_apps("关闭飞书和打开计算器") == ("飞书",)
+    assert extract_lifecycle_target_apps("关闭飞书和再打开计算器") == ("飞书",)
+
+
+@pytest.mark.asyncio
+async def test_steering_confirm_pending_does_not_capture_stale_primary_goal(monkeypatch) -> None:
+    """When a steering voice turn (explicit goal_text='') triggers local_ax_guard_confirm while
+    stale active_primary_goal_text='关闭飞书' exists, _PendingConfirm.goal_text must stay ''
+    so subsequent confirmation replays cleanly on Calculator."""
+    from freefall.stardive.dsl import ActionCommand
+    from test_qwen_direct_session import _FakeWS, _StubAdapter, _jpeg
+
+    brain_host.as_brain_host(monkeypatch, "macos")
+    holder: list[Session | None] = [None]
+    sent_cmds: list[dict] = []
+
+    class _ConfirmWS(_FakeWS):
+        async def send(self, raw) -> None:
+            import json
+
+            msg = json.loads(raw) if isinstance(raw, str) else {"binary": len(raw)}
+            self.messages.append(msg)
+            s = self._session_holder[0]
+            if s is None or msg.get("type") != "computer.commands":
+                return
+            for item in (msg.get("data") or {}).get("cmds") or []:
+                sent_cmds.append(dict(item))
+                if not item.get("confirm_token"):
+                    s.resolve(
+                        item["cmd_id"],
+                        {
+                            "ok": False,
+                            "error": "local_ax_guard_confirm",
+                            "observed": {
+                                "via": "none",
+                                "posted": "0",
+                                "confirm_token": "cfm_calc_1",
+                                "confirm_summary": "退出计算器",
+                            },
+                        },
+                    )
+                    return
+                s.resolve(item["cmd_id"], {"ok": True, "observed": {"via": "hid-events", "posted": "1"}})
+                seq = s.ring.seq + 1
+                asyncio.get_running_loop().call_soon(
+                    s.media, HEADER.pack(1, float(seq), seq) + _jpeg(color=(seq * 20 % 255, 60, 100))
+                )
+
+    ws = _ConfirmWS(holder)
+    cfg = Config(stt="none", provider="fake:scripted", decider="local")
+    session = Session(cfg, ws)
+    holder[0] = session
+    session.mode = "drive"
+    session.modes.add("drive")
+    session.platform = "macos"
+    session.owner = True
+    session.owner_proof = True
+    session.capabilities.update({"ax.controls", "input.local_confirm"})
+    monkeypatch.setattr(Session, "direct_live_client", property(lambda self: True))
+    session.state = {"frontmost_app": "Calculator", "frontmost_bundle": "com.apple.calculator"}
+
+    adapter = _StubAdapter([])
+    agent = QwenDirectLiveAgent(session, "qwen-direct:qwen3.8-omni-flash-realtime", adapter=adapter, max_steps=4)
+    session.live = agent
+    await agent.start()
+    session.media(HEADER.pack(1, 0.1, 1) + _jpeg(1280, 800))
+    frame = session.ring.newest()
+
+    agent.context.record_user_intent("关闭飞书", step_id=1)
+    assert agent.context.active_primary_goal_text == "关闭飞书"
+
+    rcpt, ctrl = await agent._dispatch_dsl(
+        ActionCommand("key", {"combo": "cmd+q"}, raw="key cmd+q"),
+        frame,
+        0.1,
+        goal_text="",
+    )
+    assert (rcpt, ctrl) == ("local_ax_guard_confirm", "confirm_handoff")
+    assert agent._pending_confirm is not None
+    assert agent._pending_confirm.goal_text == ""
+    assert len(sent_cmds) == 1
+
+    # Confirming now replays with confirm_token='cfm_calc_1' on Calculator without false focus block!
+    adapter._replies = ["done 已退出计算器。\n"]
+    await agent.run_text_once("确认")
+    assert len(sent_cmds) == 2
+    assert sent_cmds[1].get("confirm_token") == "cfm_calc_1"
+    await agent.close()
