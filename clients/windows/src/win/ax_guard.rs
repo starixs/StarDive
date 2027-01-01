@@ -305,7 +305,7 @@ fn read_point(
         use windows::Win32::UI::WindowsAndMessaging::WindowFromPhysicalPoint;
         GetAncestor(WindowFromPhysicalPoint(point), GA_ROOT)
     };
-    if !hit_root.0.is_null() && super::probe::pid_of(hit_root) == std::process::id() {
+    if !hit_root.0.is_null() && super::input::is_own_window_hwnd(hit_root) {
         return AxReadOutcome::Empty;
     }
     let elem = match unsafe { uia.ElementFromPointBuildCache(point, cache) } {
