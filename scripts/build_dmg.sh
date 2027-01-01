@@ -53,6 +53,7 @@ pick_python() {
   return 1
 }
 HOST_PY="$(pick_python)" || fail "the build helper needs Python 3.11+ on the build machine (make brain-only, or brew install python)"
+"$HOST_PY" -I -B -S "$ROOT/scripts/ci/benchmark_gate.py" smoke
 HELPER="$ROOT/scripts/dmg_brain.py"
 
 MODE="$("$HOST_PY" "$HELPER" plan --field mode)"

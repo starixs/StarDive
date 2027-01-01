@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Literal
 
 from freefall.audio import local_speech
 from freefall.live.speaker_lock import SpeakerExecutionLock
-from freefall.redact import error_text, redact_provider_text
+from freefall.redact import realtime_error_summary
 from freefall.stardive.adapters.qwen_realtime import (
     HostedError,
     QwenRealtimeAdapter,
@@ -25,7 +25,7 @@ from freefall.stardive.adapters.qwen_realtime import (
     is_fatal_hosted_error,
 )
 from freefall.stardive.arbiter import BargeInArbiter
-from freefall.stardive.audio_gate import DEFAULT_PRODUCTION_MAX_UTTERANCE_MS, AudioGate
+from freefall.stardive.audio_gate import DEFAULT_PRODUCTION_MAX_UTTERANCE_MS, AudioGate, PromptAtOnset
 from freefall.stardive.context import is_checkpoint_resume_phrase
 from freefall.stardive.eou import EOUController, EOUState, evaluate_semantic_closure
 from freefall.stardive.lazy_transport import LazyTransport
@@ -79,6 +79,8 @@ class Speech:
     finalizing: bool = False
     onset_hold_expired: bool = False
     created_mono: float = field(default_factory=time.monotonic)
+    confirm_revision: int | None = None
+    reported_upload_error: int | None = None
 
     def authorized(self):
         return self.permit is not None and self.permit.can_dispatch_action(*self.key)
@@ -192,6 +194,7 @@ class QwenDuplex:
             handshake_timeout_s=5.0,
             max_pending_bytes=_DEFAULT_DUPLEX_MAX_PENDING_BYTES,
             allowed=self.allowed,
+            on_upload_failure=self._upload_failed,
         )
         self.events = asyncio.Queue()
         self.worker = None
@@ -203,10 +206,37 @@ class QwenDuplex:
         self._last_gate_error_at = -_GATE_ERROR_EMIT_COOLDOWN_S
         self._gate_lock = threading.Lock()
         self._gate_epoch = 0
+        self._onset_prompts = PromptAtOnset()
         self._gate_executor: ThreadPoolExecutor | None = None
         self._gate_in_flight = 0
         self._gate_max_in_flight = 16
         self._closed = False
+
+    def _upload_failed(self, key: tuple[int, int], exc: Exception) -> None:
+        owner = self.owner
+        if self._closed or owner is None or key != (self.wire_epoch, int(owner.key[1])):
+            return
+        # The same exception can surface again on send(). Its identity
+        # suffices for de-duplication without retaining a traceback or payload.
+        owner.reported_upload_error = id(exc)
+        self._trace_voice_failure(exc)
+
+    def _trace_voice_failure(self, exc: Exception) -> None:
+        rcvd = getattr(exc, "rcvd", None)
+        resp = getattr(exc, "response", None)
+        ws_code = getattr(rcvd, "code", None) or getattr(resp, "status_code", None) or getattr(exc, "status_code", None)
+        self.agent._emit_diag_trace(
+            turn=self.agent.stats["turns"],
+            step=0,
+            idx=0,
+            ev="step",
+            **{"in": "voice"},
+            mode=self.agent.s.mode,
+            ctrl="failed",
+            rcpt=["error"],
+            err=type(exc).__name__,
+            **({"code": int(ws_code)} if isinstance(ws_code, int) else {}),
+        )
 
     def report_dial_failure(self, exc, *, message: str | None = None):
         a = self.agent
@@ -221,7 +251,7 @@ class QwenDuplex:
             self.connected,
             fatal,
             type(exc).__name__,
-            redact_provider_text(error_text(exc, limit=256))[:200],
+            realtime_error_summary(exc),
         )
 
         # Preserve terminal off/error notification both on initial handshake
@@ -295,7 +325,7 @@ class QwenDuplex:
             "duplex_audio_gate_error seq=%s exc_type=%s err=%s",
             seq,
             type(exc).__name__,
-            redact_provider_text(error_text(exc, limit=256))[:200],
+            realtime_error_summary(exc),
         )
         a.stats["last_error"] = type(exc).__name__
         with self._gate_lock:
@@ -324,7 +354,9 @@ class QwenDuplex:
         self.cleanup.discard(task)
         _consume_task_result(task)
 
-    def _handle_gate_events(self, events, seq, ts, *, metrics: dict[str, dict] | None = None) -> None:
+    def _handle_gate_events(
+        self, events, seq, ts, *, confirm_revision: int | None = None, metrics: dict[str, dict] | None = None
+    ) -> None:
         a = self.agent
         for event in events:
             if event.kind in ("reset", "drop_stale", "overflow"):
@@ -351,6 +383,7 @@ class QwenDuplex:
                     (self.epoch, str(event.utterance_id)),
                     event.speech_ts,
                     busy,
+                    confirm_revision=confirm_revision,
                     eou=EOUController(
                         default_silence_ms=self.eou_default_silence_ms,
                         speculate_without_probe=self.eou_speculate_without_probe,
@@ -402,6 +435,7 @@ class QwenDuplex:
 
     def feed(self, packet, seq, ts):
         epoch = self._gate_epoch
+        revision = self._onset_prompts.observe(epoch, getattr(self.agent, "_confirm_revision", 0))
         target = self.current.eou.closure.target_silence_ms if self.current else 600
         pending_bytes = self.events.qsize() * len(packet) if ts is not None else 0
         try:
@@ -411,13 +445,14 @@ class QwenDuplex:
             return
         if events is None:
             return
-        self._handle_gate_events(events, seq, ts, metrics=metrics)
+        self._handle_gate_events(events, seq, ts, metrics=metrics, confirm_revision=revision)
 
     async def feed_async(self, packet, seq, ts) -> None:
         """Run 50 Hz AudioGate/VAD inference off the event loop on a single FIFO worker thread."""
         if self._closed or self._gate_in_flight >= self._gate_max_in_flight:
             return
         epoch = self._gate_epoch
+        revision = self._onset_prompts.observe(epoch, getattr(self.agent, "_confirm_revision", 0))
         target = self.current.eou.closure.target_silence_ms if self.current else 600
         pending_bytes = self.events.qsize() * len(packet) if ts is not None else 0
         if self._gate_executor is None:
@@ -443,7 +478,7 @@ class QwenDuplex:
             self._gate_in_flight = max(0, self._gate_in_flight - 1)
         if events is None or epoch != self._gate_epoch or self._closed:
             return
-        self._handle_gate_events(events, seq, ts, metrics=metrics)
+        self._handle_gate_events(events, seq, ts, metrics=metrics, confirm_revision=revision)
 
     def _window(self, *, via_events: bool = False):
         self._packets = 0
@@ -816,7 +851,7 @@ class QwenDuplex:
                             "duplex_discarded_verification_failed key=%s exc_type=%s err=%s",
                             c.key,
                             type(exc).__name__,
-                            redact_provider_text(error_text(exc, limit=256))[:200],
+                            realtime_error_summary(exc),
                         )
         finally:
             queue.task_done()
@@ -862,7 +897,7 @@ class QwenDuplex:
                                 "duplex_discarded_verification_failed key=%s exc_type=%s err=%s",
                                 candidate.key,
                                 type(exc).__name__,
-                                redact_provider_text(error_text(exc, limit=256))[:200],
+                                realtime_error_summary(exc),
                             )
                 elif (c := self.current) is not None:
                     if kind == "probe":
@@ -888,29 +923,12 @@ class QwenDuplex:
                     "duplex_process_error kind=%s exc_type=%s err=%s",
                     kind,
                     type(exc).__name__,
-                    redact_provider_text(error_text(exc, limit=256))[:200],
+                    realtime_error_summary(exc),
                 )
                 self.agent.stats["last_error"] = type(exc).__name__
-                rcvd = getattr(exc, "rcvd", None)
-                resp = getattr(exc, "response", None)
-                ws_code = (
-                    getattr(rcvd, "code", None)
-                    or getattr(resp, "status_code", None)
-                    or getattr(exc, "status_code", None)
-                )
-                self.agent._emit_diag_trace(
-                    turn=self.agent.stats["turns"],
-                    step=0,
-                    idx=0,
-                    ev="step",
-                    **{"in": "voice"},
-                    mode=self.agent.s.mode,
-                    ctrl="failed",
-                    rcpt=["error"],
-                    err=type(exc).__name__,
-                    **({"code": int(ws_code)} if isinstance(ws_code, int) else {}),
-                )
                 target = self.current or self.finishing
+                if target is None or target.reported_upload_error != id(exc):
+                    self._trace_voice_failure(exc)
                 if target is not None:
                     await self.discard(target, "audio_error")
                 message = hosted_error(exc) if self.agent._hosted else direct_error(exc)
@@ -1123,6 +1141,13 @@ class QwenDuplex:
                 await self.retire(reason)
                 c.sent = 0
                 c.preview = None
+            return
+        # An empty connection may stay warm. Never send the superseded reply.
+        if (
+            c.confirm_revision is not None
+            and c.confirm_revision != getattr(a, "_confirm_revision", 0)
+            and a._pending_confirm is not None
+        ):
             return
         if self._can_live_connect(c) and self.speaker.can_upload(*c.key):
             data = packet if c.sent else self.speaker.take_buffered_audio(*c.key) or packet
@@ -1440,6 +1465,7 @@ class QwenDuplex:
                 speech_cursor=a._cursor_from_pointer(),
                 prestreamed_audio=bool(c.sent),
                 utterance_started_at=c.created_mono,
+                confirm_revision=c.confirm_revision,
             )
         finally:
             a.context.steering = False
