@@ -317,7 +317,9 @@ struct QuitDialogAndHelperTests {
         #expect(Apps.enclosingHostAppURL(for: URL(fileURLWithPath: "/Applications/Lark.app/Contents/Frameworks/Electron.framework")) == nil)
 
         // A folder merely ending in .app without Contents/ underneath must not be treated as a host bundle.
-        let fakeDir = URL(fileURLWithPath: "/Users/test/folder.app/Other.app")
+        let fakeDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("folder.app", isDirectory: true)
+            .appendingPathComponent("Other.app", isDirectory: true)
         #expect(Apps.enclosingHostAppURL(for: fakeDir) == nil)
 
         // Standalone bundled apps under Contents/Developer or Contents/Applications must NOT be misattributed.

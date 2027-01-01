@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import Awaitable, Callable
 
 from freefall.providers._http import WS_CLOSE_TIMEOUT_S, ws_close_bounded
-from freefall.redact import error_text, redact_provider_text
+from freefall.redact import realtime_error_summary
 from freefall.stardive.adapters.base import TurnTelemetry
 from freefall.stardive.adapters.qwen_realtime import QwenRealtimeAdapter
 from freefall.stardive.audio import CHUNK_BYTES
@@ -63,6 +63,7 @@ class LazyTransport:
         hot_tail_s: float = 30,
         handshake_timeout_s: float = 1.5,
         max_pending_bytes: int | None = None,
+        on_upload_failure: Callable[[tuple[int, int], Exception], None] | None = None,
         allowed: Callable[[int, int], bool] = lambda epoch, utterance_id: True,
     ):
         if not 15 <= hot_tail_s <= 30:
@@ -72,6 +73,7 @@ class LazyTransport:
         self._adapter = adapter
         self._context = context
         self._allowed = allowed
+        self._on_upload_failure = on_upload_failure
         self._tail = hot_tail_s
         self._handshake_timeout_s = float(handshake_timeout_s)
         self._max_pending_bytes = max_pending_bytes
@@ -176,7 +178,7 @@ class LazyTransport:
                 "lazy_transport_prewarm_failed key=%s exc_type=%s err=%s",
                 (self._warmup.epoch, self._warmup.utterance_id),
                 type(exc).__name__,
-                redact_provider_text(error_text(exc, limit=256))[:200],
+                realtime_error_summary(exc),
             )
         self._warmup = None
         if not self._closed and self._turn is None and getattr(self._adapter, "_ws", None) is not None:
@@ -403,12 +405,25 @@ class LazyTransport:
             raise
         except Exception as exc:
             t.failure = exc
+            # The final audio packet may have no following send() or commit()
+            # to observe this failure. Never log the remote close reason.
             _log.warning(
                 "lazy_transport_pump_failed key=%s exc_type=%s err=%s",
                 t.key,
                 type(exc).__name__,
-                redact_provider_text(error_text(exc, limit=256))[:200],
+                realtime_error_summary(exc),
             )
+            if (
+                self._on_upload_failure is not None
+                and self._turn is t
+                and not self._closed
+                and t.key[0] > self._cancelled
+                and not t.committing
+            ):
+                try:
+                    self._on_upload_failure(t.key, exc)
+                except Exception as err:
+                    _log.warning("lazy_transport_diagnostic_failed exc_type=%s", type(err).__name__)
             await self._retire_turn_socket(t, reason=type(exc).__name__)
 
     async def commit(

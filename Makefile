@@ -8,6 +8,8 @@ STARIXS_TEAM_ID := 2AR7MGAGB6
 STARIXS_SIGN_ID := Developer ID Application: beijing starixs technology co ltd ($(STARIXS_TEAM_ID))
 
 help:
+	@echo "make bench-smoke   local, PR, CI and pre-pack L0/L1 smoke (stdlib only)"
+	@echo "make bench-hooks   install scoped Git hooks for this checkout"
 	@echo "Source builds accept personal API keys or local models. STARDIVE_EDITION=official requires Raixis."
 	@echo "make app         Python brain + StarDive.app in one go (scripts/install.sh), signed with a"
 	@echo "                 stable identity so rebuilds keep macOS permissions (the build says which)"
@@ -28,11 +30,11 @@ help:
 	@echo "make dmg-check   mount it and prove the app runs its bundled brain (scripts/check_dmg.sh)"
 	@echo "make hotfix-pack build pure-Python brain hotfix tarball into dist-hotfix/ (no signing key required for dry pack)"
 	@echo "make publish-oss upload verified dist/ installers & signed manifest to China OSS mirror and verify public URLs"
-	@echo "make release-cn  build signed/notarized DMG via China mirrors and publish to China OSS mirror"
+	@echo "make release-cn  publish the already reviewed signed candidate (no rebuild)"
 	@echo "make bench-click   check first clicks on paired synthetic screens, offline (scripts/bench_click.py)"
 	@echo "make bench-speed end of speech to feedback, first action and written answer, offline (scripts/bench_speed.py)"
 	@echo "make bench-report  BENCHMARKS.md from the raw runs in benchmarks/ (scripts/bench_report.py)"
-	@echo "make bench-check   check archived trials and the published page offline"
+	@echo "make bench-check   check the pinned suite, offline product regressions and release controls"
 	@echo "make ui-check    capture one StarDive sample window and write a JSON report (macOS)"
 	@echo "make ui-log      stream StarDive panel events locally until Ctrl-C (macOS)"
 	@echo "make seed-trace  inspect the latest local Seed-Realtime timeline (read-only)"
@@ -106,13 +108,14 @@ dmg-signed-cn:
 dmg-check:
 	scripts/check_dmg.sh
 
-hotfix-pack: $(PY)
+hotfix-pack: bench-smoke $(PY)
 	$(PY) scripts/sign_update_manifest.py pack-brain --out-dir dist-hotfix
 
-publish-oss:
+publish-oss: bench-smoke
 	scripts/publish_oss.sh
 
-release-cn: dmg-signed-cn publish-oss
+# The signed candidate must not be rebuilt between acceptance and publication.
+release-cn: publish-oss
 
 test: test-python test-swift
 
@@ -226,7 +229,7 @@ e2e-linux: venv
 	FREEFALL_PYTHON=$(abspath $(PY)) clients/linux/scripts/e2e.sh
 
 # Native Linux x86_64 or aarch64. Builds .scratch/appimage/StarDive-<arch>.AppImage locally.
-appimage-linux:
+appimage-linux: bench-smoke
 	clients/linux/packaging/build-appimage.sh
 
 test-macos:
@@ -267,7 +270,7 @@ LEAK_SCAN = $(GATE_PY) scripts/ci/gate.py leaks
 
 .PHONY: ci tools fmt ci-lint ci-style ci-types ci-schema ci-python ci-rust ci-swift ci-swift-lint ci-security ci-secrets ci-deps ci-workflows ci-leaks ci-conflicts
 
-ci: ci-lint ci-schema ci-python ci-rust ci-swift ci-security
+ci: bench-check ci-lint ci-schema ci-python ci-rust ci-swift ci-security
 	@echo "make ci: PASS"
 
 CI_TOOLS := tools-python tools-gitleaks tools-actionlint tools-cargo-deny
@@ -352,8 +355,7 @@ ci-secrets: tools-gitleaks
 # strips ImageMath/_imagingmath from the bundled wheel. Remove once Pillow fixes it.
 PIP_AUDIT_IGNORES := --ignore-vuln CVE-2026-137940
 ci-deps: tools-python tools-cargo-deny
-	$(TPY)/python scripts/ci/gate.py pins --out .scratch/ci/pins.txt
-	$(TPY)/pip-audit --strict --progress-spinner off --no-deps --disable-pip $(PIP_AUDIT_IGNORES) -r .scratch/ci/pins.txt
+	$(TPY)/python scripts/ci/gate.py pins --out .scratch/ci/pins.txt --audit $(PIP_AUDIT_IGNORES)
 	@if [ -f scripts/brain-lock.txt ]; then \
 		$(TPY)/pip-audit --strict --progress-spinner off --require-hashes --disable-pip $(PIP_AUDIT_IGNORES) -r scripts/brain-lock.txt; fi
 	@if [ -f scripts/brain-lock-official.txt ]; then \
@@ -397,8 +399,35 @@ bench-speed: venv
 bench-report: venv
 	$(PY) scripts/bench_report.py
 
-# A release check reads artifacts only. No recorded command is executed.
-.PHONY: bench-check
-bench-check: venv
+# No commands from external observations are ever executed.
+.PHONY: bench-smoke bench-hooks bench-check
+BENCH_PYTHON ?= $(if $(wildcard $(PY)),$(PY),python3)
+bench-smoke:
+	@$(BENCH_PYTHON) -I -B -S scripts/ci/benchmark_gate.py smoke
+
+bench-hooks:
+	@scripts/ci/install_benchmark_hooks.sh
+
+bench-check: bench-smoke venv
+	@mkdir -p .scratch
+	$(PY) -B -m pytest -q -p no:cacheprovider --basetemp .scratch/benchmark-timing tests/test_lane_c_write_latency.py
+	$(PY) -B scripts/ci/benchmark_controls.py
+	$(PY) -B -m pytest -q -p no:cacheprovider --basetemp .scratch/benchmark-tests \
+		tests/test_bench_decider.py tests/test_local_surface_decisions.py tests/test_issue86_background_done.py \
+		tests/test_lane_c_readonly_and_memory.py::test_readonly_dispatch_policy_blocks_mutating_and_propagates_wire_flag_for_non_mutating \
+		tests/test_lane_c_readonly_and_memory.py::test_readonly_dual_defense_wire_flag_active_and_client_veto_blocks_mutating \
+		tests/test_queue_and_write_races.py::test_live_disk_writer_completes_while_shared_executor_is_busy \
+		tests/test_queue_and_write_races.py::test_checkpoint_serialization_is_off_loop_and_bound_to_enqueue_time \
+		tests/test_queue_and_write_races.py::test_first_disk_handoff_yields_while_real_input_is_still_being_enqueued \
+		tests/test_queue_and_write_races.py::test_an_input_burst_cannot_starve_disk_or_ignore_revocation \
+		tests/test_fastbrain_full_duplex_e2e.py::test_verified_long_prompt_survives_pause_and_correction \
+		tests/test_fastbrain_full_duplex_e2e.py::test_unverified_speech_still_stops_at_the_strict_buffer_limit \
+		tests/test_fastbrain_longhorizon_convergence.py::test_completed_short_command_not_cancelled_by_short_noise_during_final_verify \
+		tests/test_fastbrain_audio_gate.py::test_24khz_backlog_rejects_the_first_packet_over_half_a_second \
+		tests/test_live_confirmation_clock.py tests/test_post_input_frames.py \
+		tests/test_fastbrain_voice_dial_perf.py::test_discarded_confirmation_does_not_block_next_command \
+		tests/test_fastbrain_voice_dial_perf.py::test_verified_short_approval_resumes_without_uploading_reply \
+		tests/test_agent_trace.py::test_duplex_emits_sanitized_stderr_traces_for_speaker_rejected_and_live_4400 \
+		tests/test_benchmark_controls.py tests/test_benchmark_release.py tests/test_benchmark_displays.py tests/test_write_waits.py
 	@$(PY) scripts/bench_regressions.py $(if $(SPEECH_CONTROLS),--speech-controls "$(SPEECH_CONTROLS)") \
 		$(if $(SEMANTIC_INDEX),--semantic-index "$$SEMANTIC_INDEX")

@@ -9,6 +9,10 @@
 #     Ed25519-signed pure-Python brain update (`stardive-hotfix.json` + `.sig` +
 #     `stardive-brain-X.Y.Z.P.tar.gz`) directly to Starixs OSS and a DRAFT GitHub release.
 #
+# All publishing jobs wait for the same immutable candidate to pass independent
+# L2, L3 and L4 review. Rerun failed jobs only after approval; never rebuild
+# approved installers. See docs/benchmark-release.md.
+#
 # The DMG is ad-hoc signed and not notarized until five secrets exist in the
 # `release` environment: MACOS_CERT_P12 (or CSC_LINK, base64 of the Developer ID
 # Application .p12), MACOS_CERT_PASSWORD (or CSC_KEY_PASSWORD), NOTARY_KEY (or
@@ -129,6 +133,8 @@ jobs:
               fh.write(f"base_version={base}\n")
           print(f"release mode={mode} version={version} tag={tag} base={base}")
           PY
+      - name: Require the offline benchmark before packaging
+        run: python3 -I -B -S scripts/ci/benchmark_gate.py smoke
       - name: Check package-data completeness and version parity
         run: |
           python3 scripts/ci/gate.py package-data
@@ -142,7 +148,7 @@ jobs:
     timeout-minutes: 10
     environment: release
     outputs:
-      published: ${{ steps.ready.outputs.publish }}
+      packaged: ${{ steps.ready.outputs.publish }}
     steps:
       - name: Check hotfix signing & OSS secrets
         id: ready
@@ -208,21 +214,6 @@ jobs:
             --key "$KEY_PATH" \
             --out-dir dist-hotfix
           python scripts/sign_update_manifest.py verify-hotfix --dir dist-hotfix
-      - name: Upload verified brain hotfix to Starixs OSS
-        if: steps.ready.outputs.publish == 'true'
-        env:
-          PYTHONPATH: src
-          OSS_ACCESS_KEY_ID: ${{ secrets.OSS_ACCESS_KEY_ID }}
-          OSS_ACCESS_KEY_SECRET: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
-          RELEASE_VERSION: ${{ needs.version.outputs.version }}
-          RELEASE_TAG: ${{ needs.version.outputs.tag }}
-        run: |
-          python scripts/upload_oss.py --dir dist-hotfix --hotfix --public-read --verify-public
-          {
-            echo "### Brain Hotfix Published (${RELEASE_TAG})"
-            echo "- Hotfix archive: https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/${RELEASE_TAG}/stardive-brain-${RELEASE_VERSION}.tar.gz"
-            echo "- Hotfix manifest: https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/stardive-hotfix.json"
-          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: steps.ready.outputs.publish == 'true'
         with:
@@ -564,13 +555,103 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  publish-oss:
-    name: publish-oss
-    needs: [version, dmg, msi]
-    if: ${{ !cancelled() && !failure() && (needs.version.outputs.mode == 'full' || needs.version.outputs.mode == 'macos') && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.allow_non_tag_oss == true)) }}
+  benchmark-acceptance:
+    name: Check exact release payloads and dual-client acceptance
+    needs: [version, dmg, appimage, msi, windows-desktop, hotfix]
+    if: >-
+      ${{ !cancelled() && !failure() && needs.version.result == 'success' &&
+          (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.allow_non_tag_oss == true)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: release
+    env:
+      STARDIVE_BENCHMARK_TRUSTED_KEY: ${{ vars.STARDIVE_BENCHMARK_TRUSTED_KEY }}
+      STARDIVE_BENCHMARK_RECEIPT: ${{ vars.STARDIVE_BENCHMARK_RECEIPT }}
+      MODE: ${{ needs.version.outputs.mode }}
+      VERSION: ${{ needs.version.outputs.version }}
+      EXPECT_HOTFIX: ${{ needs.hotfix.outputs.packaged }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install hash-pinned verifier
+        run: |
+          python -m pip install --disable-pip-version-check --only-binary=:all: --require-hashes --no-deps -r scripts/ci/requirements-signer.txt
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: candidate
+      - name: Record the exact bytes for the external observer
+        run: |
+          if [ "$EXPECT_HOTFIX" = true ]; then
+            test -s "candidate/stardive-brain-$VERSION.tar.gz"
+          fi
+          python -I -B scripts/ci/benchmark_release.py describe --mode "$MODE" --version "$VERSION" --dir candidate --subject-file candidate.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: benchmark-subject-${{ github.run_attempt }}
+          path: candidate.json
+          retention-days: 7
+          if-no-files-found: error
+      - name: Block distribution until all three independent levels match this candidate
+        run: python -I -B scripts/ci/benchmark_release.py check --mode "$MODE" --version "$VERSION" --dir candidate
+
+  publish-hotfix:
+    name: publish-hotfix
+    needs: [version, hotfix, benchmark-acceptance]
+    if: >-
+      ${{ !cancelled() && !failure() && needs.benchmark-acceptance.result == 'success' &&
+          needs.hotfix.outputs.packaged == 'true' &&
+          (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.allow_non_tag_oss == true)) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release
+    env:
+      STARDIVE_BENCHMARK_TRUSTED_KEY: ${{ vars.STARDIVE_BENCHMARK_TRUSTED_KEY }}
+      STARDIVE_BENCHMARK_RECEIPT: ${{ vars.STARDIVE_BENCHMARK_RECEIPT }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install hash-pinned verifier
+        run: |
+          python -m pip install --disable-pip-version-check --only-binary=:all: --require-hashes --no-deps -r scripts/ci/requirements-signer.txt
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: release-hotfix
+          path: dist-hotfix
+      - name: Upload verified brain hotfix to Starixs OSS
+        env:
+          PYTHONPATH: src
+          OSS_ACCESS_KEY_ID: ${{ secrets.OSS_ACCESS_KEY_ID }}
+          OSS_ACCESS_KEY_SECRET: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+          RELEASE_TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          python scripts/upload_oss.py --dir dist-hotfix --hotfix --public-read --verify-public
+          {
+            echo "### Brain Hotfix Published (${RELEASE_TAG})"
+            echo "- Hotfix archive: https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/${RELEASE_TAG}/stardive-brain-${RELEASE_VERSION}.tar.gz"
+            echo "- Hotfix manifest: https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/stardive-hotfix.json"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish-oss:
+    name: publish-oss
+    needs: [version, dmg, msi, benchmark-acceptance]
+    if: ${{ !cancelled() && !failure() && needs.benchmark-acceptance.result == 'success' && (needs.version.outputs.mode == 'full' || needs.version.outputs.mode == 'macos') && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.allow_non_tag_oss == true)) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: release
+    env:
+      STARDIVE_BENCHMARK_TRUSTED_KEY: ${{ vars.STARDIVE_BENCHMARK_TRUSTED_KEY }}
+      STARDIVE_BENCHMARK_RECEIPT: ${{ vars.STARDIVE_BENCHMARK_RECEIPT }}
     steps:
       - name: Check OSS publish prerequisites
         id: ready
@@ -681,15 +762,22 @@ jobs:
 
   release:
     name: draft-release
-    needs: [version, dmg, appimage, msi, windows-desktop, hotfix, publish-oss]
-    if: ${{ !cancelled() && !failure() && (needs.version.outputs.mode == 'full' || needs.version.outputs.mode == 'macos' || needs.hotfix.outputs.published == 'true') }}
+    needs: [version, dmg, appimage, msi, windows-desktop, hotfix, benchmark-acceptance, publish-hotfix, publish-oss]
+    if: ${{ !cancelled() && !failure() && needs.benchmark-acceptance.result == 'success' && (needs.version.outputs.mode == 'full' || needs.version.outputs.mode == 'macos' || needs.hotfix.outputs.packaged == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    environment: release
+    env:
+      STARDIVE_BENCHMARK_TRUSTED_KEY: ${{ vars.STARDIVE_BENCHMARK_TRUSTED_KEY }}
+      STARDIVE_BENCHMARK_RECEIPT: ${{ vars.STARDIVE_BENCHMARK_RECEIPT }}
     permissions:
       contents: write       # the draft release
       id-token: write       # provenance signing
       attestations: write   # provenance storage
     steps:
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
@@ -728,6 +816,13 @@ jobs:
           cat SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
       # Fails on any file that is not an installer, the cask, the SBOM, signed
       # update/hotfix assets or SHA256SUMS, and when SHA256SUMS does not match.
+      - name: Recheck the approved payloads before provenance and GitHub writes
+        env:
+          MODE: ${{ needs.version.outputs.mode }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          python3 -m pip install --disable-pip-version-check --only-binary=:all: --require-hashes --no-deps -r scripts/ci/requirements-signer.txt
+          python3 -I -B scripts/ci/benchmark_release.py check --mode "$MODE" --version "$VERSION" --dir dist
       - name: Only release files in dist/
         run: python3 scripts/ci/release_files.py dist
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
