@@ -98,7 +98,9 @@ fetch_try() {
       fi
       ;;
     *)
-      curl -fsSL --proto '=https,file' --proto-redir '=https' --connect-timeout 15 --retry 2 -o "$2" "$1"
+      # Local file mirrors need no retries. With --retry, curl 8.14.1 on macOS
+      # can report a missing file (37) but return success to the installer.
+      curl -fsSL --proto '=https,file' --proto-redir '=https' --connect-timeout 15 --retry 0 -o "$2" "$1"
       ;;
   esac
 }
