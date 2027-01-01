@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from benchmark_checkout import stage_benchmark_checkout
 from test_check_msi import pe
 
 REPO = Path(__file__).resolve().parents[1]
@@ -24,6 +25,7 @@ def test_msi_restores_rustflags(tmp_path, original, outcome):
     shutil.copyfile(REPO / SCRIPT, script)
     (tmp_path / CHECK_MSI).parent.mkdir(parents=True)
     shutil.copyfile(REPO / CHECK_MSI, tmp_path / CHECK_MSI)
+    stage_benchmark_checkout(tmp_path)
     client = tmp_path / "clients/target/release/stardive-windows.exe"
     client.parent.mkdir(parents=True)
     client.write_bytes(pe(["KERNEL32.dll"]))  # a client the import check passes
