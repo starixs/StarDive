@@ -720,6 +720,8 @@ class WireGate(SafetyGate):
         )
 
     def fast_allow(self, cmd, held=()):
+        if self.live_step is not None or self.direct:
+            return None
         return super().fast_allow(cmd, held)
 
     def reported_held(self) -> set[str]:
@@ -952,22 +954,7 @@ def _drive_text_verified(observed: object) -> bool:
     )
 
 
-_ALLOWED_LIVE_VIAS = frozenset(
-    {
-        "ax-press",
-        "ax-focus",
-        "ax-insert",
-        "ax-value",
-        "ax-menu",
-        "ax-open",
-        "hid-events",
-        "pid-events",
-        "workspace",
-        "windows-app",
-        "clipboard",
-        "none",
-    }
-)
+_ALLOWED_LIVE_VIAS = frozenset(CHANNELS | {"windows-app"})
 _ALLOWED_QUIT_OUTCOMES = frozenset({"dialog_shown", "exited", "unverified"})
 
 
@@ -1424,6 +1411,7 @@ class WireSink(Executor):
                 if (
                     step.prefer_hid is True
                     and cmd.verb in {"click", "double", "type", "press", "drag"}
+                    and not item.get("readonly_mode")
                     and not (item.keys() & {"element", "ax_only", "after_click", "open_folder"})
                 ):
                     item["prefer_hid"] = True
@@ -2704,10 +2692,10 @@ class SessionBrain(Brain):
         # Keep the initial table and each per-line refresh for mixed batches.
         table = None
         live_step_obj = self.executor.live_step
-        if live_step_obj is not None and live_step_obj.elements is not None:
+        live_step_has_elements = live_step_obj is not None and live_step_obj.elements is not None
+        if live_step_has_elements:
             table = live_step_obj.elements
             commands = parse(table)
-            self.table = table
         else:
             commands = parse()
         spoken = all(isinstance(cmd, Command) and cmd.verb == "say" for cmd in commands)
@@ -2721,6 +2709,9 @@ class SessionBrain(Brain):
         self.task = "Direct commands"
         # Keys an earlier act holds down turn these lines into chords, as in a turn.
         self._planned_held = set(self.gate.held)
+        prev_table = self.table
+        if live_step_has_elements:
+            self.table = table
         with self.acting():
             try:
                 for i, cmd in enumerate(commands, 1):
@@ -2729,6 +2720,7 @@ class SessionBrain(Brain):
                         await asyncio.sleep(0)
                     elif (
                         self.elements
+                        and not live_step_has_elements
                         and not self.gate.direct
                         and (
                             self.executor.live_action is None
@@ -2765,6 +2757,8 @@ class SessionBrain(Brain):
                     if self.interrupted.is_set() or last["verdict"] == "deny" and not last.get("soft"):
                         break
             finally:
+                if live_step_has_elements:
+                    self.table = prev_table
                 # MCP act, Live act and Insert end here, and the caller then goes
                 # back to Listening: never leave the mouse button down.
                 task = current_task()

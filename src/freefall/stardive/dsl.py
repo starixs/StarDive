@@ -409,7 +409,7 @@ _EMBEDDED_ACTION_AFTER_THINK_RE = re.compile(
     r")$"
 )
 _ELEMENT_REF_RE = re.compile(r"^#([1-9][0-9]{0,3})$")
-_ELEMENT_TYPE_HEAD_RE = re.compile(r"^#([0-9]{1,5})\s*(?:[:：]\s*)?(.+)$")
+_ELEMENT_TYPE_HEAD_RE = re.compile(r"^#([0-9]+)\s*(?:[:：]\s*)?(.+)$")
 _EMBEDDED_CJK_TEXT_ACTION_RE = re.compile(
     r"^(.+?)\s+((?:type|open|done|ask|note|clear|hold_key|release_key|draw_box|draw_circle|draw_arrow|draw_line|draw_label|callout)(?:\s+.*|$))$"
 )
@@ -735,8 +735,9 @@ def parse_dsl_line(line: str) -> ActionCommand | None:
         if rest.startswith("#") and (el_tm := _ELEMENT_TYPE_HEAD_RE.match(rest)):
             tail = el_tm.group(2).strip()
             if tail[:1].translate(_SMART) in "\"'":
-                el_n = int(el_tm.group(1))
-                if not (1 <= el_n <= 9999):
+                raw_num = el_tm.group(1)
+                el_n = int(raw_num)
+                if raw_num.startswith("0") or not (1 <= el_n <= 9999):
                     return None
                 el_text = _parse_single_quoted(tail)
                 return ActionCommand("type", {"element": el_n, "text": el_text}, raw=raw) if el_text else None
@@ -1068,8 +1069,10 @@ class DSLStreamParser:
             verb = _VERB_ALIASES.get(m.group(1).lower(), m.group(1).lower())
             if verb not in STREAMABLE_TEXT_VERBS:
                 return events
-            if verb == "type" and stripped[len(m.group(0)) :].lstrip().startswith("#"):
-                return events
+            if verb == "type":
+                rest_partial = stripped[len(m.group(0)) :].lstrip()
+                if not rest_partial or rest_partial.startswith("#"):
+                    return events
             self._active_id = self._next_id
             self._next_id += 1
             self._active_verb = verb

@@ -84,15 +84,25 @@ async def live_visible_controls(s, frame, *, timeout_s: float = 0.16):
 
 
 _LIVE_CTRL_CTRL_WS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_LIVE_CTRL_FENCE_RE = re.compile(r"<{3,}|>{3,}")
+_SAFE_ROLE_RE = re.compile(r"[^a-z0-9_-]")
 
 
 def _clean_live_ctrl_text(raw: object, *, limit: int) -> str:
     if not isinstance(raw, str):
         return ""
-    s = _LIVE_CTRL_CTRL_WS_RE.sub(" ", raw).strip()
+    # Strip format characters, control whitespace, quotes, backticks, and brackets FIRST so
+    # delimiter-reconstruction payloads like ``<`<<END>`>>`` cannot survive into `<<<`/`>>>`.
+    filtered = "".join(
+        " " if (ch in "\r\n\t" or ord(ch) < 32 or ord(ch) == 127) else ch
+        for ch in raw
+        if unicodedata.category(ch) != "Cf"
+    )
+    s = _LIVE_CTRL_CTRL_WS_RE.sub(" ", filtered).strip()
     if not s:
         return ""
-    s = s.replace("<<<", "").replace(">>>", "").replace("`", "").replace('"', "'").replace("[", "(").replace("]", ")")
+    s = s.replace("`", "").replace('"', "'").replace("[", "(").replace("]", ")")
+    s = _LIVE_CTRL_FENCE_RE.sub("", s)
     s = re.sub(r"\s+", " ", s).strip()
     if not s:
         return ""
@@ -146,7 +156,7 @@ def format_live_controls_context(
         elif dialog:
             layer_tag = f" [dialog:{dialog}]"
 
-        role = element_role(el)
+        role = _SAFE_ROLE_RE.sub("", element_role(el).lower())[:32] or "element"
         label = _clean_live_ctrl_text(element_name(el), limit=40)
         label_part = f' "{label}"' if label else ""
 
