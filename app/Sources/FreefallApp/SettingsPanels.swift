@@ -189,6 +189,12 @@ extension SettingsView {
                     .background(P.elevated)
                 }
             }
+            PreferenceSwitch(
+                tr("允许录屏捕捉灵动岛与回复", "Show Island & replies in screen recordings"),
+                tr("默认开启。关闭后，系统录屏、截屏与会议共享不会录到灵动岛和右上角回复；StarDive 本身默认始终看不到它们。",
+                   "On by default. When off, system screen recording, screenshots, and screen sharing hide the Island and top-right replies. StarDive itself never sees them by default."),
+                $state.floatingUIScreenRecordingVisible
+            )
             if !isOfficial {
                 PreferenceSwitch(tr("让模型看到 StarDive", "Show StarDive to the model"),
                                  tr("关闭后，模型看不到浮层与指针。", "When off, the model cannot see overlays or the pointer."), $state.letModelSeeFreefall)

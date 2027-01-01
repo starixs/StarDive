@@ -359,6 +359,22 @@ final class AppState: ObservableObject {
     @Published var showBuddy: Bool { didSet { defaults.set(showBuddy, forKey: "showBuddy"); overlay.model.visible = showBuddy } }
     @Published var followCursor: Bool { didSet { defaults.set(followCursor, forKey: "followCursor"); overlay.model.followPointer = followCursor } }
     @Published var speed: Double { didSet { defaults.set(speed, forKey: "speed") } }
+    static let floatingUIScreenRecordingKey = "floatingUIScreenRecordingVisible"
+    /// Fires on `didSet` (after the backing value is updated) so floating panels that must
+    /// recreate their backing NSWindow on macOS 15+/26+ always read the new value cleanly.
+    let floatingUIScreenRecordingChanged = PassthroughSubject<Bool, Never>()
+    /// Whether external screen recording, screenshots, and screen sharing may capture
+    /// the floating Agent Island and top-right Corner Answer window. Defaults to `true`
+    /// in both Official and Open-Source builds. Independent of StarDive's own
+    /// ScreenCaptureKit vision capture, which excludes StarDive's own windows by default.
+    @Published var floatingUIScreenRecordingVisible: Bool {
+        didSet {
+            defaults.set(floatingUIScreenRecordingVisible, forKey: Self.floatingUIScreenRecordingKey)
+            if oldValue != floatingUIScreenRecordingVisible {
+                floatingUIScreenRecordingChanged.send(floatingUIScreenRecordingVisible)
+            }
+        }
+    }
     @Published var letModelSeeFreefall: Bool {
         didSet {
             if edition == .official {
@@ -2044,6 +2060,7 @@ final class AppState: ObservableObject {
         showBuddy = d.object(forKey: "showBuddy") as? Bool ?? true
         followCursor = d.object(forKey: "followCursor") as? Bool ?? true
         speed = d.object(forKey: "speed") as? Double ?? 0.5
+        floatingUIScreenRecordingVisible = d.object(forKey: Self.floatingUIScreenRecordingKey) as? Bool ?? true
         letModelSeeFreefall = edition == .official ? false : d.bool(forKey: "seeFreefall")
         drawingOn = d.object(forKey: "drawingOn") as? Bool ?? true
         drawingsVisible = edition == .official ? false : (d.object(forKey: "drawingsVisible") as? Bool ?? false)
