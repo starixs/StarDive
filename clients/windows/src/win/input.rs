@@ -195,6 +195,39 @@ pub(super) fn in_scope_for(h: HWND, display_spec: Option<&str>) -> bool {
     scoped_for(h, None, display_spec)
 }
 
+pub(super) fn is_own_window_pid(pid: u32, self_pid: u32, image_path: Option<&str>) -> bool {
+    pid != 0
+        && (pid == self_pid
+            || image_path.is_some_and(|path| path.to_ascii_lowercase().ends_with("\\stardivedesktop.exe")))
+}
+
+pub(super) fn is_own_window_hwnd(h: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, IsWindowVisible};
+    // SAFETY: read-only window queries. A destroyed window fails closed.
+    let root = unsafe { GetAncestor(h, GA_ROOT) };
+    if root.0.is_null() || !unsafe { IsWindowVisible(h) }.as_bool() {
+        return false;
+    }
+    let pid = probe::pid_of(root);
+    is_own_window_pid(pid, std::process::id(), probe::image_path(pid).as_deref())
+}
+
+fn is_own_window_on_display(h: HWND, point: Option<POINT>, display_spec: Option<&str>) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, IsWindowVisible};
+    // SAFETY: read-only window queries.
+    let root = unsafe { GetAncestor(h, GA_ROOT) };
+    if root.0.is_null() || !unsafe { IsWindowVisible(h) }.as_bool() {
+        return false;
+    }
+    let pid = probe::pid_of(root);
+    is_own_window_pid(pid, std::process::id(), probe::image_path(pid).as_deref())
+        && on_selected_display_for(root, point, display_spec)
+}
+
+fn is_blocking_own_window_hit(is_own_window: bool, is_pass_through_overlay: bool) -> bool {
+    is_own_window && !is_pass_through_overlay
+}
+
 // For clicks check the actual pixel. MonitorFromWindow only identifies the
 // largest intersection, which can be on the other side of a monitor seam.
 pub(super) fn scoped_for(h: HWND, point: Option<POINT>, display_spec: Option<&str>) -> bool {
@@ -205,9 +238,7 @@ pub(super) fn scoped_for(h: HWND, point: Option<POINT>, display_spec: Option<&st
         return false;
     }
     let pid = probe::pid_of(root);
-    if pid == std::process::id()
-        || probe::image_path(pid).is_some_and(|path| path.to_ascii_lowercase().ends_with("\\stardivedesktop.exe"))
-    {
+    if is_own_window_pid(pid, std::process::id(), probe::image_path(pid).as_deref()) {
         return false;
     }
     on_selected_display_for(root, point, display_spec)
@@ -859,10 +890,42 @@ fn drive_pointer_geometry(
 fn hit_at(point: POINT, target: Option<TargetBinding>, display_spec: Option<&str>) -> Result<HWND, String> {
     // SAFETY: the hit handle is queried, never retained as authority.
     let h = unsafe { WindowFromPhysicalPoint(point) };
-    if h.0.is_null() || !target.map_or_else(|| scoped_for(h, Some(point), display_spec), |t| owned_by(h, t)) {
+    if h.0.is_null() {
         return Err("off_target_window: hit".into());
     }
-    Ok(h)
+    if let Some(t) = target {
+        if !owned_by(h, t) {
+            return Err("off_target_window: hit".into());
+        }
+        return Ok(h);
+    }
+    if scoped_for(h, Some(point), display_spec) {
+        return Ok(h);
+    }
+    if is_own_window_on_display(h, Some(point), display_spec) {
+        return Err(freefall_client_core::backend::OFF_TARGET_OWN_FLOATING_WINDOW.into());
+    }
+    Err("off_target_window: hit".into())
+}
+
+fn require_drive_on_target(
+    events: &[PlannedEvent],
+    cursor: (f64, f64),
+    on_target: &dyn Fn(f64, f64) -> Result<(), String>,
+    keys_on_target: bool,
+) -> Result<(), String> {
+    let pointer_err = std::cell::RefCell::new(None::<String>);
+    let check = |x: f64, y: f64| match on_target(x, y) {
+        Ok(()) => true,
+        Err(e) => {
+            *pointer_err.borrow_mut() = Some(e);
+            false
+        }
+    };
+    match keys::require_on_target(events, cursor, &check, keys_on_target) {
+        Ok(()) => Ok(()),
+        Err(err) => Err(pointer_err.into_inner().unwrap_or(err)),
+    }
 }
 
 // Split at each down, including the second half of double click. Return the
@@ -1014,9 +1077,9 @@ impl WinInput {
                 target,
                 spec,
             )
-            .is_ok()
+            .map(|_| ())
         };
-        keys::require_on_target(
+        require_drive_on_target(
             events,
             (cursor.x as f64, cursor.y as f64),
             &on_target,
@@ -1424,6 +1487,47 @@ impl Input for WinInput {
 
     fn last_background_target(&self) -> Option<(String, String)> {
         self.last_bg_target.clone()
+    }
+
+    fn hits_blocking_own_window(&self, events: &[PlannedEvent]) -> bool {
+        let Ok(cursor) = physical_cursor() else {
+            return false;
+        };
+        let (points, segments) = drive_pointer_geometry(events, cursor, has_held_mouse_button(&self.held));
+        if points.is_empty() && segments.is_empty() {
+            return false;
+        }
+        let display_spec = self.display_filter.resolve();
+        let spec = display_spec.as_deref();
+        if let Some(spec) = spec
+            && points
+                .iter()
+                .any(|&p| selected_monitor_for(HWND::default(), Some(p), Some(spec)).is_none())
+        {
+            return false;
+        }
+        if monitor::hits_blocking_own_overlay(&points, &segments) {
+            return true;
+        }
+        use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor};
+        for &pt in &points {
+            // SAFETY: read-only window hit-test and root-ancestor query.
+            let h = unsafe { WindowFromPhysicalPoint(pt) };
+            if h.0.is_null() {
+                continue;
+            }
+            let root = unsafe { GetAncestor(h, GA_ROOT) };
+            if root.0.is_null() {
+                continue;
+            }
+            if is_blocking_own_window_hit(
+                is_own_window_hwnd(h),
+                monitor::is_pass_through_overlay_hwnd(root.0 as isize),
+            ) {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -2163,5 +2267,87 @@ mod motion_tests {
         );
         assert_eq!((hwnd, retried), (0isize, false));
         assert_eq!(sleeps, 0);
+    }
+
+    #[test]
+    fn is_own_window_pid_matches_self_and_stardive_desktop_exe() {
+        assert!(!is_own_window_pid(0, 1234, None));
+        assert!(is_own_window_pid(1234, 1234, None));
+        assert!(is_own_window_pid(1234, 1234, Some(r"C:\Windows\notepad.exe")));
+        assert!(is_own_window_pid(
+            5678,
+            1234,
+            Some(r"C:\Program Files\StarDive\StarDiveDesktop.exe")
+        ));
+        assert!(is_own_window_pid(5678, 1234, Some(r"D:\app\stardivedesktop.exe")));
+        assert!(!is_own_window_pid(5678, 1234, Some(r"C:\fake\notstardivedesktop.exe")));
+        assert!(!is_own_window_pid(5678, 1234, Some(r"C:\Windows\notepad.exe")));
+        assert!(!is_own_window_pid(5678, 1234, None));
+    }
+
+    #[test]
+    fn require_drive_on_target_preserves_own_floating_window_for_pointer_and_keeps_keyboard_plain() {
+        use freefall_client_core::backend::OFF_TARGET_OWN_FLOATING_WINDOW;
+        use freefall_client_core::lines::Button;
+
+        let hit_own = |_x: f64, _y: f64| Err(OFF_TARGET_OWN_FLOATING_WINDOW.into());
+        let hit_plain = |_x: f64, _y: f64| Err("off_target_window: hit".into());
+
+        // Move hitting own window preserves OFF_TARGET_OWN_FLOATING_WINDOW.
+        let move_ev = [PlannedEvent::MouseMove { x: 100.0, y: 20.0 }];
+        assert_eq!(
+            require_drive_on_target(&move_ev, (0.0, 0.0), &hit_own, true),
+            Err(OFF_TARGET_OWN_FLOATING_WINDOW.into())
+        );
+
+        // Scroll hitting own window preserves OFF_TARGET_OWN_FLOATING_WINDOW.
+        let scroll_ev = [PlannedEvent::Scroll { dx: 0, dy: -3 }];
+        assert_eq!(
+            require_drive_on_target(&scroll_ev, (100.0, 20.0), &hit_own, true),
+            Err(OFF_TARGET_OWN_FLOATING_WINDOW.into())
+        );
+
+        // Drag whose start is valid and drop endpoint hits own window preserves sentinel.
+        let drag_ev = [
+            PlannedEvent::MouseMove { x: 50.0, y: 50.0 },
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::MouseMove { x: 200.0, y: 20.0 },
+            PlannedEvent::MouseUp { button: Button::Left },
+        ];
+        let drop_hits_own = |x: f64, y: f64| {
+            if (x - 200.0).abs() < 1.0 && (y - 20.0).abs() < 1.0 {
+                Err(OFF_TARGET_OWN_FLOATING_WINDOW.into())
+            } else {
+                Ok(())
+            }
+        };
+        assert_eq!(
+            require_drive_on_target(&drag_ev, (0.0, 0.0), &drop_hits_own, true),
+            Err(OFF_TARGET_OWN_FLOATING_WINDOW.into())
+        );
+
+        // Unshared display hit stays plain off_target_window: hit (never own_floating_window).
+        assert_eq!(
+            require_drive_on_target(&move_ev, (0.0, 0.0), &hit_plain, true),
+            Err("off_target_window: hit".into())
+        );
+
+        // Keyboard out-of-scope refusal never inherits own_floating_window.
+        let key_ev = [PlannedEvent::KeyDown { key: "a".into() }];
+        assert_eq!(
+            require_drive_on_target(&key_ev, (0.0, 0.0), &hit_own, false),
+            Err("off_target_window: the foreground window is outside the shared screen".into())
+        );
+    }
+
+    #[test]
+    fn blocking_own_window_hit_exempts_registered_pass_through_overlays() {
+        // Third-party window: never blocking own window.
+        assert!(!is_blocking_own_window_hit(false, false));
+        assert!(!is_blocking_own_window_hit(false, true));
+        // Registered non-dragging floating Island/Answer: NOT blocking (click-through stays active).
+        assert!(!is_blocking_own_window_hit(true, true));
+        // Non-pass-through StarDive window (Settings/History): blocking.
+        assert!(is_blocking_own_window_hit(true, false));
     }
 }
