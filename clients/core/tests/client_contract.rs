@@ -2595,3 +2595,351 @@ fn cap_quit_01_rust_client_matches_self_quit_cases() {
     assert_eq!(cap["macos"]["status"], "implemented");
     assert_eq!(cap["windows"]["status"], "implemented");
 }
+
+#[test]
+fn windows_drive_post_own_floating_window_emits_structured_reason_only_on_zero_delivery() {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::rc::Rc;
+
+    type ScriptedPostOutcome = (bool, Result<&'static str, String>);
+
+    struct ScriptedPostInput {
+        outcomes: Rc<RefCell<VecDeque<ScriptedPostOutcome>>>,
+        posted_at: Option<Instant>,
+        posted_via: Option<&'static str>,
+    }
+
+    impl freefall_client_core::backend::Input for ScriptedPostInput {
+        fn name(&self) -> &'static str {
+            "win32"
+        }
+
+        fn post(
+            &mut self,
+            _events: &[PlannedEvent],
+            _mode: Mode,
+            _target: Option<TargetBinding>,
+        ) -> Result<&'static str, String> {
+            self.posted_at = None;
+            self.posted_via = None;
+            let (mark_posted, res) = self
+                .outcomes
+                .borrow_mut()
+                .pop_front()
+                .expect("unexpected extra Input::post call");
+            if mark_posted {
+                self.posted_at = Some(Instant::now());
+                self.posted_via = Some("hid-events");
+            }
+            res
+        }
+
+        fn take_posted_at(&mut self) -> Option<Instant> {
+            self.posted_at.take()
+        }
+
+        fn take_posted_via(&mut self) -> Option<&'static str> {
+            self.posted_via.take()
+        }
+    }
+
+    let outcomes = Rc::new(RefCell::new(VecDeque::from([
+        (false, Err("off_target_window: own_floating_window".into())),
+        (false, Err("off_target_window: hit".into())),
+        (true, Err("off_target_window: own_floating_window".into())),
+    ])));
+
+    let (client_tx, mut peer) = mem_pair();
+    let (mut backends, _handles) = fakes::backends();
+    backends.input = Box::new(ScriptedPostInput {
+        outcomes: Rc::clone(&outcomes),
+        posted_at: None,
+        posted_via: None,
+    });
+    let mut cfg = ClientConfig::new("stardive-windows/0.1");
+    cfg.mode = Mode::Drive;
+    cfg.platform = Some("windows".into());
+    cfg.confirm_risky = false;
+    let mut client = Client::new(cfg, client_tx, backends);
+
+    let peer_handle = std::thread::spawn(move || {
+        let Some(Incoming::Text(_)) = peer.recv(Duration::from_secs(2)).unwrap() else {
+            panic!("expected session.create");
+        };
+        send_brain_event(
+            &mut peer,
+            ev::SESSION_CREATED,
+            json!({ "session": "s_own_float_post", "brain": "freefall/0.2" }),
+        );
+        peer
+    });
+    client.start(Duration::from_secs(2)).unwrap();
+    let mut peer = peer_handle.join().unwrap();
+    assert!(client.capture_once().unwrap());
+    let _ = drain_text_envelopes(&mut peer);
+
+    // 1. Zero-delivery own_floating_window sentinel normalizes error to "off_target_window"
+    // and emits observed.reason = "own_floating_window" (1:1 with macOS).
+    send_brain_event(
+        &mut peer,
+        ev::COMMANDS,
+        json!({ "cmds": [{ "cmd_id": "c_own_zero", "line": "click 100 100", "frame_seq": 1, "mode": "drive" }] }),
+    );
+    client.pump(Duration::from_millis(200)).unwrap();
+    let (receipts, _) = drain_receipts_and_nacks(&mut peer);
+    assert_eq!(receipts.len(), 1);
+    let r = &receipts[0].1;
+    assert_eq!(r["ok"], false);
+    assert_eq!(r["error"], "off_target_window");
+    assert_eq!(r["observed"]["via"], "none");
+    assert_eq!(r["observed"]["posted"], "0");
+    assert_eq!(r["observed"]["reason"], "own_floating_window");
+
+    // 2. Ordinary off_target_window refusal does NOT attach own_floating_window reason.
+    send_brain_event(
+        &mut peer,
+        ev::COMMANDS,
+        json!({ "cmds": [{ "cmd_id": "c_plain_off", "line": "click 100 100", "frame_seq": 1, "mode": "drive" }] }),
+    );
+    client.pump(Duration::from_millis(200)).unwrap();
+    let (receipts, _) = drain_receipts_and_nacks(&mut peer);
+    assert_eq!(receipts.len(), 1);
+    let r = &receipts[0].1;
+    assert_eq!(r["ok"], false);
+    assert_eq!(r["error"], "off_target_window: hit");
+    assert_eq!(r["observed"]["via"], "none");
+    assert_eq!(r["observed"]["posted"], "0");
+    assert!(r["observed"].get("reason").is_none());
+
+    // 3. Partial delivery (at least one OS event posted before failure) must NEVER
+    // emit via="none", posted="0", or reason="own_floating_window".
+    send_brain_event(
+        &mut peer,
+        ev::COMMANDS,
+        json!({ "cmds": [{ "cmd_id": "c_own_partial", "line": "click 100 100", "frame_seq": 1, "mode": "drive" }] }),
+    );
+    client.pump(Duration::from_millis(200)).unwrap();
+    let (receipts, _) = drain_receipts_and_nacks(&mut peer);
+    assert_eq!(receipts.len(), 1);
+    let r = &receipts[0].1;
+    assert_eq!(r["ok"], false);
+    assert_eq!(r["observed"]["via"], "hid-events");
+    assert_eq!(r["observed"]["posted"], "unknown");
+    assert!(r["observed"].get("reason").is_none());
+}
+
+#[test]
+fn windows_drive_blocking_own_window_vetoes_before_gate4_and_scopes_to_drive_pointer() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    use freefall_client_core::ax_guard::AxReadOutcome;
+    use freefall_client_core::safety::ConfirmPolicy;
+
+    struct UnavailableAx {
+        review_calls: Rc<Cell<usize>>,
+    }
+
+    impl freefall_client_core::backend::Accessibility for UnavailableAx {
+        fn tree(
+            &mut self,
+            _target: TargetBinding,
+            _region: [f64; 4],
+            _frame: [u32; 2],
+        ) -> Result<Vec<freefall_client_core::privacy::AxNode>, String> {
+            Ok(vec![])
+        }
+
+        fn act(
+            &mut self,
+            _target: TargetBinding,
+            _element: &freefall_client_core::protocol::AxElement,
+            _action: &freefall_client_core::backend::AxAction,
+        ) -> Result<&'static str, String> {
+            Ok("ax-press")
+        }
+
+        fn review_point(&mut self, _x: f64, _y: f64, _target: Option<TargetBinding>) -> AxReadOutcome {
+            self.review_calls.set(self.review_calls.get() + 1);
+            // Mirrors ax_guard.rs pass_through_failure_outcome() when Island is dragged.
+            AxReadOutcome::Unavailable(-2)
+        }
+    }
+
+    struct BlockingOwnInput {
+        blocking: Rc<Cell<bool>>,
+        posted: Rc<RefCell<Vec<PlannedEvent>>>,
+        held: freefall_client_core::plan::Held,
+        allow_bg: bool,
+    }
+
+    impl freefall_client_core::backend::Input for BlockingOwnInput {
+        fn name(&self) -> &'static str {
+            "win32"
+        }
+
+        fn screen_background(&self) -> bool {
+            self.allow_bg
+        }
+
+        fn hits_blocking_own_window(&self, _events: &[PlannedEvent]) -> bool {
+            self.blocking.get()
+        }
+
+        fn post(
+            &mut self,
+            events: &[PlannedEvent],
+            mode: Mode,
+            _target: Option<TargetBinding>,
+        ) -> Result<&'static str, String> {
+            for e in events {
+                self.posted.borrow_mut().push(e.clone());
+                self.held.apply(e);
+            }
+            Ok(if mode == Mode::Background {
+                "pid-events"
+            } else {
+                "hid-events"
+            })
+        }
+
+        fn held(&self) -> Vec<String> {
+            self.held.names()
+        }
+
+        fn release_all(&mut self) -> Result<Vec<String>, String> {
+            let names = self.held.names();
+            self.held.clear();
+            Ok(names)
+        }
+    }
+
+    // Part 1: Drive mode with Gate 4 confirm_handoff enabled — blocking own window MUST veto
+    // BEFORE Gate 4 so dragged Island / Settings never triggers a false confirmation modal.
+    let review_calls = Rc::new(Cell::new(0));
+    let blocking = Rc::new(Cell::new(true));
+    let posted = Rc::new(RefCell::new(Vec::new()));
+    let (client_tx, mut peer) = mem_pair();
+    let (mut backends, _handles) = fakes::backends();
+    backends.ax = Box::new(UnavailableAx {
+        review_calls: Rc::clone(&review_calls),
+    });
+    backends.input = Box::new(BlockingOwnInput {
+        blocking: Rc::clone(&blocking),
+        posted: Rc::clone(&posted),
+        held: Default::default(),
+        allow_bg: false,
+    });
+    let mut cfg = ClientConfig::new("stardive-windows/0.1");
+    cfg.mode = Mode::Drive;
+    cfg.platform = Some("windows".into());
+    cfg.confirm_risky = true;
+    cfg.confirm = ConfirmPolicy::Defer;
+    let mut client = Client::new(cfg, client_tx, backends);
+    let peer_handle = std::thread::spawn(move || {
+        let Some(Incoming::Text(_)) = peer.recv(Duration::from_secs(2)).unwrap() else {
+            panic!("expected session.create");
+        };
+        send_brain_event(
+            &mut peer,
+            ev::SESSION_CREATED,
+            json!({ "session": "s_pre_g4_own", "brain": "freefall/0.2" }),
+        );
+        peer
+    });
+    client.start(Duration::from_secs(2)).unwrap();
+    let mut peer = peer_handle.join().unwrap();
+    assert!(client.capture_once().unwrap());
+    let _ = drain_text_envelopes(&mut peer);
+
+    send_brain_event(
+        &mut peer,
+        ev::COMMANDS,
+        json!({
+            "cmds": [{
+                "cmd_id": "c_dragged_island_click",
+                "line": "click 200 40",
+                "frame_seq": 1,
+                "epoch": 0,
+                "sensitive_intent": true,
+                "confirm_handoff": true,
+                "mode": "drive"
+            }]
+        }),
+    );
+    client.pump(Duration::from_millis(200)).unwrap();
+    let (receipts, _) = drain_receipts_and_nacks(&mut peer);
+    assert_eq!(receipts.len(), 1);
+    let r = &receipts[0].1;
+    assert_eq!(r["ok"], false);
+    assert_eq!(r["error"], "off_target_window");
+    assert_eq!(r["observed"]["via"], "none");
+    assert_eq!(r["observed"]["posted"], "0");
+    assert_eq!(r["observed"]["reason"], "own_floating_window");
+    assert_eq!(
+        review_calls.get(),
+        0,
+        "blocking own window must veto before Gate 4 so UIA Unavailable(-2) never raises a confirm modal"
+    );
+    assert!(posted.borrow().is_empty(), "zero OS input must be posted");
+
+    // Keyboard commands in Drive mode must NOT be rejected by hits_blocking_own_window.
+    send_brain_event(
+        &mut peer,
+        ev::COMMANDS,
+        json!({ "cmds": [{ "cmd_id": "c_drive_key", "line": "press a", "mode": "drive" }] }),
+    );
+    client.pump(Duration::from_millis(200)).unwrap();
+    let (receipts, _) = drain_receipts_and_nacks(&mut peer);
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].1["ok"], true);
+    assert!(!posted.borrow().is_empty());
+
+    // Part 2: Background mode must NOT trigger Drive own_floating_window pre-Gate-4 fence.
+    let bg_posted = Rc::new(RefCell::new(Vec::new()));
+    let (bg_tx, mut bg_peer) = mem_pair();
+    let (mut bg_backends, _bg_handles) = fakes::backends();
+    bg_backends.input = Box::new(BlockingOwnInput {
+        blocking: Rc::new(Cell::new(true)),
+        posted: Rc::clone(&bg_posted),
+        held: Default::default(),
+        allow_bg: true,
+    });
+    let tok = "bg-owner-token-0123456789abcdef";
+    let mut bg_cfg = ClientConfig::new("stardive-windows/0.1");
+    bg_cfg.mode = Mode::Background;
+    bg_cfg.platform = Some("windows".into());
+    bg_cfg.owner_token = Some(tok.into());
+    bg_cfg.confirm_risky = false;
+    let mut bg_client = Client::new(bg_cfg, bg_tx, bg_backends);
+    let bg_peer_handle = std::thread::spawn(move || {
+        let Some(Incoming::Text(raw)) = bg_peer.recv(Duration::from_secs(2)).unwrap() else {
+            panic!("expected session.create");
+        };
+        let env: Envelope = serde_json::from_str(&raw).unwrap();
+        let nonce = env.data["owner_nonce"].as_str().unwrap();
+        let proof = freefall_client_core::owner::proof(tok, freefall_client_core::owner::Role::Brain, nonce);
+        send_brain_event(
+            &mut bg_peer,
+            ev::SESSION_CREATED,
+            json!({ "session": "s_bg_own", "brain": "freefall/0.2", "owner_proof": proof }),
+        );
+        bg_peer
+    });
+    bg_client.start(Duration::from_secs(2)).unwrap();
+    let mut bg_peer = bg_peer_handle.join().unwrap();
+    assert!(bg_client.capture_once().unwrap());
+    let _ = drain_text_envelopes(&mut bg_peer);
+
+    send_brain_event(
+        &mut bg_peer,
+        ev::COMMANDS,
+        json!({ "cmds": [{ "cmd_id": "c_bg_click", "line": "click 200 40", "frame_seq": 1, "mode": "background" }] }),
+    );
+    bg_client.pump(Duration::from_millis(200)).unwrap();
+    let (receipts, _) = drain_receipts_and_nacks(&mut bg_peer);
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].1["ok"], true);
+    assert!(!bg_posted.borrow().is_empty());
+}
