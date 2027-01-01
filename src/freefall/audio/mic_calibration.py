@@ -508,7 +508,7 @@ def summarize_eval_log(path, *, days=7):
 
 def format_eval_report(summary):
     if not summary:
-        return "暂无监听记录。"
+        return "暂无聆听记录。"
     lines = ["影子独开和当前独开分别提示可能减少的误开与救回的轻声，仍需人工核实。"]
     for g in summary:
         lines.append(
