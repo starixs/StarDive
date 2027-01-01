@@ -373,6 +373,18 @@ def _command_parts(raw: str) -> tuple[str, str, str]:
 
 _MD_HEADING_RE = re.compile(r"^#{1,6}\s+\S")
 _FENCE_LANG_RE = re.compile(r"^```[A-Za-z0-9_.+-]{0,24}$")
+_THINK_LINE_RE = re.compile(r"^(?:think(?:\s*[:：]\s*|\s+|$)|THINK\s*[:：]\s*)(.*)$")
+
+
+def parse_think_line(line: str) -> tuple[bool, str]:
+    """Recognize an internal zero-side-effect `think` line without misclassifying English prose."""
+    raw = line.strip()
+    if not raw or "\n" in raw or "\r" in raw:
+        return False, ""
+    m = _THINK_LINE_RE.match(raw)
+    if not m:
+        return False, ""
+    return True, m.group(1).strip()
 
 
 def plain_reply(text: str) -> str:
@@ -411,7 +423,7 @@ def plain_reply(text: str) -> str:
             if not _MD_HEADING_RE.match(raw):
                 return ""
             continue
-        if _command_parts(raw)[0] in VERBS:
+        if _command_parts(raw)[0] in VERBS or parse_think_line(raw)[0]:
             return ""
         has_prose_line = True
     if in_fence or not has_prose_line:
@@ -452,6 +464,8 @@ def extract_multiline_terminal_text(raw_text: str, cmd: ActionCommand) -> str:
             tail.append(line)
             continue
         if not in_fence and stripped:
+            if parse_think_line(stripped)[0]:
+                break
             first_tok = stripped.split(None, 1)[0].lower()
             if first_tok in VERBS and first_tok not in ("done", "answer"):
                 parsed = parse_dsl_line(line)
@@ -806,6 +820,7 @@ class DSLStreamParser:
         self._active_verb: str | None = None
         self._emitted_len = 0
         self._unclosed_quote: str | None = None
+        self.thoughts: list[str] = []
 
     def feed(self, chunk: str) -> list[StreamActionEvent]:
         events: list[StreamActionEvent] = []
@@ -898,6 +913,12 @@ class DSLStreamParser:
         events: list[StreamActionEvent] = []
         if self._unclosed_quote is not None:
             self._unclosed_quote = _scan_quote_state(line, self._unclosed_quote)
+            return events
+
+        is_think, thought = parse_think_line(line)
+        if is_think:
+            if thought:
+                self.thoughts.append(thought)
             return events
 
         cmd = parse_dsl_line(line)

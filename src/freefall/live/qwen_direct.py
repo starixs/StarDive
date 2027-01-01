@@ -9303,23 +9303,25 @@ class QwenDirectLiveAgent:
 
                 tel = self.adapter.last_telemetry
                 if self.replay:
-                    self.replay.detail(
-                        "model_end",
-                        output="".join(raw_chunks),
-                        error=tel.error
+                    model_end_detail: dict[str, Any] = {
+                        "output": "".join(raw_chunks),
+                        "error": tel.error
                         if tel.error
                         in ("realtime_timeout", "response_cancelled", "response_incomplete", "response_failed")
                         else ("provider_error" if tel.error else ""),
-                        ttft_ms=round(tel.ttft_ms, 1),
-                        decode_ms=round(tel.decode_ms, 1),
-                        total_ms=round(tel.total_ms, 1),
-                        input_tokens=tel.input_tokens,
-                        output_tokens=tel.output_tokens,
-                        audio_tokens=tel.audio_tokens,
-                        image_tokens=tel.image_tokens,
-                        cached_tokens=tel.cached_tokens,
-                        cancelled=tel.cancelled,
-                    )
+                        "ttft_ms": round(tel.ttft_ms, 1),
+                        "decode_ms": round(tel.decode_ms, 1),
+                        "total_ms": round(tel.total_ms, 1),
+                        "input_tokens": tel.input_tokens,
+                        "output_tokens": tel.output_tokens,
+                        "audio_tokens": tel.audio_tokens,
+                        "image_tokens": tel.image_tokens,
+                        "cached_tokens": tel.cached_tokens,
+                        "cancelled": tel.cancelled,
+                    }
+                    if parser.thoughts:
+                        model_end_detail["thoughts"] = list(parser.thoughts)
+                    self.replay.detail("model_end", **model_end_detail)
                 if (
                     (step_pcm or (text_input and index == 0))
                     and control != "failed"
@@ -9525,6 +9527,8 @@ class QwenDirectLiveAgent:
                     step_trace_fields["downgraded"] = 1
                 if step_crop_active:
                     step_trace_fields["roi"] = 1
+                if parser.thoughts:
+                    step_trace_fields["think_n"] = len(parser.thoughts)
                 if tel.ttft_ms > 0:
                     step_trace_fields["ttft_ms"] = round(tel.ttft_ms)
                 if tel.decode_ms > 0:
