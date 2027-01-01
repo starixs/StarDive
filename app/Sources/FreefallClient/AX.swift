@@ -305,6 +305,75 @@ public enum Apps {
 
     public static var frontmost: NSRunningApplication? { NSWorkspace.shared.frontmostApplication }
 
+    /// Standard macOS helper bundle locations under `<Host>.app/Contents/`.
+    /// Explicitly excludes `Applications` and `Developer` so standalone tools bundled
+    /// inside an app (e.g. Xcode's `Simulator.app`, `Instruments.app`, `Accessibility Inspector.app`)
+    /// are never misattributed to the enclosing app.
+    private static let helperBundleSubdirs: Set<String> = [
+        "Frameworks", "Helpers", "Library", "PlugIns", "XPCServices", "SharedFrameworks", "MacOS",
+    ]
+
+    /// If `bundleURL` is a nested helper `.app` inside `<Host>.app/Contents/<helper-subdir>/...`
+    /// (e.g. Electron `Lark Helper.app` inside `/Applications/Lark.app/Contents/Frameworks/`),
+    /// returns the outermost enclosing `<Host>.app` bundle URL; otherwise `nil`.
+    public static func enclosingHostAppURL(for bundleURL: URL) -> URL? {
+        guard bundleURL.isFileURL else { return nil }
+        let components = bundleURL.standardizedFileURL.pathComponents
+        guard components.count >= 5 else { return nil }
+        for i in 0..<(components.count - 3) {
+            let part = components[i]
+            if part.count > 4,
+               part.lowercased().hasSuffix(".app"),
+               components[i + 1] == "Contents",
+               helperBundleSubdirs.contains(components[i + 2]) {
+                let prefix = Array(components.prefix(i + 1))
+                return NSURL.fileURL(withPathComponents: prefix)?.standardizedFileURL
+            }
+        }
+        return nil
+    }
+
+    static func nonEmptyString(_ value: String?) -> String? {
+        guard let value, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return value
+    }
+
+    static func defaultHostAppIdentity(at hostURL: URL) -> (name: String?, bundleID: String?)? {
+        let standardized = hostURL.standardizedFileURL
+        let runningApps = NSWorkspace.shared.runningApplications
+        // Fast path: zero-syscall standardized URL comparison before any symlink resolution.
+        if let running = runningApps.first(where: { $0.bundleURL?.standardizedFileURL == standardized }) {
+            return (nonEmptyString(running.localizedName), nonEmptyString(running.bundleIdentifier))
+        }
+        let canonical = hostURL.resolvingSymlinksInPath().standardizedFileURL.path
+        if let running = runningApps.first(where: {
+            $0.bundleURL?.resolvingSymlinksInPath().standardizedFileURL.path == canonical
+        }) {
+            return (nonEmptyString(running.localizedName), nonEmptyString(running.bundleIdentifier))
+        }
+        guard let bundle = Bundle(url: hostURL) else { return nil }
+        let name = nonEmptyString(bundle.localizedInfoDictionary?["CFBundleDisplayName"] as? String)
+            ?? nonEmptyString(bundle.localizedInfoDictionary?["CFBundleName"] as? String)
+            ?? nonEmptyString(bundle.infoDictionary?["CFBundleDisplayName"] as? String)
+            ?? nonEmptyString(bundle.infoDictionary?["CFBundleName"] as? String)
+        return (name, nonEmptyString(bundle.bundleIdentifier))
+    }
+
+    static func resolvedAppIdentity(
+        appName: String?,
+        bundleID: String?,
+        bundleURL: URL?,
+        hostLookup: (URL) -> (name: String?, bundleID: String?)? = defaultHostAppIdentity
+    ) -> (name: String?, bundleID: String?) {
+        let cleanName = nonEmptyString(appName)
+        let cleanBundle = nonEmptyString(bundleID)
+        guard let bundleURL, let hostURL = enclosingHostAppURL(for: bundleURL),
+              let host = hostLookup(hostURL) else {
+            return (cleanName, cleanBundle)
+        }
+        return (nonEmptyString(host.name) ?? cleanName, nonEmptyString(host.bundleID) ?? cleanBundle)
+    }
+
     /// The app that owns the on-screen window under a global point
     /// (including sheets, popovers, modals and menus up to popup-menu level).
     public static func pidAt(_ p: CGPoint, excluding: Set<pid_t> = [], excludingWindowNumbers: Set<Int> = []) -> pid_t? {
