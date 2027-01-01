@@ -58,6 +58,7 @@ from freefall.stardive.adapters.qwen_realtime import (
     fatal_telemetry_status,
     hosted_error,
     hosted_error_event_code,
+    is_transient_hosted_error,
     normalize_native_vad,
     realtime_error_message,
 )
@@ -4742,6 +4743,8 @@ class QwenDirectLiveAgent:
 
     @staticmethod
     def _is_transient_ws_exception(exc: Exception) -> bool:
+        if is_transient_hosted_error(exc):
+            return True
         if isinstance(exc, (ConnectionResetError, BrokenPipeError, TimeoutError)):
             return True
         if type(exc).__name__.startswith("ConnectionClosed"):
