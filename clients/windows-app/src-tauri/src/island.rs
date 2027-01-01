@@ -24,8 +24,8 @@ use windows::Win32::{
             GetWindowThreadProcessId, HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, STYLESTRUCT, SW_HIDE, SW_SHOW,
             SW_SHOWNA, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
             SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOWPOS,
-            WM_NCDESTROY, WM_SHOWWINDOW, WM_STYLECHANGING, WM_WINDOWPOSCHANGING, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-            WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_VISIBLE,
+            WM_NCDESTROY, WM_SHOWWINDOW, WM_STYLECHANGING, WM_WINDOWPOSCHANGING, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            WS_VISIBLE,
         },
     },
 };
@@ -229,7 +229,9 @@ pub(crate) fn set_no_activate(window: &WebviewWindow, no_activate: bool) {
     }
 }
 
+#[cfg(test)]
 fn apply_click_through_style(style: isize, ignore: bool) -> isize {
+    use windows::Win32::UI::WindowsAndMessaging::{WS_EX_LAYERED, WS_EX_TRANSPARENT};
     let bits = (WS_EX_TRANSPARENT | WS_EX_LAYERED).0 as isize;
     if ignore { style | bits } else { style & !bits }
 }
@@ -250,15 +252,7 @@ pub(crate) fn is_hwnd_visible(window: &WebviewWindow) -> bool {
 /// Win32 bit toggling preserves `WS_VISIBLE` and `WS_EX_NOACTIVATE` intact.
 pub(crate) fn set_click_through(window: &WebviewWindow, ignore: bool) -> Result<(), String> {
     let raw = window.hwnd().map_err(|e| e.to_string())?;
-    let hwnd = HWND(raw.0 as _);
-    // SAFETY: toggles only WS_EX_TRANSPARENT | WS_EX_LAYERED on our own overlay HWND.
-    unsafe {
-        let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let updated = apply_click_through_style(current, ignore);
-        if updated != current {
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, updated);
-        }
-    }
+    freefall_windows::win::monitor::set_overlay_desired_click_through(raw.0 as isize, ignore);
     Ok(())
 }
 
@@ -878,6 +872,11 @@ pub(crate) fn start(window: WebviewWindow) -> tauri::Result<()> {
             }
             let cursor_moved = last_cursor.is_none_or(|prev| prev.x != point.x || prev.y != point.y);
             last_cursor = Some(point);
+            if freefall_windows::win::monitor::is_agent_pass_through_active() {
+                previous = None;
+                std::thread::sleep(Duration::from_millis(16));
+                continue;
+            }
             let inside = shape.contains(rect, point) || menu.is_some_and(|popup| popup.contains(rect, point));
             if previous != Some(inside) {
                 let win = window.clone();

@@ -263,6 +263,16 @@ fn child_action_label(
     parts.join(" ").chars().take(80).collect()
 }
 
+fn pass_through_failure_outcome(deadline: Instant, now: Instant) -> AxReadOutcome {
+    if now >= deadline {
+        AxReadOutcome::TimedOut
+    } else {
+        // Non-empty failure so Gate 4 stays strictly fail-closed on single clicks and
+        // sensitive drag endpoints/waypoints whenever overlay pass-through cannot be acquired.
+        AxReadOutcome::Unavailable(-2)
+    }
+}
+
 fn read_point(
     uia: &IUIAutomation,
     cache: &IUIAutomationCacheRequest,
@@ -274,6 +284,28 @@ fn read_point(
     if let Some(spec) = display_spec
         && super::input::selected_monitor_for(HWND::default(), Some(point), Some(spec)).is_none()
     {
+        return AxReadOutcome::Empty;
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return AxReadOutcome::TimedOut;
+    }
+    let budget_ms = (remaining.as_millis() as u64).clamp(1, 120);
+    let Ok(_pass_through) =
+        super::monitor::OwnOverlayPassThroughGuard::acquire_for_points_with_timeout(&[point], &[], 0, budget_ms)
+    else {
+        return pass_through_failure_outcome(deadline, Instant::now());
+    };
+    if Instant::now() >= deadline {
+        return AxReadOutcome::TimedOut;
+    }
+    // Skip StarDive's own non-pass-through windows (e.g. Settings) so Gate 4 never inspects own UI.
+    // SAFETY: read-only window hit-test and root-ancestor query.
+    let hit_root = unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::WindowFromPhysicalPoint;
+        GetAncestor(WindowFromPhysicalPoint(point), GA_ROOT)
+    };
+    if !hit_root.0.is_null() && super::probe::pid_of(hit_root) == std::process::id() {
         return AxReadOutcome::Empty;
     }
     let elem = match unsafe { uia.ElementFromPointBuildCache(point, cache) } {
@@ -373,6 +405,10 @@ fn query_dialog_default_button(dialog_hwnd: HWND) -> String {
         .collect()
 }
 
+fn is_own_process_element(pid: u32, root_pid: Option<u32>, own_pid: u32) -> bool {
+    pid == own_pid || root_pid == Some(own_pid)
+}
+
 fn extract_snapshot(
     uia: &IUIAutomation,
     cache: &IUIAutomationCacheRequest,
@@ -383,6 +419,17 @@ fn extract_snapshot(
 ) -> AxReadOutcome {
     let pid = unsafe { elem.CachedProcessId() }.unwrap_or(0) as u32;
     if pid == 0 {
+        return AxReadOutcome::Empty;
+    }
+    let root_pid = unsafe { elem.CachedNativeWindowHandle() }
+        .ok()
+        .filter(|h| !h.0.is_null())
+        .map(|h| {
+            let root = unsafe { GetAncestor(h, GA_ROOT) };
+            let target_h = if root.0.is_null() { h } else { root };
+            super::probe::pid_of(target_h)
+        });
+    if is_own_process_element(pid, root_pid, std::process::id()) {
         return AxReadOutcome::Empty;
     }
     if let Some(bound) = target
@@ -535,4 +582,30 @@ fn extract_snapshot(
         return AxReadOutcome::TimedOut;
     }
     AxReadOutcome::Resolved(snap)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn own_process_element_excludes_direct_and_webview_child_pids() {
+        let own = 4242;
+        assert!(is_own_process_element(own, None, own));
+        assert!(is_own_process_element(9999, Some(own), own));
+        assert!(!is_own_process_element(9999, Some(9999), own));
+        assert!(!is_own_process_element(9999, None, own));
+    }
+
+    #[test]
+    fn pass_through_failure_is_always_fail_closed_and_respects_deadline() {
+        let now = Instant::now();
+        let expired = pass_through_failure_outcome(now, now);
+        assert_eq!(expired, AxReadOutcome::TimedOut);
+        assert!(expired.is_failure());
+
+        let unavail = pass_through_failure_outcome(now + Duration::from_millis(50), now);
+        assert_eq!(unavail, AxReadOutcome::Unavailable(-2));
+        assert!(unavail.is_failure());
+    }
 }
