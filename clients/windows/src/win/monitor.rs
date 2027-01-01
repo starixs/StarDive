@@ -3,20 +3,22 @@
 //! goes to the session through a channel, via [`crate::hooks`]. Esc twice
 //! stops everything; other user input while the agent works takes over.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use freefall_client_core::final_gate::FinalReviewGate;
 use freefall_client_core::safety::{KillSwitch, UserEvent, UserEventKind};
-use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
-    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_QUIT,
+    CallNextHookEx, DispatchMessageW, GetMessageW, GetWindowThreadProcessId, HC_ACTION, KBDLLHOOKSTRUCT, MSG,
+    MSLLHOOKSTRUCT, PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+    WH_MOUSE_LL, WM_QUIT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{EVENT_SYSTEM_DESKTOPSWITCH, WINEVENT_OUTOFCONTEXT};
 
@@ -181,6 +183,7 @@ static ISLAND_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIs
 static CONFIRM_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static ANSWER_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static ISLAND_DRAGGING: AtomicBool = AtomicBool::new(false);
+static AGENT_PASS_THROUGH_DEPTH: AtomicUsize = AtomicUsize::new(0);
 static PINNED_HWNDS: [std::sync::atomic::AtomicIsize; 8] = [
     std::sync::atomic::AtomicIsize::new(0),
     std::sync::atomic::AtomicIsize::new(0),
@@ -201,10 +204,19 @@ pub fn set_confirm_window(hwnd: isize) {
     CONFIRM_HWND.store(hwnd, Ordering::Release);
 }
 pub fn set_answer_window(hwnd: isize) {
-    ANSWER_HWND.store(hwnd, Ordering::Release);
+    let prev = ANSWER_HWND.swap(hwnd, Ordering::AcqRel);
+    if hwnd == 0 && prev != 0 {
+        forget_overlay_if_idle(prev);
+    }
+}
+pub fn is_agent_pass_through_active() -> bool {
+    AGENT_PASS_THROUGH_DEPTH.load(Ordering::Acquire) > 0
 }
 pub fn set_pinned_window(hwnd: isize) {
-    PINNED_HWNDS[0].store(hwnd, Ordering::Release);
+    let prev = PINNED_HWNDS[0].swap(hwnd, Ordering::AcqRel);
+    if hwnd == 0 && prev != 0 {
+        forget_overlay_if_idle(prev);
+    }
 }
 pub fn add_pinned_window(hwnd: isize) {
     if hwnd == 0 {
@@ -230,6 +242,470 @@ pub fn remove_pinned_window(hwnd: isize) {
     }
     for slot in &PINNED_HWNDS {
         let _ = slot.compare_exchange(hwnd, 0, Ordering::AcqRel, Ordering::Acquire);
+    }
+    forget_overlay_if_idle(hwnd);
+}
+
+/// Callback registered by the Tauri desktop host so `SetWindowLongPtrW(GWL_EXSTYLE)`
+/// for overlay HWNDs always runs exclusively on the HWND's owning UI thread (zero
+/// cross-thread Win32 `WM_STYLECHANGING` blocking / deadlock).
+pub type OverlayStyleDispatcher = Arc<dyn Fn(Vec<isize>, Option<Arc<dyn Fn() + Send + Sync>>) + Send + Sync>;
+
+static OVERLAY_STYLE_DISPATCHER: OnceLock<Mutex<Option<OverlayStyleDispatcher>>> = OnceLock::new();
+
+fn overlay_style_dispatcher() -> &'static Mutex<Option<OverlayStyleDispatcher>> {
+    OVERLAY_STYLE_DISPATCHER.get_or_init(|| Mutex::new(None))
+}
+
+pub fn register_overlay_style_dispatcher(dispatcher: OverlayStyleDispatcher) {
+    let mut slot = overlay_style_dispatcher().lock().unwrap_or_else(|e| e.into_inner());
+    *slot = Some(dispatcher);
+}
+
+#[derive(Default, Clone, Debug)]
+struct PassThroughEntry {
+    lease_count: usize,
+    /// Explicitly managed UI click-through preference (true = ignore cursor events,
+    /// false = interactive). Set by the Tauri shell for `island`, `answer`, `pinned`.
+    desired_click_through: Option<bool>,
+    /// True when the HWND is managed by the Tauri shell (`island`/`answer`/`pinned`),
+    /// which pairs `WS_EX_TRANSPARENT | WS_EX_LAYERED` when toggling click-through.
+    managed_by_tauri: bool,
+    /// Fallback pre-lease click-through state for unmanaged overlays (when
+    /// `desired_click_through` is `None`).
+    pre_lease_captured: bool,
+    pre_lease_had_click_through: bool,
+    /// True if pass-through itself added `WS_EX_LAYERED` onto an unmanaged window so
+    /// restoring interactivity never strips a pre-existing `WS_EX_LAYERED` bit.
+    added_layered_by_pass_through: bool,
+}
+
+impl PassThroughEntry {
+    fn effective_click_through(&self) -> bool {
+        self.lease_count > 0 || self.desired_click_through.unwrap_or(self.pre_lease_had_click_through)
+    }
+
+    fn should_clear_layered_on_restore(&self) -> bool {
+        self.managed_by_tauri || self.added_layered_by_pass_through
+    }
+}
+
+#[derive(Default)]
+struct PassThroughTracker {
+    entries: HashMap<isize, PassThroughEntry>,
+}
+
+impl PassThroughTracker {
+    fn set_desired_click_through(&mut self, hwnd: isize, ignore: bool) -> (bool, bool) {
+        let entry = self.entries.entry(hwnd).or_default();
+        entry.desired_click_through = Some(ignore);
+        entry.managed_by_tauri = true;
+        (entry.effective_click_through(), entry.should_clear_layered_on_restore())
+    }
+
+    fn acquire_lease(&mut self, hwnd: isize) {
+        let entry = self.entries.entry(hwnd).or_default();
+        entry.lease_count += 1;
+    }
+
+    fn release_lease(&mut self, hwnd: isize) {
+        if let Some(entry) = self.entries.get_mut(&hwnd) {
+            entry.lease_count = entry.lease_count.saturating_sub(1);
+        }
+    }
+
+    fn style_plan(
+        &mut self,
+        hwnd: isize,
+        current_ex_style: isize,
+        transparent_bit: isize,
+        layered_bit: isize,
+    ) -> Option<(bool, bool)> {
+        let entry = self.entries.entry(hwnd).or_default();
+        let both = transparent_bit | layered_bit;
+        if !entry.managed_by_tauri
+            && entry.desired_click_through.is_none()
+            && entry.lease_count == 0
+            && !entry.pre_lease_captured
+        {
+            // Lease was acquired and rolled back before the owner thread ever touched this window: no-op.
+            self.entries.remove(&hwnd);
+            return None;
+        }
+        if !entry.managed_by_tauri
+            && entry.desired_click_through.is_none()
+            && entry.lease_count > 0
+            && !entry.pre_lease_captured
+        {
+            // Capture pre-lease state once on the first owning-thread sync while a lease is active.
+            entry.pre_lease_captured = true;
+            entry.pre_lease_had_click_through = (current_ex_style & both) == both;
+            entry.added_layered_by_pass_through =
+                !entry.pre_lease_had_click_through && (current_ex_style & layered_bit) == 0;
+        }
+        let ignore = entry.effective_click_through();
+        let clear_layered = entry.should_clear_layered_on_restore();
+        if entry.lease_count == 0 {
+            entry.pre_lease_captured = false;
+            entry.added_layered_by_pass_through = false;
+            if !entry.managed_by_tauri {
+                self.entries.remove(&hwnd);
+            }
+        }
+        Some((ignore, clear_layered))
+    }
+
+    fn forget_if_idle(&mut self, hwnd: isize) {
+        if self.entries.get(&hwnd).is_some_and(|e| e.lease_count == 0) {
+            self.entries.remove(&hwnd);
+        }
+    }
+}
+
+static PASS_THROUGH_TRACKER: OnceLock<Mutex<PassThroughTracker>> = OnceLock::new();
+
+fn pass_through_tracker() -> &'static Mutex<PassThroughTracker> {
+    PASS_THROUGH_TRACKER.get_or_init(|| Mutex::new(PassThroughTracker::default()))
+}
+
+fn forget_overlay_if_idle(hwnd: isize) {
+    let mut tracker = pass_through_tracker().lock().unwrap_or_else(|e| e.into_inner());
+    tracker.forget_if_idle(hwnd);
+}
+
+fn compute_updated_ex_style(
+    current: isize,
+    ignore: bool,
+    clear_layered: bool,
+    transparent_bit: isize,
+    layered_bit: isize,
+) -> isize {
+    if ignore {
+        current | transparent_bit | layered_bit
+    } else if clear_layered {
+        current & !(transparent_bit | layered_bit)
+    } else {
+        current & !transparent_bit
+    }
+}
+
+/// Apply the latest effective click-through state for `hwnd`.
+/// MUST be invoked only on `hwnd`'s owning UI thread (never holds any mutex across
+/// `SetWindowLongPtrW`).
+pub fn sync_overlay_click_through_on_owner_thread(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongPtrW, IsWindow, SetWindowLongPtrW, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+    };
+    let hwnd = HWND(hwnd_raw as *mut _);
+    // SAFETY: read-only window validity & style query on the HWND's owning thread.
+    let current = unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return;
+        }
+        GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+    };
+    let transparent_bit = WS_EX_TRANSPARENT.0 as isize;
+    let layered_bit = WS_EX_LAYERED.0 as isize;
+    let plan = {
+        let mut tracker = pass_through_tracker().lock().unwrap_or_else(|e| e.into_inner());
+        tracker.style_plan(hwnd_raw, current, transparent_bit, layered_bit)
+    };
+    let Some((ignore, clear_layered)) = plan else {
+        return;
+    };
+    let updated = compute_updated_ex_style(current, ignore, clear_layered, transparent_bit, layered_bit);
+    if updated != current {
+        // SAFETY: toggling only WS_EX_TRANSPARENT / WS_EX_LAYERED on our own overlay HWND
+        // on its owning UI thread with zero locks held.
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, updated);
+        }
+    }
+}
+
+/// Called by the Tauri shell (`island.rs`, `answer.rs`, `main.rs`) on the UI thread to
+/// update an overlay window's desired click-through state without ever racing or
+/// overriding an active `OwnOverlayPassThroughGuard` lease.
+pub fn set_overlay_desired_click_through(hwnd_raw: isize, ignore: bool) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    {
+        let mut tracker = pass_through_tracker().lock().unwrap_or_else(|e| e.into_inner());
+        tracker.set_desired_click_through(hwnd_raw, ignore);
+    }
+    dispatch_sync_async(&[hwnd_raw]);
+}
+
+fn rect_contains_point(rect: RECT, pt: POINT) -> bool {
+    rect.right > rect.left
+        && rect.bottom > rect.top
+        && pt.x >= rect.left
+        && pt.x < rect.right
+        && pt.y >= rect.top
+        && pt.y < rect.bottom
+}
+
+/// Exact Liang-Barsky test for whether closed segment `a -> b` intersects `rect`
+/// (1:1 with macOS `OwnWindows.segmentIntersectsRect`).
+pub(crate) fn segment_intersects_rect(a: POINT, b: POINT, rect: RECT) -> bool {
+    if rect.right <= rect.left || rect.bottom <= rect.top {
+        return false;
+    }
+    if rect_contains_point(rect, a) || rect_contains_point(rect, b) {
+        return true;
+    }
+    let dx = (b.x - a.x) as f64;
+    let dy = (b.y - a.y) as f64;
+    let mut t0 = 0.0_f64;
+    let mut t1 = 1.0_f64;
+    let edges = [
+        (-dx, (a.x - rect.left) as f64),
+        (dx, (rect.right - 1 - a.x) as f64),
+        (-dy, (a.y - rect.top) as f64),
+        (dy, (rect.bottom - 1 - a.y) as f64),
+    ];
+    for (p, q) in edges {
+        if p == 0.0 {
+            if q < 0.0 {
+                return false;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return false;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return false;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    t0 <= t1
+}
+
+fn own_floating_hwnds() -> Vec<isize> {
+    let mut out = Vec::with_capacity(11);
+    for raw in [
+        ISLAND_HWND.load(Ordering::Acquire),
+        CONFIRM_HWND.load(Ordering::Acquire),
+        ANSWER_HWND.load(Ordering::Acquire),
+    ] {
+        if raw != 0 && !out.contains(&raw) {
+            out.push(raw);
+        }
+    }
+    for slot in &PINNED_HWNDS {
+        let raw = slot.load(Ordering::Acquire);
+        if raw != 0 && !out.contains(&raw) {
+            out.push(raw);
+        }
+    }
+    out
+}
+
+fn hwnd_owned_by_current_thread(hwnd_raw: isize) -> bool {
+    let hwnd = HWND(hwnd_raw as *mut _);
+    // SAFETY: read-only thread ID queries on a window handle.
+    let owner_tid = unsafe { GetWindowThreadProcessId(hwnd, None) };
+    let current_tid = unsafe { GetCurrentThreadId() };
+    owner_tid != 0 && owner_tid == current_tid
+}
+
+fn dispatch_sync_and_wait(hwnds: &[isize], timeout_ms: u64) -> Result<(), &'static str> {
+    let mut remote = Vec::new();
+    for &raw in hwnds {
+        if hwnd_owned_by_current_thread(raw) {
+            sync_overlay_click_through_on_owner_thread(raw);
+        } else {
+            remote.push(raw);
+        }
+    }
+    if remote.is_empty() {
+        return Ok(());
+    }
+    let dispatcher = overlay_style_dispatcher()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let Some(dispatch) = dispatcher else {
+        // Fail closed rather than issuing a blocking cross-thread SetWindowLongPtrW.
+        return Err("off_target_window");
+    };
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let done_clone = Arc::clone(&done);
+    let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let (lock, cv) = &*done_clone;
+        let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *finished = true;
+        cv.notify_all();
+    });
+    dispatch(remote, Some(notify));
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let (lock, cv) = &*done;
+    let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while !*finished {
+        if super::interrupt::token_stopped() {
+            return Err("stale_context");
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err("off_target_window");
+        }
+        let slice = (deadline - now).min(Duration::from_millis(4));
+        let (guard, _) = cv.wait_timeout(finished, slice).unwrap_or_else(|e| e.into_inner());
+        finished = guard;
+    }
+    Ok(())
+}
+
+fn dispatch_sync_async(hwnds: &[isize]) {
+    let mut remote = Vec::new();
+    for &raw in hwnds {
+        if hwnd_owned_by_current_thread(raw) {
+            sync_overlay_click_through_on_owner_thread(raw);
+        } else {
+            remote.push(raw);
+        }
+    }
+    if remote.is_empty() {
+        return;
+    }
+    let dispatcher = overlay_style_dispatcher()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(dispatch) = dispatcher {
+        dispatch(remote, None);
+    }
+}
+
+/// Temporarily applies `WS_EX_TRANSPARENT | WS_EX_LAYERED` to StarDive's own
+/// floating overlay windows (`island`, `answer`, `confirm`, `pinned`) that
+/// intersect a Drive pointer command or UIA probe, marshaled exclusively onto the
+/// owning UI thread so `SetWindowLongPtrW` never deadlocks or races with the shell
+/// (1:1 with macOS `OwnWindows.PassThroughLease`).
+pub(crate) struct OwnOverlayPassThroughGuard {
+    hwnds: Vec<isize>,
+    settle_ms: u64,
+    events_posted: bool,
+}
+
+impl OwnOverlayPassThroughGuard {
+    pub(crate) fn acquire_for_points(
+        points: &[POINT],
+        segments: &[(POINT, POINT)],
+        settle_ms: u64,
+    ) -> Result<Self, &'static str> {
+        Self::acquire_for_points_with_timeout(points, segments, settle_ms, 120)
+    }
+
+    pub(crate) fn acquire_for_points_with_timeout(
+        points: &[POINT],
+        segments: &[(POINT, POINT)],
+        settle_ms: u64,
+        wait_timeout_ms: u64,
+    ) -> Result<Self, &'static str> {
+        if points.is_empty() && segments.is_empty() {
+            return Ok(Self {
+                hwnds: Vec::new(),
+                settle_ms,
+                events_posted: false,
+            });
+        }
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindow, IsWindowVisible};
+        let island = ISLAND_HWND.load(Ordering::Acquire);
+        let dragging = ISLAND_DRAGGING.load(Ordering::Acquire);
+        let mut matched = Vec::new();
+        for raw in own_floating_hwnds() {
+            let hwnd = HWND(raw as *mut _);
+            let mut rect = RECT::default();
+            // SAFETY: read-only window state/geometry query on our own overlay HWND.
+            let visible = unsafe {
+                IsWindow(Some(hwnd)).as_bool()
+                    && IsWindowVisible(hwnd).as_bool()
+                    && GetWindowRect(hwnd, &mut rect).is_ok()
+            };
+            if !visible {
+                continue;
+            }
+            let hits = points.iter().any(|&p| rect_contains_point(rect, p))
+                || segments.iter().any(|&(a, b)| segment_intersects_rect(a, b, rect));
+            if hits {
+                if raw == island && dragging {
+                    return Err("off_target_window");
+                }
+                matched.push(raw);
+            }
+        }
+        Self::engage(matched, settle_ms, wait_timeout_ms)
+    }
+
+    fn engage(matched: Vec<isize>, settle_ms: u64, wait_timeout_ms: u64) -> Result<Self, &'static str> {
+        if matched.is_empty() {
+            return Ok(Self {
+                hwnds: Vec::new(),
+                settle_ms,
+                events_posted: false,
+            });
+        }
+        {
+            let mut tracker = pass_through_tracker().lock().unwrap_or_else(|e| e.into_inner());
+            AGENT_PASS_THROUGH_DEPTH.fetch_add(1, Ordering::AcqRel);
+            for &raw in &matched {
+                tracker.acquire_lease(raw);
+            }
+        }
+        if let Err(err) = dispatch_sync_and_wait(&matched, wait_timeout_ms) {
+            {
+                let mut tracker = pass_through_tracker().lock().unwrap_or_else(|e| e.into_inner());
+                for &raw in &matched {
+                    tracker.release_lease(raw);
+                }
+                AGENT_PASS_THROUGH_DEPTH.fetch_sub(1, Ordering::AcqRel);
+            }
+            dispatch_sync_async(&matched);
+            return Err(err);
+        }
+        Ok(Self {
+            hwnds: matched,
+            settle_ms,
+            events_posted: false,
+        })
+    }
+
+    pub(crate) fn mark_posted(&mut self) {
+        self.events_posted = true;
+    }
+}
+
+impl Drop for OwnOverlayPassThroughGuard {
+    fn drop(&mut self) {
+        if self.hwnds.is_empty() {
+            return;
+        }
+        if self.events_posted && self.settle_ms > 0 {
+            std::thread::sleep(Duration::from_millis(self.settle_ms));
+        }
+        {
+            let mut tracker = pass_through_tracker().lock().unwrap_or_else(|e| e.into_inner());
+            for &raw in &self.hwnds {
+                tracker.release_lease(raw);
+            }
+            AGENT_PASS_THROUGH_DEPTH.fetch_sub(1, Ordering::AcqRel);
+        }
+        dispatch_sync_async(&self.hwnds);
     }
 }
 
@@ -815,5 +1291,156 @@ mod tests {
         assert!(!ISLAND_DRAGGING.load(Ordering::Acquire));
         assert!(!should_exempt_own_mouse_event(hooks::WM_MOUSEMOVE, 0, false, false));
         assert!(should_exempt_own_mouse_event(hooks::WM_MOUSEMOVE, 0, false, true));
+    }
+
+    #[test]
+    fn segment_intersects_rect_catches_crossings_and_ignores_misses() {
+        let rect = RECT {
+            left: 400,
+            top: 10,
+            right: 800,
+            bottom: 70,
+        };
+        assert!(segment_intersects_rect(
+            POINT { x: 100, y: 40 },
+            POINT { x: 1000, y: 40 },
+            rect
+        ));
+        assert!(segment_intersects_rect(
+            POINT { x: 350, y: 0 },
+            POINT { x: 450, y: 80 },
+            rect
+        ));
+        assert!(!segment_intersects_rect(
+            POINT { x: 100, y: 120 },
+            POINT { x: 1000, y: 120 },
+            rect
+        ));
+        assert!(!segment_intersects_rect(
+            POINT { x: 100, y: 0 },
+            POINT { x: 350, y: 100 },
+            rect
+        ));
+    }
+
+    #[test]
+    fn pass_through_tracker_coordinates_desired_state_nested_leases_and_layered_bit() {
+        let transparent = 0x20_isize;
+        let layered = 0x80000_isize;
+        let mut tracker = PassThroughTracker::default();
+
+        // Tauri-managed CornerAnswer: interactive (desired_click_through = false).
+        assert_eq!(tracker.set_desired_click_through(100, false), (false, true));
+        // Nested pass-through leases force effective click-through = true.
+        tracker.acquire_lease(100);
+        assert_eq!(tracker.style_plan(100, 0, transparent, layered), Some((true, true)));
+        // UI attempting to mark answer interactive mid-lease stays click-through!
+        assert_eq!(tracker.set_desired_click_through(100, false), (true, true));
+        tracker.acquire_lease(100);
+        tracker.release_lease(100);
+        assert_eq!(
+            tracker.style_plan(100, transparent | layered, transparent, layered),
+            Some((true, true))
+        );
+        tracker.release_lease(100);
+        assert_eq!(
+            tracker.style_plan(100, transparent | layered, transparent, layered),
+            Some((false, true))
+        );
+
+        // Card 1 replaced by unmeasured Card 2 (`desired_click_through = true`) while Card 1 lease active:
+        // dropping Card 1 lease MUST keep Card 2 click-through until layout clears desired_click_through.
+        tracker.acquire_lease(100);
+        assert_eq!(tracker.set_desired_click_through(100, true), (true, true));
+        tracker.release_lease(100);
+        assert_eq!(
+            tracker.style_plan(100, transparent | layered, transparent, layered),
+            Some((true, true))
+        );
+
+        // Unmanaged window that already had WS_EX_LAYERED (without WS_EX_TRANSPARENT):
+        // pass-through adds WS_EX_TRANSPARENT and MUST NOT strip pre-existing WS_EX_LAYERED on restore.
+        tracker.acquire_lease(200);
+        let (ignore, clear_layered) = tracker.style_plan(200, layered, transparent, layered).unwrap();
+        assert!(ignore);
+        assert!(!clear_layered);
+        let during = compute_updated_ex_style(layered, ignore, clear_layered, transparent, layered);
+        assert_eq!(during, layered | transparent);
+        tracker.release_lease(200);
+        let (ignore_after, clear_layered_after) = tracker.style_plan(200, during, transparent, layered).unwrap();
+        assert!(!ignore_after);
+        assert!(!clear_layered_after);
+        let restored = compute_updated_ex_style(during, ignore_after, clear_layered_after, transparent, layered);
+        assert_eq!(restored, layered);
+
+        // Unmanaged window with WS_EX_TRANSPARENT alone (missing WS_EX_LAYERED) gets both bits added.
+        tracker.acquire_lease(300);
+        let (ignore3, clear_layered3) = tracker.style_plan(300, transparent, transparent, layered).unwrap();
+        assert!(ignore3);
+        assert!(clear_layered3);
+        let during3 = compute_updated_ex_style(transparent, ignore3, clear_layered3, transparent, layered);
+        assert_eq!(during3, transparent | layered);
+
+        // Nested leases on an unmanaged WS_EX_LAYERED window (acquire -> sync -> acquire -> release -> sync -> release -> sync)
+        // must NOT overwrite pre_lease_had_click_through or strip WS_EX_LAYERED.
+        tracker.acquire_lease(400);
+        let (ign, clr) = tracker.style_plan(400, layered, transparent, layered).unwrap();
+        assert!(ign && !clr);
+        let style = compute_updated_ex_style(layered, ign, clr, transparent, layered);
+        assert_eq!(style, layered | transparent);
+        tracker.acquire_lease(400);
+        tracker.release_lease(400);
+        let (ign_mid, clr_mid) = tracker.style_plan(400, style, transparent, layered).unwrap();
+        assert!(ign_mid && !clr_mid);
+        tracker.release_lease(400);
+        let (ign_end, clr_end) = tracker.style_plan(400, style, transparent, layered).unwrap();
+        assert!(!ign_end && !clr_end);
+        assert_eq!(
+            compute_updated_ex_style(style, ign_end, clr_end, transparent, layered),
+            layered
+        );
+        assert!(!tracker.entries.contains_key(&400));
+
+        // Two leases acquired before first sync on an unmanaged non-layered window
+        // (acquire -> acquire -> sync -> release -> sync -> release -> sync) must restore to 0.
+        tracker.acquire_lease(500);
+        tracker.acquire_lease(500);
+        let (ign5, clr5) = tracker.style_plan(500, 0, transparent, layered).unwrap();
+        assert!(ign5 && clr5);
+        let style5 = compute_updated_ex_style(0, ign5, clr5, transparent, layered);
+        assert_eq!(style5, transparent | layered);
+        tracker.release_lease(500);
+        let (ign5_mid, clr5_mid) = tracker.style_plan(500, style5, transparent, layered).unwrap();
+        assert!(ign5_mid && clr5_mid);
+        tracker.release_lease(500);
+        let (ign5_end, clr5_end) = tracker.style_plan(500, style5, transparent, layered).unwrap();
+        assert!(!ign5_end && clr5_end);
+        assert_eq!(
+            compute_updated_ex_style(style5, ign5_end, clr5_end, transparent, layered),
+            0
+        );
+        assert!(!tracker.entries.contains_key(&500));
+
+        // Unmanaged window that was already click-through cleans up its entry on lease_count == 0.
+        tracker.acquire_lease(600);
+        let (ign6, clr6) = tracker
+            .style_plan(600, transparent | layered, transparent, layered)
+            .unwrap();
+        assert!(ign6 && !clr6);
+        tracker.release_lease(600);
+        let (ign6_end, _) = tracker
+            .style_plan(600, transparent | layered, transparent, layered)
+            .unwrap();
+        assert!(ign6_end);
+        assert!(!tracker.entries.contains_key(&600));
+
+        // Cancelled/timed-out lease before first UI-thread sync must be a clean no-op without stripping WS_EX_TRANSPARENT.
+        tracker.acquire_lease(700);
+        tracker.release_lease(700);
+        assert_eq!(
+            tracker.style_plan(700, transparent | layered, transparent, layered),
+            None
+        );
+        assert!(!tracker.entries.contains_key(&700));
     }
 }
