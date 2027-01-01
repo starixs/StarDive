@@ -215,3 +215,61 @@ async def test_qwen_direct_think_channel_zero_client_side_effects_and_recorded_i
     rows = json.loads(raw)["events"]
     end_rows = [r for r in rows if r.get("kind") == "model_end"]
     assert [r.get("thoughts") for r in end_rows] == [["聚计算器"], ["点1"], ["见15×18=270"]]
+
+
+def test_default_system_prompt_micro_thought_rules_and_invariants() -> None:
+    import re
+
+    from freefall.stardive.context import DEFAULT_SYSTEM_PROMPT
+
+    # `think` is a silent pre-action line, NOT a standalone command in Available commands.
+    assert "- think " not in DEFAULT_SYSTEM_PROMPT
+    assert "think" in DEFAULT_SYSTEM_PROMPT
+    assert "never `think` alone" in DEFAULT_SYSTEM_PROMPT.lower()
+    assert "never `<tool_call>` xml" in DEFAULT_SYSTEM_PROMPT.lower()
+    assert "pure q&a/writing" in DEFAULT_SYSTEM_PROMPT.lower()
+
+    # Preserve 0..8 numbering and anchor ending.
+    rule_nums = [int(m.group(1)) for m in re.finditer(r"(?m)^(\d+)\.\s", DEFAULT_SYSTEM_PROMPT)]
+    assert rule_nums == list(range(9)), f"Rule numbering drifted: {rule_nums}"
+    assert DEFAULT_SYSTEM_PROMPT.rstrip().endswith("End with `done`.")
+
+    def _rule(num: int) -> str:
+        m = re.search(rf"(?m)^{num}\.\s+(.*?)(?=^{num + 1}\.\s|\Z)", DEFAULT_SYSTEM_PROMPT, re.S)
+        assert m is not None
+        return m.group(1)
+
+    rule6 = _rule(6)
+    assert "think 见<" in rule6
+    assert "核<目标>" in rule6
+    assert "instead of `done`" in rule6
+
+    rule7 = _rule(7)
+    assert "think 聚<" in rule7
+    assert "think 点<" in rule7
+    assert "think 不在框内" in rule7
+    assert "bare `inspect`" in rule7
+
+    # Stay strictly app-agnostic & OS-neutral.
+    lower = DEFAULT_SYSTEM_PROMPT.lower()
+    for forbidden in ("calculator", "计算器", "wechat", "微信", "macos"):
+        assert forbidden not in lower, f"Prompt leaked app/OS token: {forbidden!r}"
+    assert "Windows" not in DEFAULT_SYSTEM_PROMPT
+
+
+def test_prompt_micro_thought_examples_parse_silently_through_dsl_stream_parser() -> None:
+    samples = [
+        ("think 聚窗口\ninspect 760 480\n", ["聚窗口"], "inspect", {"x": 760, "y": 480}),
+        ("think 点确认\nclick 480 758\n", ["点确认"], "click", {"x": 480, "y": 758}),
+        ("think 不在框内\ninspect\n", ["不在框内"], "inspect", {}),
+        ("think 见已开启核目标\ndone 目标已开启。\n", ["见已开启核目标"], "done", {"text": "目标已开启。"}),
+    ]
+    for raw, expected_thoughts, expected_verb, expected_args in samples:
+        parser = DSLStreamParser()
+        events = parser.feed(raw)
+        events.extend(parser.finish())
+        assert parser.thoughts == expected_thoughts
+        cmds = [ev.command for ev in events if ev.kind == "ready" and ev.command is not None]
+        assert len(cmds) == 1
+        assert cmds[0].verb == expected_verb
+        assert cmds[0].args == expected_args
