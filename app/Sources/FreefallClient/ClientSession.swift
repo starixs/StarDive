@@ -1832,9 +1832,10 @@ public final class ClientSession {
     /// The front app's bundle id for client.state, only while a key line
     /// would go to that same app (`keysPID`: `Executor.targetPID(at: nil)`).
     /// Unknown or over 255 characters: nil.
-    /// Last frontmost helper attribution result cached by `(pid, bundleURL)` on the
-    /// main thread so 0.5 s `publishState` ticks never repeat VFS/plist lookups.
-    private var cachedFrontmostIdentity: (pid: pid_t, url: URL, name: String?, bundleID: String?)?
+    /// Last frontmost helper attribution result cached by `(pid, processIdentity, bundleURL)`
+    /// on the main thread so 0.5 s `publishState` ticks avoid redundant lookups while
+    /// refreshing immediately on PID reuse or late host resolution.
+    private var cachedFrontmostIdentity: (pid: pid_t, identity: ProcessIdentity?, url: URL, name: String?, bundleID: String?)?
 
     /// Attribute a nested helper app (e.g. Electron `Lark Helper.app` inside
     /// `/Applications/Lark.app/Contents/Frameworks/...`) to its enclosing host `.app`
@@ -1855,8 +1856,12 @@ public final class ClientSession {
             return (nil, nil)
         }
         let pid = app.processIdentifier
+        let procID = ProcessIdentity.of(pid)
         if let url = app.bundleURL {
-            if let cached = cachedFrontmostIdentity, cached.pid == pid, cached.url == url {
+            if let cached = cachedFrontmostIdentity,
+               cached.pid == pid,
+               cached.identity == procID,
+               cached.url == url {
                 return (cached.name, cached.bundleID)
             }
             let resolved = Self.resolvedFrontmostIdentity(
@@ -1864,7 +1869,7 @@ public final class ClientSession {
                 bundleID: app.bundleIdentifier,
                 bundleURL: url
             )
-            cachedFrontmostIdentity = (pid: pid, url: url, name: resolved.name, bundleID: resolved.bundleID)
+            cachedFrontmostIdentity = (pid: pid, identity: procID, url: url, name: resolved.name, bundleID: resolved.bundleID)
             return resolved
         }
         cachedFrontmostIdentity = nil
@@ -3771,18 +3776,35 @@ public final class ClientSession {
         guard inFlight?.cmd_id == cmd.cmd_id else { return }  // NACKed meanwhile
         inFlight = nil
         // A failed close, unresolved `effect_unknown`, or quit confirmation modal
-        // invalidates every queued action that assumes the previous window/exit state.
+        // invalidates queued actions from the same (or earlier) epoch that assume the
+        // previous window/exit state, while preserving newer-epoch batches queued asynchronously.
         let quitDialogShown = out.ok && out.observed["quit"] == "dialog_shown"
-        if !queue.isEmpty, quitDialogShown || (!out.ok && (needsDirectReview(cmd) || out.error == "effect_unknown"
-            || CommandParser.parse(cmd.line)?.command.flatMap({ executor.closeChord($0) }) != nil)) {
-            let skipped = queue
-            queue.removeAll()
-            let stale = ExecOutcome(ok: false, error: "stale_target", via: "none")
-            send(EventType.commandResults, CommandResults(results: skipped.map { commandResult($0, stale) }))
+        let shouldFlush = quitDialogShown || (!out.ok && (needsDirectReview(cmd) || out.error == "effect_unknown"
+            || CommandParser.parse(cmd.line)?.command.flatMap({ executor.closeChord($0) }) != nil))
+        var skipped: [WireCommand] = []
+        if shouldFlush, !queue.isEmpty {
+            var remaining: [WireCommand] = []
+            for queued in queue {
+                let isNewerEpoch = cmd.epoch != nil && queued.epoch != nil && queued.epoch! > cmd.epoch!
+                if isNewerEpoch {
+                    remaining.append(queued)
+                } else {
+                    skipped.append(queued)
+                }
+            }
+            queue = remaining
         }
         busy = !queue.isEmpty
-        reports.finished(cmd.cmd_id, at: clock.now())
+        let finishedAt = clock.now()
+        reports.finished(cmd.cmd_id, at: finishedAt)
         send(EventType.commandResults, CommandResults(results: [commandResult(cmd, out)]))
+        if !skipped.isEmpty {
+            let stale = ExecOutcome(ok: false, error: "stale_target", via: "none")
+            for item in skipped {
+                reports.finished(item.cmd_id, at: finishedAt)
+            }
+            send(EventType.commandResults, CommandResults(results: skipped.map { commandResult($0, stale) }))
+        }
         if out.ok, out.observed["open"] == "app" {
             publishState(force: true)
         }

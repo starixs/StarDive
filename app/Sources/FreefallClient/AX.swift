@@ -306,11 +306,11 @@ public enum Apps {
     public static var frontmost: NSRunningApplication? { NSWorkspace.shared.frontmostApplication }
 
     /// Standard macOS helper bundle locations under `<Host>.app/Contents/`.
-    /// Explicitly excludes `Applications` and `Developer` so standalone tools bundled
-    /// inside an app (e.g. Xcode's `Simulator.app`, `Instruments.app`, `Accessibility Inspector.app`)
+    /// Explicitly excludes `Applications`, `Developer`, `Library` (e.g. LoginItems),
+    /// `PlugIns`, and `MacOS` so standalone tools, login items, or plain executables
     /// are never misattributed to the enclosing app.
     private static let helperBundleSubdirs: Set<String> = [
-        "Frameworks", "Helpers", "Library", "PlugIns", "XPCServices", "SharedFrameworks", "MacOS",
+        "Frameworks", "Helpers", "XPCServices", "SharedFrameworks",
     ]
 
     /// If `bundleURL` is a nested helper `.app` inside `<Host>.app/Contents/<helper-subdir>/...`
@@ -326,6 +326,10 @@ public enum Apps {
                part.lowercased().hasSuffix(".app"),
                components[i + 1] == "Contents",
                helperBundleSubdirs.contains(components[i + 2]) {
+                let tail = components[(i + 3)...]
+                guard tail.contains(where: { $0.count > 4 && $0.lowercased().hasSuffix(".app") }) else {
+                    return nil
+                }
                 let prefix = Array(components.prefix(i + 1))
                 return NSURL.fileURL(withPathComponents: prefix)?.standardizedFileURL
             }
@@ -338,25 +342,28 @@ public enum Apps {
         return value
     }
 
+    /// Look up the currently running host `.app` without blocking the main thread on
+    /// O(N) symlink resolution or disk `Info.plist` reads. If the host app is no longer
+    /// running (orphan helper), return nil instead of spoofing a dead host as frontmost.
     static func defaultHostAppIdentity(at hostURL: URL) -> (name: String?, bundleID: String?)? {
         let standardized = hostURL.standardizedFileURL
         let runningApps = NSWorkspace.shared.runningApplications
-        // Fast path: zero-syscall standardized URL comparison before any symlink resolution.
-        if let running = runningApps.first(where: { $0.bundleURL?.standardizedFileURL == standardized }) {
-            return (nonEmptyString(running.localizedName), nonEmptyString(running.bundleIdentifier))
-        }
-        let canonical = hostURL.resolvingSymlinksInPath().standardizedFileURL.path
         if let running = runningApps.first(where: {
-            $0.bundleURL?.resolvingSymlinksInPath().standardizedFileURL.path == canonical
+            !$0.isTerminated && $0.bundleURL?.standardizedFileURL == standardized
         }) {
             return (nonEmptyString(running.localizedName), nonEmptyString(running.bundleIdentifier))
         }
-        guard let bundle = Bundle(url: hostURL) else { return nil }
-        let name = nonEmptyString(bundle.localizedInfoDictionary?["CFBundleDisplayName"] as? String)
-            ?? nonEmptyString(bundle.localizedInfoDictionary?["CFBundleName"] as? String)
-            ?? nonEmptyString(bundle.infoDictionary?["CFBundleDisplayName"] as? String)
-            ?? nonEmptyString(bundle.infoDictionary?["CFBundleName"] as? String)
-        return (name, nonEmptyString(bundle.bundleIdentifier))
+        let targetName = standardized.lastPathComponent.lowercased()
+        let canonical = standardized.resolvingSymlinksInPath().standardizedFileURL.path
+        if canonical != standardized.path,
+           let running = runningApps.first(where: {
+               !$0.isTerminated
+                   && $0.bundleURL?.lastPathComponent.lowercased() == targetName
+                   && $0.bundleURL?.resolvingSymlinksInPath().standardizedFileURL.path == canonical
+           }) {
+            return (nonEmptyString(running.localizedName), nonEmptyString(running.bundleIdentifier))
+        }
+        return nil
     }
 
     static func resolvedAppIdentity(

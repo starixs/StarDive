@@ -55,7 +55,7 @@ struct QuitDialogAndHelperTests {
         #expect(out.error == nil)
         #expect(out.via == "pid-events")
         #expect(out.observed["quit"] == "dialog_shown")
-        #expect(out.observed["posted"] == "3")
+        #expect(out.observed["posted"] == nil)
         #expect(poster.log.compactMap { $0.0.key } == ["cmd", "q", "q", "cmd"])
         #expect(ex.held.isEmpty)
         #expect(clock.now() < 2.0, "must return immediately once dialog is confirmed instead of waiting 4s")
@@ -89,9 +89,42 @@ struct QuitDialogAndHelperTests {
         #expect(out.error == nil)
         #expect(out.via == "pid-events")
         #expect(out.observed["quit"] == "dialog_shown")
-        #expect(out.observed["posted"] == "6")
+        #expect(out.observed["posted"] == nil)
         #expect(poster.log.filter { $0.0.key == "q" && $0.0.kind == .keyDown }.count == 2)
         #expect(clock.now() < 2.0, "must stop settling once confirmation modal appears")
+    }
+
+    @Test func quitAsyncTransientHudDismissedAfterCmdReleaseDoesNotReportDialogShown() throws {
+        let clock = StepClock()
+        let poster = RecordingPoster()
+        let ex = Executor(mode: .drive, poster: poster, clock: clock.clock)
+        ex.frontmostPID = { 42 }
+        ex.targetAlive = { $0 == Self.testTarget }
+        ex.quitSettleTimeout = 0.6
+        ex.quitModalDebounce = 0.16
+        var releaseAt: Double?
+        ex.hasExited = { _ in
+            if poster.log.count >= 4 {
+                if releaseAt == nil { releaseAt = clock.now() }
+                clock.advance(0.05)
+            } else {
+                clock.advance(0.12)
+            }
+            return false
+        }
+        // Transient HUD remains visible for 80 ms AFTER Cmd keyUp (async AppKit/Electron dismissal).
+        ex.quitWindow = { pid in
+            if poster.log.count == 3 { return .blocked }
+            if let t0 = releaseAt, clock.now() - t0 < 0.08 { return .blocked }
+            return Self.standardWindow(pid)
+        }
+
+        let cmd = try #require(CommandParser.parse("press cmd+q")?.command)
+        let out = ex.execute(cmd, mapping: nil, frameRecipient: Self.testTarget)
+
+        #expect(!out.ok)
+        #expect(out.error == "effect_unknown")
+        #expect(out.observed["quit"] == "unverified")
     }
 
     @Test func preExistingDialogBeforeQuitDoesNotFalsePositiveDialogShown() throws {
@@ -231,27 +264,31 @@ struct QuitDialogAndHelperTests {
         var sent: [Envelope] = []
         session.connection.sentTap = { sent.append($0) }
 
-        let quitCmd = WireCommand(cmdID: "c_quit_1", line: "press cmd+q", frameSeq: 1, mode: "drive")
-        let nextCmd = WireCommand(cmdID: "c_next_2", line: "click 10 20", frameSeq: 1, mode: "drive")
+        let quitCmd = WireCommand(cmdID: "c_quit_1", line: "press cmd+q", frameSeq: 1, mode: "drive", epoch: 10)
+        let nextCmd = WireCommand(cmdID: "c_next_2", line: "click 10 20", frameSeq: 1, mode: "drive", epoch: 10)
+        let newerEpochCmd = WireCommand(cmdID: "c_newer_3", line: "click 30 40", frameSeq: 2, mode: "drive", epoch: 11)
         session.inFlight = quitCmd
-        session.queue = [nextCmd]
+        session.queue = [nextCmd, newerEpochCmd]
 
         let out = ExecOutcome(
             ok: true,
             via: "pid-events",
             postedAt: 0.42,
-            observed: ["posted": "4", "quit": "dialog_shown"]
+            observed: ["quit": "dialog_shown"]
         )
         session.finish(quitCmd, out)
 
-        #expect(session.queue.isEmpty)
-        #expect(!session.busy)
+        #expect(session.queue.map(\.cmd_id) == ["c_newer_3"], "newer-epoch commands must not be flushed")
+        #expect(session.busy)
         let resultEnvelopes = sent.filter { $0.type == EventType.commandResults }
         #expect(resultEnvelopes.count == 2)
         let allResults = resultEnvelopes.flatMap { env -> [[String: JSONValue]] in
             guard case .array(let items)? = env.data["results"] else { return [] }
             return items.compactMap { $0.object }
         }
+        // Quit result must be emitted BEFORE flushed stale_target results (matching Windows order).
+        #expect(allResults.first?["cmd_id"] == .string("c_quit_1"))
+        #expect(allResults.last?["cmd_id"] == .string("c_next_2"))
         let quitResult = allResults.first { $0["cmd_id"] == .string("c_quit_1") }
         let flushedResult = allResults.first { $0["cmd_id"] == .string("c_next_2") }
         #expect(quitResult?["ok"] == .bool(true))
@@ -273,6 +310,11 @@ struct QuitDialogAndHelperTests {
 
         let calc = URL(fileURLWithPath: "/Applications/Calculator.app")
         #expect(Apps.enclosingHostAppURL(for: calc) == nil)
+
+        // LoginItems, PlugIns, plain binaries under MacOS, and non-.app libraries must NOT be attributed.
+        #expect(Apps.enclosingHostAppURL(for: URL(fileURLWithPath: "/Applications/Lark.app/Contents/Library/LoginItems/Updater.app")) == nil)
+        #expect(Apps.enclosingHostAppURL(for: URL(fileURLWithPath: "/Applications/Lark.app/Contents/MacOS/Lark")) == nil)
+        #expect(Apps.enclosingHostAppURL(for: URL(fileURLWithPath: "/Applications/Lark.app/Contents/Frameworks/Electron.framework")) == nil)
 
         // A folder merely ending in .app without Contents/ underneath must not be treated as a host bundle.
         let fakeDir = URL(fileURLWithPath: "/Users/test/folder.app/Other.app")
@@ -359,6 +401,7 @@ struct QuitDialogAndHelperTests {
         let ex = Executor(mode: .background, poster: poster)
         let hostID = ProcessIdentity(pid: 100, startSec: 50, startUsec: 0)
         let helperID = ProcessIdentity(pid: 200, startSec: 51, startUsec: 0)
+        let unrelatedHelperID = ProcessIdentity(pid: 250, startSec: 51, startUsec: 0)
         let otherID = ProcessIdentity(pid: 300, startSec: 52, startUsec: 0)
         var currentHostID = hostID
         ex.resolveOpen = { _ in .app(path: "/Applications/Lark.app") }
@@ -370,14 +413,22 @@ struct QuitDialogAndHelperTests {
             switch pid {
             case 100: return currentHostID
             case 200: return helperID
+            case 250: return unrelatedHelperID
             case 300: return otherID
             default: return nil
+            }
+        }
+        ex.parentPID = { pid in
+            switch pid {
+            case 200: return 100
+            case 250: return 999 // Another instance / non-descendant process.
+            default: return 1
             }
         }
         ex.bundleURLForPID = { pid in
             switch pid {
             case 100: return URL(fileURLWithPath: "/Applications/Lark.app")
-            case 200: return URL(fileURLWithPath: "/Applications/Lark.app/Contents/Frameworks/Lark Helper.app")
+            case 200, 250: return URL(fileURLWithPath: "/Applications/Lark.app/Contents/Frameworks/Lark Helper.app")
             case 300: return URL(fileURLWithPath: "/Applications/Calculator.app")
             default: return nil
             }
@@ -398,6 +449,12 @@ struct QuitDialogAndHelperTests {
         ex.targetAlive = { $0 == helperID }
         let helperOut = ex.execute(clickCmd, mapping: mapping, commandID: "cmd_helper")
         #expect(helperOut.ok)
+
+        // Same helper bundle path from an unrelated process tree must be rejected.
+        ex.screenClickProcess = { _ in unrelatedHelperID }
+        ex.targetAlive = { $0 == unrelatedHelperID }
+        let unrelatedHelperOut = ex.execute(clickCmd, mapping: mapping, commandID: "cmd_unrelated_helper")
+        #expect(!unrelatedHelperOut.ok && unrelatedHelperOut.error == "opened_app_not_at_target")
 
         // Unrelated app (Calculator) is rejected.
         ex.screenClickProcess = { _ in otherID }
@@ -432,6 +489,7 @@ struct QuitDialogAndHelperTests {
             default: return nil
             }
         }
+        ex.parentPID = { pid in pid == 201 ? 101 : 1 }
         ex.bundleURLForPID = { pid in
             pid == 201 ? URL(fileURLWithPath: "/Applications/Lark.app/Contents/Frameworks/Lark Helper.app") : nil
         }

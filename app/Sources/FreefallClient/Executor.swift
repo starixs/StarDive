@@ -541,7 +541,7 @@ public final class Executor {
     }
 
     // Quit targets the application. A focused child may be absent or replaced
-    // during navigation. Check the focused window and attached sheets instead.
+    // during navigation. Check the focused window and attached dialog/sheet modals instead.
     var quitWindow: (pid_t) -> QuitWindow = { pid in
         let deadline = DispatchTime.now().uptimeNanoseconds + 50_000_000
         let app = AXNode.application(pid: pid)
@@ -551,21 +551,31 @@ public final class Executor {
                                       beforeRead: { LocalAXGuard.prepare(window, until: deadline) })
         guard let role = attrs.string(kAXRoleAttribute), let subrole = attrs.string(kAXSubroleAttribute)
         else { return .unavailable }
-        guard role == kAXWindowRole, subrole == kAXStandardWindowSubrole,
-              attrs.values[kAXModalAttribute] as? Bool != true else { return .blocked }
+        let isModal = (attrs.values[kAXModalAttribute] as? Bool) == true
+        if ElementContext.isDialog(role: role, subrole: subrole) || isModal {
+            return .blocked
+        }
+        guard role == kAXWindowRole, subrole == kAXStandardWindowSubrole else { return .unavailable }
         guard let children = attrs.values[kAXChildrenAttribute] as? [AXUIElement] else { return .unavailable }
         for child in children {
             let node = AXNode(child)
-            let info = node.attributes([kAXRoleAttribute, kAXSubroleAttribute],
+            let info = node.attributes([kAXRoleAttribute, kAXSubroleAttribute, kAXModalAttribute],
                                        beforeRead: { LocalAXGuard.prepare(node, until: deadline) })
-            guard let role = info.string(kAXRoleAttribute) else { return .unavailable }
-            if ElementContext.layer(role: role, subrole: info.string(kAXSubroleAttribute) ?? "") != nil {
+            guard let childRole = info.string(kAXRoleAttribute) else { return .unavailable }
+            let childSubrole = info.string(kAXSubroleAttribute) ?? ""
+            let childModal = (info.values[kAXModalAttribute] as? Bool) == true
+            if ElementContext.isDialog(role: childRole, subrole: childSubrole) || childModal {
                 return .blocked
             }
         }
         guard DispatchTime.now().uptimeNanoseconds < deadline else { return .unavailable }
         return .standard(.init(pid: pid, element: window.element))
     }
+
+    /// Release debounce before confirming a post-quit modal (`dialog_shown`), so transient
+    /// layers dismissed asynchronously on Cmd keyUp (e.g. Chrome "Hold ⌘Q to Quit" HUD)
+    /// are never misclassified as confirmation dialogs.
+    var quitModalDebounce: TimeInterval = 0.16
 
     // A single foreground gesture. The first three events leave only Command
     // down. On every early return release it to the original process.
@@ -614,14 +624,17 @@ public final class Executor {
         // Only detect a newly opened quit confirmation modal/sheet when the gesture
         // began on a standard window (`postQuitGesture` saw `.standard` before tap 1).
         // Never misclassify a pre-existing modal (`initial_dialog`), unreadable initial
-        // window, cancellation/veto, focus shift, or Background quit.
+        // window, window switch (`window_changed`), cancellation/veto, focus shift,
+        // or Background quit.
         let allowDialogDetect = secondTap == "dialog"
             || secondTap == "posted"
             || secondTap == "expired"
             || secondTap == "window_unavailable"
-            || secondTap == "window_changed"
-        let modalPollInterval: TimeInterval = 0.16
-        var nextModalCheckAt = secondTap == "dialog" ? clock.now() : clock.now() + modalPollInterval
+        let debounce = min(quitModalDebounce, quitSettleTimeout)
+        let confirmPollInterval: TimeInterval = 0.08
+        let requiredPostReleaseHits = secondTap == "dialog" ? 1 : 2
+        var modalHits = 0
+        var nextModalCheckAt = clock.now() + debounce
         let deadline = clock.now() + quitSettleTimeout
         repeat {
             if hasExited(target) {
@@ -629,19 +642,24 @@ public final class Executor {
                                    observed: ["quit": "exited"], planned: planned)
             }
             if allowDialogDetect, clock.now() >= nextModalCheckAt {
-                nextModalCheckAt = clock.now() + modalPollInterval
-                // Re-verify `.blocked` after Cmd release (and re-check `hasExited` afterward)
-                // so a transient layer during Cmd hold or an async exit-with-focus-shift never
-                // falsely returns `dialog_shown` or aborts the settle window early.
+                nextModalCheckAt = clock.now() + confirmPollInterval
+                // Re-verify `.blocked` after Cmd release debounce (and require two
+                // consecutive post-release hits when tap 1 did not already see a dialog)
+                // so transient HUDs or async exit transitions never falsely report `dialog_shown`.
                 if !cancelled, targetAlive(target), frontmostPID() == target.pid,
                    quitWindow(target.pid) == .blocked {
                     if hasExited(target) {
                         return ExecOutcome(ok: true, via: "pid-events", postedAt: postedAt,
                                            observed: ["quit": "exited"], planned: planned)
                     }
-                    return ExecOutcome(ok: true, via: "pid-events", postedAt: postedAt,
-                                       observed: ["posted": String(postedCount - start), "quit": "dialog_shown"],
-                                       planned: planned)
+                    modalHits += 1
+                    if modalHits >= requiredPostReleaseHits {
+                        return ExecOutcome(ok: true, via: "pid-events", postedAt: postedAt,
+                                           observed: ["quit": "dialog_shown"],
+                                           planned: planned)
+                    }
+                } else {
+                    modalHits = 0
                 }
             }
         } while clock.now() < deadline && waitCancelable(ms: 40)
@@ -2218,12 +2236,24 @@ public final class Executor {
     }
 
     var processIdentity: (pid_t) -> ProcessIdentity? = ProcessIdentity.of
+    /// Kernel parent PID lookup for verifying Electron/Chromium helper process lineage. Replaceable in tests.
+    var parentPID: (pid_t) -> pid_t? = ProcessIdentity.parentPID
     /// Bundle URL lookup for a running PID (for Electron helper host-app attribution). Replaceable in tests.
     var bundleURLForPID: (pid_t) -> URL? = { NSRunningApplication(processIdentifier: $0)?.bundleURL }
     private var openedLive: (path: String, instance: ProcessIdentity?)?
 
     private static func canonicalBundlePath(_ path: String) -> String {
         URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
+    private func isDescendant(_ pid: pid_t, of ancestorPID: pid_t, maxDepth: Int = 4) -> Bool {
+        var cursor = pid
+        for _ in 0..<maxDepth {
+            guard let ppid = parentPID(cursor), ppid > 1, ppid != cursor else { return false }
+            if ppid == ancestorPID { return true }
+            cursor = ppid
+        }
+        return false
     }
 
     private func matchesLiveOpen(_ pid: pid_t, commandID: String?) -> Bool {
@@ -2241,10 +2271,11 @@ public final class Executor {
         // Electron/Chromium helper windows (e.g. `Lark Helper.app` inside
         // `/Applications/Lark.app/Contents/Frameworks/...`) run under a child PID
         // whose bundle lives inside the opened host `.app/Contents/<helper-subdir>/...`.
-        // Verify both the enclosing host bundle path and the host process identity.
+        // Verify enclosing host bundle path, bounded PPID lineage, and host process identity.
         guard let helperURL = bundleURLForPID(pid),
               let hostURL = Apps.enclosingHostAppURL(for: helperURL),
               Self.canonicalBundlePath(hostURL.path) == Self.canonicalBundlePath(opened.path),
+              isDescendant(pid, of: hostPID),
               let hostCurrent = processIdentity(hostPID),
               processIdentity(pid) != nil else {
             return false

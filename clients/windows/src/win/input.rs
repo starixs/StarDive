@@ -1107,16 +1107,12 @@ impl WinInput {
             let Some(start_time) = probe::start_time(pid) else {
                 return Err("stale_target".into());
             };
-            // Snapshot currently visible non-cloaked top-level HWNDs of `pid` so
-            // shifting focus to an already-open sibling window after Alt+F4 is never
+            // Snapshot all pre-existing top-level HWNDs of `pid` (including minimized or
+            // hidden sibling windows) so restoring a sibling window after Alt+F4 is never
             // misclassified as a newly opened confirmation modal (`dialog_shown`).
-            let mut pre_existing_visible: std::collections::HashSet<isize> = probe::windows()
-                .into_iter()
-                .filter(|(_, info)| info.on_screen && info.owner.pid == pid)
-                .map(|(hwnd, _)| hwnd)
-                .collect();
-            pre_existing_visible.insert(front_hwnd.0 as isize);
-            Some((front_hwnd, pid, start_time, pre_existing_visible))
+            let mut pre_existing_windows = probe::all_owned_hwnds(pid);
+            pre_existing_windows.insert(front_hwnd.0 as isize);
+            Some((front_hwnd, pid, start_time, pre_existing_windows))
         } else {
             None
         };
@@ -1278,7 +1274,7 @@ impl WinInput {
             return Err(reason);
         }
         driven?;
-        if let Some((front_hwnd, pid, start_time, pre_existing_visible)) = quit_target {
+        if let Some((front_hwnd, pid, start_time, pre_existing_windows)) = quit_target {
             let quit_user_input = monitor::user_input_count();
             let outcome = settle_quit_outcome(
                 drive_readback::QUIT_SETTLE_TIMEOUT,
@@ -1292,8 +1288,8 @@ impl WinInput {
                 },
                 || {
                     // SAFETY: plain read-only foreground check for a newly shown visible
-                    // same-PID confirmation modal inside the shared display while the
-                    // original window stays open and visible.
+                    // non-cloaked non-toolwindow same-PID confirmation modal inside the
+                    // shared display while the original window stays open and visible.
                     let now_front = unsafe { GetForegroundWindow() };
                     let now_raw = now_front.0 as isize;
                     if now_front.is_invalid() || now_front == front_hwnd {
@@ -1304,14 +1300,15 @@ impl WinInput {
                         || in_scope_for(now_front, spec),
                         |t| owned_by(now_front, t) && in_scope_for(now_front, spec),
                     );
+                    let modal_candidate = in_scope && probe::is_visible_modal_candidate(now_front);
                     let class = probe::class_name(now_front);
                     is_newly_shown_same_pid_modal(
                         now_raw,
                         front_hwnd.0 as isize,
                         owner_pid,
                         pid,
-                        &pre_existing_visible,
-                        in_scope,
+                        &pre_existing_windows,
+                        modal_candidate,
                         &class,
                     )
                 },
@@ -1800,6 +1797,7 @@ fn settle_quit_outcome(
 ) -> Result<&'static str, String> {
     let started = now();
     let deadline = started + timeout;
+    let mut modal_hits = 0usize;
     loop {
         if user_input_changed() {
             return Err("stale_context: user input during quit settle".into());
@@ -1808,9 +1806,16 @@ fn settle_quit_outcome(
             return Ok("exited");
         }
         let elapsed = now().saturating_duration_since(started);
-        if elapsed >= modal_early_detect && is_same_pid_modal_visible() {
-            // Re-check closure to avoid misclassifying a close-to-sibling race as a modal.
-            return Ok(if is_closed() { "exited" } else { "dialog_shown" });
+        if elapsed >= modal_early_detect {
+            if is_same_pid_modal_visible() {
+                modal_hits += 1;
+                if modal_hits >= 2 {
+                    // Re-check closure to avoid misclassifying a close-to-sibling race as a modal.
+                    return Ok(if is_closed() { "exited" } else { "dialog_shown" });
+                }
+            } else {
+                modal_hits = 0;
+            }
         }
         if now() >= deadline {
             return Err("effect_unknown".into());
@@ -2464,7 +2469,26 @@ mod motion_tests {
             || Ok(()),
         );
         assert_eq!(out, Ok("dialog_shown"));
-        assert_eq!(elapsed_ms.get(), 160, "must return immediately once modal appears");
+        assert_eq!(
+            elapsed_ms.get(),
+            200,
+            "must require two consecutive modal polls before returning dialog_shown"
+        );
+
+        // Single-poll transient splash window must not falsely trigger dialog_shown.
+        let flash_ms = Cell::new(0u64);
+        let flash_out = settle_quit_outcome(
+            Duration::from_millis(280),
+            Duration::from_millis(120),
+            Duration::from_millis(40),
+            || false,
+            || false,
+            || flash_ms.get() == 160,
+            || base + Duration::from_millis(flash_ms.get()),
+            |d| flash_ms.set(flash_ms.get() + d.as_millis() as u64),
+            || Ok(()),
+        );
+        assert_eq!(flash_out, Err("effect_unknown".into()));
     }
 
     #[test]
@@ -2481,8 +2505,8 @@ mod motion_tests {
             || {
                 let n = closed_checks.get() + 1;
                 closed_checks.set(n);
-                // First closed check after 120ms is false, re-check after modal detection is true.
-                elapsed_ms.get() >= 120 && n % 2 == 0
+                // First two polls after 120ms see window open, re-check on second modal hit sees it closed.
+                elapsed_ms.get() >= 160 && n >= 6
             },
             || elapsed_ms.get() >= 120,
             || base + Duration::from_millis(elapsed_ms.get()),
