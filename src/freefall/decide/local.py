@@ -14,6 +14,7 @@ from typing import Sequence
 
 from ..types import Frame
 from .base import Answer, Question
+from .surfaces import surface_probability
 
 # Irreversible, high-risk actions only: sending (a form submit sends what was
 # typed), deleting, paying, credentials (signing in sends them), leaving a
@@ -400,8 +401,8 @@ class LocalDecider:
             if q.kind == "predicate":
                 if q.name == "addressed_to_agent":
                     a.probability = 0.85 if imperative(text) else 0.3
-                elif q.name == "needs_replan":
-                    a.probability = 0.1
+                elif q.name in {"step_done", "needs_replan"}:
+                    a.probability = surface_probability(q.name, text, has_frames=bool(images), state=state)
                 else:
                     a.probability = 0.5
             elif q.kind == "choice":
