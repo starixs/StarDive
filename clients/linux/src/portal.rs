@@ -150,10 +150,19 @@ pub fn terminate_frame_state<T>(
 
 /// Read the latest frame or surface the terminal stream error immediately.
 pub fn read_frame_state<T: Clone>(slot: &Mutex<LatestFrame<T>>) -> Result<Option<T>, String> {
+    read_frame_state_with(slot, Clone::clone)
+}
+
+/// Read only what the caller needs from the current frame. Keep the
+/// projection short: the PipeWire producer also needs this lock.
+pub(crate) fn read_frame_state_with<T, U>(
+    slot: &Mutex<LatestFrame<T>>,
+    project: impl FnOnce(&T) -> U,
+) -> Result<Option<U>, String> {
     let guard = slot.lock().map_err(|_| "pipewire: frame lock poisoned".to_string())?;
     match &*guard {
         LatestFrame::Pending => Ok(None),
-        LatestFrame::Frame(f) => Ok(Some(f.clone())),
+        LatestFrame::Frame(f) => Ok(Some(project(f))),
         LatestFrame::Closed(err) => Err(err.clone()),
     }
 }
@@ -388,6 +397,23 @@ mod tests {
         };
         assert_eq!(empty.bounds(None), None, "a 0 x 0 size is no size");
         assert_eq!(empty.bounds(Some([800, 600])), Some([0.0, 0.0, 800.0, 600.0]));
+    }
+
+    #[test]
+    fn metadata_tracks_resize_and_disconnect_without_cloning_a_frame() {
+        struct NonCloneFrame([u32; 2]);
+
+        let slot = Mutex::new(LatestFrame::<NonCloneFrame>::Pending);
+        let (tx, _rx) = mpsc::channel();
+        let size = || read_frame_state_with(&slot, |f| f.0);
+        assert_eq!(size(), Ok(None));
+        for dims in [[1920, 1080], [3840, 2160]] {
+            publish_frame_state(&slot, NonCloneFrame(dims), &tx);
+            assert_eq!(size(), Ok(Some(dims)));
+        }
+        terminate_frame_state(&slot, "closed".into(), &tx);
+        publish_frame_state(&slot, NonCloneFrame([800, 600]), &tx);
+        assert_eq!(size(), Err("closed".into()));
     }
 
     #[test]

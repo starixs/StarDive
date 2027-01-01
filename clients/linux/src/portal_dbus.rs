@@ -347,6 +347,12 @@ pub struct RawFrame {
 
 pub trait FrameSource {
     fn latest(&self) -> Result<Option<RawFrame>, String>;
+
+    /// Same readiness and disconnect semantics as latest(), without
+    /// requiring the PipeWire source to copy pixels for a layout check.
+    fn latest_size(&self) -> Result<Option<[u32; 2]>, String> {
+        Ok(self.latest()?.map(|frame| [frame.width, frame.height]))
+    }
 }
 
 /// Capture over a portal stream.
@@ -361,9 +367,8 @@ impl PortalCapture {
     }
 
     fn frame_size(&self) -> Option<[u32; 2]> {
-        match self.frames.latest() {
-            Ok(Some(f)) => {
-                let size = [f.width, f.height];
+        match self.frames.latest_size() {
+            Ok(Some(size)) => {
                 self.session.last_frame_size.set(Some(size));
                 Some(size)
             }
@@ -386,7 +391,7 @@ impl Capture for PortalCapture {
     }
 
     fn verify_display(&self) -> Result<(), String> {
-        if let Err(err) = self.frames.latest() {
+        if let Err(err) = self.frames.latest_size() {
             self.session.last_frame_size.set(None);
             return Err(err);
         }

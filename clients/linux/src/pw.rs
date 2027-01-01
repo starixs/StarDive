@@ -26,7 +26,7 @@ use pw::spa::pod::Pod;
 use crate::pixels::PixelFormat;
 use crate::portal::{
     FIRST_FRAME_TIMEOUT, LatestFrame, Link, RemoteNode, Stream, link_target, publish_frame_state, read_frame_state,
-    stream_failed, terminate_frame_state, wait_for_first_frame,
+    read_frame_state_with, stream_failed, terminate_frame_state, wait_for_first_frame,
 };
 use crate::portal_dbus::{FrameSource, RawFrame};
 
@@ -55,6 +55,10 @@ pub struct PipeWireFrames {
 impl FrameSource for PipeWireFrames {
     fn latest(&self) -> Result<Option<RawFrame>, String> {
         read_frame_state(&self.latest)
+    }
+
+    fn latest_size(&self) -> Result<Option<[u32; 2]>, String> {
+        read_frame_state_with(&self.latest, |frame| [frame.width, frame.height])
     }
 }
 
