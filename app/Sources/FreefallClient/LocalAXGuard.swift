@@ -755,7 +755,6 @@ public final class LocalAXGuard {
             isTrusted: { AXIsProcessTrusted() },
             pidAtPoint: { p in
                 Apps.pidAt(p, excluding: [ProcessInfo.processInfo.processIdentifier])
-                    ?? Apps.pidAt(p)
             },
             appRead: appAXReadOutcome,
             fallbackSystemRead: boundedSystemWideHitTest
@@ -785,7 +784,11 @@ public final class LocalAXGuard {
             let err = AXUIElementCopyElementAtPosition(sys, Float(point.x), Float(point.y), &raw)
             let elapsed = DispatchTime.now().uptimeNanoseconds &- started
             if err == .success, let el = raw {
-                return snapshotOutcome(AXNode(el), includeDefaultButton: false, deadline: deadline)
+                let node = AXNode(el)
+                if node.pid == ProcessInfo.processInfo.processIdentifier {
+                    return .empty
+                }
+                return snapshotOutcome(node, includeDefaultButton: false, deadline: deadline)
             }
             return classifyAXError(err, elapsedNanos: elapsed)
         }
