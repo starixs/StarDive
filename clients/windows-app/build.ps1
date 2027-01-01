@@ -16,6 +16,8 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 $repo = (Resolve-Path "$PSScriptRoot/../..").Path
+& $HostPython -I -B -S (Join-Path $repo "scripts/ci/benchmark_gate.py") smoke
+if ($LASTEXITCODE -ne 0) { throw "The offline benchmark blocked desktop staging." }
 if (Test-Path -LiteralPath $Output) { throw "Choose a fresh output directory: $Output" }
 
 if (-not $Version) {
