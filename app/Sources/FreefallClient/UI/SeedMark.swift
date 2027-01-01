@@ -23,91 +23,252 @@ public struct SeedOrbit: Shape {
     }
 }
 
-/// The official Starixs emblem (normalized to 0...100), used across the app mark,
-/// menu bar icon, and canvas annotations.
+/// StarDive / Starixs outer body paths (viewBox 16 38 524 524), matching the
+/// transparent adaptive brand mark shared across websites and desktop clients.
+public struct StarixsEmblemBody: Shape {
+    public init() {}
+    public func path(in r: CGRect) -> Path {
+        let k = min(r.width, r.height) / 524
+        let ox = r.midX - 278 * k
+        let oy = r.midY - 300 * k
+        func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: ox + x * k, y: oy + y * k)
+        }
+        var path = Path()
+        // Upper-left crescent arc
+        path.move(to: p(476, 187))
+        path.addCurve(to: p(278, 74), control1: p(432, 111), control2: p(355, 75))
+        path.addCurve(to: p(52, 299), control1: p(153, 75), control2: p(52, 176))
+        path.addCurve(to: p(68, 379), control1: p(53, 328), control2: p(58, 353))
+        path.addCurve(to: p(106, 347), control1: p(82, 367), control2: p(94, 358))
+        path.addCurve(to: p(96, 310), control1: p(99, 335), control2: p(96, 322))
+        path.addCurve(to: p(304, 96), control1: p(97, 193), control2: p(187, 96))
+        path.addCurve(to: p(476, 187), control1: p(371, 96), control2: p(433, 126))
+        path.closeSubpath()
+
+        // Lower-right wave and outer rim
+        path.move(to: p(313, 266))
+        path.addCurve(to: p(344, 307), control1: p(325, 280), control2: p(333, 295))
+        path.addCurve(to: p(371, 309), control1: p(351, 318), control2: p(361, 314))
+        path.addCurve(to: p(487, 231), control1: p(409, 284), control2: p(449, 256))
+        path.addCurve(to: p(503, 311), control1: p(498, 256), control2: p(504, 283))
+        path.addCurve(to: p(278, 527), control1: p(503, 432), control2: p(396, 526))
+        path.addCurve(to: p(118, 463), control1: p(219, 527), control2: p(167, 501))
+        path.addCurve(to: p(249, 506), control1: p(160, 493), control2: p(200, 506))
+        path.addCurve(to: p(441, 324), control1: p(349, 504), control2: p(448, 435))
+        path.addCurve(to: p(426, 322), control1: p(441, 315), control2: p(432, 319))
+        path.addCurve(to: p(344, 375), control1: p(400, 340), control2: p(374, 361))
+        path.addCurve(to: p(278, 330), control1: p(319, 380), control2: p(293, 347))
+        path.addCurve(to: p(313, 266), control1: p(290, 308), control2: p(302, 288))
+        path.closeSubpath()
+
+        // Rising diagonal stroke
+        path.move(to: p(83, 416))
+        path.addCurve(to: p(149, 360), control1: p(107, 398), control2: p(130, 384))
+        path.addCurve(to: p(253, 200), control1: p(185, 310), control2: p(220, 253))
+        path.addCurve(to: p(249, 183), control1: p(257, 191), control2: p(258, 187))
+        path.addCurve(to: p(220, 181), control1: p(239, 183), control2: p(231, 181))
+        path.addCurve(to: p(220, 173), control1: p(217, 180), control2: p(216, 173))
+        path.addCurve(to: p(326, 163), control1: p(255, 169), control2: p(290, 167))
+        path.addCurve(to: p(330, 193), control1: p(344, 161), control2: p(336, 185))
+        path.addCurve(to: p(185, 406), control1: p(286, 267), control2: p(235, 336))
+        path.addCurve(to: p(109, 450), control1: p(167, 430), control2: p(138, 444))
+        path.addCurve(to: p(96, 432.5), control1: p(104, 444), control2: p(100, 438))
+        path.addCurve(to: p(83, 416), control1: p(91, 426), control2: p(88, 421))
+        path.closeSubpath()
+        return path
+    }
+}
+
+/// Four-pointed star highlight inside the StarDive / Starixs emblem (viewBox 16 38 524 524).
+public struct StarixsEmblemStar: Shape {
+    public init() {}
+    public func path(in r: CGRect) -> Path {
+        let k = min(r.width, r.height) / 524
+        let ox = r.midX - 278 * k
+        let oy = r.midY - 300 * k
+        func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: ox + x * k, y: oy + y * k)
+        }
+        var path = Path()
+        path.move(to: p(412, 162.4))
+        path.addCurve(to: p(453.6, 204), control1: p(412, 185.696), control2: p(430.304, 204))
+        path.addCurve(to: p(412, 245.6), control1: p(430.304, 204), control2: p(412, 222.304))
+        path.addCurve(to: p(370.4, 204), control1: p(412, 222.304), control2: p(393.696, 204))
+        path.addCurve(to: p(412, 162.4), control1: p(393.696, 204), control2: p(412, 185.696))
+        path.closeSubpath()
+        return path
+    }
+}
+
+/// The official Starixs / StarDive emblem (union of body + 4-pointed star),
+/// used across the app mark, menu bar icon, rose morph, and canvas annotations.
 public struct StarixsEmblem: Shape {
     public init() {}
     public func path(in r: CGRect) -> Path {
-        let k = min(r.width, r.height) / 100
-        func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
-            CGPoint(x: r.midX + (x - 50) * k, y: r.midY + (y - 50) * k)
-        }
-        var path = Path()
-        path.move(to: p(46.41, 2.39))
-        path.addCurve(to: p(10.16, 63.3), control1: p(18.94, 6.39), control2: p(0.89, 36.7))
-        path.addCurve(to: p(15.05, 61.58), control1: p(10.95, 65.52), control2: p(11.1, 65.48))
-        path.addCurve(to: p(19.7, 53.65), control1: p(20.34, 56.39), control2: p(20.5, 56.11))
-        path.addCurve(to: p(25.39, 24.07), control1: p(17.22, 45.73), control2: p(19.74, 32.48))
-        path.addCurve(to: p(89.24, 23.11), control1: p(40.99, 0.83), control2: p(71.56, 0.39))
-        path.addCurve(to: p(87.96, 20.37), control1: p(90.76, 25.04), control2: p(89.86, 23.18))
-        path.addCurve(to: p(46.41, 2.39), control1: p(78.72, 6.85), control2: p(62.89, 0))
-        path.closeSubpath()
-        path.move(to: p(76.54, 23.18))
-        path.addCurve(to: p(71.67, 29.03), control1: p(75.74, 25.95), control2: p(74.22, 27.74))
-        path.addCurve(to: p(70.32, 30.71), control1: p(69.6, 30.02), control2: p(69.07, 30.71))
-        path.addCurve(to: p(76.82, 37.71), control1: p(72.68, 30.71), control2: p(75.62, 33.9))
-        path.addCurve(to: p(77.73, 37.81), control1: p(77.07, 38.47), control2: p(77.73, 38.54))
-        path.addCurve(to: p(83.36, 31.07), control1: p(77.73, 35.8), control2: p(80.7, 32.24))
-        path.addCurve(to: p(83.98, 29.51), control1: p(85.24, 30.23), control2: p(85.4, 29.83))
-        path.addCurve(to: p(77.87, 22.87), control1: p(81.54, 28.99), control2: p(78.35, 25.52))
-        path.addCurve(to: p(76.54, 23.18), control1: p(77.52, 21.09), control2: p(77.14, 21.2))
-        path.closeSubpath()
-        path.move(to: p(53.68, 21.96))
-        path.addCurve(to: p(39.67, 25.56), control1: p(48.95, 22.94), control2: p(39.67, 25.36))
-        path.addCurve(to: p(41.76, 25.88), control1: p(39.67, 25.74), control2: p(40.6, 25.88))
-        path.addCurve(to: p(46.77, 28.89), control1: p(45.21, 25.88), control2: p(47.17, 27.05))
-        path.addCurve(to: p(26.04, 58.91), control1: p(46.59, 29.72), control2: p(39.47, 40.03))
-        path.addCurve(to: p(15.22, 70.49), control1: p(21.92, 64.68), control2: p(17.88, 69))
-        path.addCurve(to: p(15.67, 75.2), control1: p(13.35, 71.54), control2: p(13.35, 71.5))
-        path.addCurve(to: p(21.76, 78.14), control1: p(18.43, 79.67), control2: p(17.99, 79.42))
-        path.addCurve(to: p(50.22, 46.28), control1: p(30.58, 75.06), control2: p(30.99, 74.58))
-        path.addCurve(to: p(57.87, 35.18), control1: p(52.47, 42.97), control2: p(55.92, 37.96))
-        path.addCurve(to: p(62.99, 23.84), control1: p(63.95, 26.5), control2: p(64.3, 25.74))
-        path.addCurve(to: p(53.68, 21.96), control1: p(61.77, 22.1), control2: p(57.25, 21.2))
-        path.closeSubpath()
-        path.move(to: p(91.05, 38.95))
-        path.addCurve(to: p(74.79, 51.13), control1: p(87.72, 41.66), control2: p(77.41, 49.36))
-        path.addCurve(to: p(60.95, 43.59), control1: p(67.93, 55.72), control2: p(67.21, 55.35))
-        path.addCurve(to: p(56.39, 46.17), control1: p(59.66, 41.23), control2: p(59.91, 41.09))
-        path.addCurve(to: p(53.68, 58.94), control1: p(50.04, 55.38), control2: p(50.43, 53.72))
-        path.addCurve(to: p(81.15, 55.86), control1: p(59.87, 68.81), control2: p(64.27, 68.31))
-        path.addCurve(to: p(83.75, 56.55), control1: p(83.94, 53.79), control2: p(84.02, 53.79))
-        path.addCurve(to: p(79.8, 69.64), control1: p(83.32, 60.68), control2: p(81.98, 65.25))
-        path.addCurve(to: p(25.28, 85.03), control1: p(69.07, 91.46), control2: p(46.31, 97.89))
-        path.addCurve(to: p(25.55, 86.66), control1: p(21.95, 83), control2: p(22.1, 83.78))
-        path.addCurve(to: p(69.93, 92.84), control1: p(38.87, 97.75), control2: p(55.04, 100))
-        path.addCurve(to: p(94.87, 42.14), control1: p(88.07, 84.13), control2: p(99.11, 61.74))
-        path.addCurve(to: p(91.05, 38.95), control1: p(93.67, 36.59), control2: p(93.81, 36.7))
-        path.closeSubpath()
+        var path = StarixsEmblemBody().path(in: r)
+        path.addPath(StarixsEmblemStar().path(in: r))
         return path
+    }
+}
+
+/// Pre-sampled clockwise outer rim for the subtle 10-second orbiting brand comet trace.
+private enum BrandRimSampler {
+    struct Cubic {
+        let p0, c1, c2, p3: CGPoint
+        func at(_ t: CGFloat) -> CGPoint {
+            let u = 1 - t
+            let x = u*u*u*p0.x + 3*u*u*t*c1.x + 3*u*t*t*c2.x + t*t*t*p3.x
+            let y = u*u*u*p0.y + 3*u*u*t*c1.y + 3*u*t*t*c2.y + t*t*t*p3.y
+            return CGPoint(x: x, y: y)
+        }
+    }
+
+    static let points: [CGPoint] = {
+        let segments: [Cubic] = [
+            Cubic(p0: .init(x: 278, y: 74), c1: .init(x: 355, y: 75), c2: .init(x: 432, y: 111), p3: .init(x: 476, y: 187)),
+            Cubic(p0: .init(x: 476, y: 187), c1: .init(x: 484, y: 201), c2: .init(x: 482, y: 219), p3: .init(x: 487, y: 231)),
+            Cubic(p0: .init(x: 487, y: 231), c1: .init(x: 498, y: 256), c2: .init(x: 504, y: 283), p3: .init(x: 503, y: 311)),
+            Cubic(p0: .init(x: 503, y: 311), c1: .init(x: 503, y: 432), c2: .init(x: 396, y: 526), p3: .init(x: 278, y: 527)),
+            Cubic(p0: .init(x: 278, y: 527), c1: .init(x: 219, y: 527), c2: .init(x: 167, y: 501), p3: .init(x: 118, y: 463)),
+            Cubic(p0: .init(x: 118, y: 463), c1: .init(x: 98, y: 447), c2: .init(x: 79, y: 407), p3: .init(x: 68, y: 379)),
+            Cubic(p0: .init(x: 68, y: 379), c1: .init(x: 58, y: 353), c2: .init(x: 53, y: 328), p3: .init(x: 52, y: 299)),
+            Cubic(p0: .init(x: 52, y: 299), c1: .init(x: 52, y: 176), c2: .init(x: 153, y: 75), p3: .init(x: 278, y: 74)),
+        ]
+        var raw: [CGPoint] = []
+        for seg in segments {
+            for s in 0..<32 {
+                raw.append(seg.at(CGFloat(s) / 32))
+            }
+        }
+        var dists: [CGFloat] = [0]
+        for i in 0..<raw.count {
+            let a = raw[i], b = raw[(i + 1) % raw.count]
+            dists.append(dists[i] + hypot(b.x - a.x, b.y - a.y))
+        }
+        let total = max(1, dists.last ?? 1)
+        let count = 240
+        var out: [CGPoint] = []
+        out.reserveCapacity(count)
+        var idx = 0
+        for i in 0..<count {
+            let target = CGFloat(i) / CGFloat(count) * total
+            while idx + 1 < raw.count && dists[idx + 1] <= target { idx += 1 }
+            let span = max(1e-6, dists[idx + 1] - dists[idx])
+            let t = (target - dists[idx]) / span
+            let a = raw[idx], b = raw[(idx + 1) % raw.count]
+            out.append(CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t))
+        }
+        return out
+    }()
+
+    static func sample(_ dist: Double, in rect: CGRect) -> CGPoint {
+        let count = points.count
+        let wrapped = ((dist.truncatingRemainder(dividingBy: 1)) + 1).truncatingRemainder(dividingBy: 1)
+        let pos = wrapped * Double(count)
+        let i = Int(pos) % count
+        let frac = CGFloat(pos - floor(pos))
+        let a = points[i]
+        let b = points[(i + 1) % count]
+        let x = a.x + (b.x - a.x) * frac
+        let y = a.y + (b.y - a.y) * frac
+        let k = min(rect.width, rect.height) / 524
+        let ox = rect.midX - 278 * k
+        let oy = rect.midY - 300 * k
+        return CGPoint(x: ox + x * k, y: oy + y * k)
     }
 }
 
 public struct SeedMark: View {
     public var size: CGFloat
     public var monochrome: Bool
-    public init(size: CGFloat = 22, monochrome: Bool = false) {
+    public var animated: Bool
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reducedMotion
+
+    public init(size: CGFloat = 22, monochrome: Bool = false, animated: Bool = false) {
         self.size = size
         self.monochrome = monochrome
+        self.animated = animated
     }
+
     public static func emblemPath(in rect: CGRect) -> Path {
         StarixsEmblem().path(in: rect)
     }
+
+    private var bodyGradient: LinearGradient {
+        let colors: [Color] = colorScheme == .dark
+            ? [Color(nsColor: NSColor(hex: 0x8FB4FF)),
+               Color(nsColor: NSColor(hex: 0x7C96F2)),
+               Color(nsColor: NSColor(hex: 0xA894FF))]
+            : [Color(nsColor: NSColor(hex: 0x5776C0)),
+               Color(nsColor: NSColor(hex: 0x4456A1)),
+               Color(nsColor: NSColor(hex: 0x514283))]
+        return LinearGradient(colors: colors,
+                              startPoint: UnitPoint(x: 0.181, y: 0.082),
+                              endPoint: UnitPoint(x: 0.782, y: 0.887))
+    }
+
+    private var starColor: Color {
+        colorScheme == .dark
+            ? Color(nsColor: NSColor(hex: 0xB4C6FF))
+            : Color(nsColor: NSColor(hex: 0x596BD0))
+    }
+
     public var body: some View {
         ZStack {
             if monochrome {
                 StarixsEmblem()
             } else {
-                let radius = size * 0.24
-                RoundedRectangle(cornerRadius: radius, style: .continuous)
-                    .fill(LinearGradient(colors: [Color(nsColor: NSColor(hex: 0x22242C)),
-                                                  Color(nsColor: NSColor(hex: 0x101116))],
-                                         startPoint: .topLeading, endPoint: .bottomTrailing))
-                    .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous)
-                        .stroke(Color.white.opacity(0.16), lineWidth: max(0.75, size * 0.028)))
-                StarixsEmblem()
-                    .fill(Color(nsColor: NSColor(hex: 0xF0F0ED)))
-                    .padding(size * 0.16)
+                StarixsEmblemBody()
+                    .fill(bodyGradient)
+                StarixsEmblemStar()
+                    .fill(starColor)
+                if animated && !reducedMotion && !Theme.Motion.reduce {
+                    TimelineView(.animation(minimumInterval: 1 / 60)) { tick in
+                        Canvas { ctx, sz in
+                            let rect = CGRect(origin: .zero, size: sz)
+                            let scale = min(sz.width, sz.height) / 524
+                            let t = (tick.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 10.0)) / 10.0 + 0.05
+                            let pts = (0..<24).map { BrandRimSampler.sample(t - Double($0) / 288.0, in: rect) }
+                            func strokeTail(_ slice: ArraySlice<CGPoint>, width: CGFloat, color: Color) {
+                                guard slice.count >= 2 else { return }
+                                var path = Path()
+                                path.addLines(Array(slice))
+                                ctx.stroke(path, with: .color(color),
+                                           style: StrokeStyle(lineWidth: max(0.8, width * scale), lineCap: .round, lineJoin: .round))
+                            }
+                            strokeTail(pts.prefix(24), width: 21, color: Color(nsColor: NSColor(hex: 0x728DFF)).opacity(0.54))
+                            strokeTail(pts.prefix(17), width: 12, color: Color(nsColor: NSColor(hex: 0x87CAFF)).opacity(0.98))
+                            strokeTail(pts.prefix(9), width: 6, color: Color(nsColor: NSColor(hex: 0xF2FFFF)))
+                            if let head = pts.first {
+                                let auraR = max(2.2, 66 * scale)
+                                let auraRect = CGRect(x: head.x - auraR, y: head.y - auraR, width: auraR * 2, height: auraR * 2)
+                                ctx.fill(
+                                    Path(ellipseIn: auraRect),
+                                    with: .radialGradient(
+                                        Gradient(stops: [
+                                            .init(color: .white, location: 0),
+                                            .init(color: Color(nsColor: NSColor(hex: 0xEBFAFF)), location: 0.18),
+                                            .init(color: Color(nsColor: NSColor(hex: 0x80CFFF)), location: 0.32),
+                                            .init(color: Color(nsColor: NSColor(hex: 0x567DFF)).opacity(0.68), location: 0.53),
+                                            .init(color: Color(nsColor: NSColor(hex: 0x586BEA)).opacity(0), location: 1.0),
+                                        ]),
+                                        center: head,
+                                        startRadius: 0,
+                                        endRadius: auraR
+                                    )
+                                )
+                                let dotR = max(1.0, 17 * scale)
+                                let dotRect = CGRect(x: head.x - dotR, y: head.y - dotR, width: dotR * 2, height: dotR * 2)
+                                ctx.fill(Path(ellipseIn: dotRect), with: .color(.white))
+                                ctx.stroke(Path(ellipseIn: dotRect), with: .color(Color(nsColor: NSColor(hex: 0xB5E6FF))),
+                                           lineWidth: max(0.5, 3 * scale))
+                            }
+                        }
+                    }
+                    .allowsHitTesting(false)
+                }
             }
         }
         .frame(width: size, height: size)
@@ -133,10 +294,14 @@ public struct SeedMark: View {
 
 public struct SeedWordmark: View {
     private let size: CGFloat
-    public init(size: CGFloat = 20) { self.size = size }
+    private let animated: Bool
+    public init(size: CGFloat = 20, animated: Bool = false) {
+        self.size = size
+        self.animated = animated
+    }
     public var body: some View {
         HStack(spacing: size * 0.32) {
-            SeedMark(size: size * 1.28)
+            SeedMark(size: size * 1.32, animated: animated)
             Text("StarDive").font(.custom("AvenirNext-DemiBold", size: size))
                 .tracking(-size * 0.044)
                 .foregroundStyle(Theme.Palette.ink)

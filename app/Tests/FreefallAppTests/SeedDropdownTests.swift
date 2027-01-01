@@ -520,7 +520,8 @@ import Testing
             return !root.subviews.isEmpty
         })
         let menuPanel = try #require(coordinator.activePanel)
-        #expect(menuPanel.appearance?.name == .darkAqua)
+        // Adaptive Agent Island follows its parent appearance (.aqua in light mode, .darkAqua in dark mode).
+        #expect(menuPanel.appearance?.name == .aqua)
         #expect(menuPanel.styleMask.contains(.nonactivatingPanel))
         #expect(menuPanel.canBecomeKey)
         #expect(menuPanel.contentView?.acceptsFirstMouse(for: nil) == true)

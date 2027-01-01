@@ -332,7 +332,7 @@
       "id": "CAP-UX-01",
       "area": "ux",
       "rule": "R-PROD-12",
-      "summary": "Verbal confirmation handoff through read-only Corner Answer and black Agent Island (zero approve/reject buttons, zero countdown).",
+      "summary": "Verbal confirmation handoff through read-only Corner Answer and adaptive Agent Island (zero approve/reject buttons, zero countdown).",
       "macos": {
         "status": "implemented",
         "code": ["app/Sources/FreefallApp/AgentIsland.swift", "app/Sources/FreefallApp/AppState.swift"],
@@ -537,6 +537,42 @@
           "clients/windows-app/src-tauri/src/session_host.rs",
           "clients/windows-app/tests/compose.cjs",
           "clients/windows-app/tests/gateway_live.cjs"
+        ]
+      }
+    },
+    {
+      "id": "CAP-UX-08",
+      "area": "ux",
+      "rule": "R-PROD-22",
+      "summary": "Symmetric adaptive transparent blue-indigo-violet brand mark (with 10s clockwise edge-trace animation on primary sidebar/header marks), 1:1 lavender-indigo paper color tokens, pearl-tile OS app icons, and light/dark adaptive frosted Agent Island & menu.",
+      "macos": {
+        "status": "implemented",
+        "code": [
+          "app/Sources/FreefallClient/UI/SeedMark.swift",
+          "app/Sources/FreefallClient/UI/Theme.swift",
+          "app/Sources/FreefallApp/AgentIsland.swift",
+          "app/Sources/FreefallApp/SettingsView.swift",
+          "app/Sources/FreefallApp/HistoryView.swift"
+        ],
+        "tests": [
+          "app/Tests/FreefallAppTests/RoseTests.swift",
+          "app/Tests/FreefallAppTests/IslandSessionTests.swift",
+          "tests/test_stardive_identity.py"
+        ]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": [
+          "clients/windows-app/ui/style.css",
+          "clients/windows-app/ui/island.html",
+          "clients/windows-app/ui/island.js",
+          "clients/windows-app/ui/app.js"
+        ],
+        "tests": [
+          "clients/windows-app/tests/settings.cjs",
+          "clients/windows-app/tests/answer.cjs",
+          "clients/windows-app/tests/confirmation.cjs",
+          "tests/test_stardive_identity.py"
         ]
       }
     }

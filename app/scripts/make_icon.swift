@@ -1,8 +1,9 @@
 #!/usr/bin/env swift
 // From the repository root: swift app/scripts/make_icon.swift --all
 // Renders the native macOS iconset, the Windows multi-resolution icon, a
-// freedesktop SVG, WiX installer artwork and a 512 px preview using the
-// Starixs StarDive emblem. No network or third-party renderer.
+// freedesktop SVG, WiX installer artwork, transparent in-app marks, and a
+// 512 px preview using the adaptive indigo-violet StarDive emblem.
+// No network or third-party renderer.
 import AppKit
 import CoreGraphics
 import Foundation
@@ -11,10 +12,6 @@ let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingL
 let args = CommandLine.arguments.dropFirst()
 let outURL = args.first(where: { !$0.hasPrefix("-") }).map { URL(fileURLWithPath: $0) }
     ?? root.appendingPathComponent("app/Resources/AppIcon.icns")
-let source = root.appendingPathComponent("app/Resources/StarDive/Orbit.png")
-guard let badgeArtwork = NSBitmapImageRep(data: try Data(contentsOf: source))?.cgImage else {
-    fatalError("Missing StarDive badge artwork at \(source.path).")
-}
 let cs = CGColorSpace(name: CGColorSpace.sRGB)!
 func color(_ hex: UInt32, _ alpha: CGFloat = 1) -> CGColor {
     CGColor(colorSpace: cs, components: [CGFloat((hex >> 16) & 255) / 255, CGFloat((hex >> 8) & 255) / 255,
@@ -33,61 +30,97 @@ func tile(in box: CGRect) -> CGPath {
     return shape
 }
 
-/// Official Starixs emblem normalized to 0...100 (Y-down), matching SeedMark.swift.
-func starixsEmblemPath() -> CGPath {
+/// StarDive emblem body paths in original viewBox (16, 38, 524, 524) Y-down coordinates.
+func starDiveBodyPath() -> CGPath {
     let path = CGMutablePath()
     func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: x, y: y) }
-    path.move(to: p(46.41, 2.39))
-    path.addCurve(to: p(10.16, 63.3), control1: p(18.94, 6.39), control2: p(0.89, 36.7))
-    path.addCurve(to: p(15.05, 61.58), control1: p(10.95, 65.52), control2: p(11.1, 65.48))
-    path.addCurve(to: p(19.7, 53.65), control1: p(20.34, 56.39), control2: p(20.5, 56.11))
-    path.addCurve(to: p(25.39, 24.07), control1: p(17.22, 45.73), control2: p(19.74, 32.48))
-    path.addCurve(to: p(89.24, 23.11), control1: p(40.99, 0.83), control2: p(71.56, 0.39))
-    path.addCurve(to: p(87.96, 20.37), control1: p(90.76, 25.04), control2: p(89.86, 23.18))
-    path.addCurve(to: p(46.41, 2.39), control1: p(78.72, 6.85), control2: p(62.89, 0))
+    path.move(to: p(476, 187))
+    path.addCurve(to: p(278, 74), control1: p(432, 111), control2: p(355, 75))
+    path.addCurve(to: p(52, 299), control1: p(153, 75), control2: p(52, 176))
+    path.addCurve(to: p(68, 379), control1: p(53, 328), control2: p(58, 353))
+    path.addCurve(to: p(106, 347), control1: p(82, 367), control2: p(94, 358))
+    path.addCurve(to: p(96, 310), control1: p(99, 335), control2: p(96, 322))
+    path.addCurve(to: p(304, 96), control1: p(97, 193), control2: p(187, 96))
+    path.addCurve(to: p(476, 187), control1: p(371, 96), control2: p(433, 126))
     path.closeSubpath()
-    path.move(to: p(76.54, 23.18))
-    path.addCurve(to: p(71.67, 29.03), control1: p(75.74, 25.95), control2: p(74.22, 27.74))
-    path.addCurve(to: p(70.32, 30.71), control1: p(69.6, 30.02), control2: p(69.07, 30.71))
-    path.addCurve(to: p(76.82, 37.71), control1: p(72.68, 30.71), control2: p(75.62, 33.9))
-    path.addCurve(to: p(77.73, 37.81), control1: p(77.07, 38.47), control2: p(77.73, 38.54))
-    path.addCurve(to: p(83.36, 31.07), control1: p(77.73, 35.8), control2: p(80.7, 32.24))
-    path.addCurve(to: p(83.98, 29.51), control1: p(85.24, 30.23), control2: p(85.4, 29.83))
-    path.addCurve(to: p(77.87, 22.87), control1: p(81.54, 28.99), control2: p(78.35, 25.52))
-    path.addCurve(to: p(76.54, 23.18), control1: p(77.52, 21.09), control2: p(77.14, 21.2))
+
+    path.move(to: p(313, 266))
+    path.addCurve(to: p(344, 307), control1: p(325, 280), control2: p(333, 295))
+    path.addCurve(to: p(371, 309), control1: p(351, 318), control2: p(361, 314))
+    path.addCurve(to: p(487, 231), control1: p(409, 284), control2: p(449, 256))
+    path.addCurve(to: p(503, 311), control1: p(498, 256), control2: p(504, 283))
+    path.addCurve(to: p(278, 527), control1: p(503, 432), control2: p(396, 526))
+    path.addCurve(to: p(118, 463), control1: p(219, 527), control2: p(167, 501))
+    path.addCurve(to: p(249, 506), control1: p(160, 493), control2: p(200, 506))
+    path.addCurve(to: p(441, 324), control1: p(349, 504), control2: p(448, 435))
+    path.addCurve(to: p(426, 322), control1: p(441, 315), control2: p(432, 319))
+    path.addCurve(to: p(344, 375), control1: p(400, 340), control2: p(374, 361))
+    path.addCurve(to: p(278, 330), control1: p(319, 380), control2: p(293, 347))
+    path.addCurve(to: p(313, 266), control1: p(290, 308), control2: p(302, 288))
     path.closeSubpath()
-    path.move(to: p(53.68, 21.96))
-    path.addCurve(to: p(39.67, 25.56), control1: p(48.95, 22.94), control2: p(39.67, 25.36))
-    path.addCurve(to: p(41.76, 25.88), control1: p(39.67, 25.74), control2: p(40.6, 25.88))
-    path.addCurve(to: p(46.77, 28.89), control1: p(45.21, 25.88), control2: p(47.17, 27.05))
-    path.addCurve(to: p(26.04, 58.91), control1: p(46.59, 29.72), control2: p(39.47, 40.03))
-    path.addCurve(to: p(15.22, 70.49), control1: p(21.92, 64.68), control2: p(17.88, 69))
-    path.addCurve(to: p(15.67, 75.2), control1: p(13.35, 71.54), control2: p(13.35, 71.5))
-    path.addCurve(to: p(21.76, 78.14), control1: p(18.43, 79.67), control2: p(17.99, 79.42))
-    path.addCurve(to: p(50.22, 46.28), control1: p(30.58, 75.06), control2: p(30.99, 74.58))
-    path.addCurve(to: p(57.87, 35.18), control1: p(52.47, 42.97), control2: p(55.92, 37.96))
-    path.addCurve(to: p(62.99, 23.84), control1: p(63.95, 26.5), control2: p(64.3, 25.74))
-    path.addCurve(to: p(53.68, 21.96), control1: p(61.77, 22.1), control2: p(57.25, 21.2))
-    path.closeSubpath()
-    path.move(to: p(91.05, 38.95))
-    path.addCurve(to: p(74.79, 51.13), control1: p(87.72, 41.66), control2: p(77.41, 49.36))
-    path.addCurve(to: p(60.95, 43.59), control1: p(67.93, 55.72), control2: p(67.21, 55.35))
-    path.addCurve(to: p(56.39, 46.17), control1: p(59.66, 41.23), control2: p(59.91, 41.09))
-    path.addCurve(to: p(53.68, 58.94), control1: p(50.04, 55.38), control2: p(50.43, 53.72))
-    path.addCurve(to: p(81.15, 55.86), control1: p(59.87, 68.81), control2: p(64.27, 68.31))
-    path.addCurve(to: p(83.75, 56.55), control1: p(83.94, 53.79), control2: p(84.02, 53.79))
-    path.addCurve(to: p(79.8, 69.64), control1: p(83.32, 60.68), control2: p(81.98, 65.25))
-    path.addCurve(to: p(25.28, 85.03), control1: p(69.07, 91.46), control2: p(46.31, 97.89))
-    path.addCurve(to: p(25.55, 86.66), control1: p(21.95, 83), control2: p(22.1, 83.78))
-    path.addCurve(to: p(69.93, 92.84), control1: p(38.87, 97.75), control2: p(55.04, 100))
-    path.addCurve(to: p(94.87, 42.14), control1: p(88.07, 84.13), control2: p(99.11, 61.74))
-    path.addCurve(to: p(91.05, 38.95), control1: p(93.67, 36.59), control2: p(93.81, 36.7))
+
+    path.move(to: p(83, 416))
+    path.addCurve(to: p(149, 360), control1: p(107, 398), control2: p(130, 384))
+    path.addCurve(to: p(253, 200), control1: p(185, 310), control2: p(220, 253))
+    path.addCurve(to: p(249, 183), control1: p(257, 191), control2: p(258, 187))
+    path.addCurve(to: p(220, 181), control1: p(239, 183), control2: p(231, 181))
+    path.addCurve(to: p(220, 173), control1: p(217, 180), control2: p(216, 173))
+    path.addCurve(to: p(326, 163), control1: p(255, 169), control2: p(290, 167))
+    path.addCurve(to: p(330, 193), control1: p(344, 161), control2: p(336, 185))
+    path.addCurve(to: p(185, 406), control1: p(286, 267), control2: p(235, 336))
+    path.addCurve(to: p(109, 450), control1: p(167, 430), control2: p(138, 444))
+    path.addCurve(to: p(96, 432.5), control1: p(104, 444), control2: p(100, 438))
+    path.addCurve(to: p(83, 416), control1: p(91, 426), control2: p(88, 421))
     path.closeSubpath()
     return path
 }
 
-let emblem = starixsEmblemPath()
+func starDiveStarPath() -> CGPath {
+    let path = CGMutablePath()
+    func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: x, y: y) }
+    path.move(to: p(412, 162.4))
+    path.addCurve(to: p(453.6, 204), control1: p(412, 185.696), control2: p(430.304, 204))
+    path.addCurve(to: p(412, 245.6), control1: p(430.304, 204), control2: p(412, 222.304))
+    path.addCurve(to: p(370.4, 204), control1: p(412, 222.304), control2: p(393.696, 204))
+    path.addCurve(to: p(412, 162.4), control1: p(393.696, 204), control2: p(412, 185.696))
+    path.closeSubpath()
+    return path
+}
 
+let bodyPath = starDiveBodyPath()
+let starPath = starDiveStarPath()
+
+func drawGradientEmblem(in context: CGContext, box: CGRect) {
+    let scale = min(box.width, box.height) / 524
+    let ox = box.midX - 278 * scale
+    let oy = box.midY - 300 * scale
+    context.saveGState()
+    context.translateBy(x: ox, y: oy)
+    context.scaleBy(x: scale, y: scale)
+
+    context.saveGState()
+    context.addPath(bodyPath)
+    context.clip()
+    let inkGrad = CGGradient(
+        colorsSpace: cs,
+        colors: [color(0x5776C0), color(0x4456A1), color(0x514283)] as CFArray,
+        locations: [0, 0.5, 1]
+    )!
+    context.drawLinearGradient(
+        inkGrad,
+        start: CGPoint(x: 111, y: 81),
+        end: CGPoint(x: 426, y: 503),
+        options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+    )
+    context.restoreGState()
+
+    context.setFillColor(color(0x596BD0))
+    context.addPath(starPath)
+    context.fillPath()
+    context.restoreGState()
+}
+
+/// Pearl-white squircle OS app bundle icon carrying the indigo-violet gradient emblem.
 func icon(at pixels: Int) -> Data {
     let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: pixels, pixelsHigh: pixels, bitsPerSample: 8,
                                samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
@@ -98,45 +131,54 @@ func icon(at pixels: Int) -> Data {
     context.translateBy(x: 0, y: p)
     context.scaleBy(x: p / 1024, y: -p / 1024)
     let small = pixels < 64
-    let pad: CGFloat = small ? 62 : 96
+    let pad: CGFloat = small ? 60 : 96
     let frame = CGRect(x: pad, y: pad, width: 1024 - 2*pad, height: 1024 - 2*pad)
     let shape = tile(in: frame)
+
     context.saveGState()
-    context.setShadow(offset: CGSize(width: 0, height: -p * 0.016), blur: p * 0.026, color: color(0x000000, 0.34))
-    context.setFillColor(color(0x14151B))
+    context.setShadow(offset: CGSize(width: 0, height: -p * 0.014), blur: p * 0.024, color: color(0x262949, 0.20))
+    context.setFillColor(color(0xFAFBFF))
     context.addPath(shape)
     context.fillPath()
     context.restoreGState()
+
     context.saveGState()
     context.addPath(shape)
     context.clip()
-    let base = CGGradient(colorsSpace: cs, colors: [color(0x22242C), color(0x15161C), color(0x0D0E13)] as CFArray,
-                          locations: [0, 0.48, 1])!
-    context.drawLinearGradient(base, start: .init(x: 240, y: 96), end: .init(x: 784, y: 940),
+    let base = CGGradient(colorsSpace: cs, colors: [color(0xFFFFFF), color(0xF6F7FE), color(0xECEEFB)] as CFArray,
+                          locations: [0, 0.56, 1])!
+    context.drawLinearGradient(base, start: .init(x: 200, y: 96), end: .init(x: 824, y: 940),
                                options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
     if !small {
-        let sheen = CGGradient(colorsSpace: cs, colors: [color(0xFFFFFF, 0.11), color(0xFFFFFF, 0.0)] as CFArray,
-                               locations: [0, 1])!
-        context.drawRadialGradient(sheen, startCenter: .init(x: 360, y: 240), startRadius: 0,
-                                   endCenter: .init(x: 360, y: 240), endRadius: 560, options: [])
+        let glow = CGGradient(colorsSpace: cs, colors: [color(0x8899FF, 0.14), color(0x8899FF, 0.0)] as CFArray,
+                              locations: [0, 1])!
+        context.drawRadialGradient(glow, startCenter: .init(x: 740, y: 220), startRadius: 0,
+                                   endCenter: .init(x: 740, y: 220), endRadius: 480, options: [])
     }
-    let glyphSide: CGFloat = small ? 660 : 570
-    let glyphOrigin = (1024 - glyphSide) / 2
-    context.saveGState()
-    if !small {
-        context.setShadow(offset: CGSize(width: 0, height: -p * 0.012), blur: p * 0.022, color: color(0x000000, 0.35))
-    }
-    context.translateBy(x: glyphOrigin, y: glyphOrigin)
-    context.scaleBy(x: glyphSide / 100, y: glyphSide / 100)
-    context.setFillColor(color(0xF0F0ED))
-    context.addPath(emblem)
-    context.fillPath()
+    let glyphSide: CGFloat = small ? 720 : 620
+    let glyphBox = CGRect(x: (1024 - glyphSide) / 2, y: (1024 - glyphSide) / 2, width: glyphSide, height: glyphSide)
+    drawGradientEmblem(in: context, box: glyphBox)
     context.restoreGState()
-    context.restoreGState()
+
     context.addPath(shape)
-    context.setStrokeColor(color(0xFFFFFF, small ? 0.14 : 0.18))
-    context.setLineWidth(max(1.8, 360 / p))
+    context.setStrokeColor(color(0x5763A8, small ? 0.24 : 0.20))
+    context.setLineWidth(max(2.0, 380 / p))
     context.strokePath()
+    return rep.representation(using: .png, properties: [:])!
+}
+
+/// Pure transparent-background adaptive emblem PNG (zero square box) for in-app UI & repo mark.
+func transparentMark(at pixels: Int) -> Data {
+    let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: pixels, pixelsHigh: pixels, bitsPerSample: 8,
+                               samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+    let context = NSGraphicsContext(bitmapImageRep: rep)!.cgContext
+    let p = CGFloat(pixels)
+    context.setShouldAntialias(true)
+    context.interpolationQuality = .high
+    context.translateBy(x: 0, y: p)
+    context.scaleBy(x: 1, y: -1)
+    let pad = p * 0.03
+    drawGradientEmblem(in: context, box: CGRect(x: pad, y: pad, width: p - 2 * pad, height: p - 2 * pad))
     return rep.representation(using: .png, properties: [:])!
 }
 
@@ -177,21 +219,25 @@ if args.contains("--all") {
     }
     for px in sizes { ico.append(images[px]!) }
     try ico.write(to: root.appendingPathComponent("clients/windows/packaging/StarDive.ico"))
-    try images[512]!.write(to: root.appendingPathComponent("assets/stardive-mark.png"))
+    try ico.write(to: root.appendingPathComponent("clients/windows-app/src-tauri/icon.ico"))
+    try transparentMark(at: 512).write(to: root.appendingPathComponent("assets/stardive-mark.png"))
+    try transparentMark(at: 128).write(to: root.appendingPathComponent("clients/windows-app/ui/mark.png"))
     let svg = ##"""
-    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="16 38 524 524" width="128" height="128">
       <title>StarDive</title>
       <defs>
-        <linearGradient id="tile" x1="18%" y1="4%" x2="82%" y2="96%">
-          <stop offset="0%" stop-color="#22242c"/>
-          <stop offset="48%" stop-color="#15161c"/>
-          <stop offset="100%" stop-color="#0d0e13"/>
+        <linearGradient id="sd-ink" gradientUnits="userSpaceOnUse" x1="111" y1="81" x2="426" y2="503">
+          <stop stop-color="#5776c0"/>
+          <stop offset=".5" stop-color="#4456a1"/>
+          <stop offset="1" stop-color="#514283"/>
         </linearGradient>
       </defs>
-      <rect x="7" y="7" width="114" height="114" rx="28" fill="url(#tile)" stroke="#383b46" stroke-width="1"/>
-      <g transform="translate(28,28) scale(0.72)">
-        <path fill="#f0f0ed" d="M46.41 2.39 C18.94 6.39 0.89 36.7 10.16 63.3 C10.95 65.52 11.1 65.48 15.05 61.58 C20.34 56.39 20.5 56.11 19.7 53.65 C17.22 45.73 19.74 32.48 25.39 24.07 C40.99 0.83 71.56 0.39 89.24 23.11 C90.76 25.04 89.86 23.18 87.96 20.37 C78.72 6.85 62.89 0 46.41 2.39 Z M76.54 23.18 C75.74 25.95 74.22 27.74 71.67 29.03 C69.6 30.02 69.07 30.71 70.32 30.71 C72.68 30.71 75.62 33.9 76.82 37.71 C77.07 38.47 77.73 38.54 77.73 37.81 C77.73 35.8 80.7 32.24 83.36 31.07 C85.24 30.23 85.4 29.83 83.98 29.51 C81.54 28.99 78.35 25.52 77.87 22.87 C77.52 21.09 77.14 21.2 76.54 23.18 Z M53.68 21.96 C48.95 22.94 39.67 25.36 39.67 25.56 C39.67 25.74 40.6 25.88 41.76 25.88 C45.21 25.88 47.17 27.05 46.77 28.89 C46.59 29.72 39.47 40.03 26.04 58.91 C21.92 64.68 17.88 69 15.22 70.49 C13.35 71.54 13.35 71.5 15.67 75.2 C18.43 79.67 17.99 79.42 21.76 78.14 C30.58 75.06 30.99 74.58 50.22 46.28 C52.47 42.97 55.92 37.96 57.87 35.18 C63.95 26.5 64.3 25.74 62.99 23.84 C61.77 22.1 57.25 21.2 53.68 21.96 Z M91.05 38.95 C87.72 41.66 77.41 49.36 74.79 51.13 C67.93 55.72 67.21 55.35 60.95 43.59 C59.66 41.23 59.91 41.09 56.39 46.17 C50.04 55.38 50.43 53.72 53.68 58.94 C59.87 68.81 64.27 68.31 81.15 55.86 C83.94 53.79 84.02 53.79 83.75 56.55 C83.32 60.68 81.98 65.25 79.8 69.64 C69.07 91.46 46.31 97.89 25.28 85.03 C21.95 83 22.1 83.78 25.55 86.66 C38.87 97.75 55.04 100 69.93 92.84 C88.07 84.13 99.11 61.74 94.87 42.14 C93.67 36.59 93.81 36.7 91.05 38.95 Z"/>
+      <g fill="url(#sd-ink)">
+        <path d="M476 187C432 111 355 75 278 74 153 75 52 176 52 299 53 328 58 353 68 379 82 367 94 358 106 347 99 335 96 322 96 310 97 193 187 96 304 96 371 96 433 126 476 187Z"/>
+        <path d="M313 266C325 280 333 295 344 307 351 318 361 314 371 309 409 284 449 256 487 231 498 256 504 283 503 311 503 432 396 526 278 527 219 527 167 501 118 463 160 493 200 506 249 506 349 504 448 435 441 324 441 315 432 319 426 322 400 340 374 361 344 375 319 380 293 347 278 330 290 308 302 288 313 266Z"/>
+        <path d="M83 416C107 398 130 384 149 360 185 310 220 253 253 200 257 191 258 187 249 183 239 183 231 181 220 181 217 180 216 173 220 173 255 169 290 167 326 163 344 161 336 185 330 193 286 267 235 336 185 406 167 430 138 444 109 450 104 444 100 438 96 432.5 91 426 88 421 83 416Z"/>
       </g>
+      <path fill="#596bd0" d="M412 162.4C412 185.696 430.304 204 453.6 204C430.304 204 412 222.304 412 245.6C412 222.304 393.696 204 370.4 204C393.696 204 412 185.696 412 162.4Z"/>
     </svg>
     """##
     try (svg + "\n").write(to: root.appendingPathComponent("clients/linux/packaging/stardive.svg"), atomically: true, encoding: .utf8)
@@ -215,7 +261,7 @@ func installerArtwork(banner: Bool) throws {
     cg.interpolationQuality = .high
     let center = CGPoint(x: banner ? 456 : 79, y: banner ? 29 : 169)
     let area = CGRect(x: banner ? 324 : 0, y: 0, width: 169, height: height)
-    let tint = CGGradient(colorsSpace: cs, colors: [color(0xFFFFFF), color(0xF1F3F8), color(0xE1E5EF)] as CFArray,
+    let tint = CGGradient(colorsSpace: cs, colors: [color(0xFFFFFF), color(0xF5F6FE), color(0xECEEFB)] as CFArray,
                           locations: [0, 0.55, 1])!
     cg.saveGState()
     cg.clip(to: area)
@@ -228,13 +274,17 @@ func installerArtwork(banner: Bool) throws {
     for i in 0..<4 {
         let radius = CGFloat(banner ? 36 + i * 11 : 78 + i * 23)
         cg.setLineWidth(0.65)
-        cg.setStrokeColor(color(0x181A22, 0.14))
+        cg.setStrokeColor(color(0x5763A8, 0.16))
         cg.strokeEllipse(in: CGRect(x: -radius, y: -radius * 0.68, width: 2 * radius, height: radius * 1.36))
     }
     cg.restoreGState()
-    let side: CGFloat = banner ? 46 : 128
-    cg.setShadow(offset: CGSize(width: 0, height: banner ? -1 : -5), blur: banner ? 3 : 10, color: color(0x000000, 0.22))
-    cg.draw(badgeArtwork, in: CGRect(x: center.x - side / 2, y: center.y - side / 2, width: side, height: side))
+    let side: CGFloat = banner ? 44 : 120
+    cg.saveGState()
+    cg.translateBy(x: 0, y: CGFloat(height))
+    cg.scaleBy(x: 1, y: -1)
+    let flippedY = CGFloat(height) - center.y
+    drawGradientEmblem(in: cg, box: CGRect(x: center.x - side / 2, y: flippedY - side / 2, width: side, height: side))
+    cg.restoreGState()
     cg.restoreGState()
     let padded = (width * 3 + 3) & ~3
     var bmp = Data([0x42, 0x4d])

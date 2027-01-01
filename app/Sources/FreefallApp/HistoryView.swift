@@ -102,7 +102,7 @@ struct HistoryView: View {
         let completed = visible.filter(\.landed).count
         return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
-                SeedMark(size: 22)
+                SeedMark(size: 24, animated: true)
                 Text(tr("任务记录", "History")).font(.system(size: 18, weight: .semibold)).tracking(-0.2).accessibilityAddTraits(.isHeader)
                 Spacer()
                 if !Self.searchTerm(query).isEmpty {

@@ -8,6 +8,7 @@ struct AgentIsland: View {
     @ObservedObject var session: IslandSession
     @ObservedObject var state: AppState
     @FocusState private var typing: Bool
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.onboardingStatic) private var still
     @ViewState private var panelDragActive = false
     init(session: IslandSession) {
@@ -66,7 +67,8 @@ struct AgentIsland: View {
         .frame(width: session.size.width, height: session.size.height)
         .background {
             shape
-                .fill(P.midnight)
+                .fill(LinearGradient(colors: [P.islandSurfaceStart, P.islandSurfaceEnd],
+                                     startPoint: .topLeading, endPoint: .bottomTrailing))
                 .contentShape(shape)
                 .onTapGesture(count: 2) {
                     guard session.hasCustomPosition, phase != .typing else { return }
@@ -74,22 +76,21 @@ struct AgentIsland: View {
                 }
         }
         .gesture(panelDragGesture, including: (phase == .typing || phase == .hidden) ? .subviews : .all)
-        .overlay(shape.strokeBorder(phase == .invitation ? P.signal.opacity(0.66) : Color.white.opacity(0.19),
-                                    lineWidth: phase == .invitation ? 1.1 : 0.75)
+        .overlay(shape.strokeBorder(phase == .invitation ? P.islandAccent.opacity(0.60) : P.islandBorder,
+                                    lineWidth: phase == .invitation ? 1.1 : 0.85)
             .allowsHitTesting(false))
         .overlay(alignment: .topLeading) {
             if phase != .hidden && !inPlaceTyping {
                 IslandMark(signal: session.signal, level: state.micBars,
-                           background: P.midnight,
-                           ink: .white,
+                           background: P.islandSurface,
+                           ink: P.islandAccent,
                            still: still)
                     .offset(x: 16, y: session.showsStarterRow ? 15 : session.size.height / 2 - 13)
                     .allowsHitTesting(false)
             }
         }
         .clipShape(shape)
-        .foregroundStyle(Color.white).tint(P.signal)
-        .environment(\.colorScheme, .dark)
+        .foregroundStyle(P.islandInk).tint(P.islandAccent)
         .onHover { inside in
             session.hover(inside)
         }
@@ -165,11 +166,11 @@ struct AgentIsland: View {
                 Text(ListeningGuidance.pausedHeadline)
                     .font(phase == .invitation ? T.headline : T.title)
                     .lineLimit(1).minimumScaleFactor(0.82)
-                VoiceprintWave(active: false, level: nil, onDark: true, still: still)
+                VoiceprintWave(active: false, level: nil, onDark: colorScheme == .dark, still: still)
             }
             if phase != .invitation {
                 Text(pausedCaption)
-                    .font(T.caption).foregroundStyle(P.ink2)
+                    .font(T.caption).foregroundStyle(P.islandInk2)
                     .lineLimit(1).minimumScaleFactor(0.85)
             }
         }
@@ -243,7 +244,7 @@ struct AgentIsland: View {
                         Button { session.submit() } label: {
                             Image(systemName: "arrow.up.circle.fill")
                                 .font(.system(size: 20))
-                                .foregroundStyle(empty ? P.ink3 : P.signal)
+                                .foregroundStyle(empty ? P.ink3 : P.islandAccent)
                         }
                         .buttonStyle(.plain)
                         .disabled(empty)
@@ -251,10 +252,10 @@ struct AgentIsland: View {
                     }
                     .padding(.leading, 12).padding(.trailing, 7)
                     .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36)
-                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .background(P.islandInputBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75)
+                            .strokeBorder(P.islandInputBorder, lineWidth: 0.75)
                     )
                     if !confirming || state.pendingDecision?.voice == true { typeButton }
                     more
@@ -291,20 +292,20 @@ struct AgentIsland: View {
                             .font(T.title).lineLimit(1).minimumScaleFactor(0.82)
                         if state.live || paused {
                             VoiceprintWave(active: state.live && state.liveReady && state.menuBarMicWarning == nil,
-                                           level: state.micBars, onDark: true, still: still)
+                                           level: state.micBars, onDark: colorScheme == .dark, still: still)
                         }
                     }
                     if session.corner?.phase == .approval {
                         Text(state.decisionHint)
-                            .font(T.caption).foregroundStyle(P.ink2).lineLimit(1).minimumScaleFactor(0.85)
+                            .font(T.caption).foregroundStyle(P.islandInk2).lineLimit(1).minimumScaleFactor(0.85)
                     } else if paused {
                         Text(pausedCaption)
-                            .font(T.caption).foregroundStyle(P.ink2).lineLimit(1).minimumScaleFactor(0.85)
+                            .font(T.caption).foregroundStyle(P.islandInk2).lineLimit(1).minimumScaleFactor(0.85)
                     } else if state.live && state.liveReady && (state.micBars != nil || state.hostedVoice) && state.menuBarMicWarning == nil {
                         Text(state.turnProgress == .done || state.turnProgress == .question
                              ? signalDescription
                              : state.liveConfirmationNote ?? ListeningGuidance.listeningCaption)
-                            .font(T.caption).foregroundStyle(P.ink2).lineLimit(1).minimumScaleFactor(0.85)
+                            .font(T.caption).foregroundStyle(P.islandInk2).lineLimit(1).minimumScaleFactor(0.85)
                     }
                 }
                 .allowsHitTesting(false)
@@ -324,14 +325,14 @@ struct AgentIsland: View {
                             : session.signal == .thinking ? tr("正在理解", "Processing")
                             : tr("正在执行", "Working")).font(T.title)
                         if state.live && state.liveReady && state.menuBarMicWarning == nil {
-                            VoiceprintWave(active: true, level: state.micBars, onDark: true, still: still)
+                            VoiceprintWave(active: true, level: state.micBars, onDark: colorScheme == .dark, still: still)
                         } else if isPausedListening {
-                            VoiceprintWave(active: false, level: nil, onDark: true, still: still)
+                            VoiceprintWave(active: false, level: nil, onDark: colorScheme == .dark, still: still)
                         }
                     }
                     if !message.isEmpty {
                         Text(message)
-                            .font(T.callout).foregroundStyle(P.ink2).lineLimit(1).truncationMode(.middle)
+                            .font(T.callout).foregroundStyle(P.islandInk2).lineLimit(1).truncationMode(.middle)
                     }
                 }
                 .allowsHitTesting(false)
@@ -378,12 +379,12 @@ struct AgentIsland: View {
         } label: {
             Image(systemName: "mic.fill")
                 .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(P.signal)
+                .foregroundStyle(Color.white)
                 .frame(width: 28, height: 28)
-                .background(P.signal.opacity(0.16), in: Circle())
+                .background(P.islandAccentFill, in: Circle())
                 .overlay(
                     Circle().strokeBorder(
-                        P.signal.opacity(0.42),
+                        P.islandAccent.opacity(0.32),
                         lineWidth: 0.75
                     )
                 )
@@ -440,12 +441,12 @@ struct AgentIsland: View {
         } label: {
             Image(systemName: "mic.slash.fill")
                 .font(.system(size: 12.5, weight: .semibold))
-                .foregroundStyle(P.danger.opacity(0.92))
+                .foregroundStyle(P.islandAccent)
                 .frame(width: 28, height: 28)
-                .background(P.danger.opacity(0.16), in: Circle())
+                .background(P.islandControlBg, in: Circle())
                 .overlay(
                     Circle().strokeBorder(
-                        P.danger.opacity(0.42),
+                        P.islandControlBorder,
                         lineWidth: 0.75
                     )
                 )
@@ -486,7 +487,7 @@ struct AgentIsland: View {
         HStack(spacing: 6) {
             Text(state.mode.title)
                 .font(T.caption.weight(.medium))
-                .foregroundStyle(Color.white.opacity(0.82))
+                .foregroundStyle(P.islandInk2)
                 .help(state.mode.note)
                 .fixedSize()
             ForEach(AppState.starterTasks) { item in
@@ -496,11 +497,11 @@ struct AgentIsland: View {
                     Text(item.title)
                         .font(.system(size: 12, weight: .medium))
                         .lineLimit(1)
-                        .foregroundStyle(Color.white.opacity(0.92))
+                        .foregroundStyle(P.islandInk)
                         .padding(.horizontal, 10)
                         .frame(height: 26)
-                        .background(Color.white.opacity(0.10), in: Capsule())
-                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.20), lineWidth: 0.75))
+                        .background(P.islandChipBg, in: Capsule())
+                        .overlay(Capsule().strokeBorder(P.islandChipBorder, lineWidth: 0.75))
                         .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
@@ -513,7 +514,7 @@ struct AgentIsland: View {
             } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(Color.white.opacity(0.56))
+                    .foregroundStyle(P.islandInk2)
                     .frame(width: 22, height: 22)
                     .contentShape(Circle())
             }
@@ -664,9 +665,9 @@ struct AgentIsland: View {
             Button { session.toggleEditing() } label: {
                 Image(systemName: "keyboard")
                     .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(P.signal)
+                    .foregroundStyle(P.islandAccent)
                     .frame(width: 28, height: 28)
-                    .background(P.signal.opacity(0.16), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .background(P.islandControlBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -706,9 +707,9 @@ private struct VoiceprintWave: View {
 
     private var barColor: Color {
         if active {
-            return onDark ? P.signal : P.accent
+            return P.islandAccent
         }
-        return onDark ? Color.white.opacity(0.34) : P.ink3.opacity(0.55)
+        return onDark ? Color.white.opacity(0.34) : P.ink3.opacity(0.50)
     }
 
     var body: some View {
