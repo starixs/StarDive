@@ -244,6 +244,30 @@ pub fn windows() -> Vec<(isize, WindowInfo)> {
     winlist::window_infos(&raw_windows(), &start_time)
 }
 
+/// All top-level HWNDs owned by `pid` (including minimized/hidden sibling windows),
+/// used to snapshot pre-existing windows before a quit chord so restoring a minimized
+/// sibling window is never misclassified as a newly opened confirmation modal.
+pub(crate) fn all_owned_hwnds(pid: u32) -> std::collections::HashSet<isize> {
+    raw_windows()
+        .into_iter()
+        .filter(|w| winlist::owner(w).0 == pid)
+        .map(|w| w.hwnd)
+        .collect()
+}
+
+/// True when `h` is a visible, non-cloaked, non-iconic, non-toolwindow, non-empty
+/// top-level window eligible to be classified as a newly shown confirmation modal.
+pub(crate) fn is_visible_modal_candidate(h: HWND) -> bool {
+    let w = raw_window(h);
+    w.visible
+        && !w.cloaked
+        && !w.iconic
+        && !w.tool
+        && !winlist::is_ime_tool_overlay(&w)
+        && w.bounds[2] > w.bounds[0]
+        && w.bounds[3] > w.bounds[1]
+}
+
 /// Foreground window's owning app instance (Store apps resolved via CoreWindow).
 pub fn frontmost() -> Option<TargetBinding> {
     // SAFETY: plain read-only query of the current foreground HWND.
