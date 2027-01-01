@@ -12,8 +12,33 @@ class PinnedSurfacePanel: NSPanel {
     override var canBecomeKey: Bool { false }
 
     var onFrameChanged: ((NSRect) -> Void)?
+    private var agentPassThroughDepth = 0
 
-    init(rootView: AnyView) {
+    func applyMouseEventsPolicy() {
+        ignoresMouseEvents = agentPassThroughDepth > 0
+    }
+
+    func setAgentPassThrough(_ active: Bool, probePoint: CGPoint?) -> Bool {
+        if active {
+            agentPassThroughDepth += 1
+            applyMouseEventsPolicy()
+            CATransaction.flush()
+            return true
+        } else {
+            agentPassThroughDepth = max(0, agentPassThroughDepth - 1)
+            applyMouseEventsPolicy()
+            return true
+        }
+    }
+
+    func isAgentPassThroughCommitted(probePoint: CGPoint?) -> Bool {
+        guard isVisible, windowNumber > 0 else { return true }
+        let candidate = probePoint.map(Displays.toAppKit)
+        let appKitPoint = candidate.flatMap { frame.contains($0) ? $0 : nil } ?? NSPoint(x: frame.midX, y: frame.midY)
+        return NSWindow.windowNumber(at: appKitPoint, belowWindowWithWindowNumber: 0) != windowNumber
+    }
+
+    init(rootView: AnyView, sharingType: NSWindow.SharingType = .none) {
         let host = FirstMouseHostingView(rootView: rootView)
         host.sizingOptions = [.intrinsicContentSize]
         super.init(
@@ -30,7 +55,9 @@ class PinnedSurfacePanel: NSPanel {
         isReleasedWhenClosed = false
         hidesOnDeactivate = false
         isMovableByWindowBackground = true
-        sharingType = .none
+        if sharingType != .readOnly {
+            self.sharingType = sharingType
+        }
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         animationBehavior = .none
         contentView = host
@@ -47,6 +74,8 @@ class PinnedSurfacePanel: NSPanel {
 
     override func setFrame(_ frameRect: NSRect, display flag: Bool) {
         super.setFrame(frameRect, display: flag)
+        guard let cls = object_getClass(self) as? NSWindow.Type,
+              cls.isSubclass(of: PinnedSurfacePanel.self) else { return }
         if isVisible {
             onFrameChanged?(frameRect)
         }
@@ -84,9 +113,12 @@ final class PinnedSurfaceController {
         }
     }
 
+    private var ownerToken: UInt { UInt(bitPattern: ObjectIdentifier(self)) }
+
     deinit {
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
         OwnWindows.setTakingClicks([], source: "pinned_surfaces")
+        OwnWindows.unregisterPassThrough(key: "pinned_surfaces", owner: UInt(bitPattern: ObjectIdentifier(self)))
     }
 
     static func topRightFrame(size: CGSize, visible: NSRect) -> NSRect {
@@ -103,35 +135,65 @@ final class PinnedSurfaceController {
         return visible.contains(below) ? below : nil
     }
 
+    private func publishPinnedGeometry(_ panel: PinnedSurfacePanel, rect: NSRect) {
+        let quartz = Displays.toQuartz(rect)
+        OwnWindows.setTakingClicks([quartz], source: "pinned_surfaces")
+        OwnWindows.registerPassThrough(
+            key: "pinned_surfaces",
+            owner: ownerToken,
+            windowNumber: panel.windowNumber,
+            frame: quartz,
+            isCommitted: { [weak panel] probe in
+                MainActor.assumeIsolated {
+                    panel?.isAgentPassThroughCommitted(probePoint: probe) ?? true
+                }
+            }
+        ) { [weak panel] active, probe in
+            MainActor.assumeIsolated {
+                panel?.setAgentPassThrough(active, probePoint: probe) ?? true
+            }
+        }
+    }
+
+    private func clearPinnedGeometry() {
+        OwnWindows.setTakingClicks([], source: "pinned_surfaces")
+        OwnWindows.unregisterPassThrough(key: "pinned_surfaces", owner: ownerToken)
+    }
+
     private func sync(entries: [SurfaceStore.Entry]) {
         if entries.isEmpty {
             panel?.orderOut(nil)
             userDraggedOrigin = nil
-            OwnWindows.setTakingClicks([], source: "pinned_surfaces")
+            clearPinnedGeometry()
             return
         }
         let panel = ensurePanel()
         guard reposition(panel: panel) else {
             panel.orderOut(nil)
-            OwnWindows.setTakingClicks([], source: "pinned_surfaces")
+            clearPinnedGeometry()
             return
         }
+        panel.applyMouseEventsPolicy()
         if !panel.isVisible {
             panel.orderFrontRegardless()
         }
-        OwnWindows.setTakingClicks([Displays.toQuartz(panel.frame)], source: "pinned_surfaces")
+        publishPinnedGeometry(panel, rect: panel.frame)
     }
 
     private func ensurePanel() -> PinnedSurfacePanel {
         if let panel { return panel }
         let view = PinnedSurfaceStackView(store: store)
         let created = PinnedSurfacePanel(rootView: AnyView(view))
-        created.onFrameChanged = { [weak self] rect in
+        created.onFrameChanged = { [weak self, weak created] rect in
             guard let self else { return }
             if !self.isProgrammaticMove {
                 self.userDraggedOrigin = rect.origin
             }
-            OwnWindows.setTakingClicks([Displays.toQuartz(rect)], source: "pinned_surfaces")
+            if let created {
+                self.publishPinnedGeometry(created, rect: rect)
+            } else {
+                OwnWindows.setTakingClicks([Displays.toQuartz(rect)], source: "pinned_surfaces")
+            }
         }
         panel = created
         return created
