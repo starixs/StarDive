@@ -533,7 +533,18 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   assert.equal(await page.isVisible("#speechModeRow"),false);
   assert.equal(await page.isVisible("#localAsr"),false);
   assert.equal(await page.isVisible("#languageRow"),false);
-  assert.equal(await page.isVisible("#voiceOutputSection"),false);
+  assert.equal(await page.isVisible("#voiceOutputSection"),true);
+  assert.equal(await page.innerText("#voiceOutputTitle"),"语音回复");
+  assert.equal(await page.innerText("#readLabel"),"语音回复");
+  assert.equal(await page.isVisible("#voiceName"),false);
+  assert.equal(await page.isVisible("#voiceRate"),false);
+  assert.equal(await page.isChecked("#read"),false);
+  await page.click("#read");
+  assert.equal(await page.isChecked("#read"),true);
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).read),true);
+  await page.click("#read");
+  assert.equal(await page.isChecked("#read"),false);
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).read),false);
   assert.equal(await page.evaluate(()=>calls.includes("asr_model")),false);
   await snap("voice-official");
   // Cancelling while access is pending must also release a late microphone track.
@@ -673,13 +684,13 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.click("#voiceDelete");
   await page.waitForFunction(()=>!owner.enrolled);
   assert.equal(await page.inputValue("#speaker"),"off");
-  // Legacy prefs (ark / local-live / read / overlayVisible / speechLanguage / scope:app / pointer:true) auto-converge on reload.
+  // Legacy prefs (ark / local-live / overlayVisible / speechLanguage / scope:app / pointer:true) auto-converge on reload, while user's voice-reply toggle (read:true) is preserved.
   await page.evaluate(()=>{
     localStorage.prefs=JSON.stringify({...JSON.parse(localStorage.prefs),scope:"app",target:"123,456",label:"旧应用",provider:"ark",speech:"local-live",read:true,overlayVisible:true,speechLanguage:"zh",pointer:true});
   });
   await page.reload();
   await page.click('[data-jump="2"]');
-  assert.deepEqual(await page.evaluate(()=>{const p=JSON.parse(localStorage.prefs);return [p.scope,p.target,p.provider,p.speech,p.read,p.overlayVisible,p.speechLanguage,p.pointer]}),["screen","pointer","raixis","raixis-live",false,false,"",false]);
+  assert.deepEqual(await page.evaluate(()=>{const p=JSON.parse(localStorage.prefs);return [p.scope,p.target,p.provider,p.speech,p.read,p.overlayVisible,p.speechLanguage,p.pointer]}),["screen","pointer","raixis","raixis-live",true,false,"",false]);
   assert.equal(await page.isVisible("#raixisPanel"),true);
   // Booting Settings with legacy pointer:true / pointer_visual:true must not crash, keeps #pointer absent, strips pointer_visual, normalizes pointer=false, and never sends them.
   await page.evaluate(()=>{

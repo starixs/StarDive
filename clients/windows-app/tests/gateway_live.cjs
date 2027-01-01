@@ -263,7 +263,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
      handlers["voice-toggle"]();
    });
    await page.waitForFunction(()=>window.req,null,{timeout:4000});
-   assert.equal(await page.evaluate(()=>req.read),!isOfficial);
+   assert.equal(await page.evaluate(()=>req.read),true);
    await page.evaluate(()=>{
      if(!oldJournal||req.journalId===oldJournal||Date.now()>=oldCard.expiresAtMs)throw Error("invalid stale-card fixture");
      handlers.confirm_request({payload:oldCard});
@@ -287,7 +287,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
      report("state",{on:true});
      output({read:false});
    });
-   assert.deepEqual(await page.evaluate(()=>window.playback||[]),isOfficial?[]:[true,false]);
+   assert.deepEqual(await page.evaluate(()=>window.playback||[]),[true,false]);
    await page.evaluate(()=>{handlers.cancel();finishLive();});
    await page.waitForFunction(()=>!document.querySelector("#mic").disabled);
   // A double Escape consumes both presses. A cancellation also clears

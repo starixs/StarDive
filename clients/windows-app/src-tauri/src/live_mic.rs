@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use freefall_client_core::{Client, transport::Transport};
 
-pub(crate) fn negotiate_playback(official: bool, supported: bool, read: Option<bool>) -> bool {
-    supported && !official && read == Some(true)
+pub(crate) fn negotiate_playback(_official: bool, supported: bool, read: Option<bool>) -> bool {
+    supported && read == Some(true)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -163,8 +163,11 @@ mod tests {
     }
 
     #[test]
-    fn native_playback_requires_an_explicit_preference_and_supported_edition_and_route() {
-        assert!(!negotiate_playback(true, true, Some(true)));
+    fn native_playback_requires_an_explicit_preference_and_supported_route() {
+        assert!(!negotiate_playback(true, true, None));
+        assert!(!negotiate_playback(true, true, Some(false)));
+        assert!(!negotiate_playback(true, false, Some(true)));
+        assert!(negotiate_playback(true, true, Some(true)));
         assert!(!negotiate_playback(false, true, None));
         assert!(!negotiate_playback(false, true, Some(false)));
         assert!(!negotiate_playback(false, false, Some(true)));

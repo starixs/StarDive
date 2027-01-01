@@ -4648,18 +4648,17 @@ fn execute_live(
     let (live_provider, supports_voice, hosted) =
         if speech == "raixis-live" && profile.as_ref().is_some_and(|p| p.signed && p.realtime) {
             if profile.as_ref().is_some_and(|p| p.qwen_realtime) {
-                // Fast-brain defaults to Audio In Only; opt-in `STARDIVE_QWEN_NATIVE_AUDIO=1` enables native playback.
+                // Qwen Realtime supports native playback when the user enables the voice reply switch.
                 (RAIXIS_QWEN_LIVE, qwen_native_audio, true)
             } else {
-                // Seed-Realtime: native WASAPI streaming downlink voice (`speak: true`).
+                // Seed-Realtime: native WASAPI streaming downlink voice when enabled by the user switch.
                 (RAIXIS_REALTIME_LIVE, true, true)
             }
         } else {
             (RAIXIS_SEED, false, false)
         };
 
-    let speak_voice = negotiate_playback(official, supports_voice, req["read"].as_bool())
-        || (live_provider == RAIXIS_QWEN_LIVE && qwen_native_audio);
+    let speak_voice = negotiate_playback(official, supports_voice, req["read"].as_bool());
     crate::log_bridge_note(
         "INFO",
         "live_route",

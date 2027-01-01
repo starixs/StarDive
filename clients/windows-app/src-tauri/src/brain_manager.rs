@@ -63,8 +63,12 @@ pub const EXIT_WITH_APP_ENV: &str = "FREEFALL_EXIT_WITH_APP";
 pub const QWEN_NATIVE_AUDIO_ENV: &str = "STARDIVE_QWEN_NATIVE_AUDIO";
 const VOICE_OPT_IN_FILE: &str = "voice-ab.env";
 
-fn parse_env_bool(raw: &str) -> bool {
-    matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+fn parse_env_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
 }
 
 /// Read whitelisted non-secret voice opt-in flags from an optional local `<root_dir>/voice-ab.env`.
@@ -95,27 +99,36 @@ pub(crate) fn load_voice_opt_in_env(root_dir: &Path) -> BTreeMap<String, String>
         };
         let key = k.trim();
         let val = v.trim();
-        if key.eq_ignore_ascii_case(QWEN_NATIVE_AUDIO_ENV) && parse_env_bool(val) {
-            out.insert(QWEN_NATIVE_AUDIO_ENV.to_string(), "1".to_string());
+        if key.eq_ignore_ascii_case(QWEN_NATIVE_AUDIO_ENV)
+            && let Some(enabled) = parse_env_bool(val)
+        {
+            out.insert(
+                QWEN_NATIVE_AUDIO_ENV.to_string(),
+                if enabled { "1" } else { "0" }.to_string(),
+            );
         }
     }
     out
 }
 
-/// Whether Qwen native voice output is enabled via process env or `<exe_dir>/voice-ab.env`.
+/// Whether Qwen native voice output is supported by this desktop runtime (controlled per-call by the user's switch).
+/// Enabled by default unless explicitly set to `0`/`false`/`no`/`off` via process env or `<exe_dir>/voice-ab.env`.
 pub(crate) fn qwen_native_audio_enabled() -> bool {
-    if std::env::var(QWEN_NATIVE_AUDIO_ENV).is_ok_and(|v| parse_env_bool(&v)) {
-        return true;
+    if let Ok(v) = std::env::var(QWEN_NATIVE_AUDIO_ENV)
+        && let Some(enabled) = parse_env_bool(&v)
+    {
+        return enabled;
     }
     let Ok(exe) = std::env::current_exe() else {
-        return false;
+        return true;
     };
     let Some(root) = exe.parent() else {
-        return false;
+        return true;
     };
     load_voice_opt_in_env(root)
         .get(QWEN_NATIVE_AUDIO_ENV)
-        .is_some_and(|v| parse_env_bool(v))
+        .and_then(|v| parse_env_bool(v))
+        .unwrap_or(true)
 }
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -1328,6 +1341,9 @@ pub fn build_child_env(
     for (k, v) in load_voice_opt_in_env(&paths.root_dir) {
         env.entry(k).or_insert(v);
     }
+    // Allow the desktop Brain to honor the user's per-call voice reply switch out of the box
+    // (actual playback is still gated strictly by each `live.start` request's `speak` boolean).
+    env.entry(QWEN_NATIVE_AUDIO_ENV.into()).or_insert_with(|| "1".into());
 
     for (k, v) in &fingerprint.extra_env {
         let name = k.trim();
@@ -2889,8 +2905,23 @@ mod tests {
             Some("https://custom.example/v1")
         );
 
-        // Optional local voice-ab.env (with or without UTF-8 BOM) may ONLY set whitelisted
-        // non-secret Qwen native voice opt-in; secrets & edition overrides are strictly ignored.
+        // Desktop brain allows per-call user voice switch by default (`STARDIVE_QWEN_NATIVE_AUDIO=1`),
+        // and optional local voice-ab.env (with or without UTF-8 BOM) may ONLY toggle this whitelisted
+        // non-secret flag; secrets & edition overrides are strictly ignored.
+        assert_eq!(env_off.get(QWEN_NATIVE_AUDIO_ENV).map(String::as_str), Some("1"));
+        std::fs::write(
+            paths.root_dir.join(VOICE_OPT_IN_FILE),
+            "\u{feff}STARDIVE_QWEN_NATIVE_AUDIO=0\nSTARDIVE_EDITION=opensource\nARK_API_KEY=leak\nSTARDIVE_NATIVE_VOICE_ROUTE=seed\n",
+        )
+        .unwrap();
+        let env_disabled = build_child_env(&inherited, &paths, &fp_official, &t1, &keys, true);
+        assert_eq!(env_disabled.get(QWEN_NATIVE_AUDIO_ENV).map(String::as_str), Some("0"));
+        assert_eq!(
+            env_disabled.get("STARDIVE_EDITION").map(String::as_str),
+            Some("official")
+        );
+        assert!(!env_disabled.contains_key("ARK_API_KEY"));
+        assert!(!env_disabled.contains_key("STARDIVE_NATIVE_VOICE_ROUTE"));
         std::fs::write(
             paths.root_dir.join(VOICE_OPT_IN_FILE),
             "\u{feff}STARDIVE_QWEN_NATIVE_AUDIO=1\nSTARDIVE_EDITION=opensource\nARK_API_KEY=leak\nSTARDIVE_NATIVE_VOICE_ROUTE=seed\n",

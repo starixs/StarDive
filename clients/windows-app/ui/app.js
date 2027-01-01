@@ -7,7 +7,7 @@ const continuous=p=>p.speech==="raixis-live";
 // Only the playback switch crosses into the native live player. Voice names and rates stay local.
 function sessionOptions({voiceLocal,voiceName,voiceRate,read,micDevice,uiLanguage,dailyUpdates,confirmReviewed,reviewPending,confirmTimeout,overlayVisible,voiceShortcut,taskShortcut,idlePauseMinutes,taskTokenLimit,taskTokenLimitExplicit,externalControl,endpointIntegrityHMAC,pointer,pointer_visual,...options},op) {
   if(op==="task")options.confirmTimeout=confirmTimeout;
-  if(op==="live")options.read=!official&&read===true;
+  if(op==="live")options.read=read===true;
   if(externalControl===true)options.externalControl=true;
   const limit=normalizeTaskTokenLimit(taskTokenLimit);
   if(limit>0){
@@ -299,7 +299,6 @@ function prefs(raw) {
     p.endpointIntegrityHMAC="";
     p.speech="raixis-live";
     p.speechLanguage="";
-    p.read=false;
     p.overlayVisible=false;
   }else if(p.provider==="raixis"){
     p.provider="ollama";
@@ -328,7 +327,7 @@ function stopSpeech(){
 }
 function readReply(text,p,finish){
   stopSpeech();
-  if(!p.read||!text?.trim())return;
+  if(official||!p.read||!text?.trim())return;
   const voices=localVoices();
   const voice=voices.find(v=>v.voiceURI===p.voiceName)||voices.find(v=>v.default)||
     voices.find(v=>v.lang.startsWith("zh"))||voices[0];
@@ -1097,7 +1096,7 @@ function settings(){
   if((legacyPrefs.provider && legacyPrefs.provider!==p.provider)
      || (legacyPrefs.speech && legacyPrefs.speech!==p.speech)
      || ("scope" in legacyPrefs && legacyPrefs.scope!==p.scope)
-     || (official && (legacyPrefs.read || legacyPrefs.overlayVisible || legacyPrefs.speechLanguage))
+     || (official && (legacyPrefs.overlayVisible || legacyPrefs.speechLanguage))
      || Boolean(legacyPrefs.pointer)
      || "pointer_visual" in legacyPrefs
      || "gatewaySpeak" in legacyPrefs){
@@ -1381,7 +1380,16 @@ function settings(){
       }
     }
     $("speechService").hidden=$("localAsr").hidden=official;
-    if($("voiceOutputSection"))$("voiceOutputSection").hidden=official;
+    if($("voiceOutputSection")){
+      $("voiceOutputSection").hidden=false;
+      if($("voiceOutputTitle"))$("voiceOutputTitle").textContent=official?"语音回复":"朗读回复";
+      if($("readLabel"))$("readLabel").textContent=official?"语音回复":"朗读回复";
+      document.querySelectorAll("#voiceOutputSection .replyRow").forEach(row=>{row.hidden=official;});
+      if($("voiceStatus"))$("voiceStatus").hidden=official;
+      if($("replyHint"))$("replyHint").textContent=official
+        ?"开启后，连续语音时直接语音回复；关闭后仅显示文字。通话前开启生效，通话中关闭会立即静音。"
+        :"文字任务和按句语音使用 Windows 本机声音。豆包实时音视频使用服务返回的声音，通话前请先开启。关闭后仍显示文字。";
+    }
     if($("overlayVisibleSection"))$("overlayVisibleSection").hidden=official;
     if($("appNotesSection"))$("appNotesSection").hidden=official;
     if($("runtimeStackInfo"))$("runtimeStackInfo").hidden=official;
@@ -4066,7 +4074,7 @@ function island(){
       if(m.kind==="route"){
         gateway=m.hosted!==true;
         live.gateway=gateway;
-        live.nativePlayback=m.nativePlayback===true&&!official;
+        live.nativePlayback=m.nativePlayback===true;
       }else if(m.kind==="state"){
         connected=m.on;
         live.connected=connected;

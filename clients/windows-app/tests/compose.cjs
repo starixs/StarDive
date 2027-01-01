@@ -1094,4 +1094,96 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     assert.equal(renders.length,rendersBefore,"app_quit must not re-render island");
   }
   console.log("PASS silent app_quit suppresses markDone, completed, state(false), and raixisBalanceRefresh");
+
+  // Official edition voice-reply switch: prefs.read persists, sessionOptions forwards read=true/false for live,
+  // mid-call toggle invokes live_playback without stopping live, and official edition never calls speechSynthesis.
+  {
+    const spokenLines=[];
+    const playbackCalls=[];
+    const liveReqs=[];
+    const events={}, storageListeners=[];
+    const ids={};
+    const makeEl=()=>{
+      const classes=new Set(), children=[];
+      return {
+        value:"",hidden:false,disabled:false,textContent:"",title:"",type:"",children,
+        firstElementChild:{textContent:"",append(){}},lastElementChild:{textContent:""},
+        focus(){},blur(){},dataset:{},setAttribute(){},appendChild(n){children.push(n);},
+        classList:{
+          add(c){classes.add(c);},remove(c){classes.delete(c);},
+          toggle(c,force){const on=force===undefined?!classes.has(c):Boolean(force);if(on)classes.add(c);else classes.delete(c);return on;},
+          contains(c){return classes.has(c);}
+        },
+        replaceChildren(...nodes){children.length=0;children.push(...nodes);},
+        append(...nodes){children.push(...nodes);}
+      };
+    };
+    const pill=makeEl();
+    const getElementById=id=>id==="settings"?null:(ids[id]??=(()=>{const e=makeEl();e.closest=()=>pill;return e;})());
+    let savedPrefs=JSON.stringify({...p,provider:"raixis",speech:"raixis-live",mode:"drive",read:true});
+    const tauri={
+      core:{invoke(name,payload){
+        if(name==="official_build")return {then(fn){fn(true);}};
+        if(name==="journal_ui")return Promise.resolve(true);
+        if(name==="answer_available")return true;
+        if(name==="native_mic_start")return Promise.resolve({ok:true,deviceLabel:"mock"});
+        if(name==="native_mic_stop")return Promise.resolve();
+        if(name==="island_focus"||name==="island_activity"||name==="panel"||name==="live_audio"||name==="set_overlay_visible"||name==="set_voice_shortcut"||name==="set_task_shortcut")return Promise.resolve();
+        if(name==="live_playback"){playbackCalls.push(payload.enabled);return Promise.resolve();}
+        if(name==="request"){
+          if(payload.req?.op==="live"){
+            liveReqs.push(payload.req);
+            return new Promise(()=>{});
+          }
+          if(payload.req?.op==="task")return Promise.resolve({text:"纯文字任务回复",needs_input:false,completed:true});
+          return Promise.resolve({});
+        }
+      }},
+      event:{listen(name,fn){events[name]=fn;return Promise.resolve(()=>{});}}
+    };
+    const ctx={
+      crypto:require("node:crypto"),requestAnimationFrame(){},setTimeout(){},clearTimeout(){},
+      SpeechSynthesisUtterance:class{constructor(t){this.text=t;}},
+      AudioContext:class{
+        constructor(){this.state="running";this.destination={};}
+        async resume(){}
+        close(){this.state="closed";}
+        createScriptProcessor(){return {connect(){},disconnect(){}};}
+        createMediaStreamSource(){return {connect(){return {connect(){}};}};}
+        createBiquadFilter(){return {frequency:{},Q:{},connect(){}};}
+      },
+      btoa,
+      window:{__TAURI__:tauri,speechSynthesis:{getVoices(){return [{name:"Zh",voiceURI:"zh",lang:"zh-CN",localService:true,default:true}];},speak(u){spokenLines.push(u.text);},cancel(){}}},
+      document:{getElementById,createElement:()=>({id:"",hidden:false,textContent:"",dataset:{},setAttribute(){},classList:{add(){},remove(){},toggle(){}},appendChild(){},replaceChildren(){}})},
+      addEventListener(name,fn){if(name==="storage")storageListeners.push(fn);else events[name]=fn;},
+      localStorage:{getItem:key=>key==="prefs"?savedPrefs:null,setItem(k,v){if(k==="prefs")savedPrefs=v;},removeItem(){}},
+      navigator:{mediaDevices:{async getUserMedia(){const t={readyState:"live",enabled:true,stop(){this.readyState="ended";}};return {getTracks(){return [t];},getAudioTracks(){return [t];}};}}}
+    };
+    ctx.globalThis=ctx;
+    vm.runInNewContext(src,ctx);
+    // 1. Official build preserves user-enabled read=true and forwards it in live sessionOptions.
+    assert.equal(ctx.prefs().read,true,"official prefs must preserve user-enabled read=true");
+    assert.equal(ctx.sessionOptions(ctx.prefs(),"live").read,true,"live sessionOptions must forward read=true in official build");
+    // 2. Official build never invokes browser speechSynthesis even when read=true.
+    ctx.readReply("测试朗读",ctx.prefs(),()=>{});
+    assert.deepEqual(spokenLines,[],"official build must never invoke browser speechSynthesis");
+    // 3. Toggling read=false persists and forwards read=false.
+    savedPrefs=JSON.stringify({...p,provider:"raixis",speech:"raixis-live",mode:"drive",read:false});
+    assert.equal(ctx.prefs().read,false);
+    assert.equal(ctx.sessionOptions(ctx.prefs(),"live").read,false);
+    // 4. Mid-call nativePlayback in official build calls live_playback on toggle.
+    savedPrefs=JSON.stringify({...p,provider:"raixis",speech:"raixis-live",mode:"drive",read:true});
+    ids.mic.onclick({isTrusted:true});
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(liveReqs.length,1);
+    assert.equal(liveReqs[0].read,true);
+    const stream=liveReqs[0].stream;
+    events.live({payload:{stream,kind:"route",hosted:true,nativePlayback:true}});
+    events.live({payload:{stream,kind:"state",on:true}});
+    const oldValue=savedPrefs;
+    savedPrefs=JSON.stringify({...p,provider:"raixis",speech:"raixis-live",mode:"drive",read:false});
+    storageListeners.forEach(fn=>fn({key:"prefs",oldValue,newValue:savedPrefs}));
+    assert.deepEqual(playbackCalls,[true,false],"official live session must sync live_playback on connect and mid-call toggle");
+  }
+  console.log("PASS official voice-reply switch persists, negotiates read, syncs live_playback, and blocks speechSynthesis");
 })().catch(error=>{console.error(error);process.exitCode=1});
