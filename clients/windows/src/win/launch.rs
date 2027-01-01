@@ -10,14 +10,14 @@ use crate::catalog as app_catalog;
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::System::Com::{CLSCTX_LOCAL_SERVER, CoCreateInstance};
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Shell::{AO_NONE, ApplicationActivationManager, IApplicationActivationManager};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GA_ROOTOWNER, GWL_STYLE, GetAncestor, GetCursorPos, GetWindowLongPtrW, SW_SHOW, WS_CAPTION, WS_SYSMENU,
-};
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindowAsync,
+    AllowSetForegroundWindow, BringWindowToTop, GA_ROOTOWNER, GWL_STYLE, GetAncestor, GetCursorPos,
+    GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic, SMTO_ABORTIFHUNG, SMTO_NORMAL,
+    SW_RESTORE, SW_SHOW, SendMessageTimeoutW, SetForegroundWindow, ShowWindowAsync, WM_NULL, WS_CAPTION, WS_SYSMENU,
 };
 use windows::core::{HSTRING, PCWSTR};
 
@@ -472,19 +472,101 @@ fn wake_from_shell(name: &str, epoch: LaunchEpoch, display_spec: Option<&str>) -
     Ok(invoked)
 }
 
-fn request_focus(h: HWND) {
+const MAX_FOCUS_ATTEMPTS: u8 = 3;
+const FG_RESPONSIVE_TIMEOUT_MS: u32 = 150;
+
+struct ThreadAttachGuard(u32, u32);
+
+impl Drop for ThreadAttachGuard {
+    fn drop(&mut self) {
+        // SAFETY: detaches the exact thread pair attached by `AttachThreadInput`.
+        unsafe {
+            let _ = AttachThreadInput(self.0, self.1, false);
+        }
+    }
+}
+
+fn request_focus_with(
+    try_direct: impl FnOnce() -> bool,
+    fg_kind: impl FnOnce() -> freefall_client_core::transient_focus::FocusOwnerKind,
+    fg_responsive: impl FnOnce() -> bool,
+    try_attached: impl FnOnce() -> bool,
+) -> bool {
+    if try_direct() {
+        return true;
+    }
+    if fg_kind() == freefall_client_core::transient_focus::FocusOwnerKind::SecurityPrompt {
+        return false;
+    }
+    if !fg_responsive() {
+        return false;
+    }
+    try_attached()
+}
+
+fn request_focus(h: HWND) -> bool {
     // SAFETY: callers verified the matching HWND and checked the motion epoch.
     unsafe {
         if IsIconic(h).as_bool() {
             if super::interrupt::check().is_err() {
-                return;
+                return false;
             }
             let _ = ShowWindowAsync(h, SW_RESTORE);
         }
         if super::interrupt::check().is_err() {
-            return;
+            return false;
         }
-        let _ = SetForegroundWindow(h);
+        let fg = std::cell::Cell::new(HWND::default());
+        let try_direct = || {
+            let _ = SetForegroundWindow(h);
+            let cur = GetForegroundWindow();
+            if cur == h {
+                return true;
+            }
+            fg.set(cur);
+            false
+        };
+        let fg_responsive = || {
+            let cur_fg = fg.get();
+            if cur_fg.0.is_null() {
+                return false;
+            }
+            let mut probe_result = 0usize;
+            SendMessageTimeoutW(
+                cur_fg,
+                WM_NULL,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG | SMTO_NORMAL,
+                FG_RESPONSIVE_TIMEOUT_MS,
+                Some(&mut probe_result),
+            )
+            .0 != 0
+        };
+        let try_attached = || {
+            if super::interrupt::check().is_err() {
+                return false;
+            }
+            let cur_fg = fg.get();
+            let cur_tid = GetCurrentThreadId();
+            let fg_tid = GetWindowThreadProcessId(cur_fg, None);
+            if fg_tid == 0 || fg_tid == cur_tid {
+                return false;
+            }
+            if !AttachThreadInput(cur_tid, fg_tid, true).as_bool() {
+                return false;
+            }
+            let _guard = ThreadAttachGuard(cur_tid, fg_tid);
+            let _ = BringWindowToTop(h);
+            let _ = SetForegroundWindow(h);
+            GetForegroundWindow() == h
+        };
+        request_focus_with(
+            try_direct,
+            super::desktop_guard::foreground_owner_kind,
+            fg_responsive,
+            try_attached,
+        )
     }
 }
 
@@ -580,7 +662,11 @@ fn spawn_desktop_exe_args(path: &str, args: &[&str], epoch: LaunchEpoch) -> Resu
         cmd.arg(arg);
     }
     super::interrupt::check()?;
-    let _child = super::spawn_breakaway(&mut cmd, 0).map_err(|_| "open_failed")?;
+    let child = super::spawn_breakaway(&mut cmd, 0).map_err(|_| "open_failed")?;
+    // SAFETY: grants foreground permission solely to the newly spawned target PID.
+    unsafe {
+        let _ = AllowSetForegroundWindow(child.id());
+    }
     Ok(())
 }
 
@@ -596,7 +682,11 @@ fn spawn_explorer_folder(explorer: &str, folder_path: &str, epoch: LaunchEpoch) 
     // Pass explicitly quoted raw argument so commas in valid folder paths never split Explorer's parser.
     cmd.raw_arg(raw_arg);
     super::interrupt::check()?;
-    let _child = super::spawn_breakaway(&mut cmd, 0).map_err(|_| "open_failed")?;
+    let child = super::spawn_breakaway(&mut cmd, 0).map_err(|_| "open_failed")?;
+    // SAFETY: grants foreground permission solely to the newly spawned target PID.
+    unsafe {
+        let _ = AllowSetForegroundWindow(child.id());
+    }
     Ok(())
 }
 
@@ -608,7 +698,7 @@ fn wait_activation(
     activated: Option<u32>,
     before: Vec<isize>,
     before_front: Option<isize>,
-    mut requested: bool,
+    mut focus_attempts: u8,
     spawned: bool,
     restored: Option<(u32, u64)>,
 ) -> Result<Option<Activation>, String> {
@@ -616,10 +706,10 @@ fn wait_activation(
     let mut until = Instant::now() + base_wait;
     let mut extended_for_helper = false;
     let mut next_probe = Instant::now() + Duration::from_millis(300);
-    let dispatched = |req: bool| req || spawned || activated.is_some() || restored.is_some();
+    let dispatched = |attempts: u8| attempts > 0 || spawned || activated.is_some() || restored.is_some();
     loop {
         if let Err(e) = check(epoch) {
-            return if dispatched(requested) { Ok(None) } else { Err(e) };
+            return if dispatched(focus_attempts) { Ok(None) } else { Err(e) };
         }
         // SAFETY: read-only query. No launch retry on timeout or focus refusal.
         let front = unsafe { GetForegroundWindow() };
@@ -632,7 +722,7 @@ fn wait_activation(
             && unsafe { !IsIconic(front).as_bool() && GetForegroundWindow() == front }
         {
             if let Err(e) = check(epoch) {
-                return if dispatched(requested) { Ok(None) } else { Err(e) };
+                return if dispatched(focus_attempts) { Ok(None) } else { Err(e) };
             }
             let owner = probe::owner_of(front).0;
             return Ok(probe::start_time(owner).map(|start| Activation {
@@ -653,7 +743,7 @@ fn wait_activation(
             &mut until,
             &mut extended_for_helper,
         ) {
-            return if dispatched(requested) {
+            return if dispatched(focus_attempts) {
                 Ok(None)
             } else {
                 Err(e.to_owned())
@@ -662,7 +752,7 @@ fn wait_activation(
         // A newly opened File Explorer folder window (`CabinetWClass`/`ExploreWClass`) may not
         // automatically steal focus; promote a newly created in-scope folder window, never Taskbar/Desktop.
         if let App::Folder(explorer) = &app
-            && !requested
+            && focus_attempts < MAX_FOCUS_ATTEMPTS
             && Instant::now() >= next_probe
         {
             next_probe = Instant::now() + Duration::from_millis(250);
@@ -673,16 +763,16 @@ fn wait_activation(
             }) {
                 let h = probe::hwnd(w.hwnd);
                 if let Err(e) = check(epoch) {
-                    return if dispatched(requested) { Ok(None) } else { Err(e) };
+                    return if dispatched(focus_attempts) { Ok(None) } else { Err(e) };
                 }
-                requested = true;
-                request_focus(h);
+                focus_attempts = focus_attempts.saturating_add(1);
+                let _ = request_focus(h);
             }
         }
         // A tray restore or launcher can produce a new HWND without taking focus.
         // Re-enumerate, never start a second instance or repeat an activation.
         if let App::Desktop(path) = &app
-            && !requested
+            && focus_attempts < MAX_FOCUS_ATTEMPTS
             && Instant::now() >= next_probe
         {
             next_probe = Instant::now() + Duration::from_millis(250);
@@ -694,15 +784,15 @@ fn wait_activation(
             {
                 let h = probe::hwnd(w.hwnd);
                 if let Err(e) = check(epoch) {
-                    return if dispatched(requested) { Ok(None) } else { Err(e) };
+                    return if dispatched(focus_attempts) { Ok(None) } else { Err(e) };
                 }
-                requested = true;
-                request_focus(h);
+                focus_attempts = focus_attempts.saturating_add(1);
+                let _ = request_focus(h);
             }
         }
         // Store apps can return a transient launch PID and reuse a hosted CoreWindow.
         // Focus verified in-scope match, never issue a second activation.
-        if let Some(pid) = activated.filter(|_| !requested && Instant::now() >= next_probe) {
+        if let Some(pid) = activated.filter(|_| focus_attempts < MAX_FOCUS_ATTEMPTS && Instant::now() >= next_probe) {
             next_probe = Instant::now() + Duration::from_millis(250);
             let candidates: Vec<_> = probe::raw_windows()
                 .into_iter()
@@ -714,11 +804,11 @@ fn wait_activation(
             if let Some(raw) = chosen {
                 let h = probe::hwnd(raw);
                 if let Err(e) = check(epoch) {
-                    return if dispatched(requested) { Ok(None) } else { Err(e) };
+                    return if dispatched(focus_attempts) { Ok(None) } else { Err(e) };
                 }
                 if foreground_matches(h, &app, activated, display_spec) {
-                    requested = true;
-                    request_focus(h);
+                    focus_attempts = focus_attempts.saturating_add(1);
+                    let _ = request_focus(h);
                 }
             }
         }
@@ -726,7 +816,7 @@ fn wait_activation(
             // Fact-only reporting (R-OPEN-04/05, 1:1 with macOS performOpen): once an app
             // launch or activation request has been dispatched, report `Ok(None)` (`open_state == "unknown"`)
             // so the brain observes the screen and decides whether to wait or retry.
-            if dispatched(requested) {
+            if dispatched(focus_attempts) {
                 return Ok(None);
             }
             return Err("open_failed".into());
@@ -774,7 +864,7 @@ pub(super) fn activate(
                     None,
                     Vec::new(),
                     None,
-                    false,
+                    0,
                     true,
                     None,
                 )?;
@@ -797,7 +887,7 @@ pub(super) fn activate(
                     None,
                     Vec::new(),
                     None,
-                    false,
+                    0,
                     true,
                     None,
                 )?;
@@ -831,7 +921,7 @@ pub(super) fn activate(
             None,
             before,
             before_front,
-            false,
+            0,
             true,
             None,
         )?;
@@ -852,7 +942,7 @@ pub(super) fn activate(
     };
     let mut activated = None;
     let mut before = Vec::new();
-    let mut requested = false;
+    let mut focus_attempts = 0u8;
     let mut spawned = false;
     let mut restored = None;
     match &app {
@@ -872,10 +962,10 @@ pub(super) fn activate(
             if let Some(w) = in_scope_hits.next() {
                 let h = probe::hwnd(w.hwnd);
                 check(epoch)?;
-                requested = true;
+                focus_attempts = 1;
                 // SAFETY: activate topmost Z-order visible window on the shared display (1:1 with macOS NSWorkspace).
                 if unsafe { GetForegroundWindow() } != h || w.iconic {
-                    request_focus(h);
+                    let _ = request_focus(h);
                 }
             } else if any_visible.next().is_some() {
                 return Err("off_target_window".into());
@@ -929,7 +1019,7 @@ pub(super) fn activate(
         activated,
         before,
         None,
-        requested,
+        focus_attempts,
         spawned,
         restored,
     )?;
@@ -1112,6 +1202,72 @@ mod tests {
     #[test]
     fn open_activation_wait_is_unified_five_seconds() {
         assert_eq!(OPEN_ACTIVATION_WAIT, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn request_focus_direct_success_skips_thread_attach_fallback() {
+        use freefall_client_core::transient_focus::FocusOwnerKind;
+        let mut attach_called = false;
+        let ok = request_focus_with(
+            || true,
+            || FocusOwnerKind::Application,
+            || true,
+            || {
+                attach_called = true;
+                true
+            },
+        );
+        assert!(ok);
+        assert!(!attach_called);
+    }
+
+    #[test]
+    fn request_focus_uses_attached_fallback_when_foreground_locked() {
+        use freefall_client_core::transient_focus::FocusOwnerKind;
+        let mut attach_called = false;
+        let ok = request_focus_with(
+            || false,
+            || FocusOwnerKind::Application,
+            || true,
+            || {
+                attach_called = true;
+                true
+            },
+        );
+        assert!(ok);
+        assert!(attach_called);
+    }
+
+    #[test]
+    fn request_focus_skips_attach_for_security_prompt_or_unresponsive_foreground() {
+        use freefall_client_core::transient_focus::FocusOwnerKind;
+        let mut attach_called = false;
+        assert!(!request_focus_with(
+            || false,
+            || FocusOwnerKind::SecurityPrompt,
+            || true,
+            || {
+                attach_called = true;
+                true
+            },
+        ));
+        assert!(!attach_called);
+
+        assert!(!request_focus_with(
+            || false,
+            || FocusOwnerKind::Application,
+            || false,
+            || {
+                attach_called = true;
+                true
+            },
+        ));
+        assert!(!attach_called);
+    }
+
+    #[test]
+    fn open_focus_retries_are_bounded_to_three_attempts() {
+        assert_eq!(MAX_FOCUS_ATTEMPTS, 3);
     }
 
     #[test]
