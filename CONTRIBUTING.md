@@ -35,6 +35,13 @@ Keep Win32 calls behind platform checks. Test event encoding with a fake dispatc
 
 ## The merge gate: `make ci`
 
+Publication additionally requires [device and acceptance evidence for the exact build](docs/benchmark-release.md).
+
+Run `make bench-hooks` once in a new checkout to check the Git index at commit time and the actual
+objects at push time. Existing hook managers can chain the two scripts under `.githooks/`.
+Run `make bench-smoke` for the dependency-free L0/L1 checks and `make bench-check` for the product
+controls. Every pull request, including drafts, runs [Benchmark](.github/workflows/benchmark.yml).
+
 Run `make ci` before submitting. Opening a pull request does not start
 [the CI workflow](.github/workflows/ci.yml). It runs on pushes to `main`
 and can be dispatched manually on `main` or a branch in the same repository
@@ -43,6 +50,7 @@ you ran locally and any platforms you could not test.
 
 | Part | Target | What it checks |
 | --- | --- | --- |
+| Benchmark | `make bench-check` | Pinned task coverage, work-window playback, actual local decision checks, release proof controls and archive checks |
 | Lint | `make ci-lint` | `ruff check`, `ruff format --check`, `cargo fmt --check`; mypy prints its error count (report only for now) |
 | Schema | `make ci-schema` | the protocol schema is valid, its examples validate, the brain's frames match it |
 | Python | `make ci-python` | every test, with line coverage at or above the floor in the Makefile (macOS) |

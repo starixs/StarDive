@@ -3,6 +3,7 @@
 
     python3 scripts/ci/gate.py pins [--out FILE]   every Python dependency is pinned exactly;
                                                    writes them (markers dropped) for pip-audit
+    python3 scripts/ci/gate.py pins --out FILE --audit   audit every pinned version, including marker variants
     python3 scripts/ci/gate.py leaks               no machine paths or personal emails in tracked text files
     python3 scripts/ci/gate.py conflicts           no merge conflict markers in any tracked text file
     python3 scripts/ci/gate.py workflows           workflow policy: no pull_request_target, actions
@@ -19,6 +20,7 @@ import fnmatch
 import re
 import subprocess
 import sys
+import tempfile
 import tomllib
 from pathlib import Path
 
@@ -49,6 +51,45 @@ def pins(out: Path | None) -> list[str]:
     if out and not problems:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text("".join(line + "\n" for line in sorted(lines, key=str.lower)), encoding="utf-8")
+    return problems
+
+
+def audit_pins(path: Path, ignores: list[str]) -> list[str]:
+    """Audit the complete marker-free inventory, one version per project in each pip-audit call."""
+    groups: list[list[str]] = []
+    counts: dict[str, int] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        match = PIN.fullmatch(line)
+        if not match:
+            return ["invalid dependency in pin manifest"]
+        name = re.sub(r"[-_.]+", "-", match.group(1)).lower()
+        index = counts.get(name, 0)
+        counts[name] = index + 1
+        if index == len(groups):
+            groups.append([])
+        groups[index].append(line)
+    if not groups:
+        return ["empty dependency manifest"]
+    problems = []
+    with tempfile.TemporaryDirectory(prefix="pin-audit-") as dest:
+        for n, requirements in enumerate(groups, 1):
+            source = Path(dest) / f"group-{n}.txt"
+            source.write_text("".join(item + "\n" for item in requirements), encoding="utf-8")
+            print(f"pip-audit group {n}/{len(groups)} ({len(requirements)} exact pins)", flush=True)
+            cmd = [
+                sys.executable,
+                "-m",
+                "pip_audit",
+                "--strict",
+                "--progress-spinner",
+                "off",
+                "--no-deps",
+                "--disable-pip",
+            ]
+            for vuln in ignores:
+                cmd.extend(["--ignore-vuln", vuln])
+            if subprocess.run([*cmd, "-r", str(source)]).returncode:
+                problems.append(f"pip-audit failed for group {n}/{len(groups)}")
     return problems
 
 
@@ -266,13 +307,19 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("pins")
     p.add_argument("--out", type=Path)
+    p.add_argument("--audit", action="store_true")
+    p.add_argument("--ignore-vuln", action="append", default=[])
     sub.add_parser("leaks")
     sub.add_parser("conflicts")
     sub.add_parser("workflows")
     sub.add_parser("package-data")
     args = ap.parse_args(argv)
     if args.cmd == "pins":
+        if args.audit and not args.out:
+            ap.error("pins --audit requires --out")
         problems = pins(args.out)
+        if args.audit and not problems:
+            problems = audit_pins(args.out, args.ignore_vuln)
     elif args.cmd == "leaks":
         problems = leaks()
     elif args.cmd == "conflicts":

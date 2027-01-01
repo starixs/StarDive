@@ -36,6 +36,8 @@ jobs:
     permissions:
       contents: write
     env:
+      STARDIVE_BENCHMARK_TRUSTED_KEY: ${{ vars.STARDIVE_BENCHMARK_TRUSTED_KEY }}
+      STARDIVE_BENCHMARK_RECEIPT: ${{ vars.STARDIVE_BENCHMARK_RECEIPT }}
       PYTHONPATH: ${{ github.workspace }}/src
       INSTALLER: StarDive-windows-x64.exe
       PUBLISHER: Beijing Starixs Technology Co., Ltd
@@ -46,6 +48,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: "3.13"
+      - name: Check the versioned benchmark before staging
+        run: python -I -B -S scripts/ci/benchmark_gate.py smoke
       - name: Verify approved asset without running the installer
         env:
           ASSET: ${{ inputs.asset_id }}
@@ -86,6 +90,8 @@ jobs:
           if ($current.Count) { $drafts = $current }
           if ($drafts.Count -ne 1) { throw "Expected one matching draft, found $($drafts.Count)" }
           $draft = $drafts[0]
+          $otherAssets = @($draft.assets | Where-Object { $_.name -cnotin @($env:INSTALLER, 'SHA256SUMS') })
+          if ($otherAssets.Count -ne 0) { throw 'Draft contains unreviewed assets' }
           $assets = @($draft.assets | Where-Object { $_.name -ceq $env:INSTALLER })
           if ($assets.Count -ne 1 -or ($assetInput -and $assetInput -cne [string]$assets[0].id)) {
             throw "Expected one matching $env:INSTALLER on draft $($draft.id)"
@@ -121,6 +127,12 @@ jobs:
       - name: Install locked signing dependencies
         run: |
           python -m pip install --require-hashes --only-binary=:all: -r scripts/brain-lock-windows.txt
+      - name: Check real-device evidence for the approved Windows asset
+        run: |
+          python -I -B scripts/ci/benchmark_release.py describe --mode windows --dir dist --version $env:VERSION
+          if ($LASTEXITCODE) { throw 'Cannot identify candidate' }
+          python -I -B scripts/ci/benchmark_release.py check --mode windows --dir dist --version $env:VERSION
+          if ($LASTEXITCODE) { throw 'Independent L2-L4 evidence required' }
       - name: Sign and verify the Windows-only update manifest
         env:
           RELEASE_KEY_DATA: ${{ secrets.STARDIVE_RELEASE_KEY || secrets.SEEDDIVE_RELEASE_KEY }}
@@ -162,6 +174,8 @@ jobs:
                       or asset["name"] != os.environ["INSTALLER"] or asset["publisher"] != os.environ["PUBLISHER"]):
                   raise SystemExit("Public Windows feed differs from the approved release")
           '@ | python -
+      - name: Recheck Windows acceptance before making the release public
+        run: python -I -B scripts/ci/benchmark_release.py check --mode windows --dir dist --version $env:VERSION
       - name: Attach SHA256SUMS and publish Windows GitHub release (non-latest)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -179,6 +193,8 @@ jobs:
             if ($release.draft -ne $true -or $release.tag_name -cne $env:RELEASE_TAG) {
               throw 'Release is already public or its tag changed'
             }
+            $otherAssets = @($release.assets | Where-Object { $_.name -cnotin @($env:INSTALLER, 'SHA256SUMS') })
+            if ($otherAssets.Count -ne 0) { throw 'Draft contains unreviewed assets' }
             $installer = @($release.assets | Where-Object { $_.name -ceq $env:INSTALLER })
             if ($installer.Count -ne 1 -or [string]$installer[0].id -cne $env:ASSET_ID) {
               throw 'Approved installer changed'

@@ -931,14 +931,26 @@ def test_completed_short_command_not_cancelled_by_short_noise_during_final_verif
             first = agent.duplex.finishing or agent.duplex.current
             assert first is not None and lock.state.status == "verifying"
 
-            # 100ms short noise opens a new gate while final verify is in-flight
-            for _ in range(5):
-                mic.now += 0.02
-                agent.feed_audio_packet(VOICE, round(mic.now * 50), mic.now)
-                await asyncio.sleep(0)
+            # Open the second candidate while the first verdict is still held.
+            try:
+                for _ in range(5):
+                    mic.now += 0.02
+                    agent.feed_audio_packet(VOICE, round(mic.now * 50), mic.now)
+                    await asyncio.sleep(0)
+                noise_id = agent.duplex.gate.utterance_id
+                assert noise_id != int(first.key[1])
+                assert agent.duplex.finishing is first and first.permit is None
+            finally:
+                release.set()
 
-            # First command's inference finishes -> must NOT be cancelled by the 100ms noise
-            release.set()
+            # Signalling the inference thread does not finish the verification.
+            # Drain the handoff before advancing 600 ms of synthetic silence in
+            # a burst, which would otherwise test the 500 ms overflow policy.
+            await asyncio.wait_for(agent.duplex.events.join(), 2)
+            noise = agent.duplex.current
+            assert first.permit is not None and first.authorized()
+            assert noise is not None and noise.key[1] == str(noise_id)
+            assert noise.eou.voiced_ms == 100
             await mic.feed(30, SILENCE)
             await until(lambda: agent.turn and agent.turn.done())
             await agent.duplex.events.join()
@@ -947,5 +959,6 @@ def test_completed_short_command_not_cancelled_by_short_noise_during_final_verif
             assert len(uploaded(peer)) >= 38400
             assert sum(e.get("type") == "input_audio_buffer.commit" for e in peer.sent) == 1
             assert lock.state.reason == "too_short"
+            assert lock.state.utterance_id == noise.key[1]
 
     asyncio.run(run())
