@@ -229,7 +229,7 @@ def test_fatal_hosted_status_ignores_generic_network_fallback_but_preserves_real
     assert fatal_hosted_status(HostedError("请先登录锐识账号。", status_code=401)) == 401
     assert fatal_hosted_status(HostedError("请先登录锐识账号。")) == 401
     assert fatal_hosted_status(HostedError("锐识登录已过期，请重新登录。")) == 401
-    assert fatal_hosted_status(HostedError("锐识积分不足，请充值后恢复监听。")) == 402
+    assert fatal_hosted_status(HostedError("锐识积分不足，请充值后恢复聆听。")) == 402
     assert fatal_hosted_status(HostedError("当前锐识账号未开通千问实时语音。")) == 403
     assert fatal_hosted_status(HostedError("请确认锐识账号已开通千问实时语音。")) == 403
     assert fatal_hosted_status(HostedError("当前画面或内容未通过安全审核，请切换窗口或换一种说法重试。")) == 422
@@ -451,7 +451,7 @@ def test_qwen_direct_classifies_transient_hosted_error_as_retryable_and_fatal_as
     )
     assert QwenDirectLiveAgent._is_transient_ws_exception(HostedError("请先登录锐识账号。")) is False
     assert (
-        QwenDirectLiveAgent._is_transient_ws_exception(HostedError("锐识积分不足，请充值后恢复监听。", status_code=402))
+        QwenDirectLiveAgent._is_transient_ws_exception(HostedError("锐识积分不足，请充值后恢复聆听。", status_code=402))
         is False
     )
     assert (

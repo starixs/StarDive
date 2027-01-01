@@ -9,7 +9,7 @@
 | 区域与源码 | 基线位置数 | 本版处理 | 验证重点 |
 |---|---:|---|---|
 | [设置](../../app/Sources/FreefallApp/SettingsView.swift) | 502 | 侧栏、分区表单、当前服务信息。隐私和语音独立成页。 | 七页明暗预览、窗口尺寸 |
-| [Agent Island](../../app/Sources/FreefallApp/AgentIsland.swift) | 439 | 同一入口承接唤起、倾听、执行、确认和停止。 | 短屏、键盘与语音审批 |
+| [Agent Island](../../app/Sources/FreefallApp/AgentIsland.swift) | 439 | 同一入口承接唤起、聆听、执行、确认和停止。 | 短屏、键盘与语音审批 |
 | [首次设置](../../app/Sources/FreefallApp/OnboardingView.swift) | 431 | 分两步配置模型与密钥、权限与共享范围。 | 重启恢复、必经步骤、读屏 |
 | [Python 服务和命令行](../../src/freefall/cli.py) | 369 | 更新命令名、帮助、提示、应用检测和语音唤名，保留模块导入。 | 版本一致性、停止词及反例 |
 | [账号和模型](../../app/Sources/FreefallApp/OnboardingAgentStep.swift) | 304 | 突出豆包和方舟；其他模型、订阅账号、离线体验共用选择流程。 | 保存密钥、替换、拒绝、失联 |
