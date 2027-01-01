@@ -8638,21 +8638,26 @@ class QwenDirectLiveAgent:
                             self.flywheel.record_image("view", turn_rec.step_id, raw_frame.seq, scaled.jpeg)
                     self._trace("model_start", step=turn_rec.step_id, frame_seq=raw_frame.seq)
                     if self.replay:
-                        self.replay.detail(
-                            "context",
-                            mode=self.s.mode,
-                            tier=step_tier,
-                            width=scaled.width if scaled is not None else 0,
-                            height=scaled.height if scaled is not None else 0,
-                            source_width=raw_frame.width,
-                            source_height=raw_frame.height,
-                            display=raw_frame.meta.get("display"),
-                            cursor=cursor_norm,
-                            compactions=self.context.compactions,
-                            previous=last_receipt if not last_receipt.startswith("error:") else "error",
-                            prestreamed=step_prestreamed,
-                            has_voice=bool(step_pcm),
-                        )
+                        context_detail: dict[str, Any] = {
+                            "mode": self.s.mode,
+                            "tier": step_tier,
+                            "inspect_src": step_inspect_src,
+                            "width": scaled.width if scaled is not None else 0,
+                            "height": scaled.height if scaled is not None else 0,
+                            "source_width": raw_frame.width,
+                            "source_height": raw_frame.height,
+                            "display": raw_frame.meta.get("display"),
+                            "cursor": cursor_norm,
+                            "compactions": self.context.compactions,
+                            "previous": last_receipt if not last_receipt.startswith("error:") else "error",
+                            "prestreamed": step_prestreamed,
+                            "has_voice": bool(step_pcm),
+                        }
+                        if step_crop_region is not None:
+                            context_detail["crop_region"] = [round(float(v), 2) for v in step_crop_region]
+                        if isinstance(self.adapter, QwenRealtimeAdapter):
+                            context_detail["ws_history"] = self.adapter.ws_history_summary()
+                        self.replay.detail("context", **context_detail)
                     started = time.monotonic()
                     step_clock_marks["submit"] = started
                     turn_ws = (
@@ -9305,6 +9310,9 @@ class QwenDirectLiveAgent:
                         if tel.error
                         in ("realtime_timeout", "response_cancelled", "response_incomplete", "response_failed")
                         else ("provider_error" if tel.error else ""),
+                        ttft_ms=round(tel.ttft_ms, 1),
+                        decode_ms=round(tel.decode_ms, 1),
+                        total_ms=round(tel.total_ms, 1),
                         input_tokens=tel.input_tokens,
                         output_tokens=tel.output_tokens,
                         audio_tokens=tel.audio_tokens,
@@ -9519,6 +9527,8 @@ class QwenDirectLiveAgent:
                     step_trace_fields["roi"] = 1
                 if tel.ttft_ms > 0:
                     step_trace_fields["ttft_ms"] = round(tel.ttft_ms)
+                if tel.decode_ms > 0:
+                    step_trace_fields["decode_ms"] = round(tel.decode_ms)
                 if tel.input_tokens > 0:
                     step_trace_fields["in_tok"] = tel.input_tokens
                 if tel.output_tokens > 0:
