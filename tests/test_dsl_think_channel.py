@@ -129,7 +129,11 @@ def test_bracketed_coordinate_tolerance_for_click_and_inspect() -> None:
 def test_plain_reply_blocks_think_leak_but_keeps_english_prose() -> None:
     assert plain_reply("think 聚计算器") == ""
     assert plain_reply("think: 点1") == ""
-    assert plain_reply("think 见270\n15×18等于270。") == ""
+    # Strip internal think line cleanly so thoughts never leak while real answers survive.
+    assert plain_reply("think 见270\n15×18等于270。") == "15×18等于270。"
+    assert plain_reply("```\nthink 聚计算器\n```") == ""
+    xml_md = "示例代码：\n```xml\n<think>示例思考</think>\n```"
+    assert plain_reply(xml_md) == xml_md
     assert plain_reply("Think about how photosynthesis works.") == "Think about how photosynthesis works."
 
 
@@ -273,3 +277,128 @@ def test_prompt_micro_thought_examples_parse_silently_through_dsl_stream_parser(
         assert len(cmds) == 1
         assert cmds[0].verb == expected_verb
         assert cmds[0].args == expected_args
+
+
+def test_think_layer_handles_xml_think_tags_multiline_and_no_streaming_leak() -> None:
+    # Single-line <think>...</think> followed by command
+    p1 = DSLStreamParser()
+    evs1 = p1.feed("<think>点输入框</think> click 500 500\n") + p1.finish()
+    assert p1.thoughts == ["点输入框"]
+    ready1 = [e.command for e in evs1 if e.kind == "ready" and e.command is not None]
+    assert len(ready1) == 1 and ready1[0].verb == "click" and ready1[0].args == {"x": 500, "y": 500}
+
+    # Multi-line <think>...</think> containing verb-like text and unclosed quote MUST NOT stream or leak
+    p2 = DSLStreamParser()
+    raw = '<think>\n先找输入框\ntype 不要流式泄漏\ndone 不要提前结束\n"未闭合引号\n</think>\nclick 620 740\n'
+    all_evs = []
+    for ch in raw:
+        all_evs.extend(p2.feed(ch))
+    all_evs.extend(p2.finish())
+    assert not any(e.verb in ("type", "done") for e in all_evs), f"Leaked events from <think>: {all_evs}"
+    assert p2.thoughts and "先找输入框" in p2.thoughts[0]
+    ready2 = [e.command for e in all_evs if e.kind == "ready" and e.command is not None]
+    assert len(ready2) == 1 and ready2[0].verb == "click" and ready2[0].args == {"x": 620, "y": 740}
+
+    # Unclosed <think> at EOF must capture thought and emit zero commands
+    p3 = DSLStreamParser()
+    evs3 = p3.feed("<think>\n只思考未闭合") + p3.finish()
+    assert evs3 == []
+    assert p3.thoughts == ["只思考未闭合"]
+
+
+def test_think_layer_structured_prefixes_and_prose_safety() -> None:
+    for line, expected in (
+        ("`think 点1`", "点1"),
+        ("- think 点1", "点1"),
+        ("1. think 点1", "点1"),
+        ("Think: 点1", "点1"),
+        ("THINK：聚窗口", "聚窗口"),
+        ("思考：点发送", "点发送"),
+        ("思考: 点发送", "点发送"),
+    ):
+        ok, body = parse_think_line(line)
+        assert ok is True and body == expected, (line, ok, body)
+
+    # Natural English/Chinese prose without explicit structured marker must NOT be eaten as think.
+    for prose in ("Think about it", "Thinking carefully", "思考一下再回复"):
+        ok, _ = parse_think_line(prose)
+        assert ok is False, prose
+
+
+def test_think_layer_embedded_type_open_done_ask_and_security_guards() -> None:
+    cases = [
+        ("think 输入祝福 type 祝你新年快乐！\n", ["输入祝福"], "type", {"text": "祝你新年快乐！"}),
+        ("think 开飞书 open 飞书\n", ["开飞书"], "open", {"text": "飞书"}),
+        ("think 见已发 done 已发送新年祝福。\n", ["见已发"], "done", {"text": "已发送新年祝福。"}),
+        (
+            "think 多个同名 ask 发给哪位？ | 姜廷瑞 | 姜明\n",
+            ["多个同名"],
+            "ask",
+            {"text": "发给哪位？", "options": ["姜廷瑞", "姜明"]},
+        ),
+        ("think 输入祝福 | type 祝你新年快乐\n", ["输入祝福"], "type", {"text": "祝你新年快乐"}),
+        ("think 聚窗口 -> inspect 500 500\n", ["聚窗口"], "inspect", {"x": 500, "y": 500}),
+        ("think 点发送；click 910 920\n", ["点发送"], "click", {"x": 910, "y": 920}),
+    ]
+    for raw, exp_th, exp_verb, exp_args in cases:
+        p = DSLStreamParser()
+        evs = p.feed(raw) + p.finish()
+        assert p.thoughts == exp_th, (raw, p.thoughts)
+        ready = [e.command for e in evs if e.kind == "ready" and e.command is not None]
+        assert len(ready) == 1, (raw, ready)
+        assert ready[0].verb == exp_verb and ready[0].args == exp_args, (raw, ready[0])
+
+    # Security & negation guards: NEVER split high-risk confirm/quit_self or negated thoughts!
+    for dangerous in (
+        "think 不要 quit_self",
+        "think 同意 confirm_allow",
+        "think 拒绝 confirm_deny",
+        "think 退出 quit_self",
+        "think 别 done 已完成",
+        "think 不要 open 浏览器",
+        "think 是否需要 type 密码",
+        "think 勿 click 500 500",
+        "think open settings next",
+        "think type password later",
+    ):
+        p = DSLStreamParser()
+        evs = p.feed(dangerous + "\n") + p.finish()
+        assert evs == [], f"Dangerous/negated thought misfired: {dangerous!r} -> {evs}"
+
+
+def test_think_layer_micro_syntax_tolerance_parens_and_period() -> None:
+    for line, verb, args in (
+        ("click(500, 500)", "click", {"x": 500, "y": 500}),
+        ("click[500, 500]", "click", {"x": 500, "y": 500}),
+        ("inspect(500, 500)", "inspect", {"x": 500, "y": 500}),
+        ("inspect[100, 200, 300, 400]", "inspect", {"x": 100, "y": 200, "w": 300, "h": 400}),
+        ("click 500 500.", "click", {"x": 500, "y": 500}),
+        ("type hello.", "type", {"text": "hello."}),
+    ):
+        cmd = parse_dsl_line(line)
+        assert cmd is not None and cmd.verb == verb and cmd.args == args, (line, cmd)
+
+
+def test_think_layer_plain_reply_strips_think_and_recovers_multiline_done() -> None:
+    from freefall.stardive.dsl import strip_think_lines
+
+    # Leading think + natural prose -> strips think, keeps clean prose (no leak, no false no_command!)
+    assert plain_reply("think 见缺少联系人\n请问你要发给哪位同事？") == "请问你要发给哪位同事？"
+    assert plain_reply("<think>\n核对中\n</think>\n请问你要发给哪位同事？") == "请问你要发给哪位同事？"
+    # Think ONLY -> empty (never leak think to user!)
+    assert plain_reply("think 见缺少联系人") == ""
+    assert plain_reply("<think>核对中</think>") == ""
+    # Think + DSL command -> empty (not a plain reply)
+    assert plain_reply("think 点按钮\nclick 500 500") == ""
+
+    # Multiline done merged onto a think line still recovers lines 2..N and stops at trailing think
+    raw_merged = "think 见结果 done 总结如下：\n- 第一点\n- 第二点\nthink 收尾\n"
+    p = DSLStreamParser()
+    evs = p.feed(raw_merged) + p.finish()
+    done_cmd = next(e.command for e in evs if e.kind == "ready" and e.command is not None)
+    assert extract_multiline_terminal_text(raw_merged, done_cmd) == "总结如下：\n- 第一点\n- 第二点"
+
+    # strip_think_lines preserves pure DSL and removes think/<think> blocks
+    assert strip_think_lines("think 点1\nclick 500 500\n") == "click 500 500"
+    assert strip_think_lines("<think>\n内部思考\n</think>\ntype 你好\n") == "type 你好"
+    assert strip_think_lines("think 输入祝福 type 祝你新年快乐\n") == "type 祝你新年快乐"
