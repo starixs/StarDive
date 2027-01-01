@@ -94,6 +94,43 @@ def test_every_python_dependency_is_pinned_exactly(gate, tmp_path):
     assert lines and all("==" in line and ";" not in line for line in lines)
 
 
+@pytest.mark.parametrize("failing", [None, 0, 1])
+def test_all_python_marker_variants_are_audited_and_fail_closed(gate, tmp_path, monkeypatch, failing):
+    out = tmp_path / "pins.txt"
+    assert gate.pins(out) == []
+    pins = out.read_text().splitlines()
+    assert {"numpy==2.4.6", "numpy==2.5.5"} <= set(pins)
+    pins.extend(["Other.Name==1", "other_name==2"])
+    out.write_text("\n".join(pins))
+    seen = []
+
+    def audit(command):
+        assert command[:3] == [sys.executable, "-m", "pip_audit"]
+        assert {"--no-deps", "--strict", "--disable-pip", "--ignore-vuln", "reviewed-existing-exception"} <= set(
+            command
+        )
+        assert command[-2] == "-r"
+        group = Path(command[-1]).read_text().splitlines()
+        names = [v.split("==")[0].lower().replace("_", "-").replace(".", "-") for v in group]
+        assert group and len(set(names)) == len(names)
+        rc = 1 if len(seen) == failing else 0
+        seen.append(group)
+        return subprocess.CompletedProcess(command, rc)
+
+    monkeypatch.setattr(gate.subprocess, "run", audit)
+    result = gate.audit_pins(out, ["reviewed-existing-exception"])
+    assert bool(result) == (failing is not None)
+    assert sorted(item for group in seen for item in group) == sorted(pins)
+    assert len(seen) >= 2 and out.read_text().splitlines() == pins
+
+
+def test_empty_or_invalid_audit_manifest_never_succeeds(gate, tmp_path):
+    for content in ("", "unpinned", "other>=2"):
+        path = tmp_path / "pins.txt"
+        path.write_text(content)
+        assert gate.audit_pins(path, [])
+
+
 def test_leak_patterns(gate):
     home = "/" + "Users/" + "someone/project"
     assert gate.MACHINE_PATH.search(home)

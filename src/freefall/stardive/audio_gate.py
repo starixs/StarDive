@@ -18,6 +18,24 @@ from freefall.stardive.audio import pcm_rms, pcm_zcr
 _log = logging.getLogger(__name__)
 DEFAULT_PRODUCTION_MAX_UTTERANCE_MS = 600_000  # 10 min (~19.2 MiB @ 16kHz PCM16) OOM safety cap
 GateState = Literal["closed", "open"]
+ONSET_PACKETS = 5
+
+
+class PromptAtOnset:
+    """Keep only prompt revisions, never prompt content, across the gate's onset window."""
+
+    def __init__(self) -> None:
+        self._history: deque[int] = deque(maxlen=ONSET_PACKETS)
+        self._epoch = -1
+
+    def observe(self, epoch: int, revision: int) -> int:
+        # Called at ingress, before any asynchronous VAD inference. Snapshot
+        # the first voiced packet, excluding any preceding quiet pre-roll.
+        if self._epoch != epoch:
+            self._history.clear()
+            self._epoch = epoch
+        self._history.append(revision)
+        return self._history[0]
 
 
 @dataclass(frozen=True)
@@ -171,10 +189,10 @@ class AudioGate:
             and self._levels[-2] >= threshold
         ):
             hits += 1
-        if hits < 5:
+        if hits < ONSET_PACKETS:
             return hits, False
         if not self.detector.available:
-            levels = list(self._levels)[-5:]
+            levels = list(self._levels)[-ONSET_PACKETS:]
             if max(levels) <= min(levels) * 2 and not (floor and max(levels) > floor * 2):
                 return hits, False
         return hits, True
@@ -311,10 +329,10 @@ class AudioGate:
                 if self.shadow_open:
                     self._actual_overlapped = self._shadow_overlapped = True
                 self._opening_floor = self.noise_floor
-                self._voiced = list(self._levels)[-5:]
+                self._voiced = list(self._levels)[-ONSET_PACKETS:]
                 self.state = "open"
                 self.utterance_id += 1
-                self._speech_ts = ts - 0.08
+                self._speech_ts = ts - (ONSET_PACKETS - 1) * 0.02
                 self._start = self.sample_pos - len(self._pre) // 2
                 _log.info(
                     "audio_gate_open utterance_id=%d floor=%.1f backend=%s",

@@ -495,7 +495,7 @@ def test_agent_trace_preserves_ws_code_and_speaker_rejected_fields():
 def test_duplex_emits_sanitized_stderr_traces_for_speaker_rejected_and_live_4400(monkeypatch, capsys):
     from websockets.exceptions import ConnectionClosedError
     from websockets.frames import Close
-    from test_fastbrain_full_duplex_e2e import OTHER, OWNER, VOICE, _Peer, _Turn, live, make_lock
+    from test_fastbrain_full_duplex_e2e import OTHER, OWNER, _Peer, _Turn, live, make_lock
 
     async def run():
         # 1. Speaker rejection emits sanitized ev=speaker_rejected to stderr (brain.log) even without flywheel.
@@ -505,23 +505,24 @@ def test_duplex_emits_sanitized_stderr_traces_for_speaker_rejected_and_live_4400
             await mic.say(None, 30)
 
         # 2. Live push_live_audio 4400 error emits sanitized ev=step err=ConnectionClosedError code=4400 to stderr.
+        attempted = asyncio.Event()
+
         class _FailAppendPeer(_Peer):
             async def send(self, raw):
                 await super().send(raw)
                 if self.sent[-1].get("type") == "input_audio_buffer.append":
+                    attempted.set()
                     raise ConnectionClosedError(Close(4400, "private-secret-marker"), None, None)
 
         async with live(monkeypatch, [_FailAppendPeer([_Turn("done ok")])], make_lock(lambda _: OWNER)) as (
-            a2,
+            _a2,
             _c2,
             mic2,
             _d2,
         ):
-            for _ in range(56):
-                mic2.now += 0.02
-                a2.feed_audio_packet(VOICE, round(mic2.now * 50), mic2.now)
-                await asyncio.sleep(0.005)
-            await a2.duplex.events.join()
+            # Synchronize on the attempted upload, independent of OS timer granularity.
+            await mic2.feed(56)
+            await asyncio.wait_for(attempted.wait(), timeout=3)
 
     asyncio.run(run())
     err = capsys.readouterr().err
@@ -529,7 +530,7 @@ def test_duplex_emits_sanitized_stderr_traces_for_speaker_rejected_and_live_4400
     spk = [ln for ln in traces if "ev=speaker_rejected" in ln]
     ws4400 = [ln for ln in traces if "err=ConnectionClosedError" in ln and "code=4400" in ln]
     assert spk and "speaker_reason=mismatch" in spk[0] and "speaker_similarity=0.250" in spk[0]
-    assert ws4400
+    assert len(ws4400) == 1
     for ln in (*spk, *ws4400):
         assert sanitize_agent_trace_line(ln) == ln, ln
         assert "private-secret-marker" not in ln
