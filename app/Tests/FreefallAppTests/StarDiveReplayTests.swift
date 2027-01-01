@@ -89,7 +89,7 @@ struct StarDiveReplayTests {
         }
         let voice = labels(settings.voice)
         let about = labels(settings.about)
-        #expect(voice.contains(tr("开始监听", "Start listening")) == (edition == .openSource))
+        #expect(voice.contains(tr("开始聆听", "Start listening")) == (edition == .openSource))
         #expect(!voice.contains(record))
         #expect(!voice.contains(tools))
         #expect(about.contains(tr("复制诊断报告", "Copy diagnostic report")))
@@ -133,7 +133,7 @@ struct StarDiveReplayTests {
             #expect(!label.localizedCaseInsensitiveContains("SeedDive"))
         }
         #expect(!hosted.contains(tr("千问 API 密钥", "Qwen API key")))
-        #expect(!hosted.contains(tr("开始监听", "Start listening")))
+        #expect(!hosted.contains(tr("开始聆听", "Start listening")))
         #expect(!labels(settings.about).contains(tools))
         state.recordStarDive()
         #expect(!state.reviewingReplay && !state.live && state.replay == .idle)
