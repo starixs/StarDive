@@ -49,7 +49,7 @@ extension Executor {
         guard number > 0, let id = CGWindowID(exactly: number),
               let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]],
               receivesFolderClick(point, window: number, target: target, windows: info,
-                                  interactive: OwnWindows.snapshot().takingClicks) else { return nil }
+                                  interactive: OwnWindows.nonPassThroughTakingClicksSnapshot()) else { return nil }
         return number
     }
 
