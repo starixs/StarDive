@@ -552,10 +552,18 @@ public final class UpdateInstaller {
         return .offerRollback(to: s.fromVersion)
     }
 
-    public var rollbackVersion: String? {
+    public var rollbackVersion: String? { rollbackState?.fromVersion }
+
+    /// A manually installed build can share a profile with an older failed update.
+    public func rollbackVersion(for current: String) -> String? {
+        guard let state = rollbackState, state.toVersion == current else { return nil }
+        return state.fromVersion
+    }
+
+    private var rollbackState: UpdateInstall.State? {
         guard let s = load(), !s.healthy, s.brainFailures >= UpdateInstall.failuresBeforeRollback,
               validatedPreviousURL(for: s) != nil else { return nil }
-        return s.fromVersion
+        return s
     }
 
     /// Validates that `state.previousPath` resolves strictly to the controlled

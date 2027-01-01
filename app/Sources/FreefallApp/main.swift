@@ -647,11 +647,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             check.target = u
             check.isEnabled = u.menuEnabled
             m.addItem(check)
-            if let old = u.installer.rollbackVersion {
+            if let old = u.availableRollbackVersion {
                 let back = NSMenuItem(title: tr("退回 StarDive \(old)…", "Go back to StarDive \(old)…"), action: #selector(UpdateController.rollbackAction),
                                       keyEquivalent: "")
                 back.image = NSImage(systemSymbolName: "arrow.uturn.backward", accessibilityDescription: nil)
                 back.target = u
+                back.isEnabled = u.menuEnabled
                 m.addItem(back)
             }
             m.addItem(.separator())

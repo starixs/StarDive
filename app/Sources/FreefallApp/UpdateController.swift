@@ -69,6 +69,8 @@ final class UpdateController: NSObject {
     /// Injectable relaunch hook for tests; production builds spawn open + terminate.
     var relauncher: (() -> Void)?
     private var timer: Timer?
+    private var rollbackAfterCheck: String?
+    private var rollbackPromptQueued = false
     private let work = DispatchQueue(label: "com.starixs.StarDive.update")
 
     /// The app's own folder; a dev or test run sets FREEFALL_UPDATE_PROFILE
@@ -96,13 +98,15 @@ final class UpdateController: NSObject {
         syncState()
     }
 
+    var availableRollbackVersion: String? { installer.rollbackVersion(for: current) }
+
     /// Mirror current update action label, enabled state and rollback target into AppState
     /// so Settings buttons stay in lockstep with the menu bar item.
     func syncState() {
         let apply = {
             self.state.updateMenuTitle = self.menuTitle
             self.state.updateMenuEnabled = self.menuEnabled
-            self.state.updateRollbackVersion = self.installer.rollbackVersion
+            self.state.updateRollbackVersion = self.availableRollbackVersion
         }
         if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
     }
@@ -225,6 +229,12 @@ final class UpdateController: NSObject {
                 self.state.defaults.set(Date(), forKey: "updateLastCheck")
                 self.phase = .idle
                 self.handle(outcome, trigger: trigger)
+                let deferred = self.rollbackAfterCheck
+                self.rollbackAfterCheck = nil
+                // A daily check is silent. Defer the question, never the decision.
+                if trigger == .daily, let deferred, self.availableRollbackVersion == deferred {
+                    self.askToRollback()
+                }
             }
         }
     }
@@ -476,9 +486,13 @@ final class UpdateController: NSObject {
     func brainResult(ok: Bool) {
         let health = installer.recordBrain(ok: ok, version: current)
         syncState()
-        if case .offerRollback = health {
+        if case .offerRollback(let version) = health {
             changed()
-            DispatchQueue.main.async { self.askToRollback() }
+            if phase == .checking {
+                rollbackAfterCheck = version
+            } else if availableRollbackVersion == version {
+                askToRollback()
+            }
         }
         guard let r = runner() else { return }
         let patchRoot = self.patchRoot
@@ -505,18 +519,19 @@ final class UpdateController: NSObject {
     }
 
     func askToRollback() {
-        guard let old = installer.rollbackVersion else { return }
+        guard menuEnabled, let old = availableRollbackVersion else { return }
         presentAlert(tr("返回 StarDive \(old)？", "Go back to StarDive \(old)?"),
                      tr("StarDive \(current) 的本机服务已连续两次无法启动。回退会恢复上个版本。", "The local service failed to start twice. Going back restores your previous version."),
-                     buttons: [tr("返回 \(old)", "Go back to \(old)"), tr("保留 \(current)", "Keep \(current)")], safeDefault: 1) { [weak self] a in
+                     buttons: [tr("返回 \(old)", "Go back to \(old)"), tr("保留 \(current)", "Keep \(current)")], safeDefault: 1, rollbackVersion: old) { [weak self] a in
             guard let self, a == .alertFirstButtonReturn else { return }
             if case .waitForTask(let why) = UpdateCheck.installGate(taskRunning: self.taskRunning) { return self.tell(why, releases: nil) }
-            self.rollback()
+            self.rollback(to: old)
         }
     }
 
-    func rollback() {
-        guard phase != .installing, !state.recordingOrSaving else { return }
+    private func rollback(to offered: String) {
+        // A nested modal run loop can deliver check results or a healthy launch.
+        guard menuEnabled, !state.recordingOrSaving, availableRollbackVersion == offered else { return }
         guard !appURL.path.contains("/AppTranslocation/") else {
             return fail(tr("当前使用系统临时副本。请将 StarDive 移到应用程序文件夹，从那里打开后重试。", "Move StarDive to Applications, open it there and try again."), releases: nil)
         }
@@ -576,9 +591,18 @@ final class UpdateController: NSObject {
     /// for the lifetime of the modal loop, stalling every subsequent `DispatchQueue.main.async` callback (such as
     /// later update checks) if the dialog sits behind another window.
     func presentAlert(_ title: String, _ info: String, buttons: [String], safeDefault: Int? = nil,
+                      rollbackVersion: String? = nil,
                       completion: @escaping (NSApplication.ModalResponse) -> Void = { _ in }) {
+        if rollbackVersion != nil {
+            guard !rollbackPromptQueued else { return }
+            rollbackPromptQueued = true
+        }
         CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue) { [weak self] in
             guard let self else { return }
+            defer { if rollbackVersion != nil { self.rollbackPromptQueued = false } }
+            if let rollbackVersion {
+                guard self.menuEnabled, self.availableRollbackVersion == rollbackVersion else { return }
+            }
             if self.focusActiveAlert() { return }
             let response = self.alertRunner?(title, info, buttons, safeDefault)
                 ?? self.runFloatingAlert(title, info, buttons: buttons, safeDefault: safeDefault)
