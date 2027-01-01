@@ -40,7 +40,7 @@ final class LocalTestRun {
         case .unconfirmed:
             archive.event("disconnect", detail: "本机服务未确认或连接中断，请检查该段模型记录。")
         case .closing, .ready:
-            if case .recording = previous { archive.event("stop", detail: "监听结束，本机继续录制") }
+            if case .recording = previous { archive.event("stop", detail: "聆听结束，本机继续录制") }
         default: break
         }
     }
