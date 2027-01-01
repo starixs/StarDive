@@ -6763,6 +6763,7 @@ class QwenDirectLiveAgent:
                 step_remapped_lines: list[str] = []
                 step_verbs: list[str] = []
                 step_action_sigs: list[str] = []
+                step_controls_table: ElementTable | None = None
                 turn_steps += 1
                 scaled: ScaledFrame | None = None
                 if audio_only_confirm_step:
@@ -6957,125 +6958,149 @@ class QwenDirectLiveAgent:
                             await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
                         break
                     max_bytes = REALTIME_MAX_IMAGE_BYTES if is_realtime_ws else None
-                    if (
-                        step_native_turn is not None
-                        and step_native_turn.scaled_frame is not None
-                        and step_native_turn.raw_frame is raw_frame
-                        and step_roi_request is None
-                    ):
-                        scaled = step_native_turn.scaled_frame
-                    elif native_roi_frame is not None:
-                        raw_crop = native_roi_frame.meta.get("crop_region")
-                        client_crop_region = (
-                            float(raw_crop[0]),
-                            float(raw_crop[1]),
-                            float(raw_crop[2]),
-                            float(raw_crop[3]),
-                        )
-                        scaled = passthrough_jpeg(
-                            native_roi_frame.jpeg,
-                            native_roi_frame.width,
-                            native_roi_frame.height,
-                            frame_ts=native_roi_frame.t,
-                            seq=native_roi_frame.seq,
-                            tier=next_tier,
-                            budget_tokens=budget,
-                            max_bytes=max_bytes,
-                        )
-                        if scaled is None:
-                            scaled = await self._run_vision(
-                                scale_frame,
+                    should_sense_controls = (
+                        not audio_only_confirm_step
+                        and self.s.mode in ("drive", "background")
+                        and not (step_native_turn is not None and not reference)
+                        and not self.s.local
+                        and "ax.controls" in getattr(self.s, "capabilities", ())
+                        and not raw_frame.meta.get("discarded")
+                        and self.s.frame_hold(raw_frame) is None
+                    )
+                    controls_task: asyncio.Task[ElementTable | None] | None = (
+                        asyncio.create_task(self._sense_step_controls(raw_frame)) if should_sense_controls else None
+                    )
+                    try:
+                        if (
+                            step_native_turn is not None
+                            and step_native_turn.scaled_frame is not None
+                            and step_native_turn.raw_frame is raw_frame
+                            and step_roi_request is None
+                        ):
+                            scaled = step_native_turn.scaled_frame
+                        elif native_roi_frame is not None:
+                            raw_crop = native_roi_frame.meta.get("crop_region")
+                            client_crop_region = (
+                                float(raw_crop[0]),
+                                float(raw_crop[1]),
+                                float(raw_crop[2]),
+                                float(raw_crop[3]),
+                            )
+                            scaled = passthrough_jpeg(
                                 native_roi_frame.jpeg,
-                                cursor_norm=None,
+                                native_roi_frame.width,
+                                native_roi_frame.height,
                                 frame_ts=native_roi_frame.t,
                                 seq=native_roi_frame.seq,
                                 tier=next_tier,
                                 budget_tokens=budget,
                                 max_bytes=max_bytes,
                             )
-                            if reason := self._turn_block_reason(turn_authority):
-                                if reason != "cancelled":
-                                    outcome = "error"
-                                    turn_err = reason
-                                    await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
-                                break
-                        scaled = replace(scaled, crop_region=client_crop_region)
-                        if step_requested_region is None or any(
-                            abs(float(client_crop_region[i]) - float(step_requested_region[i])) > 2.0 for i in range(4)
-                        ):
-                            step_requested_region = _freeze_crop_region(client_crop_region)
-                    else:
-                        if step_roi_request is None and marker is None:
-                            scaled = passthrough_jpeg(
-                                raw_frame.jpeg,
-                                raw_frame.width,
-                                raw_frame.height,
-                                frame_ts=raw_frame.t,
-                                seq=raw_frame.seq,
-                                tier=next_tier,
-                                budget_tokens=budget,
-                                max_bytes=max_bytes,
-                            )
-                        if scaled is None:
-                            fb_focus = step_roi_request.focus if step_roi_request is not None else None
-                            fb_region = (
-                                step_roi_request.exact_region
-                                if (step_roi_request is not None and step_roi_request.exact_region is not None)
-                                else (
-                                    compute_padded_bbox_region_norm(
-                                        raw_frame.width, raw_frame.height, step_roi_request.bbox
+                            if scaled is None:
+                                scaled = await self._run_vision(
+                                    scale_frame,
+                                    native_roi_frame.jpeg,
+                                    cursor_norm=None,
+                                    frame_ts=native_roi_frame.t,
+                                    seq=native_roi_frame.seq,
+                                    tier=next_tier,
+                                    budget_tokens=budget,
+                                    max_bytes=max_bytes,
+                                )
+                                if reason := self._turn_block_reason(turn_authority):
+                                    if reason != "cancelled":
+                                        outcome = "error"
+                                        turn_err = reason
+                                        await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
+                                    break
+                            scaled = replace(scaled, crop_region=client_crop_region)
+                            if step_requested_region is None or any(
+                                abs(float(client_crop_region[i]) - float(step_requested_region[i])) > 2.0
+                                for i in range(4)
+                            ):
+                                step_requested_region = _freeze_crop_region(client_crop_region)
+                        else:
+                            if step_roi_request is None and marker is None:
+                                scaled = passthrough_jpeg(
+                                    raw_frame.jpeg,
+                                    raw_frame.width,
+                                    raw_frame.height,
+                                    frame_ts=raw_frame.t,
+                                    seq=raw_frame.seq,
+                                    tier=next_tier,
+                                    budget_tokens=budget,
+                                    max_bytes=max_bytes,
+                                )
+                            if scaled is None:
+                                fb_focus = step_roi_request.focus if step_roi_request is not None else None
+                                fb_region = (
+                                    step_roi_request.exact_region
+                                    if (step_roi_request is not None and step_roi_request.exact_region is not None)
+                                    else (
+                                        compute_padded_bbox_region_norm(
+                                            raw_frame.width, raw_frame.height, step_roi_request.bbox
+                                        )
+                                        if (step_roi_request is not None and step_roi_request.bbox is not None)
+                                        else None
                                     )
-                                    if (step_roi_request is not None and step_roi_request.bbox is not None)
-                                    else None
                                 )
+                                scaled = await self._run_vision(
+                                    scale_frame,
+                                    raw_frame.jpeg,
+                                    cursor_norm=marker,
+                                    # The session clock timestamps receipt of this exact image.
+                                    # Keep wait credit and interruption ordering on the monotonic clock.
+                                    frame_ts=raw_frame.t,
+                                    seq=raw_frame.seq,
+                                    tier=next_tier,
+                                    budget_tokens=budget,
+                                    max_bytes=max_bytes,
+                                    crop_focus_norm=None if fb_region is not None else fb_focus,
+                                    crop_region_norm=fb_region,
+                                )
+                                if reason := self._turn_block_reason(turn_authority):
+                                    if reason != "cancelled":
+                                        outcome = "error"
+                                        turn_err = reason
+                                        await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
+                                    break
+                        active_frame = native_roi_frame if native_roi_frame is not None else raw_frame
+                        if (
+                            active_frame.meta.get("discarded")
+                            or (
+                                has_displays
+                                and active_frame.meta.get("meta_received")
+                                and active_frame.meta.get("display") not in displays
                             )
-                            scaled = await self._run_vision(
-                                scale_frame,
-                                raw_frame.jpeg,
-                                cursor_norm=marker,
-                                # The session clock timestamps receipt of this exact image.
-                                # Keep wait credit and interruption ordering on the monotonic clock.
-                                frame_ts=raw_frame.t,
-                                seq=raw_frame.seq,
-                                tier=next_tier,
-                                budget_tokens=budget,
-                                max_bytes=max_bytes,
-                                crop_focus_norm=None if fb_region is not None else fb_focus,
-                                crop_region_norm=fb_region,
-                            )
-                            if reason := self._turn_block_reason(turn_authority):
-                                if reason != "cancelled":
-                                    outcome = "error"
-                                    turn_err = reason
-                                    await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
+                            or self.s.frame_hold(active_frame) is not None
+                        ):
+                            if step_native_turn is not None:
+                                step_native_turn.frame_discarded = True
+                                if hasattr(step_native_turn, "cancel_event"):
+                                    step_native_turn.cancel_event.set()
+                                if hasattr(step_native_turn, "stop_tx"):
+                                    step_native_turn.stop_tx()
+                                turn_discard_retired = True
+                                if _should_retire_for_discard(step_native_turn):
+                                    await self.adapter.retire_socket(
+                                        abort=True, preserve_goal=not self._memory_revoked and not self._closed
+                                    )
+                            if _can_notify_frame_held():
+                                reason = "frame_held"
+                                outcome = "error"
+                                turn_err = reason
+                                await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
+                            break
+                        if controls_task is not None:
+                            step_controls_table = await self._await_step_controls_task(controls_task, raw_frame)
+                            controls_task = None
+                            if self._cancel_event.is_set() or self._closed:
                                 break
-                    active_frame = native_roi_frame if native_roi_frame is not None else raw_frame
-                    if (
-                        active_frame.meta.get("discarded")
-                        or (
-                            has_displays
-                            and active_frame.meta.get("meta_received")
-                            and active_frame.meta.get("display") not in displays
-                        )
-                        or self.s.frame_hold(active_frame) is not None
-                    ):
-                        if step_native_turn is not None:
-                            step_native_turn.frame_discarded = True
-                            if hasattr(step_native_turn, "cancel_event"):
-                                step_native_turn.cancel_event.set()
-                            if hasattr(step_native_turn, "stop_tx"):
-                                step_native_turn.stop_tx()
-                            turn_discard_retired = True
-                            if _should_retire_for_discard(step_native_turn):
-                                await self.adapter.retire_socket(
-                                    abort=True, preserve_goal=not self._memory_revoked and not self._closed
-                                )
-                        if _can_notify_frame_held():
-                            reason = "frame_held"
-                            outcome = "error"
-                            turn_err = reason
-                            await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
-                        break
+                    finally:
+                        if controls_task is not None and not controls_task.done():
+                            controls_task.cancel()
+                            with suppress(asyncio.CancelledError, Exception):
+                                await controls_task
                     step_crop_box = scaled.crop_box
                     step_crop_region = scaled.crop_region
                     step_crop_active = step_crop_region is not None or step_crop_box is not None
@@ -7211,15 +7236,30 @@ class QwenDirectLiveAgent:
                         background_target=getattr(self.s, "background_target", None),
                     )
                 )
-                should_sense_controls = (
-                    not audio_only_confirm_step
-                    and self.s.mode in ("drive", "background")
-                    and pending_pcm is None
-                    and not (step_native_turn is not None and not reference)
-                )
-                step_controls_table: ElementTable | None = (
-                    await self._sense_step_controls(raw_frame) if should_sense_controls else None
-                )
+                if step_controls_table is None and step_native_turn is not None and not reference:
+                    native_tbl = getattr(step_native_turn, "controls_table", None)
+                    native_ctrl_frame = getattr(step_native_turn, "controls_frame", None)
+                    if (
+                        native_tbl is not None
+                        and not audio_only_confirm_step
+                        and not native_turn_no_frame
+                        and self.s.mode in ("drive", "background")
+                        and not self.s.local
+                        and not raw_frame.meta.get("discarded")
+                        and self.s.frame_hold(raw_frame) is None
+                        and (
+                            native_ctrl_frame is None
+                            or (
+                                not native_ctrl_frame.meta.get("discarded")
+                                and self.s.frame_hold(native_ctrl_frame) is None
+                            )
+                        )
+                        and not getattr(step_native_turn, "frame_discarded", False)
+                        and not (
+                            hasattr(step_native_turn, "has_discarded_frame") and step_native_turn.has_discarded_frame()
+                        )
+                    ):
+                        step_controls_table = native_tbl
                 controls_crop_region = _effective_crop_region(step_crop_region, step_crop_box, step_crop_src_dim)
                 controls_note = (
                     format_live_controls_context(step_controls_table, crop_region=controls_crop_region)
@@ -7354,7 +7394,7 @@ class QwenDirectLiveAgent:
                         or bool(crop_hint)
                         or bool(frontmost_note)
                         or (bool(focus_note) and pending_pcm is None)
-                        or (bool(controls_note) and pending_pcm is None)
+                        or bool(controls_note)
                         or bool(calc_note)
                         or bool(schedule_note)
                         or bool(audit_note)
@@ -8019,10 +8059,17 @@ class QwenDirectLiveAgent:
                                 and cmd.verb in ("click", "double_click", "right_click")
                                 and "x" in cmd.args
                                 and "y" in cmd.args
+                                and "element" not in cmd.args
                                 and self._can_native_roi()
                                 and isinstance(self.adapter, QwenRealtimeAdapter)
                                 and self.adapter._ws is not None
                                 and step_pre_click_roi_failed_seq != raw_frame.seq
+                                and _peek_prefer_hid_promotion(
+                                    non_responsive_points,
+                                    int(cmd.args["x"]),
+                                    int(cmd.args["y"]),
+                                )
+                                is None
                                 and any(
                                     phys > dim * 1.15
                                     for phys, dim in zip(
@@ -8579,7 +8626,11 @@ class QwenDirectLiveAgent:
                                 rcpt, control = "done_needs_hires_verify", "inspect"
                             else:
                                 dispatch_goal = live_native_tx or step_goal_text
-                                if not dispatch_goal and resuming_pure_voice_goal and isinstance(self.adapter, QwenRealtimeAdapter):
+                                if (
+                                    not dispatch_goal
+                                    and resuming_pure_voice_goal
+                                    and isinstance(self.adapter, QwenRealtimeAdapter)
+                                ):
                                     dispatch_goal = str(
                                         getattr(self.adapter, "_active_voice_goal", "")
                                         or getattr(self.adapter, "_pinned_voice_transcript", "")
@@ -8623,11 +8674,13 @@ class QwenDirectLiveAgent:
                                             hint_combo = str(
                                                 cmd.args.get("combo")
                                                 or cmd.args.get("key")
-                                                or (f"type {cmd.args.get('text', '')[:12]}" if cmd.verb == "type" else "")
+                                                or (
+                                                    f"type {cmd.args.get('text', '')[:12]}"
+                                                    if cmd.verb == "type"
+                                                    else ""
+                                                )
                                             )
-                                            input_hint = format_focus_mismatch_hint(
-                                                dec, hint_combo, mode=self.s.mode
-                                            )
+                                            input_hint = format_focus_mismatch_hint(dec, hint_combo, mode=self.s.mode)
                                     else:
                                         control = "failed"
                         if rcpt == "own_floating_window" and control == "failed" and own_floating_window_retries < 2:
@@ -8803,7 +8856,12 @@ class QwenDirectLiveAgent:
                                         anchor_luma=frame_tile_grid_luma(raw_frame),
                                     )
                                     last_step_dead_click = True
-                                if click_pt is not None and "x" in cmd.args and "y" in cmd.args and self._can_native_roi():
+                                if (
+                                    click_pt is not None
+                                    and "x" in cmd.args
+                                    and "y" in cmd.args
+                                    and self._can_native_roi()
+                                ):
                                     if not step_crop_active:
                                         next_tier = "inspect"
                                         next_inspect_src = "click_loop"
@@ -8960,15 +9018,17 @@ class QwenDirectLiveAgent:
                             "clipboard_copied",
                         ):
                             action_pixel_changed = bool(
-                                (self._last_action_pixel_changed and rcpt in ("dispatched_check_new_frame", "field_value_verified"))
+                                (
+                                    self._last_action_pixel_changed
+                                    and rcpt in ("dispatched_check_new_frame", "field_value_verified")
+                                )
                                 or rcpt == "quit_dialog_shown"
                             )
                             if action_pixel_changed:
                                 step_pixel_changed = True
                             if (
-                                (cmd.verb == "type" and (action_pixel_changed or rcpt == "field_value_verified"))
-                                or cmd.verb == "open"
-                            ):
+                                cmd.verb == "type" and (action_pixel_changed or rcpt == "field_value_verified")
+                            ) or cmd.verb == "open":
                                 self._next_type_prefer_hid = False
                             self.context.remember_action(cmd.raw, rcpt)
                             if cmd.verb in ("open", "type", "key", "ui", "copy"):
@@ -11424,6 +11484,46 @@ class QwenDirectLiveAgent:
             return None
         return await live_visible_controls(self.s, raw_frame, timeout_s=_LIVE_CONTROLS_QUERY_TIMEOUT_S)
 
+    async def _await_step_controls_task(
+        self,
+        task: asyncio.Task[ElementTable | None] | None,
+        raw_frame: Frame | None,
+    ) -> ElementTable | None:
+        """Await an in-flight controls query with immediate cancel wakeup and post-wait privacy re-check."""
+        if task is None:
+            return None
+        if not task.done():
+            cancel_wait = asyncio.create_task(self._cancel_event.wait())
+            done_set, _ = await asyncio.wait(
+                {task, cancel_wait},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not cancel_wait.done():
+                cancel_wait.cancel()
+                with suppress(asyncio.CancelledError):
+                    await cancel_wait
+            if task not in done_set:
+                task.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await task
+                return None
+        try:
+            table = task.result()
+        except Exception:
+            return None
+        if (
+            table is None
+            or self._cancel_event.is_set()
+            or self._closed
+            or raw_frame is None
+            or raw_frame.meta.get("discarded")
+            or self.s.frame_hold(raw_frame) is not None
+            or self.s.mode not in ("drive", "background")
+            or self.s.local
+        ):
+            return None
+        return table
+
     async def _dispatch_dsl(
         self,
         cmd: ActionCommand,
@@ -12028,10 +12128,12 @@ class QwenDirectLiveAgent:
                     # Wait briefly for the post-modal frame so the next step's screenshot and
                     # `ax.controls v2` table reflect the modal's buttons, never reporting effect_unknown.
                     modal_frame = await self.s.ring.wait_for(
-                        lambda f: f.seq > raw_frame.seq
-                        and shows_after(f, acknowledged_at, step.client_at)
-                        and (step.client_at is None or bool(f.meta.get("meta_received")))
-                        and self.s.frame_hold(f) is None,
+                        lambda f: (
+                            f.seq > raw_frame.seq
+                            and shows_after(f, acknowledged_at, step.client_at)
+                            and (step.client_at is None or bool(f.meta.get("meta_received")))
+                            and self.s.frame_hold(f) is None
+                        ),
                         min(self.heartbeat_s, 0.35),
                     )
                     if self._cancel_event.is_set() or self._closed or self.s.stopping:
@@ -12098,7 +12200,9 @@ class QwenDirectLiveAgent:
                             and not any(f.seq == candidate.seq for f in post_frames)
                         ):
                             post_frames.append(candidate)
-                        is_click_diff = parsed.verb in ("click", "double", "el_press") and effective_click_pt is not None
+                        is_click_diff = (
+                            parsed.verb in ("click", "double", "el_press") and effective_click_pt is not None
+                        )
                         now_ts = self.s.clock.now()
                         click_pt = effective_click_pt if is_click_diff else None
                         ptr_before = pointer_before if is_click_diff else None

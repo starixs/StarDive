@@ -278,9 +278,7 @@ async def test_qwen_direct_live_controls_sensing_element_exec_and_three_state_pr
                         )
                         seq = s.ring.seq + 1
                         cur_jpeg = s.ring.newest().jpeg
-                        asyncio.get_running_loop().call_soon(
-                            s.media, HEADER.pack(1, float(seq), seq) + cur_jpeg
-                        )
+                        asyncio.get_running_loop().call_soon(s.media, HEADER.pack(1, float(seq), seq) + cur_jpeg)
                     # Second `click 640 400` with `prefer_hid=True`: HID runs and ALSO produces zero visual change!
                     elif item.get("prefer_hid") is True:
                         s.resolve(
@@ -289,9 +287,7 @@ async def test_qwen_direct_live_controls_sensing_element_exec_and_three_state_pr
                         )
                         seq = s.ring.seq + 1
                         cur_jpeg = s.ring.newest().jpeg
-                        asyncio.get_running_loop().call_soon(
-                            s.media, HEADER.pack(1, float(seq), seq) + cur_jpeg
-                        )
+                        asyncio.get_running_loop().call_soon(s.media, HEADER.pack(1, float(seq), seq) + cur_jpeg)
                     else:
                         s.resolve(
                             item["cmd_id"],
@@ -299,9 +295,7 @@ async def test_qwen_direct_live_controls_sensing_element_exec_and_three_state_pr
                         )
                         seq = s.ring.seq + 1
                         image = _jpeg(color=(10, 180, 90))
-                        asyncio.get_running_loop().call_soon(
-                            s.media, HEADER.pack(1, float(seq), seq) + image
-                        )
+                        asyncio.get_running_loop().call_soon(s.media, HEADER.pack(1, float(seq), seq) + image)
 
     ws = _ControlsWS(holder)
     cfg = Config(stt="none", provider="fake:scripted", decider="local")
@@ -326,11 +320,11 @@ async def test_qwen_direct_live_controls_sensing_element_exec_and_three_state_pr
 
     adapter = _CapturingAdapter(
         [
-            "click #2\n",          # Step 1: Disabled control -> 0 OS commands, immediate ax_disabled!
-            "click 188 275\n",     # Step 2: Visual click at #2's center -> MUST NOT send prefer_hid=True!
-            "click #1\n",          # Step 3: Native #1 -> via=ax-press, 0 visual change -> ax_no_effect!
-            "click 500 500\n",     # Step 4: Visual fallback at #1's center -> MUST auto-promote prefer_hid=True!
-            "click 500 500\n",     # Step 5: Repeated click at dead point -> MUST NOT send prefer_hid=True again!
+            "click #2\n",  # Step 1: Disabled control -> 0 OS commands, immediate ax_disabled!
+            "click 188 275\n",  # Step 2: Visual click at #2's center -> MUST NOT send prefer_hid=True!
+            "click #1\n",  # Step 3: Native #1 -> via=ax-press, 0 visual change -> ax_no_effect!
+            "click 500 500\n",  # Step 4: Visual fallback at #1's center -> MUST auto-promote prefer_hid=True!
+            "click 500 500\n",  # Step 5: Repeated click at dead point -> MUST NOT send prefer_hid=True again!
             "done 已完成测试。\n",
         ]
     )
@@ -459,9 +453,7 @@ async def test_qwen_direct_quit_dialog_shown_transitions_cleanly_to_modal_contro
                         # advances cleanly without ever reporting effect_unknown!
                         seq = s.ring.seq + 1
                         cur_jpeg = s.ring.newest().jpeg
-                        asyncio.get_running_loop().call_soon(
-                            s.media, HEADER.pack(1, float(seq), seq) + cur_jpeg
-                        )
+                        asyncio.get_running_loop().call_soon(s.media, HEADER.pack(1, float(seq), seq) + cur_jpeg)
                     else:
                         s.resolve(
                             item["cmd_id"],
@@ -469,9 +461,7 @@ async def test_qwen_direct_quit_dialog_shown_transitions_cleanly_to_modal_contro
                         )
                         seq = s.ring.seq + 1
                         image = _jpeg(color=(15, 25, 35))
-                        asyncio.get_running_loop().call_soon(
-                            s.media, HEADER.pack(1, float(seq), seq) + image
-                        )
+                        asyncio.get_running_loop().call_soon(s.media, HEADER.pack(1, float(seq), seq) + image)
 
     ws = _QuitDialogWS(holder)
     cfg = Config(stt="none", provider="fake:scripted", decider="local")
@@ -680,9 +670,7 @@ async def test_qwen_direct_click_element_failure_no_keyerror_and_quit_exited_cle
                         buf = io.BytesIO()
                         im.save(buf, format="JPEG", quality=80)
                         seq = s.ring.seq + 1
-                        asyncio.get_running_loop().call_soon(
-                            s.media, HEADER.pack(1, float(seq), seq) + buf.getvalue()
-                        )
+                        asyncio.get_running_loop().call_soon(s.media, HEADER.pack(1, float(seq), seq) + buf.getvalue())
                         return
                     else:
                         s.resolve(item["cmd_id"], {"ok": True, "observed": {"via": "hid-events", "posted": "1"}})
@@ -703,7 +691,9 @@ async def test_qwen_direct_click_element_failure_no_keyerror_and_quit_exited_cle
 
     # 1. Failed `click #1` returns cleanly without KeyError('x')!
     adapter1 = _StubAdapter(["click #1\n"])
-    agent1 = QwenDirectLiveAgent(session, "qwen-direct:qwen3.8-omni-flash-realtime", adapter=adapter1, max_steps=3, heartbeat_s=0.15)
+    agent1 = QwenDirectLiveAgent(
+        session, "qwen-direct:qwen3.8-omni-flash-realtime", adapter=adapter1, max_steps=3, heartbeat_s=0.15
+    )
     session.live = agent1
     await agent1.start()
     session.media(HEADER.pack(1, 0.1, 1) + _jpeg(1280, 800, color=(200, 200, 200)))
@@ -714,7 +704,9 @@ async def test_qwen_direct_click_element_failure_no_keyerror_and_quit_exited_cle
     # 2. `open 飞书` followed by `key cmd+q` returning `quit=exited` succeeds cleanly!
     sent_cmds.clear()
     adapter2 = _StubAdapter(["open 飞书\n", "key cmd+q\n", "done 飞书已退出。\n"])
-    agent2 = QwenDirectLiveAgent(session, "qwen-direct:qwen3.8-omni-flash-realtime", adapter=adapter2, max_steps=5, heartbeat_s=0.15)
+    agent2 = QwenDirectLiveAgent(
+        session, "qwen-direct:qwen3.8-omni-flash-realtime", adapter=adapter2, max_steps=5, heartbeat_s=0.15
+    )
     session.live = agent2
     await agent2.start()
     await agent2.run_text_once("退出飞书")
@@ -727,7 +719,9 @@ async def test_qwen_direct_click_element_failure_no_keyerror_and_quit_exited_cle
     # 3. `type #2` `ax_no_effect` -> intermediate focus click -> plain `type` STILL carries `prefer_hid=True`!
     sent_cmds.clear()
     adapter3 = _StubAdapter(['type #2 "hello"\n', "click 400 275\n", "type hello\n", "done 已输入。\n"])
-    agent3 = QwenDirectLiveAgent(session, "qwen-direct:qwen3.8-omni-flash-realtime", adapter=adapter3, max_steps=6, heartbeat_s=0.15)
+    agent3 = QwenDirectLiveAgent(
+        session, "qwen-direct:qwen3.8-omni-flash-realtime", adapter=adapter3, max_steps=6, heartbeat_s=0.15
+    )
     session.live = agent3
     await agent3.start()
     await agent3.run_text_once("填写备注 hello")
@@ -810,7 +804,10 @@ async def test_qwen_direct_element_type_progress_click_points_and_confirm_handof
                         return
                     s.resolve(
                         item["cmd_id"],
-                        {"ok": True, "observed": {"via": "ax-press" if line.startswith("press") else "ax-value", "posted": "1"}},
+                        {
+                            "ok": True,
+                            "observed": {"via": "ax-press" if line.startswith("press") else "ax-value", "posted": "1"},
+                        },
                     )
                     seq = s.ring.seq + 1
                     image = _jpeg(color=(seq * 40 % 255, 120, 200))
@@ -897,3 +894,689 @@ async def test_qwen_direct_element_type_progress_click_points_and_confirm_handof
     await agent2.run_text_once("点击按钮")
     assert (500, 500) in recorded_click_points, f"Expected #2 center (500,500) in {recorded_click_points}"
     await agent2.close()
+
+
+@pytest.mark.asyncio
+async def test_voice_first_turn_legacy_pcm_injects_controls_and_executes_hash_n(monkeypatch) -> None:
+    """Optimization A (legacy/duplex PCM voice path): pure-voice step 0 senses & injects controls_note."""
+    from test_qwen_direct_session import _FakeWS, _StubAdapter, _jpeg
+
+    brain_host.as_brain_host(monkeypatch, "macos")
+    holder: list[Session | None] = [None]
+    controls_payload = {
+        "controls_table": "ui_voice-pcm-1",
+        "frame": [1280, 800],
+        "truncated": False,
+        "elements": [
+            {
+                "n": 1,
+                "id": "vref1|btn_send",
+                "role": "AXButton",
+                "title": "发送",
+                "x": 960,
+                "y": 640,
+                "w": 80,
+                "h": 40,
+            }
+        ],
+    }
+    sent_cmds: list[dict] = []
+
+    class _VoiceWS(_FakeWS):
+        async def send(self, raw) -> None:
+            msg = json.loads(raw) if isinstance(raw, str) else {"binary": len(raw)}
+            self.messages.append(msg)
+            s = self._session_holder[0]
+            if s is None:
+                return
+            mtype = msg.get("type")
+            data = msg.get("data") or {}
+            if mtype == "ax.query" and "controls_frame" in data:
+                s.resolve(data["query_id"], dict(controls_payload))
+                return
+            if mtype == "computer.commands":
+                for item in data.get("cmds") or []:
+                    sent_cmds.append(dict(item))
+                    s.resolve(item["cmd_id"], {"ok": True, "observed": {"via": "ax-press", "posted": "1"}})
+                    seq = s.ring.seq + 1
+                    asyncio.get_running_loop().call_soon(
+                        s.media, HEADER.pack(1, float(seq), seq) + _jpeg(color=(30, 180, 100))
+                    )
+
+    ws = _VoiceWS(holder)
+    cfg = Config(stt="none", provider="fake:scripted", decider="local")
+    session = Session(cfg, ws)
+    holder[0] = session
+    session.mode = "drive"
+    session.modes.add("drive")
+    session.platform = "macos"
+    session.owner = True
+    session.owner_proof = True
+    session.capabilities.add("ax.controls")
+
+    captured_steps: list[dict] = []
+
+    class _CapturingAdapter(_StubAdapter):
+        async def stream_turn(self, **kwargs):
+            captured_steps.append(
+                {
+                    "user_text": str(kwargs.get("user_text") or ""),
+                    "has_pcm": kwargs.get("audio_pcm") is not None,
+                }
+            )
+            async for chunk in super().stream_turn(**kwargs):
+                yield chunk
+
+    adapter = _CapturingAdapter(["click #1\n", "done 已发送。\n"])
+    agent = QwenDirectLiveAgent(
+        session,
+        "qwen-direct:qwen3.8-omni-flash-realtime",
+        adapter=adapter,
+        max_steps=4,
+        heartbeat_s=0.15,
+    )
+    session.live = agent
+    await agent.start()
+    session.media(HEADER.pack(1, 0.1, 1) + _jpeg(1280, 800, color=(230, 230, 230)))
+
+    await agent._run_utterance(audio_pcm=b"\x01\x02" * 1600, local_transcript="")
+
+    assert captured_steps, "Expected at least 1 model turn"
+    assert captured_steps[0]["has_pcm"] is True
+    assert '#1 button "发送"' in captured_steps[0]["user_text"]
+    assert len(sent_cmds) == 1
+    assert sent_cmds[0]["line"] == "press #1"
+    assert sent_cmds[0]["element"] == {"table": "ui_voice-pcm-1", "n": 1}
+    await agent.close()
+
+
+@pytest.mark.asyncio
+async def test_native_vad_first_turn_injects_controls_overlaps_open_and_reuses_on_step0(monkeypatch) -> None:
+    """Optimization A (Native VAD): senses controls in parallel with open_native_vad, injects into extra_text,
+    reuses turn.controls_table on step 0 without re-querying, and fails closed on frame_hold / audio_only_confirm."""
+    from test_qwen_direct_session import _FakeWS, _jpeg
+
+    from freefall.live.qwen_native_vad import NativeVoiceTurn, QwenNativeVadDuplex
+    from freefall.live.speaker_lock import SpeakerExecutionLock
+
+    brain_host.as_brain_host(monkeypatch, "macos")
+
+    holder: list[Session | None] = [None]
+    controls_payload = {
+        "controls_table": "ui_nvad-1",
+        "frame": [1280, 800],
+        "truncated": False,
+        "elements": [
+            {
+                "n": 1,
+                "id": "nref1|btn_confirm",
+                "role": "AXButton",
+                "title": "确认发送",
+                "x": 600,
+                "y": 400,
+                "w": 90,
+                "h": 36,
+            }
+        ],
+    }
+    ax_queries: list[dict] = []
+    sent_cmds: list[dict] = []
+    open_started = asyncio.Event()
+    controls_started = asyncio.Event()
+    overlap_confirmed = False
+
+    class _NVadWS(_FakeWS):
+        async def send(self, raw) -> None:
+            nonlocal overlap_confirmed
+            msg = json.loads(raw) if isinstance(raw, str) else {"binary": len(raw)}
+            self.messages.append(msg)
+            s = self._session_holder[0]
+            if s is None:
+                return
+            mtype = msg.get("type")
+            data = msg.get("data") or {}
+            if mtype == "ax.query" and "controls_frame" in data:
+                ax_queries.append(dict(data))
+                controls_started.set()
+
+                # Verify open_native_vad enters while ax.query is in-flight!
+                async def _reply() -> None:
+                    nonlocal overlap_confirmed
+                    try:
+                        await asyncio.wait_for(open_started.wait(), timeout=0.25)
+                        overlap_confirmed = True
+                    except TimeoutError:
+                        pass
+                    s.resolve(data["query_id"], dict(controls_payload))
+
+                asyncio.create_task(_reply())
+                return
+            if mtype == "computer.commands":
+                for item in data.get("cmds") or []:
+                    sent_cmds.append(dict(item))
+                    s.resolve(item["cmd_id"], {"ok": True, "observed": {"via": "ax-press", "posted": "1"}})
+                    seq = s.ring.seq + 1
+                    asyncio.get_running_loop().call_soon(
+                        s.media, HEADER.pack(1, float(seq), seq) + _jpeg(color=(40, 200, 120))
+                    )
+
+    ws = _NVadWS(holder)
+    cfg = Config(stt="none", provider="fake:scripted", decider="local")
+    session = Session(cfg, ws)
+    holder[0] = session
+    session.mode = "drive"
+    session.modes.add("drive")
+    session.platform = "macos"
+    session.owner = True
+    session.owner_proof = True
+    session.capabilities.add("ax.controls")
+
+    prepared_extra_texts: list[str] = []
+
+    from freefall.stardive.adapters.qwen_realtime import QwenRealtimeAdapter
+
+    class _FakeNativeAdapter(QwenRealtimeAdapter):
+        def __init__(self, turns: list[str]) -> None:
+            super().__init__(api_key="test-key", model="qwen3.8-omni-flash-realtime")
+            self._turns = list(turns)
+            self._ws = object()
+            self._active_voice_goal = ""
+            self.timeout_s = 5.0
+
+        async def open_session(self, system_prompt: str) -> None:
+            pass
+
+        async def close(self) -> None:
+            pass
+
+        async def stream_turn(self, **kwargs):
+            text = self._turns.pop(0) if self._turns else "done\n"
+            yield text
+
+        def needs_clean_reset_for_independent_turn(self) -> bool:
+            return False
+
+        async def open_native_vad(self, system_prompt: str, **kwargs) -> None:
+            open_started.set()
+            await asyncio.wait_for(controls_started.wait(), timeout=0.25)
+            await asyncio.sleep(0.01)
+
+        async def prepare_native_vad_turn(self, context, **kwargs) -> dict:
+            prepared_extra_texts.append(str(kwargs.get("extra_text") or ""))
+            return {"ws": self._ws}
+
+        async def push_live_audio(self, pcm: bytes) -> bool:
+            return True
+
+        async def push_native_vad_image(self, scaled) -> bool:
+            return True
+
+        async def read_native_vad_turn(self, **kwargs):
+            # Yield briefly so `_tx_pump` pushes the first audio packet + initial frame
+            # before the simulated server emits `speech_stopped` (mirrors real DashScope order).
+            for _ in range(40):
+                if getattr(self, "_active_turn", None) is None or self._active_turn.raw_frame is not None:
+                    break
+                await asyncio.sleep(0.005)
+            on_tx = kwargs.get("on_transcript_completed")
+            on_delta = kwargs.get("on_delta")
+            on_stop = kwargs.get("on_speech_stopped")
+            if on_stop:
+                on_stop()
+            if on_tx:
+                on_tx("帮我点确认发送")
+            if on_delta:
+                on_delta("click #1\n")
+            from freefall.stardive.adapters.base import TurnTelemetry
+
+            return TurnTelemetry(
+                model="qwen3.8-omni-flash-realtime",
+                arch="realtime_ws",
+                audio_mode="native_vad",
+                ttft_ms=5.0,
+            )
+
+        async def discard_native_output(self, ids) -> None:
+            pass
+
+        async def retire_socket(self, **kwargs) -> None:
+            pass
+
+    adapter = _FakeNativeAdapter(["done 已点击确认发送。\n"])
+    agent = QwenDirectLiveAgent(
+        session,
+        "qwen-direct:qwen3.8-omni-flash-realtime",
+        adapter=adapter,
+        max_steps=4,
+        heartbeat_s=0.15,
+    )
+    session.live = agent
+    await agent.start()
+    session.media(HEADER.pack(1, 0.1, 1) + _jpeg(1280, 800, color=(235, 235, 235)))
+
+    ctrl = QwenNativeVadDuplex(agent, SpeakerExecutionLock("s1", None), None)
+    turn = NativeVoiceTurn(
+        authority=agent._capture_authority(),
+        key=(1, "1"),
+        onset_ts=0.2,
+        barge_in=False,
+    )
+    turn.authorized = lambda: True  # type: ignore[method-assign]
+    turn.tx_queue.put_nowait(("audio", b"\x01\x02" * 400))
+    turn.tx_queue.put_nowait(None)
+
+    enqueued: list[NativeVoiceTurn] = []
+    ctrl._enqueue_for_execution = lambda c: (setattr(c, "enqueued", True), enqueued.append(c))  # type: ignore[method-assign]
+
+    adapter._active_turn = turn
+    await ctrl._run_native_vad_session(turn)
+    adapter._active_turn = None
+
+    assert overlap_confirmed is True, "Expected _sense_step_controls to run in parallel with open_native_vad"
+    assert prepared_extra_texts and '#1 button "确认发送"' in prepared_extra_texts[0]
+    assert turn.controls_table is not None and turn.controls_table.table == "ui_nvad-1"
+    assert len(ax_queries) == 1
+
+    # Now run QwenDirectLiveAgent with this native turn: step 0 MUST reuse turn.controls_table
+    # without issuing a duplicate ax.query, and execute `press #1` cleanly!
+    await agent._run_utterance(None, native_vad_turn=turn)
+    assert len(sent_cmds) == 1
+    assert sent_cmds[0]["line"] == "press #1"
+    assert sent_cmds[0]["element"] == {"table": "ui_nvad-1", "n": 1}
+    # 1 query from native_vad turn + 1 query for step 1 (`done`) = 2 total (NOT 3).
+    assert len(ax_queries) == 2
+
+    # Privacy/fail-closed: when audio_only_confirm or frame_hold is active, ZERO controls are injected!
+    prepared_extra_texts.clear()
+    ax_queries_before = len(ax_queries)
+    turn_confirm = NativeVoiceTurn(
+        authority=agent._capture_authority(),
+        key=(1, "2"),
+        onset_ts=0.3,
+        barge_in=False,
+        audio_only_confirm=True,
+        pending_confirm_summary="确认删除",
+    )
+    turn_confirm.authorized = lambda: True  # type: ignore[method-assign]
+    turn_confirm.tx_queue.put_nowait(("audio", b"\x01\x02" * 400))
+    turn_confirm.tx_queue.put_nowait(None)
+    # Provide a pending confirm so _run_native_vad_session keeps audio_only_confirm=True
+    from freefall.live.qwen_direct import _PendingConfirm
+
+    agent._pending_confirm = _PendingConfirm(
+        token="cfm_1",
+        summary="确认删除",
+        cmd=parse_dsl_line("click 100 100"),
+        line="click 100 100",
+        mode="drive",
+        sensitive_intent=True,
+        goal_text="删除",
+    )
+    await ctrl._run_native_vad_session(turn_confirm)
+    agent._pending_confirm = None
+    assert len(ax_queries) == ax_queries_before
+    assert turn_confirm.controls_table is None
+    assert prepared_extra_texts and "当前窗口可见原生控件" not in prepared_extra_texts[0]
+
+    # Also verify frame_hold blocks controls sensing on normal native_vad turn!
+    prepared_extra_texts.clear()
+    session.frames_held = True
+    turn_held = NativeVoiceTurn(
+        authority=agent._capture_authority(),
+        key=(1, "3"),
+        onset_ts=0.4,
+        barge_in=False,
+    )
+    turn_held.authorized = lambda: True  # type: ignore[method-assign]
+    turn_held.tx_queue.put_nowait(("audio", b"\x01\x02" * 400))
+    turn_held.tx_queue.put_nowait(None)
+    await ctrl._run_native_vad_session(turn_held)
+    session.frames_held = False
+    assert len(ax_queries) == ax_queries_before
+    assert turn_held.controls_table is None
+    assert prepared_extra_texts and "当前窗口可见原生控件" not in prepared_extra_texts[0]
+
+    await agent.close()
+
+
+@pytest.mark.asyncio
+async def test_sense_step_controls_overlaps_frame_scaling_and_cancels_on_frame_hold(monkeypatch) -> None:
+    """Optimization A (parallel latency hiding): `_sense_step_controls(raw_frame)` overlaps `_run_vision(scale_frame)`
+    in `qwen_direct.py`, and cleanly cancels if frame_hold triggers during scaling."""
+    import time
+
+    from test_qwen_direct_session import _FakeWS, _StubAdapter, _jpeg
+
+    from freefall.live import qwen_direct as qd_mod
+
+    brain_host.as_brain_host(monkeypatch, "macos")
+
+    holder: list[Session | None] = [None]
+    controls_payload = {
+        "controls_table": "ui_par-1",
+        "frame": [1280, 800],
+        "truncated": False,
+        "elements": [{"n": 1, "id": "p1", "role": "AXButton", "title": "提交", "x": 400, "y": 300, "w": 80, "h": 32}],
+    }
+
+    query_started_t: list[float] = []
+    scale_started_t: list[float] = []
+    scale_finished_t: list[float] = []
+    orig_scale_frame = qd_mod.scale_frame
+
+    def _slow_scale_frame(*args, **kwargs):
+        scale_started_t.append(time.monotonic())
+        time.sleep(0.08)
+        res = orig_scale_frame(*args, **kwargs)
+        scale_finished_t.append(time.monotonic())
+        return res
+
+    monkeypatch.setattr(qd_mod, "scale_frame", _slow_scale_frame)
+    # Force passthrough_jpeg -> None so `_run_vision(scale_frame, ...)` always executes!
+    monkeypatch.setattr(qd_mod, "passthrough_jpeg", lambda *args, **kwargs: None)
+
+    class _SlowControlsWS(_FakeWS):
+        async def send(self, raw) -> None:
+            msg = json.loads(raw) if isinstance(raw, str) else {"binary": len(raw)}
+            self.messages.append(msg)
+            s = self._session_holder[0]
+            if s is None:
+                return
+            mtype = msg.get("type")
+            data = msg.get("data") or {}
+            if mtype == "ax.query" and "controls_frame" in data:
+                query_started_t.append(time.monotonic())
+
+                async def _delayed() -> None:
+                    await asyncio.sleep(0.08)
+                    s.resolve(data["query_id"], dict(controls_payload))
+
+                asyncio.create_task(_delayed())
+
+    ws = _SlowControlsWS(holder)
+    cfg = Config(stt="none", provider="fake:scripted", decider="local")
+    session = Session(cfg, ws)
+    holder[0] = session
+    session.mode = "drive"
+    session.modes.add("drive")
+    session.platform = "macos"
+    session.owner = True
+    session.owner_proof = True
+    session.capabilities.add("ax.controls")
+
+    captured_prompts: list[str] = []
+
+    class _CapAdapter(_StubAdapter):
+        async def stream_turn(self, **kwargs):
+            captured_prompts.append(str(kwargs.get("user_text") or ""))
+            async for chunk in super().stream_turn(**kwargs):
+                yield chunk
+
+    agent = QwenDirectLiveAgent(
+        session,
+        "qwen-direct:qwen3.8-omni-flash-realtime",
+        adapter=_CapAdapter(["done 看到了提交按钮。\n"]),
+        max_steps=3,
+        heartbeat_s=0.15,
+    )
+    session.live = agent
+    await agent.start()
+    session.media(HEADER.pack(1, 0.1, 1) + _jpeg(1280, 800, color=(220, 220, 220)))
+
+    await agent.run_text_once("看看按钮")
+
+    assert captured_prompts and '#1 button "提交"' in captured_prompts[0]
+    assert query_started_t and scale_started_t and scale_finished_t
+    # Controls query MUST have started BEFORE scale_frame finished (true parallel overlap)!
+    assert query_started_t[0] < scale_finished_t[0], (
+        f"Expected ax.query ({query_started_t[0]:.4f}) to start before scale_frame finished ({scale_finished_t[0]:.4f})"
+    )
+
+    # Part 2: Verify controls_task is cancelled cleanly when frame becomes discarded during scale_frame!
+    cancelled_seen = asyncio.Event()
+
+    async def _hanging_sense(raw_frame):
+        try:
+            await asyncio.sleep(5.0)
+        except asyncio.CancelledError:
+            cancelled_seen.set()
+            raise
+        return None
+
+    monkeypatch.setattr(agent, "_sense_step_controls", _hanging_sense)
+    session.media(HEADER.pack(1, 0.2, 2) + _jpeg(1280, 800, color=(210, 210, 210)))
+    frame2 = session.ring.newest()
+    assert frame2 is not None and frame2.seq == 2
+
+    def _discard_during_scale(*args, **kwargs):
+        frame2.meta["discarded"] = True
+        return orig_scale_frame(*args, **kwargs)
+
+    monkeypatch.setattr(qd_mod, "scale_frame", _discard_during_scale)
+
+    await agent.run_text_once("测试隐私遮罩取消")
+    await asyncio.wait_for(cancelled_seen.wait(), timeout=0.5)
+    await agent.close()
+
+
+@pytest.mark.asyncio
+async def test_pre_click_roi_bypasses_for_ax_no_effect_prefer_hid_fallback_only_once(monkeypatch) -> None:
+    """Optimization B: On L0 cruise Retina frame, a single-shot physical fallback click matching
+    `_peek_prefer_hid_promotion` after `ax_no_effect` MUST bypass `pre_click_roi` and dispatch
+    directly with `prefer_hid=True`, while repeated clicks or `ax_disabled` clicks still go through
+    normal `pre_click_roi` without `prefer_hid`."""
+    from test_qwen_direct_session import _FakeWS, _jpeg
+
+    from freefall.stardive.adapters.qwen_realtime import QwenRealtimeAdapter
+
+    brain_host.as_brain_host(monkeypatch, "macos")
+
+    holder: list[Session | None] = [None]
+    # Frame 1120x728 on Retina 2940x1912 -> phys > dim * 1.15 so pre_click_roi is ACTIVE on L0 cruise!
+    # #1 center at (236/1120=211, 216/728=297); #2 disabled at (840/1120=750, 546/728=750)
+    controls_payload = {
+        "controls_table": "ui_optb-1",
+        "frame": [1120, 728],
+        "truncated": False,
+        "elements": [
+            {
+                "n": 1,
+                "id": "b1|switch_a11y",
+                "role": "AXSwitch",
+                "title": "辅助功能",
+                "x": 200,
+                "y": 200,
+                "w": 72,
+                "h": 32,
+                "enabled": True,
+            },
+            {
+                "n": 2,
+                "id": "b2|switch_locked",
+                "role": "AXSwitch",
+                "title": "已锁定",
+                "x": 804,
+                "y": 530,
+                "w": 72,
+                "h": 32,
+                "enabled": False,
+            },
+        ],
+    }
+    sent_cmds: list[dict] = []
+    roi_requests: list[dict] = []
+    base_jpeg = _jpeg(1120, 728, color=(200, 200, 200))
+    seq_box = [1]
+
+    class _OptBWS(_FakeWS):
+        async def send(self, raw) -> None:
+            msg = json.loads(raw) if isinstance(raw, str) else {"binary": len(raw)}
+            self.messages.append(msg)
+            s = self._session_holder[0]
+            if s is None:
+                return
+            mtype = msg.get("type")
+            data = msg.get("data") or {}
+            if mtype == "ax.query" and "controls_frame" in data:
+                s.resolve(data["query_id"], dict(controls_payload))
+                return
+            if mtype == "frame.request":
+                roi_requests.append(dict(data))
+                seq_box[0] += 1
+                seq = seq_box[0]
+                is_region = data.get("region") is not None
+                rw, rh = (960, 640) if is_region else (1120, 728)
+                roi_jpg = _jpeg(rw, rh, color=(195, 195, 195)) if is_region else base_jpeg
+                ts = float(seq)
+                s.media(HEADER.pack(1, ts, seq) + roi_jpg)
+                meta_d = {
+                    "seq": seq,
+                    "width": rw,
+                    "height": rh,
+                    "display": 1,
+                    "scale": 2.0,
+                    "region": [0, 0, 1470, 956],
+                }
+                if is_region:
+                    meta_d["crop_region"] = [0.0, 0.0, 500.0, 500.0]
+                if data.get("inspect_id") is not None:
+                    meta_d["inspect_id"] = data["inspect_id"]
+                asyncio.create_task(
+                    s.receive(
+                        json.dumps(
+                            {
+                                "type": "media.frame.meta",
+                                "id": f"m_{seq}",
+                                "session": s.id,
+                                "ts": ts,
+                                "data": meta_d,
+                            }
+                        )
+                    )
+                )
+                return
+            if mtype == "computer.commands":
+                for item in data.get("cmds") or []:
+                    sent_cmds.append(dict(item))
+                    line = str(item.get("line") or "")
+                    via = "ax-press" if line.startswith("press #") else "hid-events"
+                    s.resolve(item["cmd_id"], {"ok": True, "observed": {"via": via, "posted": "1"}})
+                    # Return IDENTICAL JPEG so both #1 (ax_no_effect) and first prefer_hid click produce 0 change!
+                    seq_box[0] += 1
+                    seq = seq_box[0]
+                    s.media(HEADER.pack(1, float(seq), seq) + base_jpeg)
+                    asyncio.create_task(
+                        s.receive(
+                            json.dumps(
+                                {
+                                    "type": "media.frame.meta",
+                                    "id": f"m_{seq}",
+                                    "session": s.id,
+                                    "ts": float(seq),
+                                    "data": {
+                                        "seq": seq,
+                                        "width": 1120,
+                                        "height": 728,
+                                        "display": 1,
+                                        "scale": 2.0,
+                                        "region": [0, 0, 1470, 956],
+                                    },
+                                }
+                            )
+                        )
+                    )
+
+    ws = _OptBWS(holder)
+    cfg = Config(stt="none", provider="fake:scripted", decider="local")
+    session = Session(cfg, ws)
+    holder[0] = session
+    session.mode = "drive"
+    session.modes.add("drive")
+    session.platform = "macos"
+    session.owner = True
+    session.owner_proof = True
+    session.capabilities.update({"live", "ax.controls", "frame.inspect", "frame.inspect.region", "frame.inspect.id"})
+    session.displays = {1: {"id": 1, "width_pt": 1470, "height_pt": 956, "scale": 2.0}}
+    session.active_display = 1
+
+    # Subclass QwenRealtimeAdapter so isinstance(self.adapter, QwenRealtimeAdapter) is True
+    # and self.adapter._ws is non-None (enabling pre_click_roi!).
+    from types import SimpleNamespace
+
+    class _StubRealtimeAdapter(QwenRealtimeAdapter):
+        def __init__(self, turns: list[str]) -> None:
+            super().__init__(api_key="test-key", model="qwen3.8-omni-flash-realtime")
+            self._turns = list(turns)
+            self._ws = object()
+            self._ws_turn_items = [SimpleNamespace(is_voice_source=False, item_ids=[])]
+
+        async def open_session(self, system_prompt: str) -> None:
+            pass
+
+        async def close(self) -> None:
+            pass
+
+        async def discard_last_output(self) -> list[str]:
+            return []
+
+        async def stream_turn(self, **kwargs):
+            text = self._turns.pop(0) if self._turns else "done\n"
+            yield text
+
+    adapter = _StubRealtimeAdapter(
+        [
+            "click #1\n",  # Step 1 (L0 cruise): AX press -> 0 visual change -> ax_no_effect at (211, 297)
+            "click 211 297\n",  # Step 2 (L0 cruise): Physical fallback -> MUST bypass pre_click_roi & send prefer_hid=True!
+            "inspect\n",  # Step 3 (click_loop zoomed): bare inspect returns to L0 full-screen
+            "wait 10\n",  # Step 4 (L0 inspect): wait returns cleanly to L0 cruise tier
+            "click 211 297\n",  # Step 5 (L0 cruise): Repeated click at same point -> MUST trigger pre_click_roi (anti-loop)!
+            "inspect\n",  # Step 6 (ROI zoomed): bare inspect returns to L0 full-screen
+            "click #2\n",  # Step 7 (L0 inspect): Disabled #2 at (750, 750) -> element_disabled (next step is cruise!)
+            "click 750 750\n",  # Step 8 (L0 cruise): Visual click at disabled #2 -> MUST trigger pre_click_roi (no bypass)!
+            "done 结束。\n",
+        ]
+    )
+    agent = QwenDirectLiveAgent(
+        session,
+        "qwen-direct:qwen3.8-omni-flash-realtime",
+        adapter=adapter,
+        max_steps=12,
+        heartbeat_s=0.15,
+    )
+    session.live = agent
+    await agent.start()
+    session.media(HEADER.pack(1, 0.1, 1) + base_jpeg)
+    await session.receive(
+        json.dumps(
+            {
+                "type": "media.frame.meta",
+                "id": "m_1",
+                "session": session.id,
+                "ts": 0.1,
+                "data": {
+                    "seq": 1,
+                    "width": 1120,
+                    "height": 728,
+                    "display": 1,
+                    "scale": 2.0,
+                    "region": [0, 0, 1470, 956],
+                },
+            }
+        )
+    )
+
+    await agent.run_text_once("打开辅助功能开关")
+
+    # Exactly 2 commands dispatched:
+    #   [0] press #1 (AX press -> ax_no_effect)
+    #   [1] click 236 216 with prefer_hid=True (straight-through physical fallback, bypassing pre_click_roi!)
+    # Step 4 (repeat on L0 cruise) & Step 7 (disabled on L0 cruise) were BOTH intercepted by pre_click_roi!
+    assert len(sent_cmds) == 2, f"Expected 2 dispatched cmds, got: {sent_cmds}"
+    assert sent_cmds[0]["line"] == "press #1"
+    assert sent_cmds[1]["line"].startswith("click ")
+    assert sent_cmds[1].get("prefer_hid") is True
+    # Region ROI requests: click_loop (after step 2) + pre_click_roi (step 4) + pre_click_roi (step 7), NEVER step 2!
+    region_reqs = [r for r in roi_requests if r.get("region") is not None]
+    assert len(region_reqs) == 3, f"Expected 3 region ROI requests (click_loop + step4 + step7), got: {region_reqs}"
+
+    await agent.close()

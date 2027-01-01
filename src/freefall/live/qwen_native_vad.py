@@ -181,6 +181,8 @@ class NativeVoiceTurn:
     verification: asyncio.Task[Any] | None = None
     raw_frame: Frame | None = None
     scaled_frame: ScaledFrame | None = None
+    controls_table: Any = None
+    controls_frame: Frame | None = None
     pending_frame: Frame | None = None
     last_frame_seq: int = -1
     last_frame_sent_at: float = 0.0
@@ -214,6 +216,8 @@ class NativeVoiceTurn:
         if self.frame_discarded:
             return True
         if self.raw_frame is not None and self.raw_frame.meta.get("discarded"):
+            return True
+        if self.controls_frame is not None and self.controls_frame.meta.get("discarded"):
             return True
         return any(f.meta.get("discarded") for f in self.uploaded_frames)
 
@@ -1509,83 +1513,155 @@ class QwenNativeVadDuplex:
                 if c.cancel_event.is_set() or self._closed:
                     return
 
-            prev_ws = getattr(adapter, "_ws", None)
-            await adapter.open_native_vad(
-                a.context.system_prompt,
-                vad_type=self.vad_type,
-                enable_transcription=self.enable_transcription,
-            )
-            reused_warm = prev_ws is not None and getattr(adapter, "_ws", None) is prev_ws
-            if adapter._ws is not None:
-                self.connected = True
-                c.session_ws = adapter._ws
-            if self._closed:
-                if (
-                    c.session_ws is not None
-                    and getattr(adapter, "_ws", None) is c.session_ws
-                    and hasattr(adapter, "retire_socket")
-                ):
+            cand_ctrl_frame: Frame | None = None
+            controls_task: asyncio.Task[Any] | None = None
+            if (
+                not c.audio_only_confirm
+                and a._pending_confirm is None
+                and a.s.mode in ("drive", "background")
+                and not a.s.local
+                and "ax.controls" in getattr(a.s, "capabilities", ())
+                and hasattr(a, "_sense_step_controls")
+            ):
+                cand_ctrl = a.s.ring.newest() or a._latest_frame
+                if cand_ctrl is not None and self._can_upload_turn(c, frame=cand_ctrl):
+                    displays = getattr(a.s, "displays", None)
+                    if (
+                        isinstance(displays, dict)
+                        and displays
+                        and not cand_ctrl.meta.get("meta_received")
+                        and not cand_ctrl.meta.get("discarded")
+                        and hasattr(a.s, "wait_for_frame_meta")
+                    ):
+                        await a.s.wait_for_frame_meta(cand_ctrl)
+                    if c.cancel_event.is_set() or self._closed:
+                        return
+                    if self._can_upload_turn(c, frame=cand_ctrl):
+                        cand_ctrl_frame = cand_ctrl
+                        controls_task = asyncio.create_task(
+                            a._sense_step_controls(cand_ctrl_frame),
+                            name=f"qwen-native-vad-controls-{c.key[1]}",
+                        )
+
+            try:
+                prev_ws = getattr(adapter, "_ws", None)
+                await adapter.open_native_vad(
+                    a.context.system_prompt,
+                    vad_type=self.vad_type,
+                    enable_transcription=self.enable_transcription,
+                )
+                reused_warm = prev_ws is not None and getattr(adapter, "_ws", None) is prev_ws
+                if adapter._ws is not None:
+                    self.connected = True
+                    c.session_ws = adapter._ws
+                if self._closed:
+                    if (
+                        c.session_ws is not None
+                        and getattr(adapter, "_ws", None) is c.session_ws
+                        and hasattr(adapter, "retire_socket")
+                    ):
+                        with suppress(Exception):
+                            await adapter.retire_socket(abort=True, preserve_goal=False)
+                    return
+                if c.cancel_event.is_set():
+                    return
+
+                extra_parts: list[str] = []
+                if c.audio_only_confirm and c.pending_confirm_summary:
+                    if c.pending_confirm_verb == "quit_self":
+                        extra_parts.append(
+                            f"[高危操作待用户语音确认：{c.pending_confirm_summary}。"
+                            "为防止屏幕内容干扰确认判断，本步未附带屏幕画面，请严格仅根据用户这段语音决定："
+                            "只有当用户明确、清晰地回答同意退出（如说“确定/确认/是的/确定退出/确认退出/退出吧/yes/confirm”）时，才输出一行 confirm_allow；"
+                            "若用户拒绝或取消（如说“取消/不退了/别退出/不要/算了/no/cancel”），请只输出一行 confirm_deny；"
+                            "若这段音频只是环境杂音、呼吸声、停顿、含糊语气词（如“嗯/啊/呃”）或未明确表态，严禁输出 confirm_allow，请只输出一行 done；"
+                            "若用户提出了其他新的指令，请忽略本次待确认动作，如需查看最新画面再操作请先输出 inspect，或直接按用户新指令操作。]"
+                        )
+                    else:
+                        extra_parts.append(
+                            f"[高危操作待用户语音确认：{c.pending_confirm_summary}。"
+                            "为防止屏幕内容干扰确认判断，本步未附带屏幕画面，请严格仅根据用户这段语音决定："
+                            "若用户明确同意执行（如说“允许/可以/好/发吧/发送/确认/继续”），请只输出一行 confirm_allow；"
+                            "若用户拒绝或取消（如说“取消/别发/算了/不要”），请只输出一行 confirm_deny；"
+                            "若这段音频只是环境杂音、呼吸声、停顿或含糊语气词，严禁输出 confirm_allow，请只输出一行 done；"
+                            "若用户提出了修改内容或新的指令，请忽略本次待确认动作，如需查看最新画面再操作请先输出 inspect，或直接按用户新指令操作。]"
+                        )
+                elif c.barge_in:
+                    extra_parts.append(_BARGE_IN_ANCHOR)
+                elif paused_goal:
+                    extra_parts.append(
+                        "[A previous task was paused after takeover or checkpoint. "
+                        "If the user says to continue/resume, continue that earlier goal using the latest screen; "
+                        "if the user gives a new instruction, follow the new instruction.]"
+                    )
+                elif c.preempted_fragment:
+                    extra_parts.append(
+                        f"[Unfinished preceding speech fragment (not executed yet): {c.preempted_fragment}. "
+                        "If the new audio continues this sentence, combine them; "
+                        "if the new audio is a new or corrected request, follow only the new audio.]"
+                    )
+                if not c.audio_only_confirm and a._pending_confirm is None:
+                    cursor = a._cursor_from_pointer()
+                    if cursor is not None:
+                        c.sent_cursor = cursor
+                        _, _, (cx, cy) = cursor
+                        extra_parts.append(f"cursor=({cx},{cy})")
+
+                if a._voice_question and not (c.steering or c.audio_only_confirm):
+                    extra_parts.append(a._voice_question)
+                a.context.begin_voice(continuing=continuing)
+                state_dict = getattr(a.s, "state", None)
+                if not c.audio_only_confirm and a.s.mode in ("drive", "background"):
+                    from freefall.stardive.focus_policy import format_frontmost_app_note
+
+                    frontmost_note = format_frontmost_app_note(
+                        state_dict,
+                        mode=a.s.mode,
+                        background_target=getattr(a.s, "background_target", None),
+                    )
+                    if frontmost_note:
+                        extra_parts.append(frontmost_note)
+
+                sensed_table: Any = None
+                if controls_task is not None:
+                    if not controls_task.done():
+                        cancel_wait = asyncio.create_task(c.cancel_event.wait())
+                        done_set, _ = await asyncio.wait(
+                            {controls_task, cancel_wait},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        if not cancel_wait.done():
+                            cancel_wait.cancel()
+                            with suppress(asyncio.CancelledError):
+                                await cancel_wait
+                        if controls_task not in done_set:
+                            return
                     with suppress(Exception):
-                        await adapter.retire_socket(abort=True, preserve_goal=False)
-                return
-            if c.cancel_event.is_set():
-                return
+                        sensed_table = controls_task.result()
+                    controls_task = None
+                    if self._closed or c.cancel_event.is_set():
+                        return
+                if (
+                    sensed_table is not None
+                    and cand_ctrl_frame is not None
+                    and not c.audio_only_confirm
+                    and a._pending_confirm is None
+                    and a.s.mode in ("drive", "background")
+                    and not a.s.local
+                    and self._can_upload_turn(c, frame=cand_ctrl_frame)
+                ):
+                    from freefall.server.controls import format_live_controls_context
 
-            extra_parts: list[str] = []
-            if c.audio_only_confirm and c.pending_confirm_summary:
-                if c.pending_confirm_verb == "quit_self":
-                    extra_parts.append(
-                        f"[高危操作待用户语音确认：{c.pending_confirm_summary}。"
-                        "为防止屏幕内容干扰确认判断，本步未附带屏幕画面，请严格仅根据用户这段语音决定："
-                        "只有当用户明确、清晰地回答同意退出（如说“确定/确认/是的/确定退出/确认退出/退出吧/yes/confirm”）时，才输出一行 confirm_allow；"
-                        "若用户拒绝或取消（如说“取消/不退了/别退出/不要/算了/no/cancel”），请只输出一行 confirm_deny；"
-                        "若这段音频只是环境杂音、呼吸声、停顿、含糊语气词（如“嗯/啊/呃”）或未明确表态，严禁输出 confirm_allow，请只输出一行 done；"
-                        "若用户提出了其他新的指令，请忽略本次待确认动作，如需查看最新画面再操作请先输出 inspect，或直接按用户新指令操作。]"
-                    )
-                else:
-                    extra_parts.append(
-                        f"[高危操作待用户语音确认：{c.pending_confirm_summary}。"
-                        "为防止屏幕内容干扰确认判断，本步未附带屏幕画面，请严格仅根据用户这段语音决定："
-                        "若用户明确同意执行（如说“允许/可以/好/发吧/发送/确认/继续”），请只输出一行 confirm_allow；"
-                        "若用户拒绝或取消（如说“取消/别发/算了/不要”），请只输出一行 confirm_deny；"
-                        "若这段音频只是环境杂音、呼吸声、停顿或含糊语气词，严禁输出 confirm_allow，请只输出一行 done；"
-                        "若用户提出了修改内容或新的指令，请忽略本次待确认动作，如需查看最新画面再操作请先输出 inspect，或直接按用户新指令操作。]"
-                    )
-            elif c.barge_in:
-                extra_parts.append(_BARGE_IN_ANCHOR)
-            elif paused_goal:
-                extra_parts.append(
-                    "[A previous task was paused after takeover or checkpoint. "
-                    "If the user says to continue/resume, continue that earlier goal using the latest screen; "
-                    "if the user gives a new instruction, follow the new instruction.]"
-                )
-            elif c.preempted_fragment:
-                extra_parts.append(
-                    f"[Unfinished preceding speech fragment (not executed yet): {c.preempted_fragment}. "
-                    "If the new audio continues this sentence, combine them; "
-                    "if the new audio is a new or corrected request, follow only the new audio.]"
-                )
-            if not c.audio_only_confirm and a._pending_confirm is None:
-                cursor = a._cursor_from_pointer()
-                if cursor is not None:
-                    c.sent_cursor = cursor
-                    _, _, (cx, cy) = cursor
-                    extra_parts.append(f"cursor=({cx},{cy})")
-
-            if a._voice_question and not (c.steering or c.audio_only_confirm):
-                extra_parts.append(a._voice_question)
-            a.context.begin_voice(continuing=continuing)
-            state_dict = getattr(a.s, "state", None)
-            if not c.audio_only_confirm and a.s.mode in ("drive", "background"):
-                from freefall.stardive.focus_policy import format_frontmost_app_note
-
-                frontmost_note = format_frontmost_app_note(
-                    state_dict,
-                    mode=a.s.mode,
-                    background_target=getattr(a.s, "background_target", None),
-                )
-                if frontmost_note:
-                    extra_parts.append(frontmost_note)
+                    controls_note = format_live_controls_context(sensed_table)
+                    if controls_note:
+                        c.controls_table = sensed_table
+                        c.controls_frame = cand_ctrl_frame
+                        extra_parts.append(controls_note)
+            finally:
+                if controls_task is not None and not controls_task.done():
+                    controls_task.cancel()
+                    with suppress(asyncio.CancelledError, Exception):
+                        await controls_task
             fg_app = str(state_dict.get("frontmost_app") or "") if isinstance(state_dict, dict) else ""
             if hasattr(a.context, "set_recall_hint"):
                 recall_query = a.context.active_primary_goal_text if continuing else c.preempted_fragment
