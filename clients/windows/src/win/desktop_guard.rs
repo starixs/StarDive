@@ -40,7 +40,7 @@ impl Reason {
             Self::Desktop => "已停止：桌面切换或锁定，返回后重新提交",
             Self::Elevated => "已停止：权限较高，切回普通窗口后重新提交",
             Self::Unknown => "已停止：权限未知，切回普通窗口后重新提交",
-            Self::Monitor => "已停止：监听失效，请重试或重启应用",
+            Self::Monitor => "已停止：监测失效，请重试或重启应用",
         }
     }
 }

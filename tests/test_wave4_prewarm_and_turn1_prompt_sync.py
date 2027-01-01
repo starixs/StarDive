@@ -159,7 +159,7 @@ def test_turn1_prompt_sync_fails_closed_when_socket_retired_during_clear(monkeyp
 @pytest.mark.parametrize(
     "exc_factory,expected_type",
     [
-        (lambda: wire.HostedError("锐识积分不足，请充值后恢复监听。"), wire.HostedError),
+        (lambda: wire.HostedError("锐识积分不足，请充值后恢复聆听。"), wire.HostedError),
         (lambda: ConnectionError("dial reset"), ConnectionError),
         (lambda: TimeoutError("dial timed out"), wire.ProviderError),
     ],
