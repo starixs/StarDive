@@ -369,6 +369,12 @@ pub trait Input {
     fn take_drive_type_verified(&mut self) -> bool {
         false
     }
+    /// Take the quit outcome (`"exited"` or `"dialog_shown"`) observed for the
+    /// last foreground Drive quit chord (`Alt+F4`), clearing it so it cannot be
+    /// reused by a later command (1:1 with macOS `Executor.quitReceipt`).
+    fn take_quit_outcome(&mut self) -> Option<&'static str> {
+        None
+    }
     /// Structural target app identity `(target_bundle, target_app)` of the last
     /// Background mode dispatch (executable basename / AUMID, never field text).
     fn last_background_target(&self) -> Option<(String, String)> {
