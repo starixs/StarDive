@@ -55,6 +55,149 @@ DEFAULT_MAX_CONSECUTIVE_VFS_WRITES = 3
 DEFAULT_MAX_REVISITS_WITHOUT_ARTIFACT = 3
 DEFAULT_LOCALIZED_CLICK_WARN_STEPS = 8
 DEFAULT_LOCALIZED_CLICK_STALL_STEPS = 14
+_LOCALIZED_EXPANSION_TILE_DIFF = 8
+_LOCALIZED_EXPANSION_L1_STEP = 32
+_LOCALIZED_EXPANSION_WIDE_TILES = 6
+_LOCALIZED_CLUSTER_LIMIT = 48
+
+
+def _tile_delta(
+    idx: int,
+    a_luma: bytes | None,
+    b_luma: bytes | None,
+    a_rgb: bytes | None,
+    b_rgb: bytes | None,
+) -> int:
+    delta = 0
+    if a_rgb is not None and b_rgb is not None:
+        off = idx * 3
+        delta = max(
+            abs(a_rgb[off] - b_rgb[off]),
+            abs(a_rgb[off + 1] - b_rgb[off + 1]),
+            abs(a_rgb[off + 2] - b_rgb[off + 2]),
+        )
+    if a_luma is not None and b_luma is not None:
+        dl = abs(a_luma[idx] - b_luma[idx])
+        if dl > delta:
+            delta = dl
+    return delta
+
+
+def _is_top_corner_clock_tile(idx: int) -> bool:
+    """Mask top 2 rows' corner columns (cols 0..3 and 28..31) to exclude OS menu-bar/clock bleed."""
+    row, col = divmod(idx, TILE_GRID_COLS)
+    return row < 2 and (col < 4 or col >= TILE_GRID_COLS - 4)
+
+
+def _persistent_grid_divergence(
+    anchor_luma: bytes | None,
+    after_luma: bytes | None,
+    anchor_rgb: bytes | None,
+    after_rgb: bytes | None,
+) -> tuple[int, int]:
+    """Return `(changed_tile_count, total_l1_divergence)` relative to streak anchor, masking top clock corners.
+
+    Separates cumulative multi-point progression (e.g. board moves, checklist ticks, canvas nodes,
+    piece relocations) from fixed-region overwriting or transient highlight wandering without any
+    app-specific heuristics.
+    """
+    a_rgb = (
+        anchor_rgb
+        if (
+            anchor_rgb is not None
+            and after_rgb is not None
+            and len(anchor_rgb) == TILE_GRID_RGB_BYTES
+            and len(after_rgb) == TILE_GRID_RGB_BYTES
+        )
+        else None
+    )
+    b_rgb = after_rgb if a_rgb is not None else None
+    a_luma = (
+        anchor_luma
+        if (
+            anchor_luma is not None
+            and after_luma is not None
+            and len(anchor_luma) == TILE_GRID_LUMA_BYTES
+            and len(after_luma) == TILE_GRID_LUMA_BYTES
+        )
+        else None
+    )
+    b_luma = after_luma if a_luma is not None else None
+    if a_rgb is None and a_luma is None:
+        return 0, 0
+    changed_tiles = 0
+    total_l1 = 0
+    for idx in range(TILE_GRID_LUMA_BYTES):
+        if _is_top_corner_clock_tile(idx):
+            continue
+        delta = _tile_delta(idx, a_luma, b_luma, a_rgb, b_rgb)
+        if delta >= _LOCALIZED_EXPANSION_TILE_DIFF:
+            changed_tiles += 1
+            total_l1 += delta
+    return changed_tiles, total_l1
+
+
+def _has_causal_local_persistence(
+    pt: tuple[int, int],
+    *,
+    anchor_luma: bytes | None,
+    before_luma: bytes | None,
+    after_luma: bytes | None,
+    anchor_rgb: bytes | None,
+    before_rgb: bytes | None,
+    after_rgb: bytes | None,
+) -> bool:
+    """True when clicking `pt` (0..1000) caused a step-local visual change inside its 3x3 tile
+    neighborhood that also persists relative to the streak anchor `S_anchor`.
+
+    Filters out remote fixed-display overwrites (e.g. keypad clicks changing a distant 1-line
+    readout) and unrelated background clock/toast updates.
+    """
+    use_rgb = (
+        anchor_rgb is not None
+        and before_rgb is not None
+        and after_rgb is not None
+        and len(anchor_rgb) == TILE_GRID_RGB_BYTES
+        and len(before_rgb) == TILE_GRID_RGB_BYTES
+        and len(after_rgb) == TILE_GRID_RGB_BYTES
+    )
+    use_luma = (
+        anchor_luma is not None
+        and before_luma is not None
+        and after_luma is not None
+        and len(anchor_luma) == TILE_GRID_LUMA_BYTES
+        and len(before_luma) == TILE_GRID_LUMA_BYTES
+        and len(after_luma) == TILE_GRID_LUMA_BYTES
+    )
+    if not use_rgb and not use_luma:
+        return False
+    col = max(0, min(TILE_GRID_COLS - 1, int(pt[0] * TILE_GRID_COLS / 1000.0)))
+    row = max(0, min(TILE_GRID_COLS - 1, int(pt[1] * TILE_GRID_COLS / 1000.0)))
+    for rr in range(max(0, row - 1), min(TILE_GRID_COLS, row + 2)):
+        base = rr * TILE_GRID_COLS
+        for cc in range(max(0, col - 1), min(TILE_GRID_COLS, col + 2)):
+            idx = base + cc
+            if _is_top_corner_clock_tile(idx):
+                continue
+            step_delta = _tile_delta(
+                idx,
+                before_luma if use_luma else None,
+                after_luma if use_luma else None,
+                before_rgb if use_rgb else None,
+                after_rgb if use_rgb else None,
+            )
+            if step_delta < _LOCALIZED_EXPANSION_TILE_DIFF:
+                continue
+            anchor_delta = _tile_delta(
+                idx,
+                anchor_luma if use_luma else None,
+                after_luma if use_luma else None,
+                anchor_rgb if use_rgb else None,
+                after_rgb if use_rgb else None,
+            )
+            if anchor_delta >= _LOCALIZED_EXPANSION_TILE_DIFF:
+                return True
+    return False
 
 
 def action_command_signature(cmd: ActionCommand) -> str:
@@ -70,6 +213,8 @@ def action_command_signature(cmd: ActionCommand) -> str:
     if verb in _CLICK_VERBS or verb == "move":
         if "x" in cmd.args and "y" in cmd.args:
             return f"{verb}@{int(cmd.args['x']) // 16},{int(cmd.args['y']) // 16}"
+        if "element" in cmd.args:
+            return f"{verb}#{int(cmd.args['element'])}"
         return ""
     if verb == "drag":
         if all(k in cmd.args for k in ("x1", "y1", "x2", "y2")):
@@ -492,6 +637,13 @@ class TaskProgress:
     consecutive_stalled_same_action: int = 0
     consecutive_localized_clicks: int = 0
     _localized_thrash_warned: bool = False
+    _localized_anchor_luma: bytes | None = None
+    _localized_anchor_rgb: bytes | None = None
+    _localized_max_tiles: int = 0
+    _localized_max_l1: int = 0
+    _localized_click_clusters: deque[tuple[tuple[int, int], tuple[int, int] | None]] = field(
+        default_factory=lambda: deque(maxlen=_LOCALIZED_CLUSTER_LIMIT)
+    )
     _last_action_sig: str = ""
     _action_sig_trail: deque[str] = field(default_factory=lambda: deque(maxlen=_ACTION_SIG_TRAIL_LIMIT))
     consecutive_internal: int = 0
@@ -658,6 +810,82 @@ class TaskProgress:
         self._small_click_trail.clear()
         self._small_click_sizes.clear()
         self._click_cycle_recovery_trimmed = False
+
+    def _reset_localized_click_progress(self) -> None:
+        self.consecutive_localized_clicks = 0
+        self._localized_thrash_warned = False
+        self._localized_anchor_luma = None
+        self._localized_anchor_rgb = None
+        self._localized_max_tiles = 0
+        self._localized_max_l1 = 0
+        self._localized_click_clusters.clear()
+
+    def _observe_localized_click_expansion(
+        self,
+        *,
+        before_jpeg: bytes | None,
+        before_luma: bytes | None,
+        before_rgb: bytes | None,
+        after_luma: bytes | None,
+        after_rgb: bytes | None,
+        click_points: Sequence[tuple[int, int]],
+        click_frame_size: tuple[int, int] | None,
+    ) -> bool:
+        """Return True iff this localized click satisfies BOTH invariants of genuine same-page progression:
+        1) Spatial Click Novelty: click point is outside `AVOID_RADIUS_PX` of all prior clusters in this streak.
+        2) Persistent State Expansion: persistent divergence from streak anchor (`S_anchor`) strictly exceeds
+           the prior high-water mark (new mutated tiles, or significant net L1 growth on a wide multi-tile board).
+        """
+        norm_size = _valid_frame_size(click_frame_size)
+        pt = (int(click_points[-1][0]), int(click_points[-1][1])) if click_points else None
+        if self._localized_anchor_luma is None and self._localized_anchor_rgb is None:
+            self._localized_anchor_luma = _resolve_luma(before_jpeg, before_luma)
+            self._localized_anchor_rgb = (
+                before_rgb if (before_rgb is not None and len(before_rgb) == TILE_GRID_RGB_BYTES) else None
+            )
+            if pt is not None:
+                self._localized_click_clusters.append((pt, norm_size))
+            c_tiles, c_l1 = _persistent_grid_divergence(
+                self._localized_anchor_luma, after_luma, self._localized_anchor_rgb, after_rgb
+            )
+            self._localized_max_tiles = c_tiles
+            self._localized_max_l1 = c_l1
+            # First click seeds the anchor baseline; expansion is proven only by subsequent accumulation.
+            return False
+
+        is_spatially_novel = False
+        if pt is not None:
+            is_spatially_novel = not any(
+                _click_pts_near(pt, prev_pt, norm_size, prev_sz) for prev_pt, prev_sz in self._localized_click_clusters
+            )
+            if is_spatially_novel:
+                self._localized_click_clusters.append((pt, norm_size))
+
+        c_tiles, c_l1 = _persistent_grid_divergence(
+            self._localized_anchor_luma, after_luma, self._localized_anchor_rgb, after_rgb
+        )
+        tile_expanded = c_tiles > self._localized_max_tiles
+        mass_expanded = (
+            self._localized_max_tiles >= _LOCALIZED_EXPANSION_WIDE_TILES
+            and c_tiles >= self._localized_max_tiles
+            and c_l1 >= self._localized_max_l1 + _LOCALIZED_EXPANSION_L1_STEP
+        )
+        if c_tiles > self._localized_max_tiles:
+            self._localized_max_tiles = c_tiles
+        if c_l1 > self._localized_max_l1:
+            self._localized_max_l1 = c_l1
+        if not (is_spatially_novel and (tile_expanded or mass_expanded) and pt is not None):
+            return False
+        resolved_before_luma = _resolve_luma(before_jpeg, before_luma)
+        return _has_causal_local_persistence(
+            pt,
+            anchor_luma=self._localized_anchor_luma,
+            before_luma=resolved_before_luma,
+            after_luma=after_luma,
+            anchor_rgb=self._localized_anchor_rgb,
+            before_rgb=before_rgb,
+            after_rgb=after_rgb,
+        )
 
     def _trim_small_click_trail(self, keep_last: int) -> None:
         if keep_last <= 0:
@@ -870,8 +1098,7 @@ class TaskProgress:
                 self._last_action_sig = ""
                 self._action_sig_trail.clear()
                 self._clear_small_click_trail()
-                self.consecutive_localized_clicks = 0
-                self._localized_thrash_warned = False
+                self._reset_localized_click_progress()
                 self.stall_score = 0.0
                 self.stall_reason = ""
                 return self._finalize_verdict(progressed=True, stall_delta=0.0, is_cycle=False, is_observe_only=False)
@@ -883,8 +1110,7 @@ class TaskProgress:
                 self._last_action_sig = ""
                 self._action_sig_trail.clear()
                 self._clear_small_click_trail()
-                self.consecutive_localized_clicks = 0
-                self._localized_thrash_warned = False
+                self._reset_localized_click_progress()
                 self.stall_score = 0.0
                 self.stall_reason = ""
                 return self._finalize_verdict(progressed=True, stall_delta=0.0, is_cycle=False, is_observe_only=False)
@@ -905,7 +1131,7 @@ class TaskProgress:
                 progressed=False, stall_delta=stall_delta, is_cycle=False, is_observe_only=False
             )
 
-        no_visual_change = "dispatched_no_visual_change" in statuses
+        no_visual_change = "dispatched_no_visual_change" in statuses or "ax_no_effect" in statuses
 
         # Case 3: Pure wait step.
         if all(v in (_INTERNAL_VERBS | {"wait"}) for v in norm_verbs):
@@ -928,8 +1154,7 @@ class TaskProgress:
                 self.consecutive_stalled_waits = 0
                 self._action_sig_trail.clear()
                 self._clear_small_click_trail()
-                self.consecutive_localized_clicks = 0
-                self._localized_thrash_warned = False
+                self._reset_localized_click_progress()
             else:
                 self._action_sig_trail.append("wait")
 
@@ -1076,8 +1301,7 @@ class TaskProgress:
 
         if verified_write:
             self._clear_small_click_trail()
-            self.consecutive_localized_clicks = 0
-            self._localized_thrash_warned = False
+            self._reset_localized_click_progress()
             self.stall_score = 0.0
             self.stall_reason = ""
             progressed = True
@@ -1141,10 +1365,22 @@ class TaskProgress:
                 or vfs_write_committed
                 or "open" in norm_verbs
             ):
-                self.consecutive_localized_clicks = 0
-                self._localized_thrash_warned = False
+                self._reset_localized_click_progress()
             elif is_pure_click_step and small_local_change:
-                self.consecutive_localized_clicks += 1
+                expanded = self._observe_localized_click_expansion(
+                    before_jpeg=before_jpeg,
+                    before_luma=before_luma,
+                    before_rgb=before_rgb,
+                    after_luma=resolved_after_luma,
+                    after_rgb=after_rgb,
+                    click_points=click_points,
+                    click_frame_size=click_frame_size,
+                )
+                if expanded:
+                    self.consecutive_localized_clicks = 0
+                    self._localized_thrash_warned = False
+                else:
+                    self.consecutive_localized_clicks += 1
 
             if (
                 (coarse_changed and not no_visual_change and not small_local_change)
@@ -1457,7 +1693,7 @@ class TaskProgress:
         verified_pixel_change: bool = False,
     ) -> ClickZoneState | None:
         """Track click/double_click/right_click outcomes inside a 16px pixel radius."""
-        if action.verb not in _CLICK_VERBS:
+        if action.verb not in _CLICK_VERBS or "x" not in action.args or "y" not in action.args:
             return None
 
         x_norm = int(action.args["x"])
@@ -1473,7 +1709,7 @@ class TaskProgress:
             and after_jpeg is not None
             and not _frame_stalled(frame_jpeg, after_jpeg, before_luma=frame_luma, after_luma=after_luma)
         )
-        if frame_changed and receipt != "dispatched_no_visual_change":
+        if frame_changed and receipt not in ("dispatched_no_visual_change", "ax_no_effect"):
             self.click_zones.clear()
             return None
 

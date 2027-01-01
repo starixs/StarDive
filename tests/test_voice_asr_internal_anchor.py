@@ -807,16 +807,19 @@ def test_click_loop_monotonic_l0_to_l1_to_l2_never_ping_pongs_to_fullscreen(monk
             assert agent.submit_text("点击关闭按钮") is True
             await _until(lambda: agent.turn is not None and agent.turn.done())
 
-            # Verify monotonic funnel progression:
+            # Verify monotonic funnel progression with model-owned L1:
             # 1) requested_regions[0] = L1 ROI (from pre_click_roi on Step 0)
-            # 2) requested_regions[1] = L2 ROI (strictly narrower than L1 after L1 no-visual-change!)
-            # 3) requested_regions[2] = stays at L2 ROI (sticky, NEVER bounces back to L0 fullscreen!)
+            # 2) requested_regions[1] = stays in crisp L1 on 1st miss (with local dead-click coords)
+            # 3) requested_regions[2] = drills monotonically to L2 on 2nd miss at the exact same spot,
+            #    NEVER bouncing back to L0 fullscreen!
             assert len(requested_regions) >= 3, requested_regions
             l1 = requested_regions[0]
-            l2 = requested_regions[1]
-            l2_stay = requested_regions[2]
-            assert l2[2] < l1[2] and l2[3] < l1[3], f"expected L2 narrower than L1: L1={l1}, L2={l2}"
-            assert l2_stay == l2, f"expected sticky stay at L2, got {l2_stay} vs {l2}"
+            l1_stay = requested_regions[1]
+            l2 = requested_regions[2]
+            assert l1_stay == l1, f"expected 1st miss to stay at crisp L1: L1={l1}, stay={l1_stay}"
+            assert l2[2] < l1[2] and l2[3] < l1[3], (
+                f"expected L2 narrower than L1 on 2nd same-spot miss: L1={l1}, L2={l2}"
+            )
 
     asyncio.run(run())
 
