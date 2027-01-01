@@ -1668,6 +1668,15 @@ public final class ClientSession {
         return nil
     }
 
+    private var allowsStarDiveLiveControls: Bool {
+        (stardive || (config.ownerToken != nil && brainVerified))
+            && (planning || pendingConfirmApproval?.controlTable != nil)
+    }
+
+    private var allowsVisibleControls: Bool {
+        (userDirectoryTask && activeTaskID != nil) || allowsStarDiveLiveControls
+    }
+
     private func queryControls(_ q: AXQuery, seq: UInt32) {
         func reply(_ rows: VisibleControls? = nil) {
             var answer = AXResult(queryID: q.query_id, app: nil, elements: rows?.entries.map(\.info) ?? [],
@@ -1677,10 +1686,11 @@ public final class ClientSession {
         }
         controlToken = nil
         guard supportsScreenDirectory,
-              userDirectoryTask, !stopped, !seedActions, !takeoverPending,
-              q.app == nil, q.directory_frame == nil, let task = activeTaskID,
+              allowsVisibleControls, !stopped, !seedActions, !takeoverPending,
+              q.app == nil, q.directory_frame == nil,
               let mapping = frames[seq], mapping == latest, framesHeld == nil,
               invalidThrough.map({ seq > $0 }) ?? true else { reply(); return }
+        let task = activeTaskID
         let ticket = generation, surface = surfaceEpoch
         let previous = visibleControls
         axWork.async { [weak self] in
@@ -1691,8 +1701,10 @@ public final class ClientSession {
             }
             let result = VisibleControls.read(app, mapping: mapping, previous: previous)
             DispatchQueue.main.async {
-                guard let self, self.activeTaskID == task, self.generation == ticket, self.surfaceEpoch == surface,
-                      self.latest == mapping, !self.stopped, self.framesHeld == nil else { reply(); return }
+                guard let self, self.activeTaskID == task, self.allowsVisibleControls,
+                      self.generation == ticket, self.surfaceEpoch == surface,
+                      self.latest == mapping, !self.stopped, !self.seedActions,
+                      !self.takeoverPending, self.framesHeld == nil else { reply(); return }
                 self.visibleControls = result
                 self.controlToken = result?.token
                 reply(result)
@@ -3775,7 +3787,10 @@ public final class ClientSession {
             } else {
                 claimedToken = nil
             }
-            guard ref.n == command.element, controlToken == ref.table, userDirectoryTask, activeTaskID != nil,
+            let liveControlsAllowed = (userDirectoryTask && activeTaskID != nil)
+                || ((stardive || (config.ownerToken != nil && brainVerified))
+                    && (planning || claimedToken?.controlTable == ref.table))
+            guard ref.n == command.element, controlToken == ref.table, liveControlsAllowed,
                   let rows = visibleControls, rows.token == ref.table, !takeoverPending, !seedActions,
                   let row = rows.entries.first(where: { $0.info.n == ref.n }),
                   let mapping = latest, framesHeld == nil, !stopped else {

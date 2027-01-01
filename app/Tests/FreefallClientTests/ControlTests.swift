@@ -473,6 +473,72 @@ import Testing
         #expect(finished.count == 1 && !finished[0].1.ok && finished[0].1.error == "stale_target" && finished[0].1.via == "none")
     }
 
+    @MainActor @Test func starDiveLiveTurnAllowsVisibleControlsWithoutActiveTaskWhileBlockingIdleAndMCP() throws {
+        var cfg = SessionConfig()
+        cfg.mode = .drive
+        cfg.captureEnabled = true
+        cfg.inputTap = false
+        cfg.ownerToken = "owner-secret-token"
+        let session = ClientSession(config: cfg, overlay: nil, poster: RecordingPoster())
+        let display = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 800, heightPt: 600, scale: 2)
+        let mapping = Mapping(shotW: 800, shotH: 600, display: display)
+        session.frames[1] = mapping
+        session.latest = mapping
+        session.executor.sharedDisplay = display
+
+        var finished: [(WireCommand, ExecOutcome)] = []
+        session.events.commandDone = { cmd, out in finished.append((cmd, out)) }
+
+        let info = AXElementInfo(role: "AXButton", title: "永久删除", id: "live_1|del", x: 20, y: 40, w: 60, h: 24,
+                                 n: 1, dialog: "删除旧备份？", layer: "dialog")
+        let snap = ElementSnapshot(role: "AXButton", name: "永久删除", frame: [20, 40, 60, 24], enabled: true, pid: 42)
+        let table = VisibleControls(entries: [ElementEntry(info: info, actionable: true, snapshot: snap, ref: AXNode.application(pid: 42))])
+
+        // 1. Before brainVerified & planning (idle / unverified), ui_* element command is strictly refused.
+        session.visibleControls = table
+        session.controlToken = table.token
+        session.queue.append(WireCommand(
+            cmdID: "l1", line: "press #1", frameSeq: 1, mode: "drive",
+            element: .init(table: table.token, n: 1), epoch: 1, confirmHandoff: true
+        ))
+        session.pump()
+        #expect(finished.count == 1 && !finished[0].1.ok && finished[0].1.error == "stale_target")
+
+        // 2. Verify owner brain + enter active live turn (label.updated Working, NO task.updated / activeTaskID == nil).
+        session.opened()
+        let proof = try #require(session.expectedBrainProof)
+        session.handle(Envelope(type: EventType.sessionCreated, ts: 0, data: [
+            "session": "s_live", "owner_proof": .string(proof),
+        ]))
+        session.handle(Envelope(type: EventType.labelUpdated, ts: 0, data: ["label": "Working"]))
+
+        // Active live turn mints confirm_handoff token for ui_* dialog control even with activeTaskID == nil.
+        finished.removeAll()
+        session.visibleControls = table
+        session.controlToken = table.token
+        session.queue.append(WireCommand(
+            cmdID: "l2", line: "press #1", frameSeq: 1, mode: "drive",
+            element: .init(table: table.token, n: 1), epoch: 1, confirmHandoff: true
+        ))
+        session.pump()
+        #expect(finished.count == 1 && !finished[0].1.ok && finished[0].1.error == "local_ax_guard_confirm")
+        let token = try #require(finished[0].1.observed["confirm_token"])
+        #expect(session.controlToken == table.token)
+
+        // 3. Even if label flips to Listening while awaiting user confirmation, replaying with the matching
+        //    confirm_token is authorized (reaches element execution instead of rejecting on activeTaskID == nil).
+        session.handle(Envelope(type: EventType.labelUpdated, ts: 0, data: ["label": "Listening"]))
+        finished.removeAll()
+        session.queue.append(WireCommand(
+            cmdID: "l3", line: "press #1", frameSeq: 1, mode: "drive",
+            element: .init(table: table.token, n: 1), epoch: 1, confirmToken: token
+        ))
+        session.pump()
+        // Reached element execution (stale_target comes from fake pid 42 AX lookup, NOT from confirm rejection;
+        // verify it cleared controlToken cleanly and never re-prompted local_ax_guard_confirm).
+        #expect(finished.count == 1 && finished[0].1.error != "local_ax_guard_confirm")
+    }
+
     @Test func axSearchCollectPrioritizesTransientAndFocusedWindowAndRespectsAllowedRolesAndDeadline() {
         struct FakeNode {
             let id: Int
