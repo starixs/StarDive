@@ -38,6 +38,7 @@ from freefall.stardive.adapters.qwen_realtime import (
     direct_error,
     hosted_error,
     is_fatal_hosted_error,
+    is_transient_hosted_error,
     normalize_native_vad,
 )
 from freefall.stardive.audio import CHUNK_BYTES
@@ -87,6 +88,8 @@ _BLOCKED_REJECT_COOLDOWN_S = 5.0
 _SHORT_SPEAKER_FINALIZE_SILENCE_MS = 650
 _BARGE_IN_WAIT_TIMEOUT_S = 1.5
 _ZERO_SE_FRAGMENT_MAX_AGE_S = 6.0
+# Bounded short backoff for transient handshake drops before any audio frame has left tx_queue.
+_NATIVE_VAD_DIAL_RETRY_DELAYS_S: tuple[float, ...] = (0.15, 0.35)
 _NATIVE_SPEECH_EVENT_KINDS = frozenset({"begin", "open", "audio", "close", "flush", "speaker"})
 _BARGE_IN_ANCHOR = (
     "[VOICE BARGE-IN: User interrupted an ongoing task. Listen carefully to the new audio. "
@@ -119,6 +122,22 @@ def _is_retryable_warm_drop(exc: BaseException) -> bool:
     if isinstance(exc, ConnectionClosed) and exc.rcvd and exc.rcvd.code == 4429:
         return False
     return isinstance(exc, (ConnectionClosed, ConnectionError, TimeoutError, OSError))
+
+
+def _is_retryable_dial_error(exc: BaseException) -> bool:
+    """Return True for transient dial/handshake failures eligible for bounded pre-audio retry."""
+    if isinstance(exc, GatewayRefusal):
+        return False
+    if is_fatal_hosted_error(exc):
+        return False
+    if isinstance(exc, HostedError):
+        return is_transient_hosted_error(exc)
+    if isinstance(exc, ConnectionClosed):
+        code = exc.rcvd.code if exc.rcvd else None
+        if isinstance(code, int) and 4400 <= code < 4500:
+            return False
+        return True
+    return isinstance(exc, (ConnectionError, TimeoutError, OSError, EOFError))
 
 
 def _frame_visually_unchanged_for_speech_sync(prev: Frame, cand: Frame) -> bool:
@@ -1405,6 +1424,69 @@ class QwenNativeVadDuplex:
         self._close_local_gate_for(c)
         self.agent._queue.put_nowait(("native_vad", c))
 
+    async def _open_native_vad_with_retry(self, c: NativeVoiceTurn, *, max_retries: int | None = None) -> bool:
+        """Open native VAD socket with bounded cancelable retries while FIFO audio is still unsent."""
+        a = self.agent
+        adapter = a.adapter
+        delays = (
+            _NATIVE_VAD_DIAL_RETRY_DELAYS_S if max_retries is None else _NATIVE_VAD_DIAL_RETRY_DELAYS_S[:max_retries]
+        )
+        prev_ws = getattr(adapter, "_ws", None)
+        saved_goal = (
+            getattr(adapter, "_recovery_allowed", False),
+            getattr(adapter, "_active_voice_goal", ""),
+            getattr(adapter, "_pinned_voice_transcript", ""),
+            getattr(adapter, "_goal_step", 0),
+        )
+        for attempt in range(len(delays) + 1):
+            try:
+                await adapter.open_native_vad(
+                    a.context.system_prompt,
+                    vad_type=self.vad_type,
+                    enable_transcription=self.enable_transcription,
+                )
+                return attempt == 0 and prev_ws is not None and getattr(adapter, "_ws", None) is prev_ws
+            except Exception as exc:
+                if (
+                    attempt >= len(delays)
+                    or c.first_audio_sent
+                    or c.cancel_event.is_set()
+                    or self._closed
+                    or not _is_retryable_dial_error(exc)
+                ):
+                    raise
+                delay_s = delays[attempt]
+                _log.info(
+                    "native_vad_dial_retry key=%s attempt=%d delay_s=%.2f exc_type=%s err=%s",
+                    c.key,
+                    attempt + 1,
+                    delay_s,
+                    type(exc).__name__,
+                    _safe_exc_summary(exc),
+                )
+                if getattr(adapter, "_ws", None) is not None and hasattr(adapter, "retire_socket"):
+                    with suppress(Exception):
+                        await adapter.retire_socket(abort=True, preserve_goal=True)
+                if delay_s > 0:
+                    try:
+                        async with asyncio.timeout(delay_s):
+                            await c.cancel_event.wait()
+                    except TimeoutError:
+                        pass
+                if c.cancel_event.is_set() or self._closed:
+                    return False
+                if not getattr(a, "_memory_revoked", False):
+                    if hasattr(adapter, "_recovery_allowed"):
+                        adapter._recovery_allowed = saved_goal[0]
+                    if hasattr(adapter, "_active_voice_goal"):
+                        adapter._active_voice_goal = saved_goal[1]
+                    if hasattr(adapter, "_pinned_voice_transcript"):
+                        adapter._pinned_voice_transcript = saved_goal[2]
+                    if hasattr(adapter, "_goal_step"):
+                        adapter._goal_step = saved_goal[3]
+                prev_ws = None
+        return False
+
     async def _run_native_vad_session(
         self,
         c: NativeVoiceTurn,
@@ -1509,13 +1591,7 @@ class QwenNativeVadDuplex:
                 if c.cancel_event.is_set() or self._closed:
                     return
 
-            prev_ws = getattr(adapter, "_ws", None)
-            await adapter.open_native_vad(
-                a.context.system_prompt,
-                vad_type=self.vad_type,
-                enable_transcription=self.enable_transcription,
-            )
-            reused_warm = prev_ws is not None and getattr(adapter, "_ws", None) is prev_ws
+            reused_warm = await self._open_native_vad_with_retry(c)
             if adapter._ws is not None:
                 self.connected = True
                 c.session_ws = adapter._ws
@@ -1613,11 +1689,7 @@ class QwenNativeVadDuplex:
                 c.session_ws = None
                 if c.cancel_event.is_set() or self._closed:
                     return
-                await adapter.open_native_vad(
-                    a.context.system_prompt,
-                    vad_type=self.vad_type,
-                    enable_transcription=self.enable_transcription,
-                )
+                await self._open_native_vad_with_retry(c, max_retries=1)
                 if adapter._ws is not None:
                     self.connected = True
                     c.session_ws = adapter._ws
