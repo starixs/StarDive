@@ -16,6 +16,10 @@ from freefall.server.windows_outcome import activation_goal, relative_target
         ("請打開畫圖，只輸出 open 畫圖 和 done 一行。", "畫圖"),
         ("請切換到畫圖，切換成功就返回。", "畫圖"),
         ("請把「畫圖」切換到前台", "畫圖"),
+        # 程式 as an app-noun prefix is recognized like 應用程式 / 應用 / 軟體.
+        ("打開程式 計算機", "計算機"),
+        ("開啟程式 記事本", "記事本"),
+        ("請啟動程式 畫圖，啟動成功就結束。", "畫圖"),
         # Simplified and English activation requests keep their existing behavior.
         ("请只启动系统自带的画图，打开后立即结束，不要点击或输入。", "画图"),
         ("请启动应用「试验台」，应用名用中文「试验台」。保持它在前台，打开成功就结束。", "试验台"),
