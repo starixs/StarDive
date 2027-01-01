@@ -411,3 +411,13 @@ def error_text(exc: BaseException, limit: int = 300) -> str:
         text += f" ({host})"
     text = _URL.sub(_url_origin, redact(text))
     return " ".join(text.split())[:limit]
+
+
+def realtime_error_summary(exc: BaseException) -> str:
+    """Summarize exceptions for logs without echoing raw WS close reason strings."""
+    from websockets.exceptions import ConnectionClosed
+
+    if isinstance(exc, ConnectionClosed):
+        code = exc.rcvd.code if exc.rcvd else None
+        return f"ws_code={int(code)}" if isinstance(code, int) else "ws_code=unknown"
+    return redact_provider_text(error_text(exc, limit=256))[:200]

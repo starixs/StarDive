@@ -1,0 +1,4 @@
+# The evidence lock is a byte-for-byte export, including on Windows.
+scripts/ci/benchmark/*.json text eol=lf
+.githooks/* text eol=lf
+scripts/ci/install_benchmark_hooks.sh text eol=lf

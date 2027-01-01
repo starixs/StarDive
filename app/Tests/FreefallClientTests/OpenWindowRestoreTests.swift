@@ -13,7 +13,9 @@ import Testing
             switch name.lowercased() {
             case "calculator": return .app(path: "/System/Applications/Calculator.app")
             case "stardive": return .app(path: "/Applications/StarDive.app")
-            case "downloads": return .folder(path: "/Users/test/Downloads")
+            case "downloads":
+                let path = FileManager.default.temporaryDirectory.appendingPathComponent("Downloads", isDirectory: true)
+                return .folder(path: path.path)
             default: return nil
             }
         }

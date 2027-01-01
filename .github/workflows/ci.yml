@@ -1,6 +1,6 @@
 # The merge gate. Push to main and manual runs (on main or branches with an open
 # ready-for-review PR) execute the full check set (`make ci` in CONTRIBUTING.md).
-# Pull requests do not run CI automatically, and Draft PRs / untracked branches
+# Pull requests get the separate Benchmark and Contract Guard. Draft PRs / untracked branches
 # are blocked from manual dispatch (avoiding macOS/Windows runner queue
 # congestion; run local checks instead). Push to main cancels any superseded
 # in-flight main run and executes Python tests across parallel shards. Release
@@ -121,6 +121,8 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
+      - name: Check the pinned L0/L1 benchmark before the build matrix
+        run: python3 -I -B -S scripts/ci/benchmark_gate.py smoke
       - name: Classify changed paths
         id: detect
         run: python3 scripts/ci/detect_changes.py
@@ -157,6 +159,8 @@ jobs:
         run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt --no-self-update
       - name: ruff, ruff format, cargo fmt; mypy count (report only)
         run: make ci-lint
+      - name: Enforce offline benchmark and release controls
+        run: make bench-check
 
   schema:
     name: schema
