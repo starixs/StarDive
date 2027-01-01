@@ -155,6 +155,8 @@ public final class LocalAXGuard {
         "清空", "抹掉", "永久清除", "格式化", "卸载", "卸載", "注销账号", "註銷帳號",
         "清除数据", "清除資料", "清除全部数据", "清除全部資料", "清除所有数据", "清除所有資料",
         "清除缓存和数据", "清除缓存与数据", "清除快取和資料", "清除快取與資料",
+        "清除所有缓存和数据", "清除所有快取和資料", "清除缓存与网站数据", "清除快取與網站資料",
+        "清除 cookie", "清除 cookies", "清除cookie", "清除cookies",
         "清除浏览数据", "清除瀏覽資料", "清除浏览记录", "清除瀏覽記錄", "清除浏览历史", "清除瀏覽歷史",
         "清除历史记录", "清除歷史記錄", "清除历史", "清除歷史",
         "清除聊天记录", "清除聊天記錄", "清除网站数据", "清除網站資料", "清除本地数据", "清除本地資料",
@@ -163,13 +165,17 @@ public final class LocalAXGuard {
         "恢复出厂重置", "恢復出廠重置", "恢复出厂设置", "恢復出廠設置", "恢復原廠設定", "恢復原廠重設",
         "出厂重置", "出廠重置", "原廠重設",
         "重置此电脑", "重置电脑", "重設此電腦", "重設電腦",
+        "重置设备", "重設設備", "重置系统", "重設系統", "重置网络", "重設網路",
+        "重置浏览器设置", "重設瀏覽器設定",
         "重置所有内容和设置", "重置所有內容和設定", "重設所有內容和設定",
         "重置所有设置", "重置所有設置", "重置所有設定", "重設所有設定",
         "重置设置", "重置設置", "重置設定", "重設設定",
         "重置网络设置", "重置網路設定", "重設網路設定",
         "重置密码", "重置密碼", "重設密碼",
-        "移除账号", "移除帳號", "移除账户", "移除帳戶", "移除成员", "移除成員", "移除管理员", "移除管理員",
-        "移除设备", "移除設備", "移除密钥", "移除密鑰", "移除银行卡", "移除銀行卡", "移除权限", "移除權限",
+        "移除账号", "移除帳號", "移除账户", "移除帳戶", "移除成员", "移除成員",
+        "移除群成员", "移除群成員", "移除团队成员", "移除團隊成員",
+        "移除管理员", "移除管理員", "移除设备", "移除設備", "移除密钥", "移除密鑰",
+        "移除银行卡", "移除銀行卡", "移除信用卡", "移除支付方式", "移除付款方式", "移除权限", "移除權限",
         "解散", "作废", "作廢", "注销", "註銷",
         "移到废纸篓", "移至废纸篓", "移到回收站", "移至回收站", "🗑",
         "退出登录", "退出登錄", "退出登入", "退出账号", "退出帳號", "退出账户", "退出帳戶", "登出",
@@ -177,11 +183,18 @@ public final class LocalAXGuard {
         "delete", "permanently delete", "erase", "trash", "uninstall",
         "wipe", "empty trash", "discard changes", "format disk", "format drive", "format volume",
         "clear history", "clear browsing data", "clear all data", "clear chat history", "clear site data",
-        "factory reset", "reset this pc", "reset pc", "reset all content and settings",
+        "clear cookies", "clear cookies and site data", "clear cache and data",
+        "factory reset", "reset this pc", "reset pc", "reset mac", "reset windows", "reset system",
+        "reset to factory defaults", "reset to factory settings", "reset to default settings",
+        "reset all content and settings", "reset browser settings", "reset chrome settings",
         "reset settings", "reset all settings", "reset network settings", "reset password",
         "remove account", "remove member", "remove user", "remove admin", "remove device",
-        "remove key", "remove api key", "remove payment method", "remove card", "remove access", "permanently remove",
-        "shut down", "shutdown", "reboot", "sign out", "signout", "log out", "logout",
+        "remove key", "remove api key", "remove ssh key", "remove access token", "remove secret",
+        "remove payment method", "remove card", "remove credit card", "remove debit card", "remove bank account",
+        "remove from workspace", "remove from team", "remove access", "permanently remove",
+        "shut down", "shutdown", "reboot",
+        "restart now", "restart computer", "restart pc", "restart mac", "restart system",
+        "sign out", "signout", "log out", "logout",
         // Outbound send actions (buttons/menu items; editable inputs only prompt on Return submit)
         "发送", "發送", "立即发送", "立即發送", "确认发送", "確認發送",
         "发送消息", "發送消息", "发送邮件", "發送郵件", "发出", "發出",
@@ -230,8 +243,10 @@ public final class LocalAXGuard {
         "退出全屏", "退出全屏幕", "退出全螢幕", "exit full screen",
         "稍后重启", "稍後重啟", "暂不重启", "暫不重啟", "不重启", "不重啟", "取消重启", "取消重啟",
         "稍后重新启动", "稍後重新啟動", "暂不重新启动", "暫不重新啟動",
-        "稍后关机", "稍後關機", "暂不关机", "暫不關機", "取消关机", "取消關機",
-        "restart later", "reboot later", "not now",
+        "不重新启动", "不重新啟動", "取消重新启动", "取消重新啟動",
+        "稍后关机", "稍後關機", "暂不关机", "暫不關機", "不关机", "不關機", "取消关机", "取消關機",
+        "restart later", "reboot later", "cancel restart", "cancel shutdown",
+        "don't restart", "do not restart", "don't shut down", "do not shut down", "not now",
     ]
 
     private static let genericNames: Set<String> = [
@@ -447,10 +462,18 @@ public final class LocalAXGuard {
     }
 
     public static func isBacksOut(_ snap: AXTargetSnapshot, safePhrases: [String] = defaultSafePhrases) -> Bool {
-        let primary = snap.nameText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let candidate = primary.isEmpty ? snap.combinedText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() : primary
-        guard !candidate.isEmpty else { return false }
-        return safePhrases.contains { candidate == $0.lowercased() }
+        let lowerSafe = Set(safePhrases.map { $0.lowercased() })
+        let title = snap.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let label = snap.label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let parts = [title, label].filter { !$0.isEmpty }
+        if !parts.isEmpty {
+            if parts.allSatisfy({ lowerSafe.contains($0) }) { return true }
+            let joined = snap.nameText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return lowerSafe.contains(joined)
+        }
+        let fallback = snap.combinedText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !fallback.isEmpty else { return false }
+        return lowerSafe.contains(fallback)
     }
 
     public static func isSearchOrAddressField(_ snap: AXTargetSnapshot) -> Bool {
@@ -525,7 +548,8 @@ public final class LocalAXGuard {
                                             label: "", riskKeywords: riskKeywords) { return match }
                 // Return invokes the default, even with keyboard focus on Cancel.
                 if isGenericOrEmpty(button),
-                   let match = matchKeyword(in: snap.dialog, title: snap.dialog, label: "", riskKeywords: riskKeywords) {
+                   let match = matchKeyword(in: snap.dialog, title: snap.dialog, label: "",
+                                            riskKeywords: riskKeywords, isDialogContext: true) {
                     return match
                 }
             }
@@ -558,7 +582,7 @@ public final class LocalAXGuard {
             }
             if !snap.dialog.isEmpty,
                let dialogMatch = matchKeyword(in: snap.dialog, title: snap.dialog, label: "",
-                                              riskKeywords: effectiveKeywords) {
+                                              riskKeywords: effectiveKeywords, isDialogContext: true) {
                 return dialogMatch
             }
             return nil
@@ -572,7 +596,8 @@ public final class LocalAXGuard {
             return matched
         }
         if !snap.dialog.isEmpty,
-           let dialogMatch = matchKeyword(in: snap.dialog, title: snap.dialog, label: "", riskKeywords: riskKeywords) {
+           let dialogMatch = matchKeyword(in: snap.dialog, title: snap.dialog, label: "",
+                                          riskKeywords: riskKeywords, isDialogContext: true) {
             return dialogMatch
         }
         return nil
@@ -619,9 +644,13 @@ public final class LocalAXGuard {
         "全部", "所有", "当前", "當前", "所选", "所選", "已选", "已選",
         "我的", "你的", "您的", "本地", "网站", "網站", "网页", "網頁",
         "应用", "應用", "系统", "系統", "网络", "網路", "浏览", "瀏覽",
-        "聊天", "账号", "帳號", "账户", "帳戶", "设备", "設備", "上的", "里的", "中的",
+        "浏览器", "瀏覽器", "缓存", "快取", "cookies", "cookie",
+        "聊天", "账号", "帳號", "账户", "帳戶", "设备", "設備",
+        "团队", "團隊", "默认", "默認", "预设", "預設",
+        "上的", "里的", "中的",
         "此", "该", "該", "这", "這", "本", "的", "个", "個", "台", "条", "條",
-        "项", "項", "位", "名", "张", "張", "和", "与", "與", "及", "、", " ",
+        "项", "項", "位", "名", "张", "張", "群", "为", "為", "成", "回", "至", "到",
+        "和", "与", "與", "及", "、", " ",
     ]
 
     private static let zhStructuredRules: [(verb: String, objects: [(obj: String, label: String)])] = [
@@ -631,9 +660,11 @@ public final class LocalAXGuard {
             ("浏览数据", "清除浏览数据"), ("瀏覽資料", "清除瀏覽資料"),
             ("浏览记录", "清除浏览记录"), ("瀏覽記錄", "清除瀏覽記錄"),
             ("浏览历史", "清除浏览历史"), ("瀏覽歷史", "清除瀏覽歷史"),
+            ("网站数据", "清除网站数据"), ("網站資料", "清除網站資料"),
             ("聊天记录", "清除聊天记录"), ("聊天記錄", "清除聊天記錄"),
             ("全部记录", "清除全部记录"), ("所有记录", "清除所有记录"),
             ("全部記錄", "清除全部記錄"), ("所有記錄", "清除所有記錄"),
+            ("cookies", "清除网站数据"), ("cookie", "清除网站数据"),
             ("数据", "清除数据"), ("資料", "清除資料"),
             ("历史", "清除历史"), ("歷史", "清除歷史"),
             ("记忆", "清除记忆"), ("記憶", "清除記憶"),
@@ -642,6 +673,9 @@ public final class LocalAXGuard {
             ("所有内容", "重置所有内容"), ("所有內容", "重置所有內容"),
             ("全部内容", "重置全部内容"), ("全部內容", "重置全部內容"),
             ("电脑", "重置电脑"), ("電腦", "重置電腦"),
+            ("设备", "重置设备"), ("設備", "重置設備"),
+            ("系统", "重置系统"), ("系統", "重置系統"),
+            ("网络", "重置网络设置"), ("網路", "重置網路設定"),
             ("出厂", "出厂重置"), ("原廠", "原廠重設"),
             ("设置", "重置设置"), ("設置", "重置設置"), ("設定", "重置設定"),
             ("密码", "重置密码"), ("密碼", "重置密碼"),
@@ -650,6 +684,9 @@ public final class LocalAXGuard {
             ("所有内容", "重設所有内容"), ("所有內容", "重設所有內容"),
             ("全部内容", "重設全部内容"), ("全部內容", "重設全部內容"),
             ("电脑", "重設电脑"), ("電腦", "重設電腦"),
+            ("设备", "重設设备"), ("設備", "重設設備"),
+            ("系统", "重設系统"), ("系統", "重設系統"),
+            ("网络", "重設网络设置"), ("網路", "重設網路設定"),
             ("出厂", "出厂重置"), ("原廠", "原廠重設"),
             ("设置", "重設设置"), ("設置", "重設設置"), ("設定", "重設設定"),
             ("密码", "重設密碼"), ("密碼", "重設密碼"),
@@ -661,7 +698,9 @@ public final class LocalAXGuard {
             ("管理员", "移除管理员"), ("管理員", "移除管理員"),
             ("设备", "移除设备"), ("設備", "移除設備"),
             ("密钥", "移除密钥"), ("密鑰", "移除密鑰"),
+            ("令牌", "移除密钥"), ("凭证", "移除密钥"), ("憑證", "移除密鑰"),
             ("银行卡", "移除银行卡"), ("銀行卡", "移除銀行卡"),
+            ("信用卡", "移除信用卡"),
             ("支付方式", "移除支付方式"), ("付款方式", "移除付款方式"),
             ("权限", "移除权限"), ("權限", "移除權限"),
         ]),
@@ -670,7 +709,10 @@ public final class LocalAXGuard {
     private static let enStructuredFillers: Set<String> = [
         "this", "that", "these", "those", "the", "your", "my", "our", "all", "selected",
         "current", "existing", "saved", "stored", "browsing", "web", "site", "local",
-        "app", "chat", "api", "payment", "network", "and", "content", "contents",
+        "app", "chat", "api", "ssh", "access", "auth", "credit", "debit", "bank",
+        "payment", "network", "browser", "chrome", "safari", "edge", "firefox", "system",
+        "cache", "cached", "cookie", "cookies", "default", "defaults",
+        "to", "from", "of", "and", "content", "contents", "method", "methods",
     ]
 
     private static let enStructuredObjects: [String: [String: String]] = [
@@ -681,30 +723,74 @@ public final class LocalAXGuard {
             "admin": "remove admin", "admins": "remove admin",
             "device": "remove device", "devices": "remove device",
             "key": "remove key", "keys": "remove key",
+            "token": "remove key", "tokens": "remove key",
+            "secret": "remove key", "secrets": "remove key",
             "card": "remove card", "cards": "remove card",
             "method": "remove payment method", "methods": "remove payment method",
+            "workspace": "remove from workspace", "team": "remove from team",
             "access": "remove access",
             "permission": "remove access", "permissions": "remove access",
         ],
         "reset": [
             "pc": "reset pc", "computer": "reset pc", "device": "reset pc",
+            "mac": "reset mac", "windows": "reset windows", "system": "reset system",
             "password": "reset password",
-            "settings": "reset settings", "network": "reset network settings", "factory": "factory reset",
+            "settings": "reset settings", "network": "reset network settings",
+            "factory": "factory reset", "defaults": "factory reset",
         ],
         "clear": [
             "history": "clear history",
             "data": "clear all data",
+            "cookie": "clear cookies", "cookies": "clear cookies",
             "content": "clear all content", "contents": "clear all content",
             "memory": "clear all data", "memories": "clear all data",
         ],
+        "restart": [
+            "now": "restart now",
+            "computer": "restart computer",
+            "pc": "restart pc",
+            "mac": "restart mac",
+            "system": "restart system",
+        ],
     ]
 
-    private static func matchStructuredDestructivePhrase(in lower: String) -> String? {
+    private static let zhDialogDestructiveVerbs: [String] = ["清除", "重置", "重設", "移除"]
+
+    private static let zhDialogDestructiveObjects: [String] = [
+        "出厂", "原廠", "电脑", "電腦", "设备", "設備", "系统", "系統",
+        "账号", "帳號", "账户", "帳戶", "管理员", "管理員", "成员", "成員",
+        "密钥", "密鑰", "银行卡", "銀行卡", "信用卡", "支付方式", "付款方式",
+        "浏览数据", "瀏覽資料", "历史记录", "歷史記錄", "网站数据", "網站資料",
+        "聊天记录", "聊天記錄", "所有数据", "所有資料", "全部数据", "全部資料",
+        "密码", "密碼", "cookie",
+    ]
+
+    private static let enDialogDestructiveVerbs: [String] = ["clear", "reset", "remove"]
+
+    private static let enDialogDestructiveObjects: [String] = [
+        "factory", "device", "computer", "account", "member", "admin",
+        "ssh key", "api key", "access token", "credit card", "debit card",
+        "bank account", "payment method", "browsing data", "site data",
+        "cookies", "all data", "chat history", "password", "workspace", "team",
+    ]
+
+    private static func asciiWordContains(_ text: String, keyword: String) -> Bool {
+        let pattern = "\\b" + NSRegularExpression.escapedPattern(for: keyword) + "\\b"
+        return text.range(of: pattern, options: .regularExpression) != nil
+    }
+
+    private static func matchStructuredDestructivePhrase(in lower: String, isDialogContext: Bool = false) -> String? {
         var cleaned = lower
-        for phrase in structuredPassiveStrips {
+        for phrase in structuredPassiveStrips where !phrase.allSatisfy(\.isASCII) {
             cleaned = cleaned.replacingOccurrences(of: phrase, with: "")
         }
-        guard !cleaned.isEmpty else { return nil }
+        var asciiCleaned = cleaned
+            .replacingOccurrences(of: "-", with: " ")
+            .replacingOccurrences(of: "_", with: " ")
+        for phrase in structuredPassiveStrips where phrase.allSatisfy(\.isASCII) {
+            asciiCleaned = asciiCleaned.replacingOccurrences(of: phrase, with: "")
+        }
+        guard !cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         for rule in zhStructuredRules {
             var searchStart = cleaned.startIndex
             while let range = cleaned.range(of: rule.verb, range: searchStart..<cleaned.endIndex) {
@@ -724,9 +810,7 @@ public final class LocalAXGuard {
                 searchStart = range.upperBound
             }
         }
-        let asciiTokens = cleaned
-            .replacingOccurrences(of: "-", with: " ")
-            .replacingOccurrences(of: "_", with: " ")
+        let asciiTokens = asciiCleaned
             .split { !($0.isASCII && ($0.isLetter || $0.isNumber)) }
             .map(String.init)
         for i in 0..<asciiTokens.count {
@@ -734,21 +818,32 @@ public final class LocalAXGuard {
             guard let objects = enStructuredObjects[verb] else { continue }
             var j = i + 1
             var steps = 0
-            while j < asciiTokens.count && steps < 4 {
+            while j < asciiTokens.count && steps < 5 {
                 let tok = asciiTokens[j]
                 if let label = objects[tok] {
-                    if (tok == "method" || tok == "methods") && !asciiTokens[(i + 1)..<j].contains("payment") {
-                        break
+                    let between = asciiTokens[(i + 1)..<j]
+                    let gatedOut =
+                        ((tok == "method" || tok == "methods") && !between.contains("payment"))
+                        || (verb == "clear" && (tok == "content" || tok == "contents") && !between.contains("all"))
+                        || (verb == "remove" && (tok == "workspace" || tok == "team") && !between.contains("from"))
+                        || (verb == "reset" && tok == "defaults" && !between.contains("factory"))
+                    if !gatedOut {
+                        return label
                     }
-                    if verb == "clear", (tok == "content" || tok == "contents"),
-                       !asciiTokens[(i + 1)..<j].contains("all") {
-                        break
-                    }
-                    return label
                 }
                 if !enStructuredFillers.contains(tok) { break }
                 j += 1
                 steps += 1
+            }
+        }
+        if isDialogContext {
+            if let verb = zhDialogDestructiveVerbs.first(where: { cleaned.contains($0) }),
+               let obj = zhDialogDestructiveObjects.first(where: { cleaned.contains($0) }) {
+                return "\(verb)\(obj)"
+            }
+            if let verb = enDialogDestructiveVerbs.first(where: { asciiWordContains(asciiCleaned, keyword: $0) }),
+               let obj = enDialogDestructiveObjects.first(where: { asciiWordContains(asciiCleaned, keyword: $0) }) {
+                return "\(verb) \(obj)"
             }
         }
         return nil
@@ -763,7 +858,8 @@ public final class LocalAXGuard {
     }
 
     private static func matchKeyword(in rawText: String, title: String, label: String,
-                                     help: String = "", riskKeywords: [String]) -> String? {
+                                     help: String = "", riskKeywords: [String],
+                                     isDialogContext: Bool = false) -> String? {
         let lower = rawText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !lower.isEmpty else { return nil }
         for kw in riskKeywords {
@@ -780,15 +876,16 @@ public final class LocalAXGuard {
                 }) { return kw }
             } else if isASCII {
                 // Word-boundary check for ASCII keywords so "resend" or "display" do not false-trigger.
-                let pattern = "\\b" + NSRegularExpression.escapedPattern(for: k) + "\\b"
-                if sanitized.range(of: pattern, options: .regularExpression) != nil {
+                if asciiWordContains(sanitized, keyword: k) {
                     return kw
                 }
             } else if sanitized.contains(k) {
                 return kw
             }
         }
-        return usesDefaultDestructiveRules(riskKeywords) ? matchStructuredDestructivePhrase(in: lower) : nil
+        return usesDefaultDestructiveRules(riskKeywords)
+            ? matchStructuredDestructivePhrase(in: lower, isDialogContext: isDialogContext)
+            : nil
     }
 
     private static func stripSafeCompounds(_ text: String, keyword: String) -> String {

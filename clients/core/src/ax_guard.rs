@@ -354,6 +354,14 @@ pub const DEFAULT_RISK_KEYWORDS: &[&str] = &[
     "清除缓存与数据",
     "清除快取和資料",
     "清除快取與資料",
+    "清除所有缓存和数据",
+    "清除所有快取和資料",
+    "清除缓存与网站数据",
+    "清除快取與網站資料",
+    "清除 cookie",
+    "清除 cookies",
+    "清除cookie",
+    "清除cookies",
     "清除浏览数据",
     "清除瀏覽資料",
     "清除浏览记录",
@@ -391,6 +399,14 @@ pub const DEFAULT_RISK_KEYWORDS: &[&str] = &[
     "重置电脑",
     "重設此電腦",
     "重設電腦",
+    "重置设备",
+    "重設設備",
+    "重置系统",
+    "重設系統",
+    "重置网络",
+    "重設網路",
+    "重置浏览器设置",
+    "重設瀏覽器設定",
     "重置所有内容和设置",
     "重置所有內容和設定",
     "重設所有內容和設定",
@@ -414,6 +430,10 @@ pub const DEFAULT_RISK_KEYWORDS: &[&str] = &[
     "移除帳戶",
     "移除成员",
     "移除成員",
+    "移除群成员",
+    "移除群成員",
+    "移除团队成员",
+    "移除團隊成員",
     "移除管理员",
     "移除管理員",
     "移除设备",
@@ -422,6 +442,9 @@ pub const DEFAULT_RISK_KEYWORDS: &[&str] = &[
     "移除密鑰",
     "移除银行卡",
     "移除銀行卡",
+    "移除信用卡",
+    "移除支付方式",
+    "移除付款方式",
     "移除权限",
     "移除權限",
     "解散",
@@ -464,10 +487,21 @@ pub const DEFAULT_RISK_KEYWORDS: &[&str] = &[
     "clear all data",
     "clear chat history",
     "clear site data",
+    "clear cookies",
+    "clear cookies and site data",
+    "clear cache and data",
     "factory reset",
     "reset this pc",
     "reset pc",
+    "reset mac",
+    "reset windows",
+    "reset system",
+    "reset to factory defaults",
+    "reset to factory settings",
+    "reset to default settings",
     "reset all content and settings",
+    "reset browser settings",
+    "reset chrome settings",
     "reset settings",
     "reset all settings",
     "reset network settings",
@@ -479,13 +513,26 @@ pub const DEFAULT_RISK_KEYWORDS: &[&str] = &[
     "remove device",
     "remove key",
     "remove api key",
+    "remove ssh key",
+    "remove access token",
+    "remove secret",
     "remove payment method",
     "remove card",
+    "remove credit card",
+    "remove debit card",
+    "remove bank account",
+    "remove from workspace",
+    "remove from team",
     "remove access",
     "permanently remove",
     "shut down",
     "shutdown",
     "reboot",
+    "restart now",
+    "restart computer",
+    "restart pc",
+    "restart mac",
+    "restart system",
     "sign out",
     "signout",
     "log out",
@@ -653,14 +700,26 @@ pub const DEFAULT_SAFE_PHRASES: &[&str] = &[
     "稍後重新啟動",
     "暂不重新启动",
     "暫不重新啟動",
+    "不重新启动",
+    "不重新啟動",
+    "取消重新启动",
+    "取消重新啟動",
     "稍后关机",
     "稍後關機",
     "暂不关机",
     "暫不關機",
+    "不关机",
+    "不關機",
     "取消关机",
     "取消關機",
     "restart later",
     "reboot later",
+    "cancel restart",
+    "cancel shutdown",
+    "don't restart",
+    "do not restart",
+    "don't shut down",
+    "do not shut down",
     "not now",
 ];
 
@@ -1017,16 +1076,25 @@ fn join_non_empty(parts: &[&str]) -> String {
 }
 
 pub fn is_backs_out(snap: &AxTargetSnapshot) -> bool {
-    let primary = snap.name_text().trim().to_lowercase();
-    let candidate = if primary.is_empty() {
-        snap.combined_text().trim().to_lowercase()
-    } else {
-        primary
-    };
-    if candidate.is_empty() {
+    let is_safe = |s: &str| DEFAULT_SAFE_PHRASES.iter().any(|p| s == p.to_lowercase());
+    let title = snap.title.trim().to_lowercase();
+    let label = snap.label.trim().to_lowercase();
+    let parts: Vec<&str> = [title.as_str(), label.as_str()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !parts.is_empty() {
+        if parts.iter().all(|s| is_safe(s)) {
+            return true;
+        }
+        let joined = snap.name_text().trim().to_lowercase();
+        return is_safe(&joined);
+    }
+    let fallback = snap.combined_text().trim().to_lowercase();
+    if fallback.is_empty() {
         return false;
     }
-    DEFAULT_SAFE_PHRASES.iter().any(|p| candidate == p.to_lowercase())
+    is_safe(&fallback)
 }
 
 pub fn is_generic_or_empty(snap: Option<&AxTargetSnapshot>, for_return_submit: bool) -> bool {
@@ -1213,10 +1281,83 @@ const STRUCTURED_PASSIVE_STRIPS: &[&str] = &[
 /// destructive verb (`清除`/`重置`/`重設`/`移除`) and its destructive object noun.
 /// Ordered longest-first for deterministic greedy consumption (1:1 with macOS).
 const ZH_STRUCTURED_ALLOWED_FILLERS: &[&str] = &[
-    "全部", "所有", "当前", "當前", "所选", "所選", "已选", "已選", "我的", "你的", "您的", "本地", "网站", "網站",
-    "网页", "網頁", "应用", "應用", "系统", "系統", "网络", "網路", "浏览", "瀏覽", "聊天", "账号", "帳號", "账户",
-    "帳戶", "设备", "設備", "上的", "里的", "中的", "此", "该", "該", "这", "這", "本", "的", "个", "個", "台", "条",
-    "條", "项", "項", "位", "名", "张", "張", "和", "与", "與", "及", "、", " ",
+    "全部",
+    "所有",
+    "当前",
+    "當前",
+    "所选",
+    "所選",
+    "已选",
+    "已選",
+    "我的",
+    "你的",
+    "您的",
+    "本地",
+    "网站",
+    "網站",
+    "网页",
+    "網頁",
+    "应用",
+    "應用",
+    "系统",
+    "系統",
+    "网络",
+    "網路",
+    "浏览",
+    "瀏覽",
+    "浏览器",
+    "瀏覽器",
+    "缓存",
+    "快取",
+    "cookies",
+    "cookie",
+    "聊天",
+    "账号",
+    "帳號",
+    "账户",
+    "帳戶",
+    "设备",
+    "設備",
+    "团队",
+    "團隊",
+    "默认",
+    "默認",
+    "预设",
+    "預設",
+    "上的",
+    "里的",
+    "中的",
+    "此",
+    "该",
+    "該",
+    "这",
+    "這",
+    "本",
+    "的",
+    "个",
+    "個",
+    "台",
+    "条",
+    "條",
+    "项",
+    "項",
+    "位",
+    "名",
+    "张",
+    "張",
+    "群",
+    "为",
+    "為",
+    "成",
+    "回",
+    "至",
+    "到",
+    "和",
+    "与",
+    "與",
+    "及",
+    "、",
+    " ",
 ];
 
 const ZH_STRUCTURED_RULES: &[(&str, &[(&str, &str)])] = &[
@@ -1233,12 +1374,16 @@ const ZH_STRUCTURED_RULES: &[(&str, &[(&str, &str)])] = &[
             ("瀏覽記錄", "清除瀏覽記錄"),
             ("浏览历史", "清除浏览历史"),
             ("瀏覽歷史", "清除瀏覽歷史"),
+            ("网站数据", "清除网站数据"),
+            ("網站資料", "清除網站資料"),
             ("聊天记录", "清除聊天记录"),
             ("聊天記錄", "清除聊天記錄"),
             ("全部记录", "清除全部记录"),
             ("所有记录", "清除所有记录"),
             ("全部記錄", "清除全部記錄"),
             ("所有記錄", "清除所有記錄"),
+            ("cookies", "清除网站数据"),
+            ("cookie", "清除网站数据"),
             ("数据", "清除数据"),
             ("資料", "清除資料"),
             ("历史", "清除历史"),
@@ -1256,6 +1401,12 @@ const ZH_STRUCTURED_RULES: &[(&str, &[(&str, &str)])] = &[
             ("全部內容", "重置全部內容"),
             ("电脑", "重置电脑"),
             ("電腦", "重置電腦"),
+            ("设备", "重置设备"),
+            ("設備", "重置設備"),
+            ("系统", "重置系统"),
+            ("系統", "重置系統"),
+            ("网络", "重置网络设置"),
+            ("網路", "重置網路設定"),
             ("出厂", "出厂重置"),
             ("原廠", "原廠重設"),
             ("设置", "重置设置"),
@@ -1274,6 +1425,12 @@ const ZH_STRUCTURED_RULES: &[(&str, &[(&str, &str)])] = &[
             ("全部內容", "重設全部內容"),
             ("电脑", "重設电脑"),
             ("電腦", "重設電腦"),
+            ("设备", "重設设备"),
+            ("設備", "重設設備"),
+            ("系统", "重設系统"),
+            ("系統", "重設系統"),
+            ("网络", "重設网络设置"),
+            ("網路", "重設網路設定"),
             ("出厂", "出厂重置"),
             ("原廠", "原廠重設"),
             ("设置", "重設设置"),
@@ -1298,8 +1455,12 @@ const ZH_STRUCTURED_RULES: &[(&str, &[(&str, &str)])] = &[
             ("設備", "移除設備"),
             ("密钥", "移除密钥"),
             ("密鑰", "移除密鑰"),
+            ("令牌", "移除密钥"),
+            ("凭证", "移除密钥"),
+            ("憑證", "移除密鑰"),
             ("银行卡", "移除银行卡"),
             ("銀行卡", "移除銀行卡"),
+            ("信用卡", "移除信用卡"),
             ("支付方式", "移除支付方式"),
             ("付款方式", "移除付款方式"),
             ("权限", "移除权限"),
@@ -1310,8 +1471,9 @@ const ZH_STRUCTURED_RULES: &[(&str, &[(&str, &str)])] = &[
 
 const EN_STRUCTURED_FILLERS: &[&str] = &[
     "this", "that", "these", "those", "the", "your", "my", "our", "all", "selected", "current", "existing", "saved",
-    "stored", "browsing", "web", "site", "local", "app", "chat", "api", "payment", "network", "and", "content",
-    "contents",
+    "stored", "browsing", "web", "site", "local", "app", "chat", "api", "ssh", "access", "auth", "credit", "debit",
+    "bank", "payment", "network", "browser", "chrome", "safari", "edge", "firefox", "system", "cache", "cached",
+    "cookie", "cookies", "default", "defaults", "to", "from", "of", "and", "content", "contents", "method", "methods",
 ];
 
 fn en_structured_object_label(verb: &str, tok: &str) -> Option<&'static str> {
@@ -1321,26 +1483,114 @@ fn en_structured_object_label(verb: &str, tok: &str) -> Option<&'static str> {
         ("remove", "user" | "users") => Some("remove user"),
         ("remove", "admin" | "admins") => Some("remove admin"),
         ("remove", "device" | "devices") => Some("remove device"),
-        ("remove", "key" | "keys") => Some("remove key"),
+        ("remove", "key" | "keys" | "token" | "tokens" | "secret" | "secrets") => Some("remove key"),
         ("remove", "card" | "cards") => Some("remove card"),
         ("remove", "method" | "methods") => Some("remove payment method"),
+        ("remove", "workspace") => Some("remove from workspace"),
+        ("remove", "team") => Some("remove from team"),
         ("remove", "access" | "permission" | "permissions") => Some("remove access"),
         ("reset", "pc" | "computer" | "device") => Some("reset pc"),
+        ("reset", "mac") => Some("reset mac"),
+        ("reset", "windows") => Some("reset windows"),
+        ("reset", "system") => Some("reset system"),
         ("reset", "password") => Some("reset password"),
         ("reset", "settings") => Some("reset settings"),
         ("reset", "network") => Some("reset network settings"),
-        ("reset", "factory") => Some("factory reset"),
+        ("reset", "factory" | "defaults") => Some("factory reset"),
         ("clear", "history") => Some("clear history"),
         ("clear", "data" | "memory" | "memories") => Some("clear all data"),
+        ("clear", "cookie" | "cookies") => Some("clear cookies"),
         ("clear", "content" | "contents") => Some("clear all content"),
+        ("restart", "now") => Some("restart now"),
+        ("restart", "computer") => Some("restart computer"),
+        ("restart", "pc") => Some("restart pc"),
+        ("restart", "mac") => Some("restart mac"),
+        ("restart", "system") => Some("restart system"),
         _ => None,
     }
 }
 
-fn match_structured_destructive_phrase(lower: &str) -> Option<&'static str> {
+const ZH_DIALOG_DESTRUCTIVE_VERBS: &[&str] = &["清除", "重置", "重設", "移除"];
+
+const ZH_DIALOG_DESTRUCTIVE_OBJECTS: &[&str] = &[
+    "出厂",
+    "原廠",
+    "电脑",
+    "電腦",
+    "设备",
+    "設備",
+    "系统",
+    "系統",
+    "账号",
+    "帳號",
+    "账户",
+    "帳戶",
+    "管理员",
+    "管理員",
+    "成员",
+    "成員",
+    "密钥",
+    "密鑰",
+    "银行卡",
+    "銀行卡",
+    "信用卡",
+    "支付方式",
+    "付款方式",
+    "浏览数据",
+    "瀏覽資料",
+    "历史记录",
+    "歷史記錄",
+    "网站数据",
+    "網站資料",
+    "聊天记录",
+    "聊天記錄",
+    "所有数据",
+    "所有資料",
+    "全部数据",
+    "全部資料",
+    "密码",
+    "密碼",
+    "cookie",
+];
+
+const EN_DIALOG_DESTRUCTIVE_VERBS: &[&str] = &["clear", "reset", "remove"];
+
+const EN_DIALOG_DESTRUCTIVE_OBJECTS: &[&str] = &[
+    "factory",
+    "device",
+    "computer",
+    "account",
+    "member",
+    "admin",
+    "ssh key",
+    "api key",
+    "access token",
+    "credit card",
+    "debit card",
+    "bank account",
+    "payment method",
+    "browsing data",
+    "site data",
+    "cookies",
+    "all data",
+    "chat history",
+    "password",
+    "workspace",
+    "team",
+];
+
+fn match_structured_destructive_phrase(lower: &str, is_dialog_context: bool) -> Option<&'static str> {
     let mut cleaned = lower.to_string();
     for phrase in STRUCTURED_PASSIVE_STRIPS {
-        cleaned = cleaned.replace(phrase, "");
+        if !phrase.is_ascii() {
+            cleaned = cleaned.replace(phrase, "");
+        }
+    }
+    let mut ascii_cleaned = cleaned.replace(['-', '_'], " ");
+    for phrase in STRUCTURED_PASSIVE_STRIPS {
+        if phrase.is_ascii() {
+            ascii_cleaned = ascii_cleaned.replace(phrase, "");
+        }
     }
     if cleaned.trim().is_empty() {
         return None;
@@ -1367,34 +1617,50 @@ fn match_structured_destructive_phrase(lower: &str) -> Option<&'static str> {
             offset = after;
         }
     }
-    let norm = cleaned.replace(['-', '_'], " ");
-    let tokens: Vec<&str> = norm
+    let tokens: Vec<&str> = ascii_cleaned
         .split(|c: char| !(c.is_ascii_alphanumeric()))
         .filter(|t| !t.is_empty())
         .collect();
     for i in 0..tokens.len() {
         let verb = tokens[i];
-        if !matches!(verb, "remove" | "reset" | "clear") {
+        if !matches!(verb, "remove" | "reset" | "clear" | "restart") {
             continue;
         }
         let mut j = i + 1;
         let mut steps = 0usize;
-        while j < tokens.len() && steps < 4 {
+        while j < tokens.len() && steps < 5 {
             let tok = tokens[j];
             if let Some(label) = en_structured_object_label(verb, tok) {
-                if matches!(tok, "method" | "methods") && !tokens[(i + 1)..j].contains(&"payment") {
-                    break;
+                let between = &tokens[(i + 1)..j];
+                let gated_out = (matches!(tok, "method" | "methods") && !between.contains(&"payment"))
+                    || (verb == "clear" && matches!(tok, "content" | "contents") && !between.contains(&"all"))
+                    || (verb == "remove" && matches!(tok, "workspace" | "team") && !between.contains(&"from"))
+                    || (verb == "reset" && tok == "defaults" && !between.contains(&"factory"));
+                if !gated_out {
+                    return Some(label);
                 }
-                if verb == "clear" && matches!(tok, "content" | "contents") && !tokens[(i + 1)..j].contains(&"all") {
-                    break;
-                }
-                return Some(label);
             }
             if !EN_STRUCTURED_FILLERS.contains(&tok) {
                 break;
             }
             j += 1;
             steps += 1;
+        }
+    }
+    if is_dialog_context {
+        if ZH_DIALOG_DESTRUCTIVE_VERBS.iter().any(|v| cleaned.contains(v))
+            && let Some(&obj) = ZH_DIALOG_DESTRUCTIVE_OBJECTS.iter().find(|&&o| cleaned.contains(o))
+        {
+            return Some(obj);
+        }
+        if EN_DIALOG_DESTRUCTIVE_VERBS
+            .iter()
+            .any(|v| ascii_word_contains(&ascii_cleaned, v))
+            && let Some(&obj) = EN_DIALOG_DESTRUCTIVE_OBJECTS
+                .iter()
+                .find(|&&o| ascii_word_contains(&ascii_cleaned, o))
+        {
+            return Some(obj);
         }
     }
     None
@@ -1406,6 +1672,7 @@ fn match_keyword_in_text(
     label: &str,
     help: &str,
     include_send: bool,
+    is_dialog_context: bool,
 ) -> Option<&'static str> {
     let lower = raw_text.trim().to_lowercase();
     if lower.is_empty() {
@@ -1438,7 +1705,7 @@ fn match_keyword_in_text(
             return Some(kw);
         }
     }
-    match_structured_destructive_phrase(&lower)
+    match_structured_destructive_phrase(&lower, is_dialog_context)
 }
 
 /// Promotes a top-level window title into dialog context only for generic or
@@ -1452,7 +1719,7 @@ pub fn high_risk_window_context(snap: &AxTargetSnapshot, window_title: &str) -> 
     if snap.is_text_role() || !is_generic_or_empty(Some(snap), false) {
         return String::new();
     }
-    if match_keyword_in_text(trimmed, trimmed, "", "", false).is_none() {
+    if match_keyword_in_text(trimmed, trimmed, "", "", false, false).is_none() {
         return String::new();
     }
     trimmed.chars().take(120).collect()
@@ -1470,11 +1737,11 @@ pub fn match_risk_keyword(snap: &AxTargetSnapshot, for_return_submit: bool) -> O
             ..Default::default()
         };
         if !is_backs_out(&btn) {
-            if let Some(m) = match_keyword_in_text(&snap.default_button, &snap.default_button, "", "", true) {
+            if let Some(m) = match_keyword_in_text(&snap.default_button, &snap.default_button, "", "", true, false) {
                 return Some(m);
             }
             if is_generic_or_empty(Some(&btn), false)
-                && let Some(m) = match_keyword_in_text(&snap.dialog, &snap.dialog, "", "", true)
+                && let Some(m) = match_keyword_in_text(&snap.dialog, &snap.dialog, "", "", true, true)
             {
                 return Some(m);
             }
@@ -1490,17 +1757,24 @@ pub fn match_risk_keyword(snap: &AxTargetSnapshot, for_return_submit: bool) -> O
         let lower_name = snap.name_text().trim().to_lowercase();
         let is_doc_file = DOCUMENT_FILE_EXTENSIONS.iter().any(|ext| lower_name.ends_with(ext));
         let include_send = for_return_submit && !is_search_or_address_field(snap) && !is_doc_file;
-        if let Some(m) = match_keyword_in_text(&snap.name_text(), &snap.title, &snap.label, &snap.help, include_send) {
+        if let Some(m) = match_keyword_in_text(
+            &snap.name_text(),
+            &snap.title,
+            &snap.label,
+            &snap.help,
+            include_send,
+            false,
+        ) {
             return Some(m);
         }
         let meta = snap.metadata_text();
         if !meta.is_empty()
-            && let Some(m) = match_keyword_in_text(&meta, &snap.title, &snap.label, &snap.help, include_send)
+            && let Some(m) = match_keyword_in_text(&meta, &snap.title, &snap.label, &snap.help, include_send, false)
         {
             return Some(m);
         }
         if !snap.dialog.is_empty()
-            && let Some(m) = match_keyword_in_text(&snap.dialog, &snap.dialog, "", "", include_send)
+            && let Some(m) = match_keyword_in_text(&snap.dialog, &snap.dialog, "", "", include_send, true)
         {
             return Some(m);
         }
@@ -1511,11 +1785,11 @@ pub fn match_risk_keyword(snap: &AxTargetSnapshot, for_return_submit: bool) -> O
     let visible = snap.visible_text();
     let include_send = !is_safe_send_navigation_label(&visible);
     let own_text = snap.combined_text();
-    if let Some(m) = match_keyword_in_text(&own_text, &snap.title, &snap.label, &snap.help, include_send) {
+    if let Some(m) = match_keyword_in_text(&own_text, &snap.title, &snap.label, &snap.help, include_send, false) {
         return Some(m);
     }
     if !snap.dialog.is_empty()
-        && let Some(m) = match_keyword_in_text(&snap.dialog, &snap.dialog, "", "", true)
+        && let Some(m) = match_keyword_in_text(&snap.dialog, &snap.dialog, "", "", true, true)
     {
         return Some(m);
     }
@@ -1588,7 +1862,7 @@ pub fn match_send_key_chord(keys: &[String], held: &[String]) -> Option<&'static
 /// matching macOS `LocalAXGuard.shouldFailClosedOnAXFailure`).
 pub fn is_high_risk_dialog_text(dialog: &str) -> bool {
     let trimmed = dialog.trim();
-    !trimmed.is_empty() && match_keyword_in_text(trimmed, trimmed, "", "", true).is_some()
+    !trimmed.is_empty() && match_keyword_in_text(trimmed, trimmed, "", "", true, true).is_some()
 }
 
 /// True when a pointer command presses down or drags on a target control
