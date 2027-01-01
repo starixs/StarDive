@@ -82,7 +82,7 @@ const audio = $('audio'), image = $('img'), slider = $('input'), play = $('#play
 const parts = [], frames = [], events = [], warnings = new Set();
 const states = {closed:'已结束', recording:'录制中', partial:'录制不完整'};
 const silence = '缺音 · 已用静音对齐，非真人原音';
-const labels = {gap:silence, live:'监听', stop:'停止监听', disconnect:'断开连接', action:'动作', issue:'异常',
+const labels = {gap:silence, live:'聆听', stop:'停止聆听', disconnect:'断开连接', action:'动作', issue:'异常',
                 scope:'共享范围', hold:'暂停共享', episode:'模型调用'};
 const seconds = n => Number.isFinite(n) && n >= 0;
 const text = value => typeof value === 'string';
