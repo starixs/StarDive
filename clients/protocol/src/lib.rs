@@ -479,6 +479,8 @@ pub struct WireCommand {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ax_only: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefer_hid: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<CommandImage>,
 }
 
@@ -948,6 +950,7 @@ mod tests {
             ("mode", json!("drive")),
             ("seq", Value::Null),
             ("ax_only", json!(true)),
+            ("prefer_hid", json!(true)),
             ("image", json!({"png":""})),
             ("target", Value::Null),
         ] {

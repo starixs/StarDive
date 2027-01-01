@@ -15,6 +15,8 @@ public struct ElementSnapshot: Equatable, Sendable {
     public var pid: Int32
     /// nil for ordinary controls. A listed sheet or dialog can start empty.
     public var dialog: String?
+    /// Open transient layer ("menu", "popover", "sheet", "dialog"), if any.
+    public var layer: String?
 
     public init(role: String, name: String, frame: [Double], enabled: Bool, pid: Int32) {
         self.role = role
@@ -63,6 +65,7 @@ public struct ElementEntry<Ref> {
         self.actionable = actionable
         self.snapshot = snapshot
         self.snapshot.dialog = info.dialog ?? (info.layer == "sheet" || info.layer == "dialog" ? "" : nil)
+        self.snapshot.layer = info.layer
         self.ref = ref
     }
 }

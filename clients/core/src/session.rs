@@ -110,6 +110,52 @@ pub trait VoiceOutput: Send {
 /// Maximum Unicode scalar count accepted by `memory.set` in the wire schema.
 const MAX_MEMORY_CHARS: usize = 2000;
 
+/// Whether automatic AX/UIA execution interception is allowed for this command.
+/// When the brain explicitly sets `prefer_hid: Some(true)` (for example after an
+/// AX/UIA action had no observable effect or on non-native canvas controls), clients
+/// bypass automatic AX/UIA execution interception and dispatch physical HID events
+/// while keeping Gate 1-4 safety checks intact.
+pub fn allows_ax_execution(cmd: &WireCommand) -> bool {
+    cmd.prefer_hid != Some(true)
+}
+
+fn references_element_target(line: &str) -> bool {
+    let trimmed = line.trim();
+    let mut parts = trimmed.split_whitespace();
+    let Some(raw_verb) = parts.next() else {
+        return false;
+    };
+    let mut verb = raw_verb.to_ascii_lowercase();
+    if verb == "ink" {
+        let Some(next_verb) = parts.next() else {
+            return false;
+        };
+        verb = next_verb.to_ascii_lowercase();
+    }
+    let is_el_ref = |tok: &str| {
+        tok.strip_prefix('#')
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+    };
+    match verb.as_str() {
+        "press" | "click" | "type" | "focus" | "point" | "box" | "highlight" | "circle" | "ellipse" | "arrow"
+        | "label" | "card" | "answer" => parts.next().is_some_and(is_el_ref),
+        "step" => {
+            let _ = parts.next();
+            parts.next().is_some_and(is_el_ref)
+        }
+        _ => false,
+    }
+}
+
+fn has_prefer_hid_wire_conflict(c: &WireCommand) -> bool {
+    c.prefer_hid == Some(true)
+        && (c.ax_only == Some(true)
+            || c.element.is_some()
+            || c.after_click.is_some()
+            || c.open_folder.is_some()
+            || references_element_target(&c.line))
+}
+
 /// `start` with an owner token, when the brain did not prove it holds it.
 pub const NOT_OURS: &str = "brain not verified: the program at the brain's address did not prove it is the brain \
      this launch started, so nothing was sent. Another program may hold the port; close StarDive and start it again";
@@ -2522,12 +2568,21 @@ impl<T: Transport> Client<T> {
                     } else {
                         None
                     };
-                    if let Some(reason) = pre_reject {
-                        self.push_dialogue_diag("dialogue_retry_reject", Some(reason), None);
-                        self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
-                        Err("stale_target".into())
-                    } else {
-                        self.run(c, Some(d), &mut pointer_anim, &mut captured_post)
+                    match pre_reject {
+                        None | Some("pre_extra_field") if has_prefer_hid_wire_conflict(c) => {
+                            self.push_dialogue_diag("dialogue_retry_reject", Some("pre_prefer_hid_conflict"), None);
+                            self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
+                            Err(
+                                "bad_command: prefer_hid conflicts with ax_only, element, after_click, or open_folder"
+                                    .into(),
+                            )
+                        }
+                        None => self.run(c, Some(d), &mut pointer_anim, &mut captured_post),
+                        Some(reason) => {
+                            self.push_dialogue_diag("dialogue_retry_reject", Some(reason), None);
+                            self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
+                            Err("stale_target".into())
+                        }
                     }
                 }
             } else {
@@ -2782,9 +2837,6 @@ impl<T: Transport> Client<T> {
         pointer_anim: &mut Option<(u64, &'static str)>,
         captured_post: &mut Option<CapturedPost>,
     ) -> Result<Value, String> {
-        if c.after_click.is_some() || c.open_folder.is_some() {
-            return Err("stale_target".into());
-        }
         if self.stopped {
             return Err("mode_unavailable".into());
         }
@@ -2811,6 +2863,12 @@ impl<T: Transport> Client<T> {
                     self.push_dialogue_diag("dialogue_retry_reject", Some("cmd_mismatch"), None);
                     self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
                     return Err("stale_target".into());
+                }
+                if has_prefer_hid_wire_conflict(c) {
+                    self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
+                    return Err(
+                        "bad_command: prefer_hid conflicts with ax_only, element, after_click, or open_folder".into(),
+                    );
                 }
                 return self.annotation(c, format!("bad_command: {e}"));
             }
@@ -2842,6 +2900,13 @@ impl<T: Transport> Client<T> {
         {
             self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
             return Err("readonly_mode".into());
+        }
+        if has_prefer_hid_wire_conflict(c) || (c.prefer_hid == Some(true) && line.is_element()) {
+            self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
+            return Err("bad_command: prefer_hid conflicts with ax_only, element, after_click, or open_folder".into());
+        }
+        if c.after_click.is_some() || c.open_folder.is_some() {
+            return Err("stale_target".into());
         }
         if !line.posts_input() {
             if let Line::Wait { ms } = line {

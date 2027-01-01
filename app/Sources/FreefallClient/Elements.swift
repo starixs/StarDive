@@ -28,16 +28,64 @@ public enum ElementReader {
     }
 
     /// The numbered table for one frame: actionable and enabled first, at most `limit`.
-    public static func table(of app: NSRunningApplication?, mapping: Mapping?, limit: Int = ElementOrdering.defaultLimit)
+    /// When `collectDeadline` and `snapshotDeadline` are provided, the tree walk and
+    /// per-node snapshot phases receive separate bounded slices so hitting `collectDeadline`
+    /// never starves snapshotting of already-collected controls.
+    public static func table(of app: NSRunningApplication?, mapping: Mapping?, limit: Int = ElementOrdering.defaultLimit,
+                             collectDeadline: TimeInterval? = nil, snapshotDeadline: TimeInterval? = nil,
+                             allowedRoles: Set<String>? = nil,
+                             now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime })
         -> (entries: [ElementEntry<AXNode>], truncated: Bool)
     {
-        let (_, found) = AXSearch.collect(of: app, mapping: mapping, limit: limit * 3, maxNodes: 4000, trackRows: true)
-        let entries: [ElementEntry<AXNode>] = found.compactMap { node, info, rowID in
-            guard var snap = snapshot(node) else { return nil }
+        let (_, found) = AXSearch.collect(of: app, mapping: mapping, limit: limit * 3, maxNodes: 4000,
+                                          trackRows: true, deadline: collectDeadline, allowedRoles: allowedRoles,
+                                          now: now)
+        let effectiveSnapshotDeadline = snapshotDeadline.map { max($0, now() + 0.015) } ?? collectDeadline
+        return buildTable(
+            from: found,
+            limit: limit,
+            snapshotDeadline: effectiveSnapshotDeadline,
+            now: now,
+            snapshot: { node in
+                if let d = effectiveSnapshotDeadline {
+                    let timeout = Float(min(0.05, max(0.005, d - now())))
+                    return node.withMessagingTimeout(timeout) { snapshot(node) }
+                }
+                return snapshot(node)
+            }
+        )
+    }
+
+    static func buildTable<Ref>(
+        from found: [(Ref, AXElementInfo, String?)],
+        limit: Int = ElementOrdering.defaultLimit,
+        snapshotDeadline: TimeInterval? = nil,
+        now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        snapshot: (Ref) -> ElementSnapshot?
+    ) -> (entries: [ElementEntry<Ref>], truncated: Bool) {
+        // Snapshot modal/dialog/layer controls first so a tight deadline never drops
+        // foreground dialogs behind background page elements.
+        var prioritized: [(Ref, AXElementInfo, String?)] = []
+        prioritized.reserveCapacity(found.count)
+        for item in found where item.1.layer != nil || item.1.dialog != nil {
+            prioritized.append(item)
+        }
+        for item in found where item.1.layer == nil && item.1.dialog == nil {
+            prioritized.append(item)
+        }
+        var entries: [ElementEntry<Ref>] = []
+        entries.reserveCapacity(prioritized.count)
+        var timedOut = false
+        for (node, info, rowID) in prioritized {
+            if let snapshotDeadline, now() >= snapshotDeadline {
+                timedOut = true
+                break
+            }
+            guard var snap = snapshot(node) else { continue }
             snap.rowID = rowID
-            return ElementEntry(info: info, actionable: actionable.contains(info.role), snapshot: snap, ref: node)
+            entries.append(ElementEntry(info: info, actionable: actionable.contains(info.role), snapshot: snap, ref: node))
         }
         let (numbered, cut) = ElementOrdering.numbered(entries, limit: limit)
-        return (numbered, cut || found.count >= limit * 3)
+        return (numbered, cut || timedOut || found.count >= limit * 3)
     }
 }

@@ -2339,3 +2339,176 @@ fn command_result_at_uses_posted_timestamp_and_unverified_failures_report_posted
     );
     assert!(c.take_action_posted_at().is_some());
 }
+
+#[test]
+fn prefer_hid_bypasses_ax_flag_rejects_conflicts_and_keeps_gate4() {
+    let (mut c, mut brain, _h) = drive_session();
+
+    // 1. Conflicting combinations with `prefer_hid: true` fail closed with zero-delivery `bad_command`.
+    let conflicts = command(
+        &mut brain,
+        &mut c,
+        json!([
+            {"cmd_id": "p1", "line": "click 20 30", "frame_seq": 1, "mode": "drive", "ax_only": true, "prefer_hid": true},
+            {"cmd_id": "p2", "line": "press #1", "frame_seq": 1, "mode": "drive", "element": {"table": "ui_1", "n": 1}, "prefer_hid": true},
+            {"cmd_id": "p3", "line": "press #1", "frame_seq": 1, "mode": "drive", "prefer_hid": true},
+            {"cmd_id": "p3b", "line": "point #1", "frame_seq": 1, "mode": "drive", "prefer_hid": true},
+            {"cmd_id": "p3c", "line": "box #1", "frame_seq": 1, "mode": "drive", "prefer_hid": true},
+            {"cmd_id": "p3d", "line": "ink box #1", "frame_seq": 1, "mode": "drive", "prefer_hid": true},
+            {"cmd_id": "p4", "line": "type \"hi\"", "seq": 1, "frame_seq": 1, "mode": "background", "after_click": "c0", "prefer_hid": true},
+            {"cmd_id": "p5", "line": "double 20 30", "frame_seq": 1, "mode": "drive", "open_folder": {"table": "dir_1", "n": 1}, "prefer_hid": true}
+        ]),
+    );
+    assert_eq!(conflicts.len(), 8);
+    for r in &conflicts {
+        assert_eq!(r["ok"], false, "expected conflict rejection: {r}");
+        assert!(
+            r["error"].as_str().unwrap_or("").starts_with("bad_command:"),
+            "expected bad_command, got {r}"
+        );
+        assert_eq!(r["observed"]["via"], "none", "expected zero delivery: {r}");
+    }
+
+    // 1b. `readonly_mode: true` takes precedence over `prefer_hid` conflict (Mac parity),
+    // and `prefer_hid: false` does NOT trigger the `prefer_hid` conflict guard.
+    let parity_res = command(
+        &mut brain,
+        &mut c,
+        json!([
+            {"cmd_id": "p_ro", "line": "click 20 30", "frame_seq": 1, "mode": "drive", "readonly_mode": true, "ax_only": true, "prefer_hid": true},
+            {"cmd_id": "p_false", "line": "press #1", "frame_seq": 1, "mode": "drive", "element": {"table": "ui_1", "n": 1}, "ax_only": true, "prefer_hid": false}
+        ]),
+    );
+    assert_eq!(parity_res[0]["error"], "readonly_mode");
+    assert_eq!(parity_res[0]["observed"]["via"], "none");
+    assert_eq!(parity_res[1]["error"], "no_target_app");
+    assert_eq!(parity_res[1]["observed"]["via"], "none");
+
+    // 2. Valid `prefer_hid: true` click executes via `hid-events` and `allows_ax_execution` is false.
+    let parsed_hid: WireCommand = serde_json::from_value(json!({
+        "cmd_id": "p_ok",
+        "line": "click 20 30",
+        "frame_seq": 1,
+        "mode": "drive",
+        "prefer_hid": true
+    }))
+    .unwrap();
+    assert!(!freefall_client_core::session::allows_ax_execution(&parsed_hid));
+    let parsed_default: WireCommand = serde_json::from_value(json!({
+        "cmd_id": "p_def",
+        "line": "click 20 30",
+        "frame_seq": 1,
+        "mode": "drive"
+    }))
+    .unwrap();
+    assert!(freefall_client_core::session::allows_ax_execution(&parsed_default));
+
+    let ok_res = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "p_ok", "line": "click 20 30", "frame_seq": 1, "mode": "drive", "prefer_hid": true}]),
+    );
+    assert_eq!(ok_res[0]["ok"], true);
+    assert_eq!(ok_res[0]["observed"]["via"], "hid-events");
+
+    // 3. Gate 4 `confirm_handoff` still triggers under `prefer_hid: true` and succeeds on `confirm_token` retry.
+    let (client_end, brain_end) = mem_pair();
+    let (backends, h2) = fakes::backends();
+    let mut cfg = ClientConfig::new("stardive-oss/0.1");
+    cfg.mode = Mode::Drive;
+    cfg.confirm = ConfirmPolicy::Defer;
+    let mut c2 = Client::new(cfg, client_end, backends);
+    let mut brain2 = Brain(brain_end);
+    c2.capture_once().unwrap();
+    while !brain2.idle() {}
+    let first = command(
+        &mut brain2,
+        &mut c2,
+        json!([{
+            "cmd_id": "ph_send1",
+            "line": "press ctrl+return",
+            "frame_seq": 1,
+            "mode": "drive",
+            "epoch": 1,
+            "confirm_handoff": true,
+            "prefer_hid": true
+        }]),
+    );
+    assert_eq!(first[0]["ok"], json!(false));
+    assert_eq!(first[0]["error"], json!("local_ax_guard_confirm"));
+    assert_eq!(first[0]["observed"]["via"], json!("none"));
+    assert_eq!(first[0]["observed"]["posted"], json!("0"));
+    let token = first[0]["observed"]["confirm_token"].as_str().unwrap().to_string();
+    assert!(h2.posted.borrow().is_empty());
+
+    let retry = command(
+        &mut brain2,
+        &mut c2,
+        json!([{
+            "cmd_id": "ph_send2",
+            "line": "press ctrl+return",
+            "frame_seq": 1,
+            "mode": "drive",
+            "epoch": 2,
+            "confirm_handoff": true,
+            "confirm_token": token,
+            "prefer_hid": true
+        }]),
+    );
+    assert_eq!(retry[0]["ok"], json!(true), "{retry:?}");
+    assert_eq!(retry[0]["observed"]["via"], json!("hid-events"));
+    assert!(!h2.posted.borrow().is_empty());
+
+    // 4. `confirm_token` retry combined with conflicting `prefer_hid` + `element`/`ax_only`
+    // fails closed with `bad_command`, zero delivery, and consumes the single-use token (Mac parity).
+    let second = command(
+        &mut brain2,
+        &mut c2,
+        json!([{
+            "cmd_id": "ph_send3",
+            "line": "press ctrl+return",
+            "frame_seq": 1,
+            "mode": "drive",
+            "epoch": 3,
+            "confirm_handoff": true,
+            "prefer_hid": true
+        }]),
+    );
+    let token2 = second[0]["observed"]["confirm_token"].as_str().unwrap().to_string();
+    let bad_retry = command(
+        &mut brain2,
+        &mut c2,
+        json!([{
+            "cmd_id": "ph_send4",
+            "line": "press ctrl+return",
+            "frame_seq": 1,
+            "mode": "drive",
+            "epoch": 4,
+            "confirm_token": token2,
+            "element": {"table": "ui_1", "n": 1},
+            "prefer_hid": true
+        }]),
+    );
+    assert_eq!(bad_retry[0]["ok"], json!(false));
+    assert!(
+        bad_retry[0]["error"].as_str().unwrap_or("").starts_with("bad_command:"),
+        "expected bad_command, got {bad_retry:?}"
+    );
+    assert_eq!(bad_retry[0]["observed"]["via"], json!("none"));
+    // Replaying the consumed token now fails with stale_target.
+    let replay = command(
+        &mut brain2,
+        &mut c2,
+        json!([{
+            "cmd_id": "ph_send5",
+            "line": "press ctrl+return",
+            "frame_seq": 1,
+            "mode": "drive",
+            "epoch": 5,
+            "confirm_token": token2,
+            "prefer_hid": true
+        }]),
+    );
+    assert_eq!(replay[0]["ok"], json!(false));
+    assert_eq!(replay[0]["error"], json!("stale_target"));
+}
