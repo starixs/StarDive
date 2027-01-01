@@ -2374,8 +2374,11 @@ impl<T: Transport> Client<T> {
             if !c.cmd_id.is_empty() {
                 self.last_finished_cmd_id = Some(c.cmd_id.clone());
             }
-            let failed_flush =
-                !result.ok && (is_direct_review || result.error.as_deref() == Some("effect_unknown") || is_close_cmd);
+            let dialog_shown_flush =
+                result.ok && result.observed.get("quit").and_then(Value::as_str) == Some("dialog_shown");
+            let failed_flush = (!result.ok
+                && (is_direct_review || result.error.as_deref() == Some("effect_unknown") || is_close_cmd))
+                || dialog_shown_flush;
             if result.ok && result.observed.get("open").and_then(Value::as_str) == Some("app") {
                 had_open_app = true;
             }
@@ -2482,6 +2485,7 @@ impl<T: Transport> Client<T> {
         let _ = self.b.input.take_posted_at();
         let _ = self.b.input.take_posted_via();
         let _ = self.b.input.take_drive_type_verified();
+        let _ = self.b.input.take_quit_outcome();
         let _ = self.b.ax.take_posted_at();
         let mut pointer_anim: Option<(u64, &'static str)> = None;
         let mut captured_post: Option<CapturedPost> = None;
@@ -2584,6 +2588,8 @@ impl<T: Transport> Client<T> {
                 }
             }
             Err(error) => {
+                // Drain any residual single-shot quit outcome so a failed command never leaks it.
+                let _ = self.b.input.take_quit_outcome();
                 // Even when a posted command fails (e.g. `effect_unknown` after
                 // Alt+F4 left a Save dialog open), arm post-action verification
                 // so the brain immediately sees the resulting screen state.
@@ -3415,6 +3421,12 @@ impl<T: Transport> Client<T> {
             && let Some(obj) = receipt.as_object_mut()
         {
             obj.insert("ax_result".into(), Value::String("insertion_verified".into()));
+        }
+        if let Some(quit_outcome) = self.b.input.take_quit_outcome()
+            && self.cfg.mode == Mode::Drive
+            && let Some(obj) = receipt.as_object_mut()
+        {
+            obj.insert("quit".into(), Value::String(quit_outcome.into()));
         }
         if self.cfg.mode == Mode::Background
             && let Some((bundle, app)) = self.b.input.last_background_target()
@@ -4556,6 +4568,102 @@ mod tests {
         assert_eq!(results[2]["observed"], json!({ "via": "none", "posted": "0" }));
         // Posted error must still arm post-action verification boundary.
         assert!(c.take_action_posted_at().is_some());
+    }
+
+    #[test]
+    fn quit_dialog_shown_succeeds_flushes_queue_arms_boundary_and_does_not_leak() {
+        struct QuitDialogInput {
+            posted_at: Option<Instant>,
+            posted_via: Option<&'static str>,
+            quit_outcome: Option<&'static str>,
+            next_outcome: Option<&'static str>,
+        }
+        impl crate::backend::Input for QuitDialogInput {
+            fn name(&self) -> &'static str {
+                "fake-win32"
+            }
+            fn post(
+                &mut self,
+                _events: &[plan::PlannedEvent],
+                _mode: Mode,
+                _target: Option<TargetBinding>,
+            ) -> Result<&'static str, String> {
+                self.posted_at = Some(Instant::now());
+                self.posted_via = Some("hid-events");
+                self.quit_outcome = self.next_outcome.take();
+                Ok("hid-events")
+            }
+            fn take_posted_at(&mut self) -> Option<Instant> {
+                self.posted_at.take()
+            }
+            fn take_posted_via(&mut self) -> Option<&'static str> {
+                self.posted_via.take()
+            }
+            fn take_quit_outcome(&mut self) -> Option<&'static str> {
+                self.quit_outcome.take()
+            }
+        }
+
+        let (mut backends, _) = fakes::backends();
+        backends.input = Box::new(QuitDialogInput {
+            posted_at: None,
+            posted_via: None,
+            quit_outcome: None,
+            next_outcome: Some("dialog_shown"),
+        });
+        let mut cfg = ClientConfig::new("stardive-windows/0.1");
+        cfg.platform = Some("windows".into());
+        let (end, mut peer) = mem_pair();
+        let mut c = Client::new(cfg, end, backends);
+        assert!(c.capture_once().unwrap());
+        drain(&mut peer);
+
+        peer.send_text(encode(
+            ev::COMMANDS,
+            Some("s1"),
+            1.0,
+            1,
+            &json!({
+                "cmds": [
+                    {"cmd_id": "quit1", "line": "press alt+f4", "mode": "drive", "seq": 1, "frame_seq": 1},
+                    {"cmd_id": "after1", "line": "click 10 20", "mode": "drive", "seq": 1, "frame_seq": 1}
+                ]
+            }),
+        ))
+        .unwrap();
+        c.pump(Duration::from_millis(100)).unwrap();
+        let msgs = drain(&mut peer);
+        let results = msgs[0]["data"]["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0]["cmd_id"], "quit1");
+        assert_eq!(results[0]["ok"], true);
+        assert!(results[0]["error"].is_null());
+        assert_eq!(results[0]["observed"]["via"], "hid-events");
+        assert_eq!(results[0]["observed"]["quit"], "dialog_shown");
+        assert_eq!(results[1]["cmd_id"], "after1");
+        assert_eq!(results[1]["ok"], false);
+        assert_eq!(results[1]["error"], "stale_target");
+        assert_eq!(results[1]["observed"], json!({ "via": "none", "posted": "0" }));
+        assert!(c.take_action_posted_at().is_some());
+
+        // Subsequent normal command must NOT inherit `quit: "dialog_shown"`.
+        peer.send_text(encode(
+            ev::COMMANDS,
+            Some("s1"),
+            2.0,
+            2,
+            &json!({
+                "cmds": [
+                    {"cmd_id": "next1", "line": "press return", "mode": "drive", "seq": 2, "frame_seq": 1}
+                ]
+            }),
+        ))
+        .unwrap();
+        c.pump(Duration::from_millis(100)).unwrap();
+        let msgs2 = drain(&mut peer);
+        let results2 = msgs2[0]["data"]["results"].as_array().unwrap();
+        assert_eq!(results2[0]["ok"], true);
+        assert!(results2[0]["observed"].get("quit").is_none());
     }
 
     #[test]
