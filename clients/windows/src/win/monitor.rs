@@ -495,6 +495,70 @@ pub(crate) fn segment_intersects_rect(a: POINT, b: POINT, rect: RECT) -> bool {
     t0 <= t1
 }
 
+fn rect_intersects_pointer_geometry(rect: RECT, points: &[POINT], segments: &[(POINT, POINT)]) -> bool {
+    points.iter().any(|&p| rect_contains_point(rect, p))
+        || segments.iter().any(|&(a, b)| segment_intersects_rect(a, b, rect))
+}
+
+fn overlay_hit_is_blocking(
+    is_island: bool,
+    island_dragging: bool,
+    owned_by_current_thread: bool,
+    has_dispatcher: bool,
+) -> bool {
+    (is_island && island_dragging) || (!owned_by_current_thread && !has_dispatcher)
+}
+
+fn has_overlay_style_dispatcher() -> bool {
+    overlay_style_dispatcher()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
+}
+
+pub(crate) fn is_pass_through_overlay_hwnd(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    hwnd == ISLAND_HWND.load(Ordering::Acquire)
+        || hwnd == CONFIRM_HWND.load(Ordering::Acquire)
+        || hwnd == ANSWER_HWND.load(Ordering::Acquire)
+        || PINNED_HWNDS.iter().any(|s| s.load(Ordering::Acquire) == hwnd)
+}
+
+/// True when `points`/`segments` intersect a registered floating overlay that
+/// cannot be made click-through right now (actively user-dragged Island, or a
+/// cross-thread overlay with no registered UI-thread style dispatcher).
+pub(crate) fn hits_blocking_own_overlay(points: &[POINT], segments: &[(POINT, POINT)]) -> bool {
+    if points.is_empty() && segments.is_empty() {
+        return false;
+    }
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindow, IsWindowVisible};
+    let island = ISLAND_HWND.load(Ordering::Acquire);
+    let dragging = ISLAND_DRAGGING.load(Ordering::Acquire);
+    let has_dispatcher = has_overlay_style_dispatcher();
+    for raw in own_floating_hwnds() {
+        let hwnd = HWND(raw as *mut _);
+        let mut rect = RECT::default();
+        // SAFETY: read-only window state/geometry query on our own overlay HWND.
+        let visible = unsafe {
+            IsWindow(Some(hwnd)).as_bool() && IsWindowVisible(hwnd).as_bool() && GetWindowRect(hwnd, &mut rect).is_ok()
+        };
+        if !visible || !rect_intersects_pointer_geometry(rect, points, segments) {
+            continue;
+        }
+        if overlay_hit_is_blocking(
+            raw == island,
+            dragging,
+            hwnd_owned_by_current_thread(raw),
+            has_dispatcher,
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
 fn own_floating_hwnds() -> Vec<isize> {
     let mut out = Vec::with_capacity(11);
     for raw in [
@@ -524,6 +588,18 @@ fn hwnd_owned_by_current_thread(hwnd_raw: isize) -> bool {
 }
 
 fn dispatch_sync_and_wait(hwnds: &[isize], timeout_ms: u64) -> Result<(), &'static str> {
+    let dispatcher = overlay_style_dispatcher()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    dispatch_sync_and_wait_with(hwnds, timeout_ms, dispatcher)
+}
+
+fn dispatch_sync_and_wait_with(
+    hwnds: &[isize],
+    timeout_ms: u64,
+    dispatcher: Option<OverlayStyleDispatcher>,
+) -> Result<(), &'static str> {
     let mut remote = Vec::new();
     for &raw in hwnds {
         if hwnd_owned_by_current_thread(raw) {
@@ -535,13 +611,9 @@ fn dispatch_sync_and_wait(hwnds: &[isize], timeout_ms: u64) -> Result<(), &'stat
     if remote.is_empty() {
         return Ok(());
     }
-    let dispatcher = overlay_style_dispatcher()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
     let Some(dispatch) = dispatcher else {
         // Fail closed rather than issuing a blocking cross-thread SetWindowLongPtrW.
-        return Err("off_target_window");
+        return Err(freefall_client_core::backend::OFF_TARGET_OWN_FLOATING_WINDOW);
     };
     let done = Arc::new((Mutex::new(false), Condvar::new()));
     let done_clone = Arc::clone(&done);
@@ -561,7 +633,7 @@ fn dispatch_sync_and_wait(hwnds: &[isize], timeout_ms: u64) -> Result<(), &'stat
         }
         let now = Instant::now();
         if now >= deadline {
-            return Err("off_target_window");
+            return Err(freefall_client_core::backend::OFF_TARGET_OWN_FLOATING_WINDOW);
         }
         let slice = (deadline - now).min(Duration::from_millis(4));
         let (guard, _) = cv.wait_timeout(finished, slice).unwrap_or_else(|e| e.into_inner());
@@ -640,11 +712,9 @@ impl OwnOverlayPassThroughGuard {
             if !visible {
                 continue;
             }
-            let hits = points.iter().any(|&p| rect_contains_point(rect, p))
-                || segments.iter().any(|&(a, b)| segment_intersects_rect(a, b, rect));
-            if hits {
+            if rect_intersects_pointer_geometry(rect, points, segments) {
                 if raw == island && dragging {
-                    return Err("off_target_window");
+                    return Err(freefall_client_core::backend::OFF_TARGET_OWN_FLOATING_WINDOW);
                 }
                 matched.push(raw);
             }
@@ -720,11 +790,7 @@ fn is_own_overlay_point(pt: windows::Win32::Foundation::POINT) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, WindowFromPoint};
     // SAFETY: read-only Win32 hit-test on the cursor coordinate from MSLLHOOKSTRUCT.
     let root = unsafe { GetAncestor(WindowFromPoint(pt), GA_ROOT) }.0 as isize;
-    root != 0
-        && (root == island
-            || root == confirm
-            || root == answer
-            || PINNED_HWNDS.iter().any(|s| s.load(Ordering::Acquire) == root))
+    is_pass_through_overlay_hwnd(root)
 }
 
 fn should_exempt_own_mouse_event(msg: u32, extra_info: usize, island_dragging: bool, over_own_overlay: bool) -> bool {
@@ -1442,5 +1508,64 @@ mod tests {
             None
         );
         assert!(!tracker.entries.contains_key(&700));
+    }
+
+    #[test]
+    fn dispatch_sync_and_wait_without_dispatcher_returns_own_floating_window_sentinel() {
+        // Synthetic non-local HWND triggers the remote dispatcher path; without a
+        // registered UI-thread dispatcher, pass-through fails closed with the
+        // structured own_floating_window sentinel (1:1 with macOS PassThroughLease.failed).
+        assert_eq!(
+            dispatch_sync_and_wait_with(&[0x1234], 10, None),
+            Err(freefall_client_core::backend::OFF_TARGET_OWN_FLOATING_WINDOW)
+        );
+    }
+
+    #[test]
+    fn dispatch_sync_and_wait_timeout_returns_own_floating_window_sentinel() {
+        let stalled_dispatcher: OverlayStyleDispatcher = Arc::new(|_hwnds, _notify| {
+            // Intentionally never invokes `notify` to simulate a stalled UI thread.
+        });
+        assert_eq!(
+            dispatch_sync_and_wait_with(&[0x1234], 8, Some(stalled_dispatcher)),
+            Err(freefall_client_core::backend::OFF_TARGET_OWN_FLOATING_WINDOW)
+        );
+    }
+
+    #[test]
+    fn overlay_hit_is_blocking_allows_non_dragging_pass_through_and_blocks_drag_or_missing_dispatcher() {
+        // Normal Tauri floating Island/Answer with dispatcher: NOT blocking (click-through stays intact).
+        assert!(!overlay_hit_is_blocking(true, false, false, true));
+        assert!(!overlay_hit_is_blocking(false, true, false, true));
+        // Actively user-dragged Island: ALWAYS blocking even when dispatcher is present or on same thread.
+        assert!(overlay_hit_is_blocking(true, true, false, true));
+        assert!(overlay_hit_is_blocking(true, true, true, true));
+        // Remote overlay with no UI-thread dispatcher: blocking so Gate 4 never false-triggers confirm modal.
+        assert!(overlay_hit_is_blocking(true, false, false, false));
+        assert!(overlay_hit_is_blocking(false, false, false, false));
+        // Same-thread non-dragging overlay without dispatcher can sync inline.
+        assert!(!overlay_hit_is_blocking(true, false, true, false));
+    }
+
+    #[test]
+    fn is_pass_through_overlay_hwnd_tracks_registered_floating_surfaces() {
+        struct RestoreOnDrop(isize, isize);
+        impl Drop for RestoreOnDrop {
+            fn drop(&mut self) {
+                set_answer_window(self.0);
+                remove_pinned_window(self.1);
+            }
+        }
+        let prev_answer = ANSWER_HWND.load(Ordering::Acquire);
+        let pinned_id = 0x55AA_isize;
+        let _restore = RestoreOnDrop(prev_answer, pinned_id);
+
+        assert!(!is_pass_through_overlay_hwnd(0));
+        assert!(!is_pass_through_overlay_hwnd(0x4444));
+        set_answer_window(0x4444);
+        add_pinned_window(pinned_id);
+        assert!(is_pass_through_overlay_hwnd(0x4444));
+        assert!(is_pass_through_overlay_hwnd(pinned_id));
+        assert!(!is_pass_through_overlay_hwnd(0x9999));
     }
 }
