@@ -473,7 +473,7 @@ import Testing
         #expect(finished.count == 1 && !finished[0].1.ok && finished[0].1.error == "stale_target" && finished[0].1.via == "none")
     }
 
-    @MainActor @Test func starDiveLiveTurnAllowsVisibleControlsWithoutActiveTaskWhileBlockingIdleAndMCP() throws {
+    @MainActor @Test func starDiveLiveTurnAllowsVisibleControlsWithoutActiveTaskWhileBlockingIdleAndMCP() async throws {
         var cfg = SessionConfig()
         cfg.mode = .drive
         cfg.captureEnabled = true
@@ -536,6 +536,11 @@ import Testing
             element: .init(table: table.token, n: 1), epoch: 1, confirmToken: token
         ))
         session.pump()
+        #expect(finished.isEmpty)
+        #expect(session.controlToken == nil)
+        for _ in 0..<200 where finished.isEmpty {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
         #expect(finished.count == 1 && finished[0].1.error != "local_ax_guard_confirm")
         #expect(session.controlToken == nil)
 
