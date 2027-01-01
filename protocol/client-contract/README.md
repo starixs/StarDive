@@ -23,6 +23,7 @@ Run the three contract test suites directly from the repo root:
 | `error_feedback_cases.json` | Structured `ErrorEvent` display-decision, settings-pane routing, and non-rewriting pass-through cases (`CAP-UX-02` / `A8`) | Python, Swift, Rust (`client_contract.rs` wire decode + `session_host.rs` routing) |
 | `gate1_cases.json` | Gate 1 temporal/epoch/takeover-cooldown & Gate 2–5 `FinalReviewGate` traces | Python (schema), Swift, Rust |
 | `arbiter_cases.json` | Physical takeover `InputArbiter` & double-Esc `KillSwitch` traces | Python (schema), Swift, Rust |
+| `command_text_cases.json` | Inclusive Unicode scalar limits for `type`, `type #N` and `open`, plus one-scalar overflow | Python, Swift, Rust |
 | `keys_cases.json` | Key alias normalization & combo parsing (`press`, `hold`, `release`) | Python (`darwin` + `win32`), Swift, Rust |
 | `open_resolution.json` | Symmetric `CAP-OPEN-01` open target resolution fixtures (URL scheme/format validation, well-known & plain folder resolution, multi-ID app matching with `Identity` > `Localized` and fail-closed ties) | Python, Swift (`FreefallClientTests`), Rust (`freefall-windows` + `client_contract.rs`) |
 | `self_quit_cases.json` | Symmetric `CAP-QUIT-01` / `R-QUIT-01` self-quit wire validation, `app.quit` capability opt-in gating, and fail-closed client execution gate matrix | Python, Swift (`FreefallClientTests`), Rust (`client_contract.rs`) |

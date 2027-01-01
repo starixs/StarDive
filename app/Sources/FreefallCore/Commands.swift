@@ -141,6 +141,7 @@ public struct ParsedLine: Equatable, Sendable {
 
 public enum CommandParser {
     public static let maxWaitMs = 10_000
+    // Command text limits use Unicode scalars, matching Python len and Rust chars().count().
     public static let maxTypeChars = 2_000
     static let inkVerbs: Set<String> = DrawParser.verbs
     static let verbs: Set<String> = Set([
@@ -328,11 +329,11 @@ public enum CommandParser {
             switch verb {
             case "type":
                 if text.isEmpty { return bad("type needs text") }
-                if text.count > maxTypeChars { return bad("type text longer than \(maxTypeChars) chars") }
+                if text.unicodeScalars.count > maxTypeChars { return bad("type text longer than \(maxTypeChars) chars") }
                 return ok(.type(text: text))
             case "open":
                 let printable = !text.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) }
-                guard !text.trimmingCharacters(in: .whitespaces).isEmpty, text.count <= maxOpenChars, printable else {
+                guard !text.trimmingCharacters(in: .whitespaces).isEmpty, text.unicodeScalars.count <= maxOpenChars, printable else {
                     return bad("open needs an app or folder name (1-\(maxOpenChars) printable chars)")
                 }
                 return ok(.open(target: text))
@@ -446,7 +447,7 @@ extension CommandParser {
         if tail.isEmpty { return "" }
         guard tail.count >= 2, let f = tail.first, f == "\"" || f == "'", tail.last == f else { return nil }
         let text = unquote(tail).split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
-        guard text.count <= maxLabelChars, !text.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
+        guard text.unicodeScalars.count <= maxLabelChars, !text.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
         else { return nil }
         return text
     }
@@ -478,7 +479,7 @@ extension CommandParser {
             guard quoted else { return bad("type #N needs quoted text: type #N \"text\"") }
             let text = unquote(tail)
             if text.isEmpty { return bad("type needs text") }
-            if text.count > maxTypeChars { return bad("type text longer than \(maxTypeChars) chars") }
+            if text.unicodeScalars.count > maxTypeChars { return bad("type text longer than \(maxTypeChars) chars") }
             return ok(.typeElement(n: n, text: text))
         }
     }

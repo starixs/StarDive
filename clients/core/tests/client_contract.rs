@@ -1099,6 +1099,28 @@ fn evaluate_ax_guard_case(c: &AxGuardCase) -> Option<String> {
 }
 
 #[test]
+fn command_text_limits_count_unicode_scalars() {
+    #[derive(Deserialize)]
+    struct TextCase {
+        prefix: String,
+        unit: String,
+        count: usize,
+    }
+    #[derive(Deserialize)]
+    struct TextCases {
+        cases: Vec<TextCase>,
+    }
+    let fixture: TextCases = load_contract_json("command_text_cases.json");
+    assert!(!fixture.cases.is_empty());
+    for case in fixture.cases {
+        let prefix = case.prefix;
+        let text = case.unit.repeat(case.count);
+        assert!(lines::parse(&format!(r#"{prefix} "{text}""#)).is_ok(), "{prefix}");
+        assert!(lines::parse(&format!(r#"{prefix} "{text}x""#)).is_err(), "{prefix}");
+    }
+}
+
+#[test]
 fn rust_client_core_matches_shared_contract_fixtures_and_pending_discipline() {
     let pending: PendingFile = load_contract_json("pending_rust.json");
     let gate1: Gate1File = load_contract_json("gate1_cases.json");

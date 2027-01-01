@@ -43,6 +43,7 @@ CONTRACT_DOC_PATH = "docs/design/client-contract.md"
 CONTRACT_FIXTURE_PREFIX = "protocol/client-contract/"
 PARITY_MATRIX_REL = "protocol/client-contract/parity_matrix.json"
 
+# CAP-CMD-01: commands.py, Commands.swift and lines.rs share command_text_cases.json.
 CONTRACTED_EXACT: frozenset[str] = frozenset(
     {
         "protocol/freefall-protocol.v1.json",

@@ -272,6 +272,7 @@ def test_all_contract_json_files_parse_and_have_valid_schemas():
         "error_feedback_cases.json",
         "gate1_cases.json",
         "arbiter_cases.json",
+        "command_text_cases.json",
         "keys_cases.json",
         "platform_params.json",
         "budget_params.json",
@@ -1173,6 +1174,19 @@ def _evaluate_python_keys_case(case: dict) -> str | None:
         return None
 
     return f"unknown keys_cases kind {case['kind']!r}"
+
+
+def test_command_text_limits_count_unicode_scalars():
+    from freefall.commands import Rejected
+
+    elements = {1: {"enabled": True, "can_type": True}}
+    cases = _load_json("command_text_cases.json")["cases"]
+    assert {case["prefix"] for case in cases} == {"type", "type #1", "open"}
+    for case in cases:
+        prefix = case["prefix"]
+        text = case["unit"] * case["count"]
+        assert isinstance(parse_line(f'{prefix} "{text}"', elements=elements), Command), prefix
+        assert isinstance(parse_line(f'{prefix} "{text}x"', elements=elements), Rejected), prefix
 
 
 def test_python_act_keys_and_commands_match_keys_cases_with_bidirectional_pending(monkeypatch):

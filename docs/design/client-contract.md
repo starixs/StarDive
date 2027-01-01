@@ -92,7 +92,8 @@ Wire `error` strings follow `<code>` or `<code>: <ascii_detail>`, where `<code>`
 
 - **Verbs**: `move`, `click`, `double`, `drag` (2-point or multi-point polyline up to `40` points), `scroll`, `type`, `press`, `hold`, `release`, `wait`, `open`, `copy`, `inspect`, `point`, `say`, `done`, `note`, `task`, `focus`, plus overlay drawing verbs.
 - **Numbers & Bounds**: Decimal numbers within `Int32` rounded half-to-even (`round_ties_even`). Frame-pixel coordinates outside `[0, width) × [0, height)` are rejected with zero delivery (`bad_command`).
-- **Strings & Limits**: `type` length `1..=2000` chars (`MAX_TYPE_CHARS = 2000`); `open` length `1..=200` printable chars; `wait` `0..=10000` ms (`MAX_WAIT_MS = 10000`).
+- **Strings & Limits**: Count Unicode scalar values after unquoting. `type` and `type #N` accept 1–2000 scalars. `open` accepts 1–200 printable scalars. Reject overlong arguments without truncation. See [shared boundary cases](../../protocol/client-contract/command_text_cases.json). Python and Swift also apply a 120-scalar limit to explicit `point` labels after whitespace folding. The Rust client treats `point` as a no-input verb.
+- **Wait**: `0..=10000` ms (`MAX_WAIT_MS = 10000`).
 
 ### 3.2 Key Normalization & Chords (`R-CMD-07..12`, `R-CMD-16..18`)
 

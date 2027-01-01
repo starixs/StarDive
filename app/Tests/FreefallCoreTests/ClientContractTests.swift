@@ -766,6 +766,29 @@ struct ClientContractTests {
         #expect(tracker.unlistedDivergences.isEmpty, "Unlisted Swift contract divergences:\n\(tracker.unlistedDivergences.joined(separator: "\n"))")
     }
 
+    @Test("Command text limits count Unicode scalars")
+    func commandTextLimits() throws {
+        struct TextCase: Decodable {
+            let prefix: String
+            let unit: String
+            let count: Int
+        }
+        struct TextCases: Decodable {
+            let cases: [TextCase]
+        }
+        let fixture: TextCases = try Self.load("command_text_cases.json")
+        #expect(!fixture.cases.isEmpty)
+        for c in fixture.cases {
+            let text = String(repeating: c.unit, count: c.count)
+            #expect(CommandParser.parse("\(c.prefix) \"\(text)\"")?.command != nil, "\(c.prefix)")
+            let over = CommandParser.parse("\(c.prefix) \"\(text)x\"")
+            guard case .rejected? = over?.result else {
+                Issue.record("Expected \(c.prefix) to reject one extra scalar")
+                continue
+            }
+        }
+    }
+
     @Test("PendingTracker catches unrecorded ghost IDs, unlisted divergences, and resolved stale pending entries")
     func pendingTrackerEnforcesBidirectionalDiscipline() throws {
         let syntheticPending = PendingFile(

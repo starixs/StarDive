@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "description": "Repeat each unit to reach the inclusive Unicode scalar limit. Appending one ASCII character must cause rejection.",
+  "cases": [
+    {"prefix": "type", "unit": "👍🏽", "count": 1000},
+    {"prefix": "type #1", "unit": "e\u0301", "count": 1000},
+    {"prefix": "open", "unit": "👍🏽", "count": 100}
+  ]
+}
