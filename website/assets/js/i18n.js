@@ -61,6 +61,7 @@ window.STARDIVE_I18N = {
     navCompare: "Comparison",
     navFaq: "FAQ",
     navDownload: "Download",
+    navCompany: "Starixs",
     langSwitch: "中文",
     ghStarLabel: "Star",
 
@@ -487,6 +488,7 @@ window.STARDIVE_I18N = {
     navCompare: "使用对比",
     navFaq: "常见问题",
     navDownload: "下载 StarDive",
+    navCompany: "北京智码星图科技有限公司",
     langSwitch: "EN",
     ghStarLabel: "Star",
 
