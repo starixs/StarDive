@@ -307,7 +307,7 @@ public enum Apps {
 
     /// The app that owns the on-screen window under a global point
     /// (including sheets, popovers, modals and menus up to popup-menu level).
-    public static func pidAt(_ p: CGPoint, excluding: Set<pid_t> = []) -> pid_t? {
+    public static func pidAt(_ p: CGPoint, excluding: Set<pid_t> = [], excludingWindowNumbers: Set<Int> = []) -> pid_t? {
         guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return nil
         }
@@ -318,6 +318,11 @@ public enum Apps {
                 let pid = w[kCGWindowOwnerPID as String] as? pid_t, !excluding.contains(pid),
                 let b = w[kCGWindowBounds as String] as? [String: CGFloat]
             else { continue }
+            if !excludingWindowNumbers.isEmpty,
+               let num = w[kCGWindowNumber as String] as? Int,
+               excludingWindowNumbers.contains(num) {
+                continue
+            }
             let r = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
             if r.width >= 1, r.height >= 1, r.contains(p) { return pid }
         }

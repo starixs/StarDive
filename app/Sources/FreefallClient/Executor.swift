@@ -101,30 +101,99 @@ public final class Executor {
     }
 
     /// Checks whether a Quartz global point lands on StarDive's own interactive floating UI.
-    /// Replaceable in tests for isolation; wired by `ClientSession` to its own-island check.
+    /// Replaceable in tests for isolation; wired by `ClientSession` to its own-island check
+    /// (used for user-takeover exemption and fallback non-pass-through safety).
     var hitsOwnFloatingWindow: (CGPoint) -> Bool = Executor.defaultHitsOwnFloatingWindow
 
-    private func driveHitsOwnFloatingWindow(_ cmd: Command, cursor: CGPoint?, mapping: Mapping?) -> Bool {
+    /// Replaceable test hook for detecting a non-pass-through StarDive window (such as
+    /// Settings, Onboarding, History, or Feedback) at a Quartz global point.
+    /// When `nil` and using a live `CGEventPoster`, queries WindowServer skipping
+    /// pass-through floating panels (`IslandPanel`, `CornerAnswerPanel`, `PinnedSurfacePanel`).
+    var nonPassThroughOwnWindowAtPoint: ((CGPoint) -> Bool)?
+
+    /// Delay (ms) before restoring `ignoresMouseEvents = false` on pass-through floating
+    /// panels after posting HID mouse events, giving macOS WindowServer time to route the
+    /// queued events through the transparent panel to the underlying app. Tests may set `0`.
+    var floatingPassThroughRestoreDelayMs: Int = 35
+
+    private func pointerGeometry(for cmd: Command, cursor: CGPoint?, mapping: Mapping?) -> (points: [CGPoint], segments: [(CGPoint, CGPoint)]) {
         switch cmd {
-        case .holdMouse:
+        case .holdMouse, .releaseMouse:
             let current = pointerLocation()
-            return hitsOwnFloatingWindow(CGPoint(x: current.x, y: current.y))
+            let pt = CGPoint(x: current.x, y: current.y)
+            return ([pt], [])
+        case .release(let key) where key == "all":
+            guard held.button != nil else { return ([], []) }
+            let current = pointerLocation()
+            let pt = CGPoint(x: current.x, y: current.y)
+            return ([pt], [])
+        case .move:
+            guard let dest = cursor else { return ([], []) }
+            if held.button != nil {
+                let current = pointerLocation()
+                let origin = CGPoint(x: current.x, y: current.y)
+                return ([origin, dest], [(origin, dest)])
+            }
+            return ([dest], [])
         case .click, .double, .scroll:
-            return cursor.map(hitsOwnFloatingWindow) == true
+            return (cursor.map { [$0] } ?? [], [])
         case .drag(_, _, let x2, let y2, let waypoints):
-            if let cursor, hitsOwnFloatingWindow(cursor) { return true }
+            var pts: [CGPoint] = []
+            if let cursor { pts.append(cursor) }
             if let m = mapping {
                 for wp in waypoints {
                     let g = m.toGlobal(Double(wp.x), Double(wp.y))
-                    if hitsOwnFloatingWindow(CGPoint(x: g.x, y: g.y)) { return true }
+                    pts.append(CGPoint(x: g.x, y: g.y))
                 }
                 let drop = m.toGlobal(Double(x2), Double(y2))
-                if hitsOwnFloatingWindow(CGPoint(x: drop.x, y: drop.y)) { return true }
+                pts.append(CGPoint(x: drop.x, y: drop.y))
             }
-            return false
+            var segs: [(CGPoint, CGPoint)] = []
+            if pts.count >= 2 {
+                for i in 0..<(pts.count - 1) {
+                    segs.append((pts[i], pts[i + 1]))
+                }
+            }
+            return (pts, segs)
+        default:
+            return ([], [])
+        }
+    }
+
+    private func isBlockingNonPassThroughOwnWindow(_ pt: CGPoint) -> Bool {
+        if let custom = nonPassThroughOwnWindowAtPoint {
+            if custom(pt) { return true }
+        } else if poster is CGEventPoster {
+            if Apps.pidAt(pt, excludingWindowNumbers: OwnWindows.passThroughWindowNumbers()) == ownPID {
+                return true
+            }
+        }
+        let passMatch = OwnWindows.matchingPassThroughPanels(points: [pt])
+        if !passMatch.panels.isEmpty {
+            return passMatch.blockedByDrag || OwnWindows.hasNonPassThroughTakingClicks(at: pt)
+        }
+        return hitsOwnFloatingWindow(pt)
+    }
+
+    /// True only when a Drive pointer command would hit a blocking StarDive window that
+    /// cannot be passed through (a normal StarDive window like Settings, an actively
+    /// user-dragged Island, or an unregistered non-pass-through floating control).
+    /// Registered floating UI (`IslandPanel`, `CornerAnswerPanel`, `PinnedSurfacePanel`)
+    /// is NOT blocking — `execute()` temporarily makes it click-through during HID dispatch.
+    func driveHitsBlockingOwnWindow(_ cmd: Command, cursor: CGPoint?, mapping: Mapping?) -> Bool {
+        switch cmd {
+        case .holdMouse, .click, .double, .scroll, .drag:
+            break
+        case .move where held.button != nil:
+            break
         default:
             return false
         }
+        let geom = pointerGeometry(for: cmd, cursor: cursor, mapping: mapping)
+        guard !geom.points.isEmpty else { return false }
+        let match = OwnWindows.matchingPassThroughPanels(points: geom.points, segments: geom.segments)
+        if match.blockedByDrag { return true }
+        return geom.points.contains(where: isBlockingNonPassThroughOwnWindow)
     }
 
     static func isValidBounds(_ rect: CGRect) -> Bool {
@@ -778,7 +847,7 @@ public final class Executor {
                     return ExecOutcome(ok: false, error: "off_target_window", via: "none")
                 }
             }
-            if mode == .drive, let p, hitsOwnFloatingWindow(p) {
+            if mode == .drive, let p, driveHitsBlockingOwnWindow(cmd, cursor: p, mapping: mapping) {
                 return ExecOutcome(
                     ok: false,
                     error: "off_target_window",
@@ -869,10 +938,10 @@ public final class Executor {
                 break
             }
         }
-        // Drive own-floating-window safety (`CAP-UX-04` / #419): refuse Drive pointer actions
-        // landing on StarDive's own floating UI (including a dragged Agent Island) with
-        // zero-delivery `off_target_window` rather than letting `IslandPanel.sendEvent` swallow them.
-        if mode == .drive, driveHitsOwnFloatingWindow(cmd, cursor: cursor, mapping: mapping) {
+        // Drive own-window safety (`CAP-UX-04`): floating Island & Corner Answer pass
+        // StarDive's clicks straight through to the underlying window, while non-pass-through
+        // StarDive windows (e.g. Settings) or an actively user-dragged Island refuse cleanly.
+        if mode == .drive, driveHitsBlockingOwnWindow(cmd, cursor: cursor, mapping: mapping) {
             return ExecOutcome(
                 ok: false,
                 error: "off_target_window",
@@ -918,6 +987,64 @@ public final class Executor {
         }
         switch mode {
         case .drive:
+            let sentBefore = postedCount
+            let needsMousePassThrough = planned.contains {
+                switch $0.kind {
+                case .mouseMove, .mouseDown, .mouseUp, .mouseDrag, .scroll: return true
+                default: return false
+                }
+            }
+            let isReleaseOnly: Bool = {
+                switch cmd {
+                case .releaseMouse, .release: return true
+                default: return false
+                }
+            }()
+            var passThroughLease: OwnWindows.PassThroughLease?
+            if needsMousePassThrough {
+                let geom = pointerGeometry(for: cmd, cursor: cursor, mapping: mapping)
+                let match = OwnWindows.matchingPassThroughPanels(points: geom.points, segments: geom.segments)
+                if match.blockedByDrag {
+                    // Release-only commands (`release mouse` / `release all`) must never
+                    // abort and leave held OS mouse buttons/keys stuck down.
+                    if !isReleaseOnly {
+                        return ExecOutcome(
+                            ok: false,
+                            error: "off_target_window",
+                            via: "none",
+                            observed: ["posted": "0", "reason": "own_floating_window"],
+                            planned: planned,
+                            cursor: cursor
+                        )
+                    }
+                } else if !match.panels.isEmpty {
+                    switch OwnWindows.PassThroughLease.acquire(
+                        panels: match.panels,
+                        probePoint: geom.points.first,
+                        isCancelled: { [weak self] in self?.cancelled ?? true },
+                        restoreDelayMs: floatingPassThroughRestoreDelayMs
+                    ) {
+                    case .acquired(let lease):
+                        passThroughLease = lease
+                    case .cancelled:
+                        if !isReleaseOnly {
+                            return ExecOutcome(ok: false, error: "stale_context", via: "none", planned: planned, cursor: cursor)
+                        }
+                    case .failed:
+                        if !isReleaseOnly {
+                            return ExecOutcome(
+                                ok: false,
+                                error: "off_target_window",
+                                via: "none",
+                                observed: ["posted": "0", "reason": "own_floating_window"],
+                                planned: planned,
+                                cursor: cursor
+                            )
+                        }
+                    }
+                }
+            }
+            defer { passThroughLease?.release(eventsPosted: postedCount > sentBefore) }
             // Drive retains the physical gesture. Never use the first click
             // of a bound directory request to activate another application.
             var beforeDown: (() -> Bool)?
@@ -998,7 +1125,6 @@ public final class Executor {
             } else {
                 driveTextSnapshot = nil
             }
-            let sentBefore = postedCount
             var secondTap: String?
             var t = clock.now()
             do {
