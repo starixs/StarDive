@@ -1214,7 +1214,7 @@ private func collectAccessibilityText(_ view: NSView) -> [String] {
     clock += 1
     session.handle(Envelope(type: EventType.error, ts: 1, data: [
         "code": .string("insufficient_credits"),
-        "message": .string("锐识积分不足，请充值后恢复监听。"),
+        "message": .string("锐识积分不足，请充值后恢复聆听。"),
     ]))
     #expect(whoamiCalls == 3)
 }
