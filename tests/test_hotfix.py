@@ -600,7 +600,9 @@ def test_brain_boot_dispatches_stardive_console_entry_with_hotfix(tmp_path):
     assert out.stdout.strip() == f"stardive-entry stardive serve --help {patch_ver}"
 
 
-def test_upload_oss_hotfix_publishes_archive_before_manifest_and_verifies_public(tmp_path):
+def test_upload_oss_hotfix_publishes_archive_before_manifest_and_verifies_public(tmp_path, monkeypatch):
+    from benchmark_approval_fixture import allow_fixture
+
     signer = _load_module("sign_update_manifest", "scripts/sign_update_manifest.py")
     upload_oss = _load_module("upload_oss", "scripts/upload_oss.py")
     key_path, keys_file = _make_keypair(tmp_path)
@@ -616,6 +618,7 @@ def test_upload_oss_hotfix_publishes_archive_before_manifest_and_verifies_public
     )
     signer.sign_hotfix_manifest(manifest, key_path, out_dir, keys_file=keys_file)
 
+    allow_fixture(monkeypatch, out_dir, "0.0.12.1", [archive_path.name])
     tag, plan = upload_oss.hotfix_upload_plan(out_dir, "stardive")
     assert tag == "v0.0.12.1"
     keys = [key for _, key, _, _ in plan]
