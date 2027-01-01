@@ -1,9 +1,12 @@
 """Use the recording backend to exercise timestamped frames without desktop input."""
 
 import asyncio
+import json
+from pathlib import Path
 
 import pytest
 
+from freefall.capture.ring import META_GRACE_S
 from freefall.decide.fake import FakeDecider
 from freefall.types import Frame
 from test_brain import DISPLAY, _live
@@ -166,3 +169,151 @@ def test_folder_table_must_match_a_post_input_frame(monkeypatch, stamps):
     result = asyncio.run(brain.run("双击Archive文件夹"))
     assert result.status == ("done" if stamps == (1.6,) else "unverified")
     assert len(planner.calls) == 1 and [t.command for t in result.timings] == ["double 170 118"]
+
+
+SPLIT = json.loads(
+    (Path(__file__).resolve().parents[1] / "protocol/client-contract/post_input_frame_cases.json").read_bytes()
+)
+
+
+@pytest.mark.parametrize("row", SPLIT["cases"], ids=lambda row: row["id"])
+def test_timed_receipt_does_not_renew_its_budget_or_follow_a_replacement(row, monkeypatch):
+    assert SPLIT["grace_ms"] == META_GRACE_S * 1000
+    brain, *_ = typing([], lambda _: None)
+    brain._timed_frames = True
+    brain._seq_at_mutation = brain.ring.seq
+    brain._last_posted_client_t = SPLIT["posted_ms"] / 1000
+    # An earlier complete frame must not stand in for the pending one.
+    capture(brain, 1.6, changed=False)
+    pending = brain.ring.push(Frame(b"field", 1280, 831, 0, display=DISPLAY, changed=False))
+    now = row["age_ms"] / 1000
+    monkeypatch.setattr(brain.clock, "now", lambda: now)
+    calls = []
+
+    async def receive(frame):
+        nonlocal now
+        assert frame is pending
+        calls.append(frame.seq)
+        if row["meta_ms"] is None:
+            return
+        now = row["meta_ms"] / 1000
+        frame.meta.update(meta_received=True)
+        if row["captured_ms"] is not None:
+            frame.meta.update(captured=row["captured_ms"] / 1000)
+        match row["invalidate"]:
+            case "replace":
+                capture(brain, 1.7, changed=False)
+            case "discard":
+                frame.meta["discarded"] = True
+                brain.ring.pop_seq(frame.seq)
+            case "display":
+                brain.frame_ready = lambda _: False
+            case "hold":
+                brain.frames_held = lambda: ("password", now)
+            case "stop":
+                brain.killswitch.trigger("stop")
+            case "interrupt":
+                brain.interrupted.set()
+            case None:
+                pass
+            case _:
+                pytest.fail("unregistered handoff case")
+
+    brain.wait_frame_meta = receive
+    assert asyncio.run(brain._input_frame_ready()) is row["ready"]
+    assert calls == ([pending.seq] if row["age_ms"] < SPLIT["grace_ms"] else [])
+
+
+@pytest.mark.parametrize("stamp", [1.7, 1.4, None], ids=["fresh", "stale", "missing"])
+def test_unchanged_last_jpeg_at_settle_boundary_is_verified_only_after_its_own_receipt(stamp, monkeypatch):
+    # Simulate an exhausted response budget with an outstanding metadata message.
+    # Keep the real typing, observation and verifier paths. No timing-dependent sleep.
+    pending = []
+
+    def on_post(brain):
+        capture(brain, 1.6, changed=False)
+        f = capture(brain, None, changed=False)
+        f.meta.clear()
+        pending.append(f)
+        # No real scheduling gap is needed. Only the metadata order varies.
+        monkeypatch.setattr(brain.clock, "now", lambda: f.t + 0.020)
+
+    brain, planner, judge, writes = typing('type "sample"\ndone "entered"\n', on_post)
+    brain.cfg.app_response_timeout_s = 0.0
+    final_reads = []
+
+    async def metadata(frame):
+        if pending:
+            assert frame is pending[0]
+            final_reads.append(frame.seq)
+            if stamp is not None:
+                frame.meta.update(meta_received=True, captured=stamp)
+
+    brain.wait_frame_meta = metadata
+    result = asyncio.run(brain.run("fill the field"))
+    assert final_reads == [pending[0].seq]
+    assert result.status == ("done" if stamp == 1.7 else "unverified")
+    assert writes == ["type"] and len(planner.calls) == 1
+    assert sum("step_done" in call["questions"] for call in judge.calls) == int(stamp == 1.7)
+
+
+def test_pending_receipt_that_never_arrives_is_cancelled_once():
+    brain, *_ = typing([], lambda _: None)
+    brain._timed_frames = True
+    brain._seq_at_mutation = brain.ring.seq
+    brain._last_posted_client_t = 1.5
+    calls = []
+
+    async def receive(frame):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            calls.append(frame.seq)
+
+    async def check():
+        frame = capture(brain, None, changed=False)
+        frame.meta.clear()
+        brain.wait_frame_meta = receive
+        async with asyncio.timeout(2):
+            assert not await brain._input_frame_ready()
+        assert calls == [frame.seq]
+
+    asyncio.run(check())
+
+
+def test_no_extra_wait_for_final_missing_timestamp_or_an_old_sequence():
+    brain, *_ = typing([], lambda _: None)
+    brain._timed_frames = True
+    brain._seq_at_mutation = brain.ring.seq
+    brain._last_posted_client_t = 1.5
+
+    async def unexpected(_):
+        pytest.fail("must not ask for a second metadata receipt")
+
+    brain.wait_frame_meta = unexpected
+    brain.ring.newest().meta.clear()
+    assert not asyncio.run(brain._input_frame_ready())
+    capture(brain, None, changed=False)
+    assert not asyncio.run(brain._input_frame_ready())
+    capture(brain, 1.4, changed=False)
+    assert not asyncio.run(brain._input_frame_ready())
+
+
+def test_metadata_cannot_extend_the_overall_task_deadline(monkeypatch):
+    brain, *_ = typing([], lambda _: None)
+    brain._timed_frames = True
+    brain._seq_at_mutation = brain.ring.seq
+    brain._last_posted_client_t = 1.5
+    now = 0.020
+    brain._deadline = 0.025
+    monkeypatch.setattr(brain.clock, "now", lambda: now)
+    frame = brain.ring.push(Frame(b"field", 1280, 831, 0, display=DISPLAY, changed=False))
+
+    async def after_task_deadline(current):
+        nonlocal now
+        now = 0.030
+        current.meta.update(meta_received=True, captured=1.7)
+
+    brain.wait_frame_meta = after_task_deadline
+    assert not asyncio.run(brain._input_frame_ready())
+    assert frame.meta["captured"] == 1.7

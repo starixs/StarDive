@@ -10,6 +10,7 @@ import tarfile
 from pathlib import Path
 
 import pytest
+from benchmark_checkout import stage_benchmark_checkout
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="AppImage packaging uses GNU tools")
 PACKAGING = Path(__file__).resolve().parents[1] / "clients/linux/packaging"
@@ -18,6 +19,7 @@ PACKAGING = Path(__file__).resolve().parents[1] / "clients/linux/packaging"
 def stage_build(root, client_contents):
     packaging = root / "clients/linux/packaging"
     shutil.copytree(PACKAGING, packaging)
+    stage_benchmark_checkout(root)
     for path in ("LICENSE", "NOTICE.md", "LICENSES/Freefall-MIT.txt"):
         (root / path).parent.mkdir(parents=True, exist_ok=True)
         (root / path).write_text("fixture", encoding="utf-8")

@@ -102,4 +102,7 @@ def test_release_pipeline_builds_windows_and_macos_together_for_new_versions():
     wf = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
     assert "windows-desktop:" in wf
     assert "if: needs.version.outputs.mode == 'full'" in wf
-    assert "needs: [version, dmg, appimage, msi, windows-desktop, hotfix, publish-oss]" in wf
+    assert (
+        "needs: [version, dmg, appimage, msi, windows-desktop, hotfix, benchmark-acceptance, publish-hotfix, publish-oss]"
+        in wf
+    )

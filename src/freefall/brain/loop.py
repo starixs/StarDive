@@ -23,7 +23,7 @@ from ..act.events import HeldState, OSEvent
 from ..act.executor import ExecResult, type_refusal
 from ..act.focus import FrontApp, bring_to_front
 from ..act.mapping import Mapping
-from ..capture.ring import shows_after
+from ..capture.ring import META_GRACE_S, shows_after
 from ..clock import ActionTiming, SessionClock
 from .. import draw
 from ..commands import (
@@ -3187,6 +3187,53 @@ class Brain:
         posted = self._last_posted_client_t
         return posted is None or (timed and captured >= posted)
 
+    async def _input_frame_ready(self) -> bool:
+        """Finish the newest JPEG's split receipt without asking for another frame.
+
+        An unchanged heartbeat can land just as the application response wait
+        expires. Its timestamp follows in a separate message. Count the metadata
+        grace from JPEG ingress, never from the end of settle or a later frame.
+        """
+        frame = self.ring.newest()
+        if self._shows_input(frame):
+            return True
+        if (
+            frame is None
+            or self.wait_frame_meta is None
+            or self._seq_at_mutation is None
+            or frame.seq <= self._seq_at_mutation
+            or self._last_posted_client_t is None
+            or not self._timed_frames
+            or frame.meta.get("discarded")
+            or frame.meta.get("meta_received")
+            or "captured" in frame.meta
+            or self._stopping()
+            or self._frames_held_now()
+        ):
+            return False
+
+        now = self.clock.now()
+        age = now - frame.t
+        if not 0 <= age < META_GRACE_S:
+            return False
+        remaining = META_GRACE_S - age
+        if self._deadline is not None:
+            remaining = min(remaining, self._deadline - now)
+        self._progress(check="pending_frame_meta", frame=frame.seq)
+        try:
+            async with asyncio.timeout(remaining):
+                await self.wait_frame_meta(frame)
+        except TimeoutError:
+            return False
+        return (
+            not self._stopping()
+            and not self._frames_held_now()
+            and self.ring.newest() is frame
+            and self.clock.now() - frame.t <= META_GRACE_S
+            and bool(frame.meta.get("meta_received"))
+            and self._shows_input(frame)
+        )
+
     async def _settle(self) -> bool:
         """Wait (bounded) until the screen shows a reaction to our last action.
         True when a click or a Return since the last settle changed nothing on
@@ -3994,7 +4041,7 @@ class Brain:
             unchanged = settle and await self._settle()
             if await self._folder_result(result):
                 break
-            if not self._shows_input(self.ring.newest()):
+            if not await self._input_frame_ready():
                 if self._stopping():
                     result.status, result.summary = "stopped", self.killswitch.reason or "interrupted"
                 else:
