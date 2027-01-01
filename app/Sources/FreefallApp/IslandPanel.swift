@@ -40,13 +40,40 @@ struct StopControl: View {
 /// The input pill and its non-activating answer card follow one session and display.
 final class CornerAnswerPanel: PinnedSurfacePanel {
     let session: IslandSession
+    private var sharingObserver: AnyCancellable?
+    /// Invoked on macOS 15+/26+ when toggling screen-recording visibility from OFF (`.none`)
+    /// back to ON (`.readOnly`), because WindowServer makes `.none` one-way on an existing NSWindow.
+    var onNeedsSharingRebuild: (() -> Void)?
 
-    init(session: IslandSession) {
+    private var ownerToken: UInt { UInt(bitPattern: ObjectIdentifier(self)) }
+
+    init(session: IslandSession, observeSharing: Bool = true) {
         self.session = session
-        super.init(rootView: AnyView(CornerAnswer(session: session)))
+        let initialSharing: NSWindow.SharingType = session.state.floatingUIScreenRecordingVisible ? .readOnly : .none
+        super.init(rootView: AnyView(CornerAnswer(session: session)), sharingType: initialSharing)
         title = "StarDive Answer"
         isMovableByWindowBackground = false
         (contentView as? FirstMouseHostingView<AnyView>)?.sizingOptions = []
+        if observeSharing {
+            sharingObserver = session.state.floatingUIScreenRecordingChanged
+                .sink { [weak self] allowed in
+                    self?.applyScreenRecordingSharing(allowed)
+                }
+        }
+    }
+
+    deinit {
+        OwnWindows.unregisterPassThrough(key: "corner_answer", owner: UInt(bitPattern: ObjectIdentifier(self)))
+    }
+
+    func applyScreenRecordingSharing(_ allowed: Bool) {
+        let desired: NSWindow.SharingType = allowed ? .readOnly : .none
+        sharingType = desired
+        if allowed && sharingType != .readOnly {
+            withExtendedLifetime(self) {
+                onNeedsSharingRebuild?()
+            }
+        }
     }
 
     static func position(size: CGSize, visible: NSRect, pill: NSRect) -> NSRect {
@@ -63,14 +90,32 @@ final class CornerAnswerPanel: PinnedSurfacePanel {
         let target = Self.position(size: session.cornerSize, visible: visible, pill: pill)
         session.state.surfaceStore.answerFrame = target
         setFrame(target, display: true)
+        applyMouseEventsPolicy()
         if !isVisible { orderFrontRegardless() }
-        OwnWindows.setTakingClicks([Displays.toQuartz(target)], source: "corner_answer")
+        let quartz = Displays.toQuartz(target)
+        OwnWindows.setTakingClicks([quartz], source: "corner_answer")
+        OwnWindows.registerPassThrough(
+            key: "corner_answer",
+            owner: ownerToken,
+            windowNumber: windowNumber,
+            frame: quartz,
+            isCommitted: { [weak self] probe in
+                MainActor.assumeIsolated {
+                    self?.isAgentPassThroughCommitted(probePoint: probe) ?? true
+                }
+            }
+        ) { [weak self] active, probe in
+            MainActor.assumeIsolated {
+                self?.setAgentPassThrough(active, probePoint: probe) ?? true
+            }
+        }
     }
 
     override func orderOut(_ sender: Any?) {
         session.state.surfaceStore.answerFrame = nil
         session.state.overlay.drawing.store.setReadingCovered(false)
         OwnWindows.setTakingClicks([], source: "corner_answer")
+        OwnWindows.unregisterPassThrough(key: "corner_answer", owner: ownerToken)
         super.orderOut(sender)
     }
 }
@@ -177,7 +222,12 @@ final class IslandPanel: NSPanel {
     private static let log = Logger(subsystem: "com.starixs.StarDive", category: "Island")
     let session: IslandSession
     let placement: IslandPlacement
-    private let answerPanel: CornerAnswerPanel
+    private(set) var answerPanel: CornerAnswerPanel
+    private var sharingObserver: AnyCancellable?
+    private var agentPassThroughDepth = 0
+    /// Invoked on macOS 15+/26+ when toggling screen-recording visibility from OFF (`.none`)
+    /// back to ON (`.readOnly`), because WindowServer makes `.none` one-way on an existing NSWindow.
+    var onNeedsSharingRebuild: (() -> Void)?
     private var transitionID = 0
     private var screenObserver: NSObjectProtocol?
     private var resignActiveObserver: NSObjectProtocol?
@@ -192,7 +242,7 @@ final class IslandPanel: NSPanel {
     init(session: IslandSession) {
         self.session = session
         self.placement = IslandPlacement(store: session.state.defaults)
-        answerPanel = CornerAnswerPanel(session: session)
+        answerPanel = CornerAnswerPanel(session: session, observeSharing: false)
         let host = FirstMouseHostingView(rootView: AgentIsland(session: session))
         host.sizingOptions = []
         super.init(contentRect: .init(origin: .zero, size: IslandPhase.invitation.size),
@@ -205,6 +255,16 @@ final class IslandPanel: NSPanel {
         hasShadow = true
         isReleasedWhenClosed = false
         hidesOnDeactivate = false
+        if !session.state.floatingUIScreenRecordingVisible {
+            sharingType = .none
+        }
+        answerPanel.onNeedsSharingRebuild = { [weak self] in
+            self?.rebuildAnswerPanelForSharing()
+        }
+        sharingObserver = session.state.floatingUIScreenRecordingChanged
+            .sink { [weak self] allowed in
+                self?.applyScreenRecordingSharing(allowed)
+            }
         Self.log.debug("created phase=\(session.phase.rawValue, privacy: .public) readOnly=\(self.sharingType == .readOnly, privacy: .public)")
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         animationBehavior = .none
@@ -245,18 +305,154 @@ final class IslandPanel: NSPanel {
         }
     }
 
+    private var ownerToken: UInt { UInt(bitPattern: ObjectIdentifier(self)) }
+
     deinit {
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
         if let resignActiveObserver { NotificationCenter.default.removeObserver(resignActiveObserver) }
         if let activeSpaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(activeSpaceObserver) }
         if let dragEventMonitor { NSEvent.removeMonitor(dragEventMonitor) }
-        OwnWindows.setIslandFrame(nil)
+        let token = UInt(bitPattern: ObjectIdentifier(self))
+        OwnWindows.setIslandFrame(nil, owner: token)
+        OwnWindows.unregisterPassThrough(key: "island", owner: token)
+    }
+
+    private func applyScreenRecordingSharing(_ allowed: Bool) {
+        let desired: NSWindow.SharingType = allowed ? .readOnly : .none
+        sharingType = desired
+        if allowed && sharingType != .readOnly {
+            withExtendedLifetime(self) {
+                onNeedsSharingRebuild?()
+            }
+            return
+        }
+        answerPanel.applyScreenRecordingSharing(allowed)
+    }
+
+    private func rebuildAnswerPanelForSharing() {
+        let wasVisible = answerPanel.isVisible
+        let oldFrame = answerPanel.frame
+        answerPanel.onNeedsSharingRebuild = nil
+        answerPanel.orderOut(nil)
+        answerPanel.close()
+        let fresh = CornerAnswerPanel(session: session, observeSharing: false)
+        fresh.onNeedsSharingRebuild = { [weak self] in
+            self?.rebuildAnswerPanelForSharing()
+        }
+        answerPanel = fresh
+        if wasVisible, let display = (isVisible ? screen : NSScreen.main) {
+            fresh.setFrame(oldFrame, display: false)
+            fresh.sync(visible: display.visibleFrame, pill: frame)
+        }
+    }
+
+    /// Rebuilds the panel when macOS WindowServer refuses to transition a live
+    /// NSWindow's `sharingType` from `.none` back to `.readOnly`.
+    static func rebuildForSharingType(replacing old: IslandPanel) -> IslandPanel {
+        let session = old.session
+        let wasVisible = old.isVisible
+        let oldFrame = old.frame
+        let oldPhase = session.phase
+        let rebuildCallback = old.onNeedsSharingRebuild
+        SeedDropdownCoordinator.shared.close()
+        old.onNeedsSharingRebuild = nil
+        old.sharingObserver = nil
+        if let obs = old.screenObserver {
+            NotificationCenter.default.removeObserver(obs)
+            old.screenObserver = nil
+        }
+        if let obs = old.resignActiveObserver {
+            NotificationCenter.default.removeObserver(obs)
+            old.resignActiveObserver = nil
+        }
+        if let obs = old.activeSpaceObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            old.activeSpaceObserver = nil
+        }
+        old.answerPanel.onNeedsSharingRebuild = nil
+        old.orderOut(nil)
+        old.answerPanel.close()
+        old.close()
+        let fresh = IslandPanel(session: session)
+        fresh.onNeedsSharingRebuild = rebuildCallback
+        if wasVisible && oldPhase != .hidden {
+            fresh.setFrame(oldFrame, display: false)
+            fresh.orderFrontRegardless()
+            if let display = fresh.screen ?? NSScreen.main {
+                fresh.answerPanel.sync(visible: display.visibleFrame, pill: oldFrame)
+            }
+            if session.pillPhase == .typing { fresh.makeKey() }
+        }
+        return fresh
+    }
+
+    private func applyMouseEventsPolicy() {
+        ignoresMouseEvents = (session.phase == .hidden) || (agentPassThroughDepth > 0)
+    }
+
+    private func setAgentPassThrough(_ active: Bool, probePoint: CGPoint?) -> Bool {
+        if active {
+            agentPassThroughDepth += 1
+            applyMouseEventsPolicy()
+            CATransaction.flush()
+            return true
+        } else {
+            agentPassThroughDepth = max(0, agentPassThroughDepth - 1)
+            applyMouseEventsPolicy()
+            return true
+        }
+    }
+
+    private func isAgentPassThroughCommitted(probePoint: CGPoint?) -> Bool {
+        guard isVisible, windowNumber > 0 else { return true }
+        let candidate = probePoint.map(Displays.toAppKit)
+        let appKitPoint = candidate.flatMap { frame.contains($0) ? $0 : nil } ?? NSPoint(x: frame.midX, y: frame.midY)
+        return NSWindow.windowNumber(at: appKitPoint, belowWindowWithWindowNumber: 0) != windowNumber
+    }
+
+    private func publishGeometry(_ frameRect: NSRect?) {
+        guard let frameRect else {
+            OwnWindows.setIslandFrame(nil, owner: ownerToken)
+            OwnWindows.unregisterPassThrough(key: "island", owner: ownerToken)
+            return
+        }
+        let quartz = Displays.toQuartz(frameRect)
+        OwnWindows.setIslandFrame(quartz, owner: ownerToken)
+        OwnWindows.registerPassThrough(
+            key: "island",
+            owner: ownerToken,
+            windowNumber: windowNumber,
+            frame: quartz,
+            isDragging: session.isPanelDragging,
+            isCommitted: { [weak self] probe in
+                MainActor.assumeIsolated {
+                    self?.isAgentPassThroughCommitted(probePoint: probe) ?? true
+                }
+            }
+        ) { [weak self] active, probe in
+            MainActor.assumeIsolated {
+                self?.setAgentPassThrough(active, probePoint: probe) ?? true
+            }
+        }
+    }
+
+    override func orderFrontRegardless() {
+        applyMouseEventsPolicy()
+        super.orderFrontRegardless()
+        if session.phase != .hidden {
+            publishGeometry(frame)
+        }
     }
 
     override func setFrame(_ frameRect: NSRect, display flag: Bool) {
         super.setFrame(frameRect, display: flag)
-        if isVisible && !ignoresMouseEvents {
-            OwnWindows.setIslandFrame(Displays.toQuartz(frameRect))
+        // `animator().setFrame(...)` invokes this override on an `_NSObjectAnimator`
+        // (`NSProxy`) whose memory layout is not `IslandPanel`, while AppKit/SwiftUI KVO
+        // ISA-swizzles `self` to a dynamic `NSWindow` subclass of `IslandPanel`.
+        guard let cls = object_getClass(self) as? NSWindow.Type,
+              cls.isSubclass(of: IslandPanel.self) else { return }
+        if isVisible && session.phase != .hidden {
+            publishGeometry(frameRect)
         }
     }
 
@@ -266,7 +462,7 @@ final class IslandPanel: NSPanel {
         dragStartOrigin = nil
         session.setPanelDragging(false)
         answerPanel.orderOut(nil)
-        OwnWindows.setIslandFrame(nil)
+        publishGeometry(nil)
         super.orderOut(sender)
     }
 
@@ -335,11 +531,12 @@ final class IslandPanel: NSPanel {
         dragStartMouse = NSEvent.mouseLocation
         dragStartOrigin = current.origin
         session.setPanelDragging(true)
+        OwnWindows.updatePassThroughDragging(key: "island", owner: ownerToken, isDragging: true)
         startDragEventMonitor()
     }
 
     private func movePanelDrag(to mouse: CGPoint) {
-        guard session.phase != .hidden, !ignoresMouseEvents,
+        guard session.phase != .hidden,
               let startMouse = dragStartMouse, let startOrigin = dragStartOrigin else { return }
         let raw = NSRect(
             x: (startOrigin.x + mouse.x - startMouse.x).rounded(),
@@ -359,7 +556,8 @@ final class IslandPanel: NSPanel {
         dragStartMouse = nil
         dragStartOrigin = nil
         session.setPanelDragging(false)
-        guard isVisible, !ignoresMouseEvents, session.phase != .hidden else { return }
+        OwnWindows.updatePassThroughDragging(key: "island", owner: ownerToken, isDragging: false)
+        guard isVisible, session.phase != .hidden else { return }
         let center = CGPoint(x: frame.midX, y: frame.midY)
         guard let display = displayForPoint(center) else { return }
         let key = IslandPlacement.displayKey(for: display)
@@ -367,7 +565,7 @@ final class IslandPanel: NSPanel {
         let target = placement.frame(size: session.size, visible: display.visibleFrame, displayKey: key)
         session.updateCustomPosition(placement.hasCustomOffset(for: key))
         answerPanel.sync(visible: display.visibleFrame, pill: target)
-        OwnWindows.setIslandFrame(Displays.toQuartz(target))
+        publishGeometry(target)
         if animate, target != frame {
             let reduce = Theme.Motion.reduce
             NSAnimationContext.runAnimationGroup { context in
@@ -385,7 +583,7 @@ final class IslandPanel: NSPanel {
         session.updateCustomPosition(false)
         let target = placement.frame(size: session.size, visible: display.visibleFrame, displayKey: key)
         answerPanel.sync(visible: display.visibleFrame, pill: target)
-        OwnWindows.setIslandFrame(Displays.toQuartz(target))
+        publishGeometry(target)
         let reduce = Theme.Motion.reduce
         NSAnimationContext.runAnimationGroup { context in
             context.duration = reduce ? 0 : 0.22
@@ -416,8 +614,8 @@ final class IslandPanel: NSPanel {
             session.setPanelDragging(false)
             answerPanel.orderOut(nil)
             finishEditing()
-            ignoresMouseEvents = true
-            OwnWindows.setIslandFrame(nil)
+            applyMouseEventsPolicy()
+            publishGeometry(nil)
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = reduce ? 0 : 0.14
                 animator().alphaValue = 0
@@ -434,7 +632,7 @@ final class IslandPanel: NSPanel {
         session.updateCustomPosition(placement.hasCustomOffset(for: key))
         answerPanel.sync(visible: display.visibleFrame, pill: target)
         let entering = !isVisible
-        ignoresMouseEvents = false
+        applyMouseEventsPolicy()
         if entering {
             alphaValue = reduce ? 1 : 0
             let startWidth: CGFloat = next == .invitation ? 118 : 104
@@ -446,7 +644,7 @@ final class IslandPanel: NSPanel {
             setFrame(reduce ? target : start, display: false)
             orderFrontRegardless()
         }
-        OwnWindows.setIslandFrame(Displays.toQuartz(target))
+        publishGeometry(target)
         NSAnimationContext.runAnimationGroup { context in
             let firstReveal = entering && next == .invitation
             context.duration = reduce ? 0 : firstReveal ? 0.42 : (entering ? 0.30 : 0.22)
