@@ -69,6 +69,38 @@ def test_stream_parser_char_by_char_streams_action_immediately_after_think() -> 
     assert [e.kind for e in all_events] == ["begin", "ready"]
 
 
+def test_stream_parser_splits_embedded_action_merged_onto_think_line() -> None:
+    # Real Qwen Realtime models occasionally omit the newline after `think ...`,
+    # e.g. `think 点1 click 685 632` or `think 聚计算器 inspect 766 480`.
+    p1 = DSLStreamParser()
+    evs1 = p1.feed("think 点1 click 685 632\n") + p1.finish()
+    assert p1.thoughts == ["点1"]
+    assert [e.kind for e in evs1] == ["begin", "ready"]
+    assert evs1[1].command is not None
+    assert evs1[1].command.verb == "click"
+    assert evs1[1].command.args == {"x": 685, "y": 632}
+
+    p2 = DSLStreamParser()
+    evs2 = p2.feed("think 聚计算器 inspect 766 480\n") + p2.finish()
+    assert p2.thoughts == ["聚计算器"]
+    assert evs2[-1].command is not None
+    assert evs2[-1].command.verb == "inspect"
+    assert evs2[-1].command.args == {"x": 766, "y": 480}
+
+    p3 = DSLStreamParser()
+    evs3 = p3.feed("think 不在框内 inspect\n") + p3.finish()
+    assert p3.thoughts == ["不在框内"]
+    assert evs3[-1].command is not None
+    assert evs3[-1].command.verb == "inspect"
+    assert evs3[-1].command.args == {}
+
+    # Prose containing verb words without valid structured args must never misfire as commands.
+    for prose in ("think 需要click这个按钮", "think open settings next", "think type password later"):
+        p4 = DSLStreamParser()
+        evs4 = p4.feed(prose + "\n") + p4.finish()
+        assert evs4 == [], prose
+
+
 def test_plain_reply_blocks_think_leak_but_keeps_english_prose() -> None:
     assert plain_reply("think 聚计算器") == ""
     assert plain_reply("think: 点1") == ""

@@ -374,6 +374,14 @@ def _command_parts(raw: str) -> tuple[str, str, str]:
 _MD_HEADING_RE = re.compile(r"^#{1,6}\s+\S")
 _FENCE_LANG_RE = re.compile(r"^```[A-Za-z0-9_.+-]{0,24}$")
 _THINK_LINE_RE = re.compile(r"^(?:think(?:\s*[:：]\s*|\s+|$)|THINK\s*[:：]\s*)(.*)$")
+_EMBEDDED_ACTION_AFTER_THINK_RE = re.compile(
+    r"(?:^|\s+)("
+    r"(?:click|double_click|right_click|move|drag|scroll)\s+-?\d+(?:\s+-?\d+)+|"
+    r"inspect(?:\s+\d+\s+\d+(?:\s+\d+\s+\d+)?)?|"
+    r"wait\s+\d+|"
+    r"key\s+[A-Za-z0-9_+.-]+"
+    r")$"
+)
 
 
 def parse_think_line(line: str) -> tuple[bool, str]:
@@ -385,6 +393,24 @@ def parse_think_line(line: str) -> tuple[bool, str]:
     if not m:
         return False, ""
     return True, m.group(1).strip()
+
+
+def _split_embedded_think_action(thought: str) -> tuple[str, str | None]:
+    """If a model omitted the newline after `think ...` and appended a valid DSL action, split it cleanly."""
+    if not thought:
+        return "", None
+    m = _EMBEDDED_ACTION_AFTER_THINK_RE.search(thought)
+    if not m:
+        return thought, None
+    tail = m.group(1).strip()
+    if not tail:
+        return thought, None
+    # Guard against bare prose words (e.g. `think 看一下wait`) unless the tail is a valid DSL command.
+    parsed = parse_dsl_line(tail)
+    if parsed is None:
+        return thought, None
+    prefix = thought[: m.start()].strip()
+    return prefix, tail
 
 
 def plain_reply(text: str) -> str:
@@ -917,9 +943,12 @@ class DSLStreamParser:
 
         is_think, thought = parse_think_line(line)
         if is_think:
-            if thought:
-                self.thoughts.append(thought)
-            return events
+            prefix, tail_cmd_line = _split_embedded_think_action(thought)
+            if prefix:
+                self.thoughts.append(prefix)
+            if tail_cmd_line is None:
+                return events
+            line = tail_cmd_line
 
         cmd = parse_dsl_line(line)
         if cmd is None:
