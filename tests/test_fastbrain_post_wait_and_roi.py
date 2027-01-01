@@ -42,6 +42,7 @@ def test_post_action_observation(monkeypatch, scenario, receipt, earliest, lates
 
         def on_command(ws, session, cmd):
             nonlocal receipt_at
+            origin = loop.time()
             at = session.clock.now()
             receipt_at = at
             session.resolve(cmd["cmd_id"], {"ok": True, "at": at, "observed": {"via": "hid-events"}})
@@ -68,11 +69,6 @@ def test_post_action_observation(monkeypatch, scenario, receipt, earliest, lates
                     _push_frame(session, 2, 640, 400, digit, ts=at + 0.15)
                 else:
                     _push_frame(session, 2, 640, 400, base, ts=at + 0.15)
-                    if scenario == "paced_paint":
-                        # The first unchanged capture consumed the 4 FPS send slot.
-                        loop.call_later(0.25, lambda: _push_frame(session, 3, 640, 400, repaint, ts=at + 0.40))
-                    if scenario in ("late_paint", "flash", "flash_then_paint"):
-                        loop.call_later(0.10, paint)
 
             def stale_meta(frame):
                 frame.meta.update(meta_received=True, captured=at)
@@ -82,10 +78,18 @@ def test_post_action_observation(monkeypatch, scenario, receipt, earliest, lates
                 _push_frame(session, 3, 640, 400, repaint, ts=at + 0.25)
                 if scenario in ("flash", "flash_then_paint"):
                     _push_frame(session, 4, 640, 400, base, ts=at + 0.26)
-                if scenario == "flash_then_paint":
-                    loop.call_later(0.20, lambda: _push_frame(session, 5, 640, 400, repaint, ts=at + 0.45))
 
-            loop.call_later(0.15, deliver)
+            # These are captures on one client timeline. Scheduling the next
+            # timer from a late callback would add the same lag to later frames
+            # even though their capture timestamps are relative to the receipt.
+            loop.call_at(origin + 0.15, deliver)
+            if scenario == "paced_paint":
+                # The first unchanged capture consumed the 4 FPS send slot.
+                loop.call_at(origin + 0.40, lambda: _push_frame(session, 3, 640, 400, repaint, ts=at + 0.40))
+            if scenario in ("late_paint", "flash", "flash_then_paint"):
+                loop.call_at(origin + 0.25, paint)
+            if scenario == "flash_then_paint":
+                loop.call_at(origin + 0.45, lambda: _push_frame(session, 5, 640, 400, repaint, ts=at + 0.45))
 
         holder = []
         ws = _FakeMacWS(holder, on_command=on_command)
@@ -105,6 +109,12 @@ def test_post_action_observation(monkeypatch, scenario, receipt, earliest, lates
             assert receipt_at is not None and start <= receipt_at <= finished
             elapsed = finished - receipt_at
             assert earliest <= elapsed < latest, (elapsed, receipt_at - start)
+            if scenario == "flash_then_paint":
+                # A transient paint followed by a return to the old frame is
+                # insufficient. The stable paint must already have arrived.
+                tail = session.ring.latest(4)
+                assert [f.seq for f in tail] == [2, 3, 4, 5]
+                assert [f.jpeg for f in tail] == [base, repaint, base, repaint]
         finally:
             await agent.close()
 

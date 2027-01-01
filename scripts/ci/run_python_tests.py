@@ -103,10 +103,26 @@ def _run_shard(
             str(basetemp),
             *rel_files,
         ]
+    if files == [ROOT / "tests" / "test_lane_c_write_latency.py"]:
+        # Capture the one successful measurement too. Only the numeric
+        # diagnostic below may enter the log from passing test output.
+        cmd.insert(-1, "-rP")
     t0 = time.monotonic()
     proc = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, encoding="utf-8", errors="replace")
     elapsed = time.monotonic() - t0
     return idx, elapsed, proc
+
+
+def _latency_line(stdout: str) -> str:
+    result = re.search(
+        r"^writes=[0-9]+ callbacks=[0-9]+ max_enqueue_frame=[0-9]+ "
+        r"peak=(?:producer|before_write|after_write) #[0-9]+ wall_ms=[0-9]+[.][0-9]+ "
+        r"loop_cpu_ms=[0-9]+[.][0-9]+ enqueue_ms=[0-9]+[.][0-9]+ "
+        r"poll_ms=(?:na|[0-9]+[.][0-9]+) polls=[0-9]+ zero_timeout=[0-9]+ gc_starts=[0-9]+$",
+        stdout,
+        re.MULTILINE,
+    )
+    return result[0] if result else ""
 
 
 def _summary(stdout: str) -> str:
@@ -211,6 +227,8 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 status = "PASS"
             print(f"  [shard {idx}/{len(shards)}] {status} in {elapsed:.1f}s{_summary(proc.stdout)}", flush=True)
+            if code == 0 and shards[idx - 1] == [timing] and (sample := _latency_line(proc.stdout)):
+                print(f"  [latency] {sample}", flush=True)
             if code in (0, NO_TESTS_COLLECTED) and proc.stderr.strip():
                 # Keep the same last stderr line visible without exposing earlier diagnostics.
                 lines = proc.stderr.rstrip().splitlines()
