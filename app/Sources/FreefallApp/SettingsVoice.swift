@@ -379,7 +379,7 @@ private struct StarDiveControls: View {
                     Button(tr("更换密钥", "Replace key")) { draft.beginReplacement() }
                         .buttonStyle(SeedActionLink()).disabled(busy)
                 }
-                Button(tr("开始监听", "Start listening")) {
+                Button(tr("开始聆听", "Start listening")) {
                     if state.onboarded { state.setLive(true) } else { state.runOnboarding() }
                 }.buttonStyle(SeedPrimaryButton()).disabled(busy || localVoice)
             }
