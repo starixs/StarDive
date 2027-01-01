@@ -1489,6 +1489,10 @@ pub(crate) fn compute_task_executing(has_active: bool, live_idle: bool) -> bool 
     has_active && !live_idle
 }
 
+pub(crate) fn should_capture_live_frame(user_muted: bool, task_active: bool, busy_now: bool) -> bool {
+    !user_muted || task_active || busy_now
+}
+
 pub(crate) fn arm_live_turn_handoff(now: Instant) -> Option<Instant> {
     Some(now + LIVE_TURN_HANDOFF_WINDOW)
 }
@@ -4945,6 +4949,17 @@ fn execute_live(
                         spoken_answer = None;
                         decision = None;
                         fail_closed_confirm(app, &mut session.client, &mut pending_confirm, Some(&mut turn_trace));
+                        if user_muted && !task_active {
+                            let cap_at = Instant::now();
+                            match session.client.capture_once() {
+                                Ok(true) => {
+                                    on_frame(true);
+                                    pacer.note_sent(cap_at, session.client.last_frame_captured_at());
+                                }
+                                Ok(false) => pacer.note_attempt(cap_at),
+                                Err(_) => {}
+                            }
+                        }
                         if let Err(err) = session.client.send_text_with_live_provider(&text, Some(live_provider)) {
                             let _ = session.client.release_input();
                             *slot = None;
@@ -5687,7 +5702,7 @@ fn execute_live(
                 let is_idle = compute_live_idle(saw_live_state, task_active, busy_now, pending_confirm.is_some());
                 live_idle.store(is_idle, Ordering::Release);
 
-                if !user_muted || task_active {
+                if should_capture_live_frame(user_muted, task_active, busy_now) {
                     match step_frame_pacer(
                         &mut session.client,
                         &mut pacer,
@@ -10113,4 +10128,15 @@ fn app_quit_host_gating_handoff_and_idle_tracker_parity() {
     assert!(!should_settle_on_listening(true, true, Some("active")));
     assert!(!should_settle_on_listening(false, true, Some("active")));
     assert!(!should_settle_on_listening(false, true, Some("stopped")));
+}
+
+#[test]
+fn muted_live_text_handoff_enables_frame_capture_while_muted_idle_stays_paused() {
+    // Muted + completely idle stays 0-capture (privacy + battery preserved).
+    assert!(!should_capture_live_frame(true, false, false));
+    // Muted + LiveText handoff armed (`busy_now = true`) immediately allows capture so Brain gets fresh frame.
+    assert!(should_capture_live_frame(true, false, true));
+    // Unmuted or active task continues capturing normally.
+    assert!(should_capture_live_frame(false, false, false));
+    assert!(should_capture_live_frame(true, true, false));
 }
