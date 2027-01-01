@@ -208,6 +208,7 @@ StarDive 提供两种执行模式，默认 **前台（Drive）** 模式直接操
 | **macOS 14+ (Apple 芯片)** | [下载 Mac 版 DMG](https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/StarDive-macOS.dmg) · Homebrew · 一键脚本 · `StarDive.app` | 菜单栏、Agent Island、实时语音、单屏严格隔离与后台/前台原生执行；**Intel Mac（macOS 14+）适配计划 2027 年 1 月启动** |
 | **Windows 10 / 11 x64** | [GitHub Release (EXE)](https://github.com/starixs/StarDive/releases/tag/vwindows-0.0.34) · [官方下载页](https://stardive.cc/download/) · [源码构建](clients/windows-app/README.md) | 语音浮窗、3 步引导与 10 秒声纹、后台与前台双模式操作（核对主分支新版，旧版 0.0.6 不支持锐识账号） |
 | **Windows 命令行版** | [`stardive-windows.exe`（MSI）](clients/windows/README.md) | 仅提供终端入口（不含语音浮窗），支持单屏后台/前台命令行执行 |
+| **Linux 命令行预览版** | [从源码运行 `stardive-linux`](clients/README.md#linux-client) · [自行构建 AppImage](clients/README.md#building-a-linux-appimage) | 仅支持单屏前台模式，无语音浮窗。支持 X11，Wayland 采集需启用 `pipewire` 功能。 |
 
 <details open>
 <summary><picture><source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/apple-dark.svg" /><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/apple.svg" width="18" height="18" valign="middle" alt="" /></picture> &nbsp;<strong>macOS（Apple Silicon · macOS 14+）一键安装、Homebrew 与源码构建</strong></summary>
