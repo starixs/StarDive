@@ -388,8 +388,8 @@
       },
       "windows": {
         "status": "implemented",
-        "code": ["clients/windows/src/win/monitor.rs", "clients/windows/src/win/input.rs", "clients/windows/src/win/ax_guard.rs", "clients/windows/src/win/ax.rs", "clients/windows-app/src-tauri/src/main.rs", "clients/windows-app/src-tauri/src/island.rs", "clients/windows-app/src-tauri/src/answer.rs", "clients/windows-app/ui/island.js"],
-        "tests": ["clients/windows/src/win/monitor.rs", "clients/windows-app/tests/answer.cjs", "tests/test_windows_parity_frontend_ux.py"]
+        "code": ["clients/core/src/backend.rs", "clients/core/src/session.rs", "clients/windows/src/win/monitor.rs", "clients/windows/src/win/input.rs", "clients/windows/src/win/ax_guard.rs", "clients/windows/src/win/ax.rs", "clients/windows-app/src-tauri/src/main.rs", "clients/windows-app/src-tauri/src/island.rs", "clients/windows-app/src-tauri/src/answer.rs", "clients/windows-app/ui/island.js"],
+        "tests": ["clients/core/tests/client_contract.rs", "clients/windows/src/win/monitor.rs", "clients/windows/src/win/input.rs", "clients/windows-app/tests/answer.cjs", "tests/test_windows_parity_frontend_ux.py"]
       }
     },
     {
