@@ -1669,8 +1669,10 @@ public final class ClientSession {
     }
 
     private var allowsStarDiveLiveControls: Bool {
-        (stardive || (config.ownerToken != nil && brainVerified))
-            && (planning || pendingConfirmApproval?.controlTable != nil)
+        activeTaskID == nil
+            && mayTalk
+            && (stardive || (config.ownerToken != nil && brainVerified))
+            && planning
     }
 
     private var allowsVisibleControls: Bool {
@@ -3788,7 +3790,9 @@ public final class ClientSession {
                 claimedToken = nil
             }
             let liveControlsAllowed = (userDirectoryTask && activeTaskID != nil)
-                || ((stardive || (config.ownerToken != nil && brainVerified))
+                || (activeTaskID == nil
+                    && mayTalk
+                    && (stardive || (config.ownerToken != nil && brainVerified))
                     && (planning || claimedToken?.controlTable == ref.table))
             guard ref.n == command.element, controlToken == ref.table, liveControlsAllowed,
                   let rows = visibleControls, rows.token == ref.table, !takeoverPending, !seedActions,
@@ -4376,6 +4380,9 @@ public final class ClientSession {
         }
         if !preservePendingConfirm || scope != nil {
             pendingConfirmApproval = nil
+        }
+        if pendingConfirmApproval?.controlTable == nil {
+            controlToken = nil
         }
         gate3AnimatedMemo = nil
         readingAnswerID = nil

@@ -526,17 +526,53 @@ import Testing
         #expect(session.controlToken == table.token)
 
         // 3. Even if label flips to Listening while awaiting user confirmation, replaying with the matching
-        //    confirm_token is authorized (reaches element execution instead of rejecting on activeTaskID == nil).
+        //    confirm_token is authorized (reaches element execution instead of rejecting on activeTaskID == nil),
+        //    and fresh queryControls while Listening is blocked without overwriting controlToken.
         session.handle(Envelope(type: EventType.labelUpdated, ts: 0, data: ["label": "Listening"]))
+        #expect(session.controlToken == table.token)
         finished.removeAll()
         session.queue.append(WireCommand(
             cmdID: "l3", line: "press #1", frameSeq: 1, mode: "drive",
             element: .init(table: table.token, n: 1), epoch: 1, confirmToken: token
         ))
         session.pump()
-        // Reached element execution (stale_target comes from fake pid 42 AX lookup, NOT from confirm rejection;
-        // verify it cleared controlToken cleanly and never re-prompted local_ax_guard_confirm).
         #expect(finished.count == 1 && finished[0].1.error != "local_ax_guard_confirm")
+        #expect(session.controlToken == nil)
+
+        // 4. Normal Listening (without pending ui_* confirm), Paused, and user takeover all revoke controlToken.
+        session.handle(Envelope(type: EventType.labelUpdated, ts: 0, data: ["label": "Working"]))
+        session.visibleControls = table
+        session.controlToken = table.token
+        session.handle(Envelope(type: EventType.labelUpdated, ts: 0, data: ["label": "Listening"]))
+        #expect(session.controlToken == nil)
+
+        session.handle(Envelope(type: EventType.labelUpdated, ts: 0, data: ["label": "Working"]))
+        session.visibleControls = table
+        session.controlToken = table.token
+        session.handle(Envelope(type: EventType.labelUpdated, ts: 0, data: ["label": "Paused"]))
+        #expect(session.controlToken == nil)
+
+        session.handle(Envelope(type: EventType.labelUpdated, ts: 0, data: ["label": "Working"]))
+        session.visibleControls = table
+        session.controlToken = table.token
+        session.halt(nack: .userInput)
+        #expect(session.controlToken == nil)
+
+        // 5. MCP / model-origin task (activeTaskID != nil, origin == "model") MUST NOT bypass userDirectoryTask
+        //    even on an owner-verified session with label == "Working"!
+        session.handle(Envelope(type: EventType.taskUpdated, ts: 0, data: [
+            "task_id": "mcp_1", "state": "active", "title": "delegated", "origin": "model",
+        ]))
+        session.handle(Envelope(type: EventType.labelUpdated, ts: 0, data: ["label": "Working"]))
+        session.visibleControls = table
+        session.controlToken = table.token
+        finished.removeAll()
+        session.queue.append(WireCommand(
+            cmdID: "l4", line: "press #1", frameSeq: 1, mode: "drive",
+            element: .init(table: table.token, n: 1), epoch: 2, confirmHandoff: true
+        ))
+        session.pump()
+        #expect(finished.count == 1 && !finished[0].1.ok && finished[0].1.error == "stale_target")
     }
 
     @Test func axSearchCollectPrioritizesTransientAndFocusedWindowAndRespectsAllowedRolesAndDeadline() {
