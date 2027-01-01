@@ -725,7 +725,7 @@ def test_structured_error_and_live_state_fields_validate_against_spec():
             {
                 "on": False,
                 "provider": "raixis-realtime:qwen3.8-omni-flash-realtime",
-                "error": "锐识积分不足，请充值后恢复监听。",
+                "error": "锐识积分不足，请充值后恢复聆听。",
                 "error_code": "insufficient_credits",
                 "error_category": "credits",
             },

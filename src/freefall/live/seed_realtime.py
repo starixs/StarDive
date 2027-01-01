@@ -475,7 +475,7 @@ class SeedRealtimeBackend:
                     4400: "锐识实时语音请求无效",
                     # An open socket may outlive its bearer. Reconnect once with a fresh token.
                     4401: None if self._ws is ws else "锐识登录已过期，请重新登录",
-                    4402: "锐识积分不足，请充值后恢复监听",
+                    4402: "锐识积分不足，请充值后恢复聆听",
                     4403: "锐识实时语音未开通",
                     4422: "本次内容未通过安全审核，请调整后重试",
                     4429: "锐识实时语音连接过多",
@@ -518,7 +518,7 @@ class SeedRealtimeBackend:
         }
         hosted_http_errors = {
             401: "锐识登录已过期，请重新登录",
-            402: "锐识积分不足，请充值后恢复监听",
+            402: "锐识积分不足，请充值后恢复聆听",
             403: "锐识实时语音未开通",
             422: "本次内容未通过安全审核，请调整后重试",
             429: "锐识实时语音请求过多，请稍后重试",
