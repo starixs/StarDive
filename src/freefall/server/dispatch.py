@@ -338,12 +338,15 @@ def _local_review_enabled(s):
     )
 
 
+MAX_LIVE_FRAME_AGE_S = 2.5
+
+
 def _approval_mismatch(frame, latest, now, *, allow_scaled_surface: bool = False):
     if (
         frame is None
         or latest is None
         or latest.seq < frame.seq
-        or now - latest.t > 2.5
+        or now - latest.t > MAX_LIVE_FRAME_AGE_S
         or "display" not in latest.meta
     ):
         return "age"
