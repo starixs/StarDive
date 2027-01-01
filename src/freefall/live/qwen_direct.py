@@ -9302,6 +9302,27 @@ class QwenDirectLiveAgent:
                 terminal = control in ("done", "asked", "cancelled", "failed", "blocked")
 
                 tel = self.adapter.last_telemetry
+                step_ws_rolled_back_ids: list[str] = []
+                is_pre_click_roi_intercept = (
+                    not tel.error
+                    and not tel.cancelled
+                    and control == "inspect"
+                    and next_inspect_src == "pre_click_roi"
+                    and bool(executed)
+                    and all(
+                        entry.endswith(
+                            (
+                                "click->scheduled_inspect",
+                                "double_click->scheduled_inspect",
+                                "right_click->scheduled_inspect",
+                            )
+                        )
+                        for entry in executed
+                    )
+                )
+                if is_pre_click_roi_intercept and isinstance(self.adapter, QwenRealtimeAdapter):
+                    with suppress(Exception):
+                        step_ws_rolled_back_ids = await self.adapter.discard_last_output()
                 if self.replay:
                     model_end_detail: dict[str, Any] = {
                         "output": "".join(raw_chunks),
@@ -9321,6 +9342,8 @@ class QwenDirectLiveAgent:
                     }
                     if parser.thoughts:
                         model_end_detail["thoughts"] = list(parser.thoughts)
+                    if step_ws_rolled_back_ids:
+                        model_end_detail["ws_rollback_ids"] = list(step_ws_rolled_back_ids)
                     self.replay.detail("model_end", **model_end_detail)
                 if (
                     (step_pcm or (text_input and index == 0))
@@ -9480,9 +9503,12 @@ class QwenDirectLiveAgent:
                                 "未能识别有效操作，请查看当前画面或换种说法重试。", text_input=text_input
                             )
                 last_receipt = "; ".join(executed) or (f"error:{tel.error}" if tel.error else "no_command")
-                archived_reply = (
-                    "\n".join(step_remapped_lines) if (step_crop_active and step_remapped_lines) else raw_text
-                )
+                if is_pre_click_roi_intercept:
+                    archived_reply = "[pre_click_roi: 仅自动聚焦高清视图，未执行点击]"
+                else:
+                    archived_reply = (
+                        "\n".join(step_remapped_lines) if (step_crop_active and step_remapped_lines) else raw_text
+                    )
                 if check_voice and self._voice_question:
                     archived_reply = self._voice_question
                 self.context.queue_turn(turn_rec, archived_reply, last_receipt, generation=_turn_write_gen())

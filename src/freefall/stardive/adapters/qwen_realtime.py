@@ -704,6 +704,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         self._sent_any_audio = False
         self._ws_turn_items: list[_WsTurn] = []
         self._last_output_item_ids: list[str] = []
+        self._pending_deleted_ids: set[str] = set()
         self._ws_seen_item_ids: set[str] = set()
         self._goal_item_id: str | None = None
         self._pinned_audio_item_id: str | None = None
@@ -763,6 +764,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         self._acked_transcription = None
         self._ws_turn_items.clear()
         self._last_output_item_ids.clear()
+        self._pending_deleted_ids.clear()
         self._ws_observed_image_tokens = 0
         self._ws_base_compactions = None
         self._ws_seen_item_ids.clear()
@@ -1684,15 +1686,39 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         ws = self._ws
         if ws is None:
             return
-        for iid in ids:
+        protected = {x for x in (self._goal_item_id, self._pinned_audio_item_id) if x}
+        if self._ws_turn_items and self._ws_turn_items[-1].audio_item_id:
+            protected.add(self._ws_turn_items[-1].audio_item_id)
+        target_ids = [iid for iid in ids if iid and iid not in protected]
+        if not target_ids:
+            return
+        for iid in target_ids:
             await self._ws_send(ws, json.dumps({"type": "conversation.item.delete", "item_id": iid}))
             self._ws_pruned_items += 1
+            self._pending_deleted_ids.add(iid)
+        removed = set(target_ids)
         if self._ws_turn_items:
             last = self._ws_turn_items[-1]
-            last.item_ids = [iid for iid in last.item_ids if iid not in ids]
-            last.output_item_ids = [iid for iid in last.output_item_ids if iid not in ids]
+            last.item_ids = [iid for iid in last.item_ids if iid not in removed]
+            last.output_item_ids = [iid for iid in last.output_item_ids if iid not in removed]
         if self._last_output_item_ids:
-            self._last_output_item_ids = [iid for iid in self._last_output_item_ids if iid not in ids]
+            self._last_output_item_ids = [iid for iid in self._last_output_item_ids if iid not in removed]
+
+    async def discard_last_output(self) -> list[str]:
+        """Delete only the most recent turn's assistant output item(s), preserving user/audio items."""
+        if self._ws is None:
+            return []
+        raw_ids = (
+            list(self._ws_turn_items[-1].output_item_ids) if self._ws_turn_items else list(self._last_output_item_ids)
+        )
+        protected = {x for x in (self._goal_item_id, self._pinned_audio_item_id) if x}
+        if self._ws_turn_items and self._ws_turn_items[-1].audio_item_id:
+            protected.add(self._ws_turn_items[-1].audio_item_id)
+        target_ids = [iid for iid in raw_ids if iid and iid not in protected]
+        if not target_ids:
+            return []
+        await self.discard_native_output(set(target_ids))
+        return target_ids
 
     def ws_history_summary(self) -> dict[str, object]:
         """Return a secret-free structural summary of server-retained WS turn items."""
@@ -1965,14 +1991,17 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                         self._ws_observed_image_tokens = tel.image_tokens
                     tel.cached_tokens = int(in_det.get("cached_tokens") or 0)
                     break
+                elif et == "conversation.item.deleted":
+                    self._pending_deleted_ids.discard(str(ev.get("item_id") or ""))
                 elif et == "error":
                     raw_err = ev.get("error")
                     if self.hosted_session is not None:
                         _check_error(raw_err, "turn")
                     if isinstance(raw_err, dict) and raw_err.get("code") == "item_not_found":
                         missing = raw_err.get("item_id")
-                        if isinstance(missing, str) and missing in deleting:
-                            deleting.remove(missing)
+                        if isinstance(missing, str) and (missing in deleting or missing in self._pending_deleted_ids):
+                            deleting.discard(missing)
+                            self._pending_deleted_ids.discard(missing)
                             continue
                     tel.error = _extract_error_code(raw_err)
                     break
@@ -2828,16 +2857,19 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     self._ws_observed_image_tokens = tel.image_tokens
                 tel.cached_tokens = int(in_det.get("cached_tokens") or 0)
                 break
+            elif et == "conversation.item.deleted":
+                self._pending_deleted_ids.discard(str(ev.get("item_id") or ""))
             elif et == "error":
                 raw_err = ev.get("error")
                 if self.hosted_session is not None:
                     _check_error(raw_err, "turn")
                 # A failed eviction leaves the peer's history different from ours.
-                # Only an already absent item from this turn is safe to ignore.
+                # Only an already absent item from this turn or a prior rollback is safe to ignore.
                 if isinstance(raw_err, dict) and raw_err.get("code") == "item_not_found":
                     missing = raw_err.get("item_id")
-                    if isinstance(missing, str) and missing in deleting:
-                        deleting.remove(missing)
+                    if isinstance(missing, str) and (missing in deleting or missing in self._pending_deleted_ids):
+                        deleting.discard(missing)
+                        self._pending_deleted_ids.discard(missing)
                         continue
                 tel.error = _extract_error_code(raw_err)
                 break
