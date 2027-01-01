@@ -221,11 +221,12 @@ def fatal_hosted_status(exc: BaseException) -> int | None:
             return status
         if status in _FATAL_HOSTED_WS_CODES:
             return status - 4000
+        return None
     if isinstance(exc, HostedError):
         msg = str(exc)
         if any(k in msg for k in ("积分不足", "欠费")):
             return 402
-        if any(k in msg for k in ("登录", "未登录")):
+        if any(k in msg for k in ("未登录", "请先登录", "登录已过期", "请重新登录", "登录失效")):
             return 401
         if "未开通" in msg or "开通" in msg:
             return 403
@@ -253,8 +254,23 @@ def fatal_telemetry_status(error: object) -> int | None:
     return None
 
 
+_TRANSIENT_HOSTED_STATUS_CODES = frozenset({500, 502, 503, 504, 4500, 4502, 4503, 4504})
+
+
 def is_fatal_hosted_error(exc: BaseException) -> bool:
     return fatal_hosted_status(exc) is not None
+
+
+def is_transient_hosted_error(exc: BaseException) -> bool:
+    """Return True for non-fatal hosted transport/5xx errors safe to retry before sending side effects."""
+    if not isinstance(exc, HostedError):
+        return False
+    if fatal_hosted_status(exc) is not None:
+        return False
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, bool):
+        return False
+    return status is None or status in _TRANSIENT_HOSTED_STATUS_CODES
 
 
 def hosted_error_event_code(status: int | None) -> str:

@@ -19,6 +19,11 @@
 # Nothing is installed system-wide and no key is asked for here.
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# Piped into sh, $0 is not this file and ROOT is an unrelated folder: stop before touching its .venv.
+if [ ! -f "$ROOT/scripts/install.sh" ] || [ ! -f "$ROOT/app/Package.swift" ]; then
+  echo "error: run this build script from a StarDive checkout. To install the app, use docs/install.sh (see README.md)." >&2
+  exit 1
+fi
 cd "$ROOT"
 
 APP_BUILD=1
