@@ -125,9 +125,13 @@ from ..stardive.memory_policy import (
     upgrade_context_to_managed_disk,
 )
 from freefall.stardive.focus_policy import (
+    FocusGateDecision,
     classify_ax_focus,
     describe_crop_region_zh,
+    evaluate_focus_gate,
     format_ax_focus_note,
+    format_focus_mismatch_hint,
+    format_frontmost_app_note,
     is_calculator_compute_goal,
     is_document_audit_or_review_goal,
     is_explicit_literal_or_delegated_body,
@@ -597,6 +601,7 @@ _MUTATING_HIRES_VERIFY_VERBS = frozenset({"click", "double_click", "right_click"
 _STICKY_ROI_HARD_EXIT_RCPTS = (
     "->stale_context",
     "->target_not_frontmost",
+    "->focus_mismatch_app",
     "->focus_in_recipient_field",
     "->focus_in_subject_field",
     "->no_change_done_retry",
@@ -895,6 +900,8 @@ def _failure_reply_message(rcpt: str, *, platform: str | None = None) -> str:
         return "已拦截把用户对助手的提问、指令或纠正原样输入外部应用，未发送。"
     if base == "calc_word_func_in_type":
         return "已拦截向计算器直接输入英文函数名（会误触单键快捷键），请改用计算器按键或原生快捷键重试。"
+    if base == "focus_mismatch_app":
+        return "当前前台应用与目标应用不一致，已拦截窗口快捷键未发送。"
     if base == "open_not_found":
         return "本机未找到该名称的已安装应用。"
     if base == "app_quit_unavailable":
@@ -2001,6 +2008,7 @@ class QwenDirectLiveAgent:
         self.context._dialogue_enabled = not self._memory_suspended
         self.context.system_prompt = self._effective_base_prompt()
         self._last_vfs_hint: str = ""
+        self._last_focus_gate_decision: FocusGateDecision | None = None
         self.speaker_lock = speaker_lock or SpeakerExecutionLock(
             str(getattr(session, "voice_session_id", None) or uuid.uuid4()), None
         )
@@ -5555,6 +5563,7 @@ class QwenDirectLiveAgent:
         ai_meta_type_guard_retries = 0
         user_echo_type_guard_retries = 0
         calc_func_type_guard_retries = 0
+        focus_mismatch_retries = 0
         calc_guidance_injected = False
         schedule_guidance_injected = False
         audit_guidance_injected = False
@@ -7086,6 +7095,11 @@ class QwenDirectLiveAgent:
                 step_review = _strip_fullscreen_review_lines(review) if step_crop_active else review
                 observed_frame = native_roi_frame or raw_frame
                 stale_frame_note = "" if audio_only_confirm_step else barrier.stale_frame_warning(observed_frame)
+                frontmost_note = (
+                    ""
+                    if audio_only_confirm_step or self.s.mode not in ("drive", "background")
+                    else format_frontmost_app_note(getattr(self.s, "state", None))
+                )
                 focus_note = (
                     ""
                     if audio_only_confirm_step or self.s.mode not in ("drive", "background")
@@ -7166,6 +7180,7 @@ class QwenDirectLiveAgent:
                             None,
                             (
                                 crop_hint,
+                                frontmost_note,
                                 focus_note,
                                 calc_note,
                                 schedule_note,
@@ -7200,6 +7215,7 @@ class QwenDirectLiveAgent:
                         or step_review
                         or step_crop_active
                         or bool(crop_hint)
+                        or (bool(frontmost_note) and pending_pcm is None)
                         or (bool(focus_note) and pending_pcm is None)
                         or bool(calc_note)
                         or bool(schedule_note)
@@ -7429,6 +7445,7 @@ class QwenDirectLiveAgent:
                     synthetic_confirm_frame=synthetic_confirm_frame,
                     step_has_verify_budget=step_has_verify_budget,
                     step_prev_roi_no_change_click=prev_step_was_roi_no_change_click,
+                    step_goal_text=step_goal_text,
                     _is_realtime_ws=is_realtime_ws,
                 ):
                     nonlocal \
@@ -7455,7 +7472,7 @@ class QwenDirectLiveAgent:
                     nonlocal pre_click_type_retries, pre_draw_inspect_retries, subject_type_guard_retries
                     nonlocal no_change_done_retries, recipient_type_guard_retries, ai_meta_type_guard_retries
                     nonlocal roi_mutated_done_retries, hollow_done_retries, user_echo_type_guard_retries
-                    nonlocal calc_func_type_guard_retries
+                    nonlocal calc_func_type_guard_retries, focus_mismatch_retries
                     nonlocal overlay_draw_canvas_guard_retries, own_floating_window_retries
                     nonlocal consecutive_stale_click_vetoes
                     nonlocal turn_recipient_typed, turn_recipient_selected
@@ -8403,7 +8420,25 @@ class QwenDirectLiveAgent:
                                     crop_region=step_crop_region,
                                     crop_box=step_crop_box,
                                     crop_src_dim=step_crop_src_dim,
+                                    goal_text=step_goal_text,
                                 )
+                                if rcpt == "focus_mismatch_app" and control == "observe":
+                                    roi_origin_global_point = None
+                                    roi_echo_retries = 0
+                                    viewport_stack.clear()
+                                    if focus_mismatch_retries < 2 and step_has_verify_budget:
+                                        focus_mismatch_retries += 1
+                                        if "frame.inspect" in self.s.capabilities:
+                                            next_tier = "inspect"
+                                            next_inspect_src = "other"
+                                            next_inspect_roi = None
+                                        dec = self._last_focus_gate_decision
+                                        if dec is not None:
+                                            input_hint = format_focus_mismatch_hint(
+                                                dec, str(cmd.args.get("combo", ""))
+                                            )
+                                    else:
+                                        control = "failed"
                         if rcpt == "own_floating_window" and control == "failed" and own_floating_window_retries < 2:
                             own_floating_window_retries += 1
                             roi_origin_global_point = None
@@ -11073,6 +11108,7 @@ class QwenDirectLiveAgent:
         crop_region: tuple[float, float, float, float] | None = None,
         crop_box: tuple[int, int, int, int] | None = None,
         crop_src_dim: tuple[int, int] | None = None,
+        goal_text: str = "",
     ) -> tuple[str, str]:
         is_click = cmd.verb in ("click", "double_click", "right_click")
         if not is_click:
@@ -11303,6 +11339,21 @@ class QwenDirectLiveAgent:
             await self._confirm_latched_windows_open()
         if cmd.verb != "open" and self._opened and not self._target_valid():
             return "target_not_frontmost", "observe"
+
+        if cmd.verb == "key" and not readonly and not self.bypass_gate and mode in ("drive", "background"):
+            effective_goal = goal_text or self.context.active_primary_goal_text or ""
+            focus_dec = evaluate_focus_gate(
+                str(cmd.args.get("combo", "")),
+                goal_text=effective_goal,
+                state=getattr(self.s, "state", None),
+                platform=live_platform(self.s),
+                mode=mode,
+                held_keys=self._held_keys,
+            )
+            if not focus_dec.allowed:
+                self._last_focus_gate_decision = focus_dec
+                return "focus_mismatch_app", ("failed" if confirm_token is not None else "observe")
+            self._last_focus_gate_decision = None
 
         # Only continuous animation at the reobserved target can proceed to native final review.
         if confirm_token is None and self.enable_roi_guard and is_click:

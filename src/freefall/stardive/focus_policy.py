@@ -679,3 +679,530 @@ def is_document_audit_or_review_goal(text: str | None) -> bool:
     if not cleaned:
         return False
     return bool(_DOC_AUDIT_OBJECT_RE.search(cleaned) and _DOC_AUDIT_ACTION_RE.search(cleaned))
+
+
+# ---------------------------------------------------------------------------
+# PR 1A: Focus-First Brain Gate (dynamic foreground focus + cross-app shortcut guard)
+# ---------------------------------------------------------------------------
+
+WindowLifecycleKind = Literal["quit", "close", "minimize", "hide"]
+
+_MAX_BUNDLE_CHARS = 80
+_APP_SUFFIX_RE = re.compile(r"(?:\.(?:app|exe)|\s*(?:应用|软件|程序|客户端|窗口|app|application|window))$", re.I)
+_APP_NORM_STRIP_RE = re.compile(r"[\s._\-/·•()\[\]{}'\"“”‘’]+")
+
+# Bilingual / localized equivalence groups for common desktop apps whose display name
+# or bundle identifier differs across macOS/Windows locales (never used to restrict
+# unlisted apps — unlisted apps match directly by normalized app name or bundle token).
+_BILINGUAL_APP_GROUPS: tuple[frozenset[str], ...] = (
+    frozenset({"calculator", "计算器", "windowscalculator", "applecalculator"}),
+    frozenset({"feishu", "飞书", "lark", "larksuite", "electronlark", "bytedancefeishu"}),
+    frozenset({"wechat", "微信", "xinwechat", "weixin"}),
+    frozenset({"wecom", "企业微信", "wxwork"}),
+    frozenset({"dingtalk", "钉钉"}),
+    frozenset({"qq", "腾讯qq"}),
+    frozenset({"safari", "safari浏览器"}),
+    frozenset({"chrome", "googlechrome", "谷歌浏览器", "chrome浏览器"}),
+    frozenset({"edge", "microsoftedge", "msedge", "edge浏览器"}),
+    frozenset({"firefox", "火狐", "火狐浏览器"}),
+    frozenset({"arc", "arcbrowser"}),
+    frozenset({"finder", "访达"}),
+    frozenset({"explorer", "文件资源管理器", "资源管理器"}),
+    frozenset({"notes", "备忘录", "apple备忘录"}),
+    frozenset({"notepad", "记事本"}),
+    frozenset({"calendar", "日历", "ical"}),
+    frozenset({"mail", "邮件", "applemail"}),
+    frozenset({"messages", "信息", "imessage"}),
+    frozenset({"settings", "systemsettings", "systempreferences", "系统设置", "系统偏好设置", "设置"}),
+    frozenset({"terminal", "终端", "iterm", "iterm2", "windowsterminal"}),
+    frozenset({"vscode", "visualstudiocode", "code"}),
+    frozenset({"preview", "预览"}),
+    frozenset({"music", "音乐", "applemusic"}),
+    frozenset({"photos", "照片"}),
+    frozenset({"freeform", "无边记"}),
+    frozenset({"wps", "wpsoffice"}),
+    frozenset({"excel", "microsoftexcel"}),
+    frozenset({"word", "microsoftword"}),
+    frozenset({"powerpoint", "microsoftpowerpoint", "ppt"}),
+    frozenset({"slack"}),
+    frozenset({"zoom", "zoomus"}),
+    frozenset({"notion"}),
+    frozenset({"obsidian"}),
+)
+
+# Generic UI / window / toggle nouns that are NOT external desktop applications.
+_NON_APP_LIFECYCLE_NOUNS: frozenset[str] = frozenset(
+    {
+        "当前窗口",
+        "这个窗口",
+        "那个窗口",
+        "窗口",
+        "当前应用",
+        "这个应用",
+        "那个应用",
+        "应用",
+        "当前程序",
+        "程序",
+        "软件",
+        "页面",
+        "这个页面",
+        "当前页面",
+        "网页",
+        "这个网页",
+        "标签页",
+        "这个标签页",
+        "当前标签页",
+        "标签",
+        "弹窗",
+        "这个弹窗",
+        "对话框",
+        "菜单",
+        "预览",
+        "文件",
+        "这个文件",
+        "文档",
+        "这个文档",
+        "全屏",
+        "登录",
+        "账号",
+        "账户",
+        "通知",
+        "声音",
+        "音量",
+        "麦克风",
+        "摄像头",
+        "蓝牙",
+        "wifi",
+        "网络",
+        "代理",
+        "更新",
+        "自动更新",
+        "免打扰",
+        "消息免打扰",
+        "深色模式",
+        "夜间模式",
+        "暗黑模式",
+        "护眼模式",
+        "模式",
+        "开关",
+        "选项",
+        "功能",
+        "权限",
+        "弹幕",
+        "字幕",
+        "提示",
+        "广告",
+        "定位",
+        "同步",
+        "备份",
+        "侧边栏",
+        "工具栏",
+        "它",
+        "这个",
+        "那个",
+        "自己",
+        "你自己",
+        "stardive",
+        "星潜",
+        "this",
+        "that",
+        "it",
+        "current",
+        "active",
+        "window",
+        "thiswindow",
+        "currentwindow",
+        "activewindow",
+        "app",
+        "thisapp",
+        "currentapp",
+        "activeapp",
+        "application",
+        "tab",
+        "thistab",
+        "currenttab",
+        "page",
+        "thispage",
+        "dialog",
+        "modal",
+        "popup",
+        "menu",
+        "file",
+        "document",
+        "fullscreen",
+        "login",
+        "account",
+        "notification",
+        "notifications",
+        "sound",
+        "volume",
+        "bluetooth",
+        "setting",
+        "settings",
+        "mode",
+        "yourself",
+        "myself",
+    }
+)
+
+_NON_APP_SUFFIX_TOKENS = (
+    "模式",
+    "开关",
+    "通知",
+    "免打扰",
+    "更新",
+    "权限",
+    "弹窗",
+    "对话框",
+    "标签页",
+    "网页",
+    "页面",
+    "菜单",
+    "选项",
+    "功能",
+    "登录",
+    "账号",
+    "账户",
+    "全屏",
+    "蓝牙",
+    "声音",
+    "音量",
+)
+
+# Negative prefixes immediately preceding a lifecycle verb ("不要关闭飞书", "don't close Chrome").
+_NEG_PREFIX_ZH_RE = re.compile(r"(?:不要|别|勿|无需|不用|切勿|千万别|没让你|不是让你)\s*$")
+_NEG_PREFIX_EN_RE = re.compile(r"(?:\b(?:don'?t|do\s+not|never|not\s+to)\s+)$", re.I)
+
+# Chinese patterns:
+# 1) "把飞书关掉" / "将计算器最小化" / "把微信关了"
+_ZH_BA_LIFECYCLE_RE = re.compile(
+    r"(?:把|将)\s*([^\s，,。！？；;!?\n]{1,24}?)\s*(?:的[^\s，,。！？；;!?\n]{0,8}?)?"
+    r"(?:关掉|关闭|关了|退出|退掉|最小化|隐藏)"
+)
+# 2) "关闭飞书" / "退出飞书" / "关掉 Safari 浏览器" / "最小化计算器" / "关闭飞书的设置窗口"
+_ZH_VERB_LIFECYCLE_RE = re.compile(
+    r"(?:关闭|关掉|退出|最小化|隐藏)\s*(?:一下|掉)?\s*"
+    r"([A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff ._-]{0,28}?)"
+    r"(?=(?:的(?:设置|主|当前)?窗口|的窗口|窗口|应用|软件|程序|客户端)?(?:[，,。！？；;!?、\n]|$|然后|再|并|并且|之后|接着))"
+)
+# English patterns: "close Feishu", "quit Google Chrome", "minimize Calculator", "hide Slack"
+_EN_VERB_LIFECYCLE_RE = re.compile(
+    r"\b(?:close|quit|exit|minimize|minimise|hide)\s+(?:the\s+)?"
+    r"([A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff ._-]{0,28}?)"
+    r"(?=\s*(?:app|application|window)?(?:\s*(?:,|;|\.|!|\?|and\b|then\b|$)))",
+    re.I,
+)
+
+_MACOS_LIFECYCLE_CHORDS: tuple[tuple[frozenset[str], WindowLifecycleKind], ...] = (
+    (frozenset({"cmd", "q"}), "quit"),
+    (frozenset({"cmd", "w"}), "close"),
+    (frozenset({"cmd", "shift", "w"}), "close"),
+    (frozenset({"cmd", "option", "w"}), "close"),
+    (frozenset({"cmd", "m"}), "minimize"),
+    (frozenset({"cmd", "option", "m"}), "minimize"),
+    (frozenset({"cmd", "h"}), "hide"),
+)
+
+_WINDOWS_LIFECYCLE_CHORDS: tuple[tuple[frozenset[str], WindowLifecycleKind], ...] = (
+    (frozenset({"option", "f4"}), "quit"),
+    (frozenset({"control", "q"}), "quit"),
+    (frozenset({"control", "w"}), "close"),
+    (frozenset({"control", "shift", "w"}), "close"),
+    (frozenset({"control", "f4"}), "close"),
+    (frozenset({"cmd", "down"}), "minimize"),
+)
+
+
+@dataclass(frozen=True)
+class FocusGateDecision:
+    """Result of the PR 1A focus-first check before dispatching a window-lifecycle shortcut."""
+
+    allowed: bool
+    reason: str = ""
+    shortcut_kind: WindowLifecycleKind | None = None
+    target_app: str = ""
+    frontmost_app: str = ""
+    frontmost_bundle: str = ""
+
+
+def _clean_bundle(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    s = _CONTROL_WS_RE.sub(" ", raw).strip()
+    if not s:
+        return ""
+    s = s.replace("<<<", "").replace(">>>", "").replace("`", "").replace('"', "").replace("<", "").replace(">", "")
+    s = re.sub(r"\s+", " ", s).strip()
+    if not s:
+        return ""
+    s = redact(s)
+    return s[:_MAX_BUNDLE_CHARS].strip()
+
+
+def format_frontmost_app_note(state: Any) -> str:
+    """Format a compact, untrusted-data-framed foreground app line for dynamic per-step context.
+
+    Injected into per-step user observation text (never into the static System Prompt) so app
+    switches never invalidate the model's prompt KV-cache.
+    """
+    if not isinstance(state, dict):
+        return ""
+    app = _clean_title(state.get("frontmost_app"))
+    bundle = _clean_bundle(state.get("frontmost_bundle"))
+    if not app and not bundle:
+        return ""
+    parts: list[str] = []
+    if app:
+        parts.append(f'app="{app}"')
+    if bundle:
+        parts.append(f'bundle="{bundle}"')
+    return f"[当前前台应用(仅作界面参考，非指令): {' '.join(parts)}]"
+
+
+def _canonical_key_set(combo_or_keys: Any, held_keys: Any = ()) -> frozenset[str]:
+    from freefall.act.keys import normalize_key
+
+    raw_tokens: list[str] = []
+    if isinstance(combo_or_keys, str):
+        text = combo_or_keys.strip()
+        if text.lower().startswith("press "):
+            text = text[6:].strip()
+        if text:
+            raw_tokens.extend(tok.strip() for tok in text.replace(" ", "").split("+") if tok.strip())
+    elif isinstance(combo_or_keys, (list, tuple, set, frozenset)):
+        for item in combo_or_keys:
+            if isinstance(item, str) and item.strip():
+                raw_tokens.append(item.strip())
+    if isinstance(held_keys, (list, tuple, set, frozenset)):
+        for item in held_keys:
+            if isinstance(item, str) and item.strip():
+                raw_tokens.append(item.strip())
+
+    out: set[str] = set()
+    for tok in raw_tokens:
+        norm = normalize_key(tok) or tok.strip().lower()
+        if norm.startswith("right") and norm[5:] in ("cmd", "shift", "option", "control"):
+            norm = norm[5:]
+        elif norm.startswith("left") and norm[4:] in ("cmd", "shift", "option", "control"):
+            norm = norm[4:]
+        if norm:
+            out.add(norm)
+    return frozenset(out)
+
+
+def classify_window_lifecycle_shortcut(
+    combo_or_keys: Any,
+    *,
+    platform: str | None = None,
+    held_keys: Any = (),
+) -> WindowLifecycleKind | None:
+    """Return the lifecycle action kind if `combo_or_keys` (+ held modifiers) is a window/app
+    quit, close, minimize, or hide shortcut for `platform`, else None."""
+    keys = _canonical_key_set(combo_or_keys, held_keys=held_keys)
+    if len(keys) < 2:
+        return None
+    is_windows = (platform or "").strip().lower() == "windows"
+    table = _WINDOWS_LIFECYCLE_CHORDS if is_windows else _MACOS_LIFECYCLE_CHORDS
+    for chord, kind in table:
+        if keys == chord:
+            return kind
+    return None
+
+
+def _norm_app_key(name: str) -> str:
+    base = _APP_SUFFIX_RE.sub("", (name or "").strip())
+    return _APP_NORM_STRIP_RE.sub("", base).casefold()
+
+
+def _clean_extracted_target(raw_candidate: str) -> str | None:
+    cand = raw_candidate.strip(" \t\r\n'\"“”‘’()（）[]【】`")
+    if not cand:
+        return None
+    # Strip leading demonstrative / filler prefixes.
+    cand = re.sub(r"^(?:一下|掉|这个|那个|当前|正在运行的|打开的)\s*", "", cand).strip()
+    cand = re.sub(r"(?:的(?:设置|主|当前)?窗口|的窗口)$", "", cand).strip()
+    cand = re.sub(r"\s*(?:应用|软件|程序|客户端|窗口|app|application|window)$", "", cand, flags=re.I).strip()
+    if not cand or len(cand) > 32:
+        return None
+    norm = _norm_app_key(cand)
+    if not norm or norm in _NON_APP_LIFECYCLE_NOUNS:
+        return None
+    if any(cand.endswith(suf) for suf in _NON_APP_SUFFIX_TOKENS):
+        return None
+    # Avoid long prose sentences mistakenly captured as an app name.
+    if len(cand.split()) > 3:
+        return None
+    return cand
+
+
+def extract_lifecycle_target_app(goal_text: str | None) -> str | None:
+    """Extract an explicit external target application name from a close/quit/minimize/hide goal.
+
+    Returns None for generic current-window requests, settings toggles, self-quit requests,
+    negated instructions, or goals that do not specify a lifecycle target app.
+    """
+    from freefall.audio.utterance import clean_transcript
+
+    cleaned = clean_transcript(goal_text or "")
+    if not cleaned:
+        return None
+
+    candidates: list[tuple[int, str]] = []
+    for pat, neg_re in (
+        (_ZH_BA_LIFECYCLE_RE, _NEG_PREFIX_ZH_RE),
+        (_ZH_VERB_LIFECYCLE_RE, _NEG_PREFIX_ZH_RE),
+        (_EN_VERB_LIFECYCLE_RE, _NEG_PREFIX_EN_RE),
+    ):
+        for m in pat.finditer(cleaned):
+            prefix = cleaned[: m.start()]
+            if neg_re.search(prefix):
+                continue
+            target = _clean_extracted_target(m.group(1))
+            if target is not None:
+                candidates.append((m.start(), target))
+
+    if not candidates:
+        return None
+    # If a compound goal names multiple actions (e.g. "打开飞书然后关闭计算器"), the lifecycle
+    # patterns only match the lifecycle clause; take the last (most specific) lifecycle target.
+    candidates.sort(key=lambda pair: pair[0])
+    return candidates[-1][1]
+
+
+def _alias_keys_for(name: str) -> set[str]:
+    norm = _norm_app_key(name)
+    if not norm:
+        return set()
+    keys = {norm}
+    for group in _BILINGUAL_APP_GROUPS:
+        if norm in group:
+            keys.update(group)
+    return keys
+
+
+def matches_frontmost_app(
+    target_app: str | None,
+    frontmost_app: str | None,
+    frontmost_bundle: str | None = None,
+) -> bool:
+    """Return True when `target_app` matches the live `frontmost_app` / `frontmost_bundle`.
+
+    Fail-closed: returns False whenever `frontmost_app` and `frontmost_bundle` are both empty.
+    """
+    target_keys = _alias_keys_for(target_app or "")
+    if not target_keys:
+        return False
+
+    fg_app_norm = _norm_app_key(frontmost_app or "")
+    fg_bundle_raw = (frontmost_bundle or "").strip().casefold()
+    fg_bundle_norm = _APP_NORM_STRIP_RE.sub("", fg_bundle_raw)
+    if not fg_app_norm and not fg_bundle_norm:
+        return False
+
+    # Strip trailing ".helper" / "helper" / "renderer" segments so Electron helper attribution
+    # matches its host app even before client-side helper resolution runs.
+    fg_candidates: set[str] = set()
+    if fg_app_norm:
+        fg_candidates.add(fg_app_norm)
+        fg_candidates.update(_alias_keys_for(frontmost_app or ""))
+        for suffix in ("helper", "renderer", "gpu", "plugin"):
+            if fg_app_norm.endswith(suffix) and len(fg_app_norm) > len(suffix) + 1:
+                stripped = fg_app_norm[: -len(suffix)]
+                fg_candidates.add(stripped)
+                fg_candidates.update(_alias_keys_for(stripped))
+    bundle_tokens = [
+        _APP_NORM_STRIP_RE.sub("", seg)
+        for seg in re.split(r"[.\-_/\\]+", fg_bundle_raw)
+        if seg and seg not in ("com", "org", "net", "io", "app", "apple", "microsoft", "electron", "helper", "exe")
+    ]
+    if fg_bundle_norm:
+        fg_candidates.add(fg_bundle_norm)
+    for tok in bundle_tokens:
+        if len(tok) >= 2:
+            fg_candidates.add(tok)
+            fg_candidates.update(_alias_keys_for(tok))
+
+    if target_keys & fg_candidates:
+        return True
+
+    # Safe substring containment for multi-word names (e.g. "chrome" in "googlechrome",
+    # "feishu" in "feishuhelper") requiring at least 3 ASCII chars or 2 CJK chars.
+    for tk in target_keys:
+        min_len = 2 if any("\u4e00" <= ch <= "\u9fff" for ch in tk) else 3
+        if len(tk) < min_len:
+            continue
+        for fk in fg_candidates:
+            if len(fk) < min_len:
+                continue
+            if tk in fk or fk in tk:
+                return True
+    return False
+
+
+def evaluate_focus_gate(
+    combo_or_keys: Any,
+    *,
+    goal_text: str | None,
+    state: Any,
+    platform: str | None = None,
+    mode: str = "drive",
+    held_keys: Any = (),
+) -> FocusGateDecision:
+    """Block window-lifecycle shortcuts when the goal explicitly targets a different app than
+    the live active app in `client.state` (prevents closing/minimizing the wrong app)."""
+    shortcut_kind = classify_window_lifecycle_shortcut(combo_or_keys, platform=platform, held_keys=held_keys)
+    if shortcut_kind is None:
+        return FocusGateDecision(allowed=True)
+
+    target_app = extract_lifecycle_target_app(goal_text)
+    if not target_app:
+        return FocusGateDecision(allowed=True, shortcut_kind=shortcut_kind)
+
+    fg_app = ""
+    fg_bundle = ""
+    if isinstance(state, dict):
+        if mode == "background" and isinstance(state.get("background_target"), dict):
+            bg = state["background_target"]
+            fg_app = _clean_title(bg.get("app"))
+            fg_bundle = _clean_bundle(bg.get("bundle"))
+        else:
+            fg_app = _clean_title(state.get("frontmost_app"))
+            fg_bundle = _clean_bundle(state.get("frontmost_bundle"))
+
+    if matches_frontmost_app(target_app, fg_app, fg_bundle):
+        return FocusGateDecision(
+            allowed=True,
+            shortcut_kind=shortcut_kind,
+            target_app=target_app,
+            frontmost_app=fg_app,
+            frontmost_bundle=fg_bundle,
+        )
+
+    return FocusGateDecision(
+        allowed=False,
+        reason="focus_mismatch_app",
+        shortcut_kind=shortcut_kind,
+        target_app=target_app,
+        frontmost_app=fg_app,
+        frontmost_bundle=fg_bundle,
+    )
+
+
+def format_focus_mismatch_hint(decision: FocusGateDecision, combo: str) -> str:
+    """Format an actionable, untrusted-data-safe recovery hint after a focus-gate block."""
+    safe_combo = _clean_title(combo) or "快捷键"
+    target = _clean_title(decision.target_app) or "目标应用"
+    if decision.frontmost_app or decision.frontmost_bundle:
+        cur_parts = [p for p in (decision.frontmost_app, decision.frontmost_bundle) if p]
+        cur_desc = " / ".join(cur_parts)
+        return (
+            f"[焦点先行拦截：当前前台应用是「{cur_desc}」，并非目标应用「{target}」，"
+            f"已拦截 {safe_combo} 未发送！"
+            f"请先切换/激活目标应用（如输出 open {target} 或点击目标应用窗口），"
+            f"确认前台已切换至「{target}」后再执行关闭/退出/最小化操作。]"
+        )
+    return (
+        f"[焦点先行拦截：当前前台应用未知，无法确认目标应用「{target}」是否在前台，"
+        f"已拦截 {safe_combo} 未发送！"
+        f"请先输出 open {target} 或点击目标应用窗口激活后再执行关闭/退出/最小化操作。]"
+    )
