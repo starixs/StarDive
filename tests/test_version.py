@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import plistlib
 import re
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -35,6 +36,105 @@ def test_the_client_crates_and_their_lock_entries_carry_it():
     ours = {p["name"]: p["version"] for p in lock["package"] if p["name"].startswith("freefall-") and "source" not in p}
     assert ours, "no workspace crates in Cargo.lock"
     assert {name: VERSION for name in ours} == ours
+
+
+def test_bump_updates_local_packages_in_the_desktop_lock(tmp_path):
+    desktop = Path("clients/windows-app/src-tauri")
+    for file in (
+        "scripts/bump_version.py",
+        "pyproject.toml",
+        "src/freefall/__init__.py",
+        "clients/Cargo.toml",
+        "clients/Cargo.lock",
+        "clients/windows/packaging/build-msi.ps1",
+        "clients/windows/packaging/check-msi.ps1",
+        desktop / "Cargo.toml",
+        desktop / "Cargo.lock",
+        desktop / "tauri.conf.json",
+        "windows-ui/Setup.nsi",
+    ):
+        target = tmp_path / file
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / file, target)
+
+    cmd = [sys.executable, "-I", "scripts/bump_version.py"]
+    lock = tmp_path / desktop / "Cargo.lock"
+    # A registry package sharing a release name is not a local path dependency.
+    with lock.open("a", encoding="utf-8") as f:
+        for name in ("stardive-desktop", "freefall-protocol"):
+            f.write(f'\n[[package]]\nname = "{name}"\nversion = "9.9.9"\nsource = "registry+fixture"\n')
+        f.write('\n[[package]]\nname = "stardive-desktop"\nversion = "8.8.8"\nsource="git+fixture"\n')
+    before = tomllib.loads(lock.read_text(encoding="utf-8"))["package"]
+    subprocess.run([*cmd, "1.2.3"], cwd=tmp_path, check=True)
+    mainline = tomllib.loads(lock.read_text(encoding="utf-8"))["package"]
+    for old, new in zip(before, mainline, strict=True):
+        ours = "source" not in old and old["name"].startswith("freefall-")
+        assert new == (dict(old, version="1.2.3") if ours else old)
+    subprocess.run([*cmd, "--check"], cwd=tmp_path, check=True)
+
+    subprocess.run([*cmd, "--windows", "2.3.4"], cwd=tmp_path, check=True)
+    after = tomllib.loads(lock.read_text(encoding="utf-8"))["package"]
+    for old, new in zip(mainline, after, strict=True):
+        ours = "source" not in old and old["name"] == "stardive-desktop"
+        assert new == (dict(old, version="2.3.4") if ours else old)
+    subprocess.run([*cmd, "--check"], cwd=tmp_path, check=True)
+
+    pin = 'name = "freefall-protocol"\nversion = "1.2.3"'
+    text = lock.read_text(encoding="utf-8")
+    assert pin in text
+    lock.write_text(text.replace(pin, pin.replace("1.2.3", "1.2.2"), 1), encoding="utf-8")
+    failed = subprocess.run([*cmd, "--check"], cwd=tmp_path, capture_output=True, text=True)
+    assert failed.returncode == 1 and "clients/windows-app/src-tauri/Cargo.lock" in failed.stderr
+
+    # Even a matching registry version cannot replace the local desktop package.
+    missing = text.replace('name = "stardive-desktop"', 'name = "other-local"', 1)
+    namesake = 'name = "stardive-desktop"\nversion = "9.9.9"'
+    assert namesake in missing
+    lock.write_text(missing.replace(namesake, namesake.replace("9.9.9", "2.3.4"), 1), encoding="utf-8")
+    failed = subprocess.run([*cmd, "--check"], cwd=tmp_path, capture_output=True, text=True)
+    assert failed.returncode == 1 and "clients/windows-app/src-tauri/Cargo.lock" in failed.stderr
+    tracked = [tmp_path / desktop / "Cargo.toml", tmp_path / desktop / "tauri.conf.json", lock]
+    saved = [p.read_bytes() for p in tracked]
+    failed = subprocess.run([*cmd, "--windows", "3.4.5"], cwd=tmp_path, capture_output=True, text=True)
+    assert failed.returncode == 1 and "clients/windows-app/src-tauri/Cargo.lock" in failed.stderr
+    assert [p.read_bytes() for p in tracked] == saved
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        "clients/windows-app/src-tauri/tauri.conf.json",
+        "clients/windows-app/src-tauri/Cargo.lock",
+        "windows-ui/Setup.nsi",
+    ],
+)
+def test_windows_version_validation_precedes_writes(tmp_path, broken):
+    for name in (
+        "scripts/bump_version.py",
+        "clients/windows-app/src-tauri/Cargo.toml",
+        "clients/windows-app/src-tauri/tauri.conf.json",
+        "clients/windows-app/src-tauri/Cargo.lock",
+        "windows-ui/Setup.nsi",
+    ):
+        target = tmp_path / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / name, target)
+    file = tmp_path / broken
+    if file.name == "Cargo.lock":
+        # The target package is intact, but a later entry cannot be parsed.
+        with file.open("a", encoding="utf-8") as f:
+            f.write('\n[[package]]\nname = "unrelated"\nversion =\n')
+    else:
+        file.write_text("{}", encoding="utf-8")
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    result = subprocess.run(
+        [sys.executable, "-I", "scripts/bump_version.py", "--windows", "2.3.4"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 1 and Path(broken).name in result.stderr
+    assert {p: p.read_bytes() for p in before} == before
 
 
 def test_the_mac_app_carries_it():

@@ -46,29 +46,39 @@ def _display_path(path: Path) -> Path:
         return path
 
 
-def _replace_once(path: Path, pattern: str, replacement: str, *, flags: int = 0) -> None:
+def _replaced_once(path: Path, pattern: str, replacement: str, *, flags: int = 0) -> str:
     text = path.read_text(encoding="utf-8")
     updated, count = re.subn(pattern, replacement, text, count=1, flags=flags)
     if count != 1:
         raise SystemExit(f"bump_version: pattern {pattern!r} matched {count} times in {_display_path(path)}")
-    path.write_text(updated, encoding="utf-8")
+    return updated
 
 
-def _update_cargo_lock(path: Path, package_prefix: str, version: str, *, exact_name: str | None = None) -> int:
+def _replace_once(path: Path, pattern: str, replacement: str, *, flags: int = 0) -> None:
+    path.write_text(_replaced_once(path, pattern, replacement, flags=flags), encoding="utf-8")
+
+
+def _updated_cargo_lock(path: Path, package_prefix: str, version: str, *, exact_name: str | None = None) -> str:
     text = path.read_text(encoding="utf-8")
-    blocks = text.split("\n[[package]]\n")
+    # Parse the package attributes, preserving the original lockfile text and order.
+    try:
+        packages = tomllib.loads(text).get("package", [])
+    except tomllib.TOMLDecodeError as exc:
+        raise SystemExit(f"bump_version: invalid lock file {_display_path(path)}") from exc
+    blocks = re.split(r"(?m)(?=^\[\[package\]\][ \t]*$)", text)
+    if len(blocks) != len(packages) + 1:
+        raise SystemExit(f"bump_version: unexpected package format in {_display_path(path)}")
     changed = 0
-    for idx in range(1, len(blocks)):
-        block = blocks[idx]
-        m = re.search(r'^name = "([^"]+)"', block, re.M)
-        if not m:
+    for idx, package in enumerate(packages, 1):
+        name = package.get("name", "")
+        if not name or "source" in package:
             continue
-        name = m.group(1)
         if exact_name is not None:
             if name != exact_name:
                 continue
-        elif not name.startswith(package_prefix) or "\nsource = " in block:
+        elif not name.startswith(package_prefix):
             continue
+        block = blocks[idx]
         new_block, count = re.subn(r'^version = "[^"]+"', f'version = "{version}"', block, count=1, flags=re.M)
         if count != 1:
             raise SystemExit(f"bump_version: failed to update {name} in {_display_path(path)}")
@@ -76,8 +86,7 @@ def _update_cargo_lock(path: Path, package_prefix: str, version: str, *, exact_n
         changed += 1
     if changed == 0:
         raise SystemExit(f"bump_version: no matching packages updated in {_display_path(path)}")
-    path.write_text("\n[[package]]\n".join(blocks), encoding="utf-8")
-    return changed
+    return "".join(blocks)
 
 
 def current_version(root: Path = ROOT) -> str:
@@ -142,7 +151,8 @@ def bump(version: str, root: Path = ROOT) -> list[str]:
         rf'\g<1>"{version}"',
         flags=re.M,
     )
-    _update_cargo_lock(track("clients/Cargo.lock"), "freefall-", version)
+    lock = track("clients/Cargo.lock")
+    lock.write_text(_updated_cargo_lock(lock, "freefall-", version), encoding="utf-8")
 
     plist_path = root / "app/Resources/StarDive-Info.plist"
     if plist_path.is_file():
@@ -178,7 +188,7 @@ def bump(version: str, root: Path = ROOT) -> list[str]:
     # without altering `stardive-desktop`'s own independent Windows desktop version.
     tauri_lock = root / WINDOWS_CARGO_LOCK_REL
     if tauri_lock.is_file():
-        _update_cargo_lock(tauri_lock, "freefall-", version)
+        tauri_lock.write_text(_updated_cargo_lock(tauri_lock, "freefall-", version), encoding="utf-8")
         touched.append(WINDOWS_CARGO_LOCK_REL)
 
     # Bilingual docs checked by tests/test_site_facts.py.
@@ -199,27 +209,32 @@ def bump_windows(version: str, root: Path = ROOT) -> list[str]:
     """Bump only the independent Windows desktop release version."""
     if not SEMVER_RE.fullmatch(version):
         raise SystemExit(f"bump_version: expected X.Y.Z, got {version!r}")
-    touched: list[str] = []
-
+    # Validate the complete Windows edit before writing any version files.
+    # In particular, a missing local lock entry must leave both manifests intact.
+    updates: dict[str, str] = {}
     tauri_cargo = root / WINDOWS_CARGO_REL
     if tauri_cargo.is_file():
-        _replace_once(tauri_cargo, r'^version\s*=\s*"[^"]+"', f'version = "{version}"', flags=re.M)
-        touched.append(WINDOWS_CARGO_REL)
+        manifest = _replaced_once(tauri_cargo, r'^version\s*=\s*"[^"]+"', f'version = "{version}"', flags=re.M)
+        if tomllib.loads(manifest).get("package", {}).get("version") != version:
+            raise SystemExit(f"bump_version: missing package version in {WINDOWS_CARGO_REL}")
+        updates[WINDOWS_CARGO_REL] = manifest
 
     tauri_conf = root / WINDOWS_TAURI_CONF_REL
     if tauri_conf.is_file():
-        _replace_once(tauri_conf, r'"version"\s*:\s*"[^"]+"', f'"version":"{version}"')
-        touched.append(WINDOWS_TAURI_CONF_REL)
+        config = _replaced_once(tauri_conf, r'"version"\s*:\s*"[^"]+"', f'"version":"{version}"')
+        if json.loads(config).get("version") != version:
+            raise SystemExit(f"bump_version: missing version in {WINDOWS_TAURI_CONF_REL}")
+        updates[WINDOWS_TAURI_CONF_REL] = config
 
     tauri_lock = root / WINDOWS_CARGO_LOCK_REL
     if tauri_lock.is_file():
-        _update_cargo_lock(tauri_lock, "", version, exact_name="stardive-desktop")
-        touched.append(WINDOWS_CARGO_LOCK_REL)
+        updates[WINDOWS_CARGO_LOCK_REL] = _updated_cargo_lock(tauri_lock, "", version, exact_name="stardive-desktop")
 
     nsi = root / WINDOWS_NSI_REL
     if nsi.is_file():
-        _replace_once(nsi, r'!define CAPTION_VERSION "[^"]+"', f'!define CAPTION_VERSION "{version}.0"')
-        touched.append(WINDOWS_NSI_REL)
+        updates[WINDOWS_NSI_REL] = _replaced_once(
+            nsi, r'!define CAPTION_VERSION "[^"]+"', f'!define CAPTION_VERSION "{version}.0"'
+        )
 
     for doc_rel in ("README.md", "README.zh-CN.md"):
         doc_path = root / doc_rel
@@ -228,10 +243,11 @@ def bump_windows(version: str, root: Path = ROOT) -> list[str]:
         text = doc_path.read_text(encoding="utf-8")
         updated = _bump_windows_doc_links(text, version)
         if updated != text:
-            doc_path.write_text(updated, encoding="utf-8")
-            touched.append(doc_rel)
+            updates[doc_rel] = updated
 
-    return touched
+    for rel, content in updates.items():
+        (root / rel).write_text(content, encoding="utf-8")
+    return list(updates)
 
 
 def check_versions(root: Path = ROOT) -> list[str]:
@@ -306,7 +322,9 @@ def check_versions(root: Path = ROOT) -> list[str]:
     tauri_lock = root / WINDOWS_CARGO_LOCK_REL
     if tauri_lock.is_file():
         lock_data = tomllib.loads(tauri_lock.read_text(encoding="utf-8"))
-        desktop_pkgs = [p for p in lock_data.get("package", []) if p.get("name") == "stardive-desktop"]
+        desktop_pkgs = [
+            p for p in lock_data.get("package", []) if p.get("name") == "stardive-desktop" and "source" not in p
+        ]
         tauri_local_pkgs = [
             p for p in lock_data.get("package", []) if p.get("name", "").startswith("freefall-") and "source" not in p
         ]
