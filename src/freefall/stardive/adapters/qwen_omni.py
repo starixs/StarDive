@@ -141,14 +141,8 @@ class QwenOmniHttpAdapter(ModelSessionAdapter):
                     return
 
                 async for ev in chat_events(resp.aiter_lines(), tel, cancel_event):
-                    if ev.get("usage"):
-                        u = ev["usage"]
-                        tel.input_tokens = int(u.get("prompt_tokens") or 0)
-                        tel.output_tokens = int(u.get("completion_tokens") or 0)
-                        det = u.get("prompt_tokens_details") or {}
-                        tel.cached_tokens = int(det.get("cached_tokens") or 0)
-                        tel.audio_tokens = int(det.get("audio_tokens") or 0)
-                        tel.image_tokens = int(det.get("image_tokens") or 0)
+                    if "usage" in ev:
+                        tel.record_http_usage(ev["usage"])
                     choices = ev.get("choices") or []
                     if choices:
                         tok = (choices[0].get("delta") or {}).get("content") or ""

@@ -196,11 +196,7 @@ class ArkSeedAdapter(ModelSessionAdapter):
                         completed = True
                         if self.use_previous_response_id and isinstance(done.get("id"), str):
                             self._prev_response_id = done["id"]
-                        usage = done.get("usage") or {}
-                        tel.input_tokens = int(usage.get("input_tokens") or 0)
-                        tel.output_tokens = int(usage.get("output_tokens") or 0)
-                        det = usage.get("input_tokens_details") or {}
-                        tel.cached_tokens = int(det.get("cached_tokens") or 0)
+                        tel.record_http_usage(done.get("usage"), responses=True)
                         break
                 if not completed and not tel.cancelled and not tel.error:
                     tel.error = "missing_response_completed"
