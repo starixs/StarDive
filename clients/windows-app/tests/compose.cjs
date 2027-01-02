@@ -3,8 +3,9 @@ const {readFileSync}=require("node:fs");
 const vm=require("node:vm");
 const assert=require("node:assert/strict");
 const src=readFileSync(require.resolve("../ui/app.js"),"utf8");
-function island(prefs,reply,official=true,media={}){
+function island(prefs,reply,official=true,media={},cards=null){
   const events={}, ids={}, tasks=[], focusCalls=[], panels=[];
+  const storage=media.storage??new Map();
   const getElementById=id=>id==="settings"?null:(ids[id]??={
     value:"",firstElementChild:{},lastElementChild:{},focus(){},closest(){return {dataset:{}};},
     dataset:{},setAttribute(){},classList:{add(){},remove(){}}
@@ -15,6 +16,8 @@ function island(prefs,reply,official=true,media={}){
       if(name==="journal_ui")return Promise.resolve(true);
       if(name==="island_focus"){focusCalls.push(payload.focusable);return Promise.resolve();}
       if(name==="panel"){panels.push(payload.action);return Promise.resolve();}
+      if(name==="answer_available"&&cards)return true;
+      if(name==="answer_publish"&&cards){cards.push(payload.card);return Promise.resolve();}
       if(name==="request"){
         tasks.push(payload.req);
         return reply ? reply() : new Promise(()=>{});
@@ -25,7 +28,8 @@ function island(prefs,reply,official=true,media={}){
   vm.runInNewContext(src,{
     crypto:require("node:crypto"),requestAnimationFrame(){},setTimeout(){},clearTimeout(){},
     window:{__TAURI__:tauri},document:{getElementById},addEventListener(name,fn){events[name]=fn;},...media,
-    localStorage:{getItem:key=>key===(official?"prefs":"prefs-oss")?JSON.stringify(prefs):null,setItem(){}}
+    localStorage:{getItem:key=>key===(official?"prefs":"prefs-oss")?JSON.stringify(prefs):storage.get(key)??null,
+      setItem(key,value){storage.set(key,value);}}
   });
   return {events,ids,tasks,focusCalls,panels};
 }
@@ -222,18 +226,25 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     navigator:{mediaDevices:{getUserMedia:()=>new Promise((resolve,reject)=>pending.push({resolve,reject}))}},
     MediaRecorder:class{
       start(){this.state="recording";started.push(this);}
-      stop(){this.state="inactive";this.stopped=Promise.resolve().then(()=>this.onstop());}
+      stop(){this.queueStopEvents();}
+      queueStopEvents(){
+        this.state="inactive";
+        this.stopped=Promise.resolve().then(()=>{
+          this.ondataavailable({data:this.chunk??new Blob(["fixture"])});
+          return this.onstop();
+        });
+      }
     },
     Blob,btoa,OfflineAudioContext:class{async decodeAudioData(){return {getChannelData:()=>Float32Array.of(.5)};}}
   };
   function microphone(){
-    const track={readyState:"live",enabled:true,addEventListener(){},removeEventListener(){},
-      stop(){this.readyState="ended";}};
+    const track=Object.assign(new EventTarget(),{readyState:"live",enabled:true,stop(){this.readyState="ended";}});
     return {track,getTracks:()=>[track],getAudioTracks:()=>[track]};
   }
+  const storage=new Map();
   const sample=island({...p,speech:"local"},async()=>{
     return sample.tasks.at(-1)?.op==="voice"?{text:"样例"}:{text:"任务完成"};
-  },false,media);
+  },false,{...media,storage});
   const click=()=>sample.ids.mic.onclick({isTrusted:true});
   const first=click();
   await click();
@@ -276,6 +287,52 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
   assert.equal(sample.ids.prompt.hidden,true,"voice dictation executes directly without pausing in the text editor");
   console.log("PASS pending microphone cancellation, stale permission result and direct voice execution");
 
+  // An unrequested stop must not turn a partial recording into a new task.
+  for(const reason of ["error","ended","automatic","error-during-stop","ended-during-stop","empty"]){
+    const before=sample.tasks.length,mic=microphone(),open=click();
+    pending.shift().resolve(mic);await open;
+    const recorder=started.at(-1);
+    if(reason==="empty")recorder.chunk=new Blob();
+    if(reason.endsWith("-during-stop")||reason==="empty")click();
+    else recorder.queueStopEvents();
+    if(reason.startsWith("error"))recorder.onerror?.(new Error("fixture"));
+    if(reason.startsWith("ended")){
+      mic.track.readyState="ended";
+      mic.track.dispatchEvent(new Event("ended"));
+    }
+    await recorder.stopped;
+    assert.equal(sample.tasks.length,before,reason);
+    assert.equal(sample.ids.caption.firstElementChild.textContent,"录音中断",reason);
+    assert.equal(mic.track.readyState,"ended",reason);
+    assert.equal(sample.ids.voiceSignal.dataset.phase,"idle",reason);
+    assert.equal(storage.get("task-token-limit-busy"),"0",reason);
+  }
+  for(const reason of ["cancel","pagehide"]){
+    const before=sample.tasks.length,mic=microphone(),open=click();
+    pending.shift().resolve(mic);await open;
+    const recorder=started.at(-1);
+    recorder.stop=()=>{throw new Error("fixture");};
+    assert.equal(storage.get("task-token-limit-busy"),"1");
+    sample.events[reason]();
+    assert.equal(mic.track.readyState,"ended",reason);
+    assert.equal(storage.get("task-token-limit-busy"),"0",reason);
+    recorder.queueStopEvents();await recorder.stopped;
+    assert.equal(sample.tasks.length,before,reason);
+  }
+  // A failed text task can be retried. A subsequent interrupted capture has no task to retry.
+  {
+    const cards=[];
+    const prior=island({...p,speech:"local"},async()=>{throw new Error("fixture");},false,media,cards);
+    prior.ids.keyboard.onclick();prior.ids.prompt.value="synthetic";prior.ids.prompt.onkeydown(enter);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(cards.at(-1).problemKind,"retry");
+    const open=prior.ids.mic.onclick({isTrusted:true});
+    pending.shift().resolve(microphone());await open;
+    const recorder=started.at(-1);
+    recorder.queueStopEvents();await recorder.stopped;
+    assert.equal(cards.at(-1).problemKind,"generic");
+    assert.deepEqual(prior.tasks.map(t=>t.op),["task"]);
+  }
   // Both the shortcut and the island keep local preferences on single-shot ASR.
   for(const [provider,speech] of [["ollama","local"],["raixis","local"],["raixis","local-live"],["raixis","whisper-local"]]){
     const startedRec=[];
@@ -283,7 +340,13 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
       navigator:{mediaDevices:{getUserMedia:async()=>microphone()}},
       MediaRecorder:class{
         start(){this.state="recording";startedRec.push(this);}
-        stop(){this.state="inactive";this.stopped=Promise.resolve().then(()=>this.onstop());}
+        stop(){
+          this.state="inactive";
+          this.stopped=Promise.resolve().then(()=>{
+            this.ondataavailable({data:new Blob(["fixture"])});
+            return this.onstop();
+          });
+        }
       },
       Blob,btoa,OfflineAudioContext:class{async decodeAudioData(){return {getChannelData:()=>Float32Array.of(.5)};}}
     };

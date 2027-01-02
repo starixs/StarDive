@@ -5029,7 +5029,7 @@ function island(){
     }
     if(recording){
       if(!recording.recorder){generation++;recording.cancel();ready();}
-      else if(recording.recorder.state==="recording")recording.recorder.stop();
+      else recording.finish();
       return;
     }
     if(busy)return;
@@ -5151,27 +5151,60 @@ function island(){
     clearOutput();edit(false);const gen=++generation, recordingPrefs=prefs();let stream,signal,timer;
     // getUserMedia cannot be aborted. Release the controls now and discard
     // late permission results without touching a newer recording.
-    const take={cancel(){
-      try{if(take.recorder?.state==="recording")take.recorder.stop();}
-      finally{release();}
-    }};
+    let track,finishing=false;
+    const parts=[];
+    const take={
+      finish(){
+        if(recording!==take||finishing)return;
+        if(track?.readyState!=="live"||take.recorder?.state!=="recording")return interrupted();
+        finishing=true;
+        try{take.recorder.stop();}catch{interrupted();}
+      },
+      cancel(){
+        if(recording!==take)return;
+        parts.length=0;
+        try{
+          if(!finishing&&take.recorder?.state==="recording")take.recorder.stop();
+        }catch{} // Even a failed stop must release the microphone and busy flag.
+        finally{release();}
+      }
+    };
+    function interrupted(){
+      if(recording!==take)return;
+      take.cancel();
+      if(gen!==generation)return;
+      lastFailedTask=""; // No request to retry for this recording.
+      bumpAnswerRevision();
+      const lang=prefs().uiLanguage;
+      const tr=(zh,en)=>globalThis.StarDiveI18n?.t?.(zh,en,lang)??zh;
+      say(tr("录音中断","Recording interrupted"),
+        tr("未提交指令，请检查麦克风后重试。","No request was sent. Check the microphone and try again."),"failure_visible");
+    }
     recording=take;publishActivity();
     function release(){
       if(recording!==take)return;
-      recording=null;publishActivity();clearTimeout(timer);
-      if(signal)signal.close();else voiceSignal("idle");
-      stream?.getTracks().forEach(t=>t.stop());
-      $("mic").classList.remove("recording");
+      recording=null;clearTimeout(timer);
+      try{
+        track?.removeEventListener("ended",interrupted);
+        if(signal)signal.close();else voiceSignal("idle");
+        stream?.getTracks().forEach(t=>t.stop());
+        $("mic").classList.remove("recording");
+      }finally{publishActivity();}
     }
     try{
       voiceSignal("loading");say("正在连接，麦克风未开","","waking");
       stream=await navigator.mediaDevices.getUserMedia(micOptions(recordingPrefs));
       if(recording!==take){stream.getTracks().forEach(t=>t.stop());return;}
-      const parts=[], recorder=new MediaRecorder(stream);
-      take.recorder=recorder;
-      recorder.ondataavailable=e=>parts.push(e.data);
+      track=stream.getAudioTracks()[0];
+      if(track?.readyState!=="live")return interrupted();
+      track.addEventListener("ended",interrupted);
+      const recorder=take.recorder=new MediaRecorder(stream);
+      recorder.onerror=interrupted;
+      recorder.ondataavailable=e=>{if(recording===take&&e.data?.size)parts.push(e.data);};
       recorder.onstop=async()=>{
         if(recording!==take)return;
+        // An interrupted recorder can still send a final decodable chunk.
+        if(!finishing||track.readyState!=="live"||!parts.length)return interrupted();
         stamp("recording_stop");release();
         if(gen!==generation)return;
         const {speech,speechLanguage,asrModel}=recordingPrefs;
@@ -5207,7 +5240,7 @@ function island(){
         await submitTask(spokenText,currentPrefs,{clearInput:false,originDraftId:spokenDraftId});
       };
       recorder.start();startLog("recording_start");signal=watchCapture(stream,()=>recorder.state==="recording");signal.update();
-      timer=setTimeout(()=>{if(recorder.state==="recording")recorder.stop();},30000);
+      timer=setTimeout(take.finish,30000);
       $("mic").classList.add("recording");say("正在听","","listening");
     }catch(e){
       if(recording!==take)return;
@@ -5224,7 +5257,7 @@ function island(){
     }
     if(recording){
       if(!recording.recorder){generation++;recording.cancel();ready();}
-      else if(recording.recorder.state==="recording")recording.recorder.stop();
+      else recording.finish();
       return;
     }
     if(busy)return;

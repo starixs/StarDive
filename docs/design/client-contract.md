@@ -219,6 +219,7 @@ These boundaries were previously uncontracted and are now mandatory across both 
 3. **Boot-Time Hotfix Verification & Official Endpoint Locking (`R-SEC-05`)**: `scripts/brain_boot.py` verifies Ed25519 signatures and full extracted-tree SHA-256 hashes before loading any hotfix overlay, and official builds lock Raixis endpoints symmetrically across CLI and desktop launchers.
 4. **Endpoint Integrity Protection (`R-SEC-02`)**: Persisted custom API/brain endpoint URLs must be protected against silent local tampering (Keychain HMAC-SHA256 on macOS; DPAPI/HMAC seal on Windows) and fail closed to safe defaults on integrity mismatch or when the OS integrity key store (e.g. macOS Keychain) is unavailable at launch (preserving persisted user settings untouched while failing closed in memory).
 5. **Sleep / Display-Off / Screen-Lock Lifecycle (`R-LIFE-01`)**: On OS sleep, display power-off, screen lock, or user switch, both macOS and Windows desktop clients immediately pause Live voice, cancel active tasks (`input.nack`), decline pending confirmations, and reject any late arriving commands with canonical zero-delivery `screen_unavailable`.
+6. **Interrupted One-Shot Voice Capture (`R-LIFE-02`)** — If microphone capture fails before completion, including while the user finishes speaking, discard the unfinished utterance and report the interruption. A trailing fragment must never start a task. Late callbacks from a discarded recording cannot finish a later recording. Live controls and ordinary completion retain their existing behavior.
 
 ---
 

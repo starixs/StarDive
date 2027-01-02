@@ -313,6 +313,22 @@
       }
     },
     {
+      "id": "CAP-LIFE-02",
+      "area": "lifecycle",
+      "rule": "R-LIFE-02",
+      "summary": "A one-shot microphone failure, including during completion, discards the unfinished utterance without starting a task.",
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallApp/AppState.swift", "app/Sources/FreefallClient/ClientSession.swift"],
+        "tests": ["app/Tests/FreefallAppTests/ListeningAudioWatchTests.swift"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["clients/windows-app/ui/app.js"],
+        "tests": ["clients/windows-app/tests/compose.cjs"]
+      }
+    },
+    {
       "id": "CAP-BUDGET-01",
       "area": "budget",
       "rule": "R-PROD-04",
