@@ -30,12 +30,12 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
       {kind:"audioinput",deviceId:"test-a",label:"样例麦克风"},
       {kind:"audiooutput",deviceId:"test-b",label:"音箱"}
     ];
-    window.samples=[];
+    window.samples=[];window.voiceQueries=0;
     window.SpeechSynthesisUtterance=class{constructor(text){this.text=text;}};
     Object.defineProperty(window,"speechSynthesis",{value:Object.assign(new EventTarget(),{
-      getVoices:()=>[{voiceURI:"remote",name:"在线",localService:false,default:true},
+      getVoices:()=>{window.voiceQueries++;return [{voiceURI:"remote",name:"在线",localService:false,default:true},
         {voiceURI:"one",name:"本机声音 A",lang:"zh-CN",localService:true},
-        {voiceURI:"two",name:"本机声音 B",lang:"zh-CN",localService:true}],
+        {voiceURI:"two",name:"本机声音 B",lang:"zh-CN",localService:true}];},
       speak:line=>samples.push([line.voice.voiceURI,line.rate]),cancel:()=>samples.push("cancel")
     })});
     window.modelReady=!!sessionStorage.testModelInstalled;
@@ -598,6 +598,10 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   assert.equal(await page.isVisible("#localAsr"),false);
   assert.equal(await page.isVisible("#languageRow"),false);
   assert.equal(await page.isVisible("#voiceOutputSection"),false);
+  assert.equal(await page.evaluate(()=>{
+    speechSynthesis.dispatchEvent(new Event("voiceschanged"));
+    return voiceQueries;
+  }),0);
   assert.equal(await page.evaluate(()=>calls.includes("asr_model")),false);
   await snap("voice-official");
   // Cancelling while access is pending must also release a late microphone track.
@@ -1043,6 +1047,11 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.click("#tabs button:last-child");
   assert.equal(await page.isVisible("#speechService"),true);
   assert.equal(await page.isVisible("#voiceOutputSection"),true);
+  assert.equal(await page.evaluate(()=>{
+    const before=voiceQueries;
+    speechSynthesis.dispatchEvent(new Event("voiceschanged"));
+    return before>0&&voiceQueries===before+1;
+  }),true);
   assert.equal(await page.inputValue("#micDevice"),"");
   assert.equal(await page.inputValue("#idlePause"),"5");
   assert.equal(await page.inputValue("#speechLanguage"),"");

@@ -19,11 +19,14 @@ const path=require("node:path"),assert=require("node:assert/strict");
     const key=isOfficial?"prefs":"prefs-oss";
     localStorage[key]=JSON.stringify({provider,speech,asrModel:"qwen3-asr:1.7b",mode:"drive",micDevice:"mock-mic",speechLanguage:"zh"});
     window.captures=0;window.liveRequests=0;window.handlers={};window.panels=[];
-    window.lines=[];window.stops=0;
+    window.lines=[];window.stops=0;window.voiceQueries=0;
     window.SpeechSynthesisUtterance=class{constructor(text){this.text=text;}};
     Object.defineProperty(window,"speechSynthesis",{value:{
-     getVoices:()=>[{voiceURI:"cloud",default:true,localService:false},
-       {voiceURI:"local",lang:"zh-CN",localService:true}],
+     getVoices(){
+       if(++window.voiceQueries===1)return [];
+       return [{voiceURI:"cloud",default:true,localService:false},
+         {voiceURI:"local",lang:"zh-CN",localService:true}];
+     },
      speak:line=>lines.push([line.text,line.voice.voiceURI,line.rate]),cancel:()=>stops++
     }});
     navigator.mediaDevices.getUserMedia=async options=>{
@@ -55,6 +58,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
    await page.goto("https://island.invalid/island.html");
    const pill=page.locator(".pill");
    await page.locator("#mic").waitFor({state:"visible"});
+   assert.equal(await page.evaluate(()=>voiceQueries),isOfficial?0:1,"warm local voices only in the edition that can read replies");
    assert.equal(await pill.evaluate(el=>el.offsetHeight),58);
    const checkShape=async expected=>{
      await page.waitForFunction(expected=>window.bounds?.every((v,i)=>
