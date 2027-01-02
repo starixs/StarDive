@@ -451,6 +451,10 @@
       "area": "ux",
       "rule": "R-PROD-02",
       "summary": "Terminal-only frontend error feedback (no client substring rewriting; non-terminal step errors stay silent on Island/Corner Answer and record in task history).",
+      "brain": {
+        "code": ["src/freefall/live/qwen_direct.py", "src/freefall/ui_surface.py", "src/freefall/stardive/focus_policy.py"],
+        "tests": ["tests/test_ui_recovery.py", "tests/test_context_hygiene_and_keys.py", "tests/test_ui_surface.py"]
+      },
       "macos": {
         "status": "implemented",
         "code": ["app/Sources/FreefallApp/IslandProgress.swift", "app/Sources/FreefallApp/IslandSession.swift"],

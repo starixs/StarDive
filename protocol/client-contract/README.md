@@ -22,6 +22,7 @@ Run the three contract test suites directly from the repo root:
 | `platform_params.json` | Shared invariant constants & sanctioned OS adaptations — 100% live-asserted against production code | Python (live), Swift (live), Rust (live) |
 | `error_codes.json` | Canonical wire error code catalog (aligned 1:1 with `seed_trace.ERRORS` and `protocol/freefall-protocol.v1.json`), `CommandResult` schema cases, `WireSink` zero-delivery cases, and end-to-end client receipt probes | Python, Swift (`FreefallClientTests`), Rust |
 | `error_feedback_cases.json` | Structured `ErrorEvent` display-decision, settings-pane routing, and non-rewriting pass-through cases (`CAP-UX-02` / `A8`) | Python, Swift, Rust (`client_contract.rs` wire decode + `session_host.rs` routing) |
+| `unsupported_ui_cases.json` | Recovering an answer after an unsupported component, shared attempt limits and truthful terminal feedback (CAP-UX-02) | Python Live tests for both clients |
 | `file_fallback_cases.json` | No-action file claim after the existing correction budget, standalone task error and non-final Live notice (`CAP-FILE-01`) | Python (`test_qwen_file_fallback.py`), Swift and Rust (wire decode), macOS and Windows (completion counters and next answer) |
 | `gate1_cases.json` | Gate 1 temporal/epoch/takeover-cooldown & Gate 2–5 `FinalReviewGate` traces | Python (schema), Swift, Rust |
 | `arbiter_cases.json` | Physical takeover `InputArbiter` & double-Esc `KillSwitch` traces | Python (schema), Swift, Rust |

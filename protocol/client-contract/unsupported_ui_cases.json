@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "description": "When a UI preset is unavailable, a reply must still answer the request. The original task and retry limits apply.",
+  "cases": [
+    {"id": "direct", "lines": ["bad", "done 89"], "answer": "89"},
+    {"id": "second-attempt", "lines": ["bad", "bad", "answer 89"], "answer": "89"},
+    {"id": "brief", "lines": ["bad", "done ok", "done 89"], "answer": "89"},
+    {"id": "plain-brief", "lines": ["bad", "已完成", "done 89"], "answer": "89"},
+    {"id": "no-answer", "lines": ["bad", "done 已完成", "answer OK"], "answer": null},
+    {"id": "no-plain-answer", "lines": ["bad", "已完成", "已完成"], "answer": null},
+    {"id": "exhausted", "lines": ["bad", "bad", "done 已完成"], "answer": null},
+    {"id": "unexecuted", "lines": ["bad", "done 已改为桌面操作完成", "done ok"], "answer": null},
+    {"id": "rejected-again", "lines": ["bad", "done ok", "bad"], "answer": null},
+    {"id": "unsupported", "lines": ["bad", "bad", "bad"], "answer": null},
+    {"id": "blocker", "lines": ["bad", "done 无法显示这个组件。"], "answer": "无法显示这个组件。"},
+    {"id": "ignore-tail", "lines": ["bad-with-tail", "done 89"], "answer": "89"}
+  ]
+}

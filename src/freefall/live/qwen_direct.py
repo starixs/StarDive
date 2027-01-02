@@ -654,6 +654,8 @@ def _classify_spend_or_delete_kind(*parts: str) -> tuple[bool, bool, bool, Liter
 _MAX_FUNNEL_DEPTH = 3
 _MAX_ROI_COORD_ECHO_RETRIES = 1
 _MAX_UI_ERROR_RETRIES = 2
+_UI_UNSUPPORTED = "ui_error:unsupported ui preset:"
+_UI_ANSWER_HINT = "该界面组件不受支持。请直接给出用户需要的结果，或说明阻碍，不能只说已完成。"
 
 
 _PRE_DRAW_INSPECT_VERBS = frozenset({"draw_box", "draw_circle", "draw_arrow", "draw_line", "draw_label", "callout"})
@@ -3776,9 +3778,12 @@ class QwenDirectLiveAgent:
         turn_acted: bool,
         readonly: bool,
         prior_goal_acted: bool = False,
+        unsupported_ui: bool = False,
     ) -> str | None:
         """Detect 0-action hollow `done` / plain-prose replies that promise work or fabricate desktop actions."""
         text = (reply_text or "").strip()
+        if unsupported_ui and not turn_acted and (not text or looks_like_bare_completion_claim(text)):
+            return "ui_missing_result"
         if not text:
             return None
         if looks_like_hollow_promise_done(text):
@@ -7733,6 +7738,7 @@ class QwenDirectLiveAgent:
         turn_recipient_typed = False
         turn_recipient_selected = False
         ui_error_retries = 0
+        unsupported_ui = False
         sticky_roi_steps = 0
         sticky_roi_no_change_streak = 0
         prev_step_crop_active = False
@@ -8268,6 +8274,14 @@ class QwenDirectLiveAgent:
                 with suppress(Exception):
                     await self.s.emit("ink.draw", shape="clear", params={})
 
+        def can_correct_reply(has_budget: bool) -> bool:
+            # Component and empty-answer corrections share the original UI limit.
+            return (
+                has_budget
+                and hollow_done_retries < 1
+                and (not unsupported_ui or ui_error_retries < _MAX_UI_ERROR_RETRIES)
+            )
+
         def turn_has_acted() -> bool:
             # Keep temporary labels in drawing telemetry, even after a clear,
             # without treating them as evidence for a desktop completion claim.
@@ -8639,8 +8653,12 @@ class QwenDirectLiveAgent:
             zero_action_plain_reply = True
             if native_vad_turn is not None:
                 native_vad_turn.reply_emitted = True
-            if violation == "deliverable":
-                message = "未能确认文件已生成。"
+            if violation in ("deliverable", "ui_missing_result"):
+                message = (
+                    "该界面组件不受支持，未能给出有效结果。"
+                    if violation == "ui_missing_result"
+                    else "未能确认文件已生成。"
+                )
                 if text_input and self is getattr(self.s, "_qwen_text_agent", None):
                     await self._emit_action_failure(message, text_input=True)
                 else:
@@ -10381,7 +10399,7 @@ class QwenDirectLiveAgent:
                         unverified_typing, \
                         pending_drive_visual_type_seq, \
                         replied_this_step
-                    nonlocal turn_model_inspect, readonly_intent
+                    nonlocal turn_model_inspect, readonly_intent, unsupported_ui
                     nonlocal sensitive_intent, sensitive_spend, pending_confirm_for_turn, self_quit_emitted, voice_goal
                     nonlocal restore_self_quit_confirm, self_quit_explicitly_resolved
                     nonlocal roi_origin_global_point, roi_origin_global_points, roi_echo_retries, pre_click_done_retries, ui_error_retries
@@ -11077,11 +11095,13 @@ class QwenDirectLiveAgent:
                                         turn_acted=turn_has_acted(),
                                         readonly=readonly_intent,
                                         prior_goal_acted=resumed_after_prior_actions,
+                                        unsupported_ui=unsupported_ui,
                                     )
                                 )
                                 is not None
                                 and (
-                                    (hollow_done_retries < 1 and step_has_verify_budget)
+                                    can_correct_reply(step_has_verify_budget)
+                                    or hollow_violation == "ui_missing_result"
                                     or unverified_file_claim(hollow_violation)
                                     or (
                                         hollow_violation in ("action_claim", "unexecuted_intent", "promise")
@@ -11098,9 +11118,11 @@ class QwenDirectLiveAgent:
                                 ):
                                     with suppress(Exception):
                                         await self.adapter.discard_native_output(set(nt_cur.output_ids))
-                                if hollow_done_retries < 1 and step_has_verify_budget:
+                                if can_correct_reply(step_has_verify_budget):
                                     hollow_done_retries += 1
-                                    if hollow_violation in ("action_claim", "unexecuted_intent"):
+                                    if hollow_violation == "ui_missing_result":
+                                        input_hint = _UI_ANSWER_HINT
+                                    elif hollow_violation in ("action_claim", "unexecuted_intent"):
                                         input_hint = (
                                             "[提醒：done 是终止指令，且本轮实际已执行动作数为 0（cmds=0）！"
                                             "严禁谎称已经打开、点击、切换、缩放或完成桌面操作。"
@@ -11730,18 +11752,22 @@ class QwenDirectLiveAgent:
                         elif is_own_floating:
                             self._last_own_floating_window_point = None
                             control = "failed"
+                        if cmd.verb == "ui" and rcpt == "ui_ok":
+                            unsupported_ui = False
                         if (
                             cmd.verb == "ui"
                             and control == "failed"
                             and rcpt.startswith("ui_error:")
                             and rcpt != "ui_error:interrupted"
-                            and ui_error_retries < _MAX_UI_ERROR_RETRIES
+                            and ui_error_retries + (hollow_done_retries if unsupported_ui else 0)
+                            < _MAX_UI_ERROR_RETRIES
                         ):
                             ui_error_retries += 1
-                            if rcpt.startswith("ui_error:unsupported ui preset:"):
+                            if rcpt.startswith(_UI_UNSUPPORTED):
+                                unsupported_ui = True
                                 input_hint = (
                                     "ui 指令参数无效（仅支持 countdown、stopwatch、checklist、keyvalue、choices）。"
-                                    "请勿重试无效 ui，改用 open 应用名或键鼠操作桌面完成任务。"
+                                    "请勿重试无效 ui，能直接回答就给出结果。需要操作时遵守原有授权。"
                                 )
                             else:
                                 input_hint = (
@@ -12332,7 +12358,11 @@ class QwenDirectLiveAgent:
                                     last_roi_region = None
                                     next_inspect_roi = None
                         elif control == "failed":
-                            if rcpt == "app_quit_unavailable":
+                            if rcpt.startswith(_UI_UNSUPPORTED) and not turn_has_acted():
+                                self.stats["last_error"] = "unsupported_ui_preset"
+                                await report_hollow_reply("ui_missing_result")
+                                replied_this_step = True
+                            elif rcpt == "app_quit_unavailable":
                                 self.stats["last_error"] = rcpt
                                 await self._emit_reply(
                                     _failure_reply_message(rcpt, platform=live_platform(self.s)),
@@ -13324,13 +13354,14 @@ class QwenDirectLiveAgent:
                                 turn_acted=turn_acted,
                                 readonly=readonly_intent,
                                 prior_goal_acted=resumed_after_prior_actions,
+                                unsupported_ui=unsupported_ui,
                             )
                         )
                         plain_has_verify_budget = self.max_steps <= 0 or (
                             action_steps + 1 < self.max_steps
                             and index + 1 < self.max_steps + self.max_observe_steps
                         )
-                        if plain_violation is not None and hollow_done_retries < 1 and plain_has_verify_budget:
+                        if plain_violation is not None and can_correct_reply(plain_has_verify_budget):
                             hollow_done_retries += 1
                             if (
                                 step_native_turn is not None
@@ -13339,7 +13370,9 @@ class QwenDirectLiveAgent:
                             ):
                                 with suppress(Exception):
                                     await self.adapter.discard_native_output(set(step_native_turn.output_ids))
-                            if plain_violation in ("action_claim", "unexecuted_intent"):
+                            if plain_violation == "ui_missing_result":
+                                input_hint = _UI_ANSWER_HINT
+                            elif plain_violation in ("action_claim", "unexecuted_intent"):
                                 input_hint = (
                                     "[提醒：done 是终止指令，且本轮实际已执行动作数为 0（cmds=0）！"
                                     "严禁谎称已经打开、点击、切换、缩放或完成桌面操作。"
@@ -13356,10 +13389,14 @@ class QwenDirectLiveAgent:
                             executed.append("hollow_done_retry")
                             control = "observe"
                             terminal = False
-                        elif unverified_file_claim(plain_violation) or (
-                            plain_violation in ("action_claim", "unexecuted_intent", "promise")
-                            and not turn_acted
-                            and not readonly_intent
+                        elif (
+                            plain_violation == "ui_missing_result"
+                            or unverified_file_claim(plain_violation)
+                            or (
+                                plain_violation in ("action_claim", "unexecuted_intent", "promise")
+                                and not turn_acted
+                                and not readonly_intent
+                            )
                         ):
                             if (
                                 step_native_turn is not None

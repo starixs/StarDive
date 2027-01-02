@@ -47,6 +47,7 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
     {
         "protocol/freefall-protocol.v1.json",
         "src/freefall/commands.py",
+        "src/freefall/ui_surface.py",  # R-PROD-02 unsupported component recovery
         "src/freefall/modes.py",  # CAP-INPUT-02: foreground-only timed key guidance
         "src/freefall/open_links.py",
         "src/freefall/config.py",

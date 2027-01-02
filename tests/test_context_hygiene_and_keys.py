@@ -58,7 +58,7 @@ def test_unknown_ui_preset_raises_explicit_error_and_recovers_with_observe():
         adapter = _UIAdapter(
             [
                 'ui {"preset":"calculator","expression":"78+56-45"}\n',
-                "done 已改为桌面操作完成\n",
+                "done 89\n",
             ]
         )
         agent = QwenDirectLiveAgent(s, adapter=adapter, db_path=":memory:", enable_roi_guard=False)
@@ -84,7 +84,7 @@ def test_unknown_ui_preset_raises_explicit_error_and_recovers_with_observe():
     ws, adapter = asyncio.run(run())
     assert len(adapter.texts) == 2
     assert "ui 指令参数无效" in adapter.texts[1]
-    assert any("已改为桌面操作完成" in t for t in ws.says)
+    assert ws.says == ["89"]
 
 
 def test_compaction_avoids_scanning_completed_receipts_for_unrelated_suffixes(monkeypatch):
