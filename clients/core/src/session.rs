@@ -2902,6 +2902,7 @@ impl<T: Transport> Client<T> {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn bump_surface_epoch_for_test(&mut self) {
         self.surface_epoch = self.surface_epoch.wrapping_add(1);
     }
@@ -3317,7 +3318,16 @@ impl<T: Transport> Client<T> {
         // Gate 3 (<0.5 ms): 64x64 local ROI mutation check before pointer actions
         // (ADR 0001: check start, all polyline waypoints, and drop target for drags,
         // plus scroll and move; gated on `direct_review`, matching macOS).
-        if direct_review {
+        // Gate 3 (64x64 pixel-patch ROI veto): enforce strictly on confirmed-retry (`approved`),
+        // `sensitive_intent`, or active high-risk dialogs (1:1 with macOS `ClientSession.swift`);
+        // ordinary non-sensitive clicks rely on Gate 1/2/4 so animated pages never bounce with false `stale_target`.
+        let has_recent_risk_dialog_gate3 = self
+            .last_high_risk_dialog
+            .as_ref()
+            .is_some_and(|(_, t)| t.elapsed() < DIALOG_HINT_TTL);
+        let enforce_gate3_roi =
+            approved.is_some() || c.sensitive_intent == Some(true) || has_recent_risk_dialog_gate3;
+        if direct_review && enforce_gate3_roi {
             let mut roi_points: Vec<(i64, i64)> = Vec::new();
             match &line {
                 Line::Click { x, y, .. } | Line::Double { x, y } | Line::Scroll { x, y, .. } | Line::Move { x, y } => {
@@ -5375,7 +5385,7 @@ mod tests {
             }
         }
 
-        // 1. Gate 3 ROI vetoes when only intermediate waypoint (300, 300) mutated.
+        // 1. Gate 3 ROI vetoes sensitive drags when only intermediate waypoint (300, 300) mutated.
         let (mut backends, handles) = fakes::backends();
         backends.capture = Box::new(WaypointRoiCapture {
             inner: fakes::FakeCapture::new(),
@@ -5400,7 +5410,8 @@ mod tests {
                     "mode": "drive",
                     "seq": 1,
                     "frame_seq": 1,
-                    "epoch": 1
+                    "epoch": 1,
+                    "sensitive_intent": true
                 }]
             }),
         ))

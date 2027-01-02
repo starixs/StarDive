@@ -395,10 +395,12 @@ class DeepSeekMemoryConsolidator:
         *,
         summarize_fn: Callable[[str, str, list[dict[str, Any]]], Awaitable[str] | str] | None = None,
         model_spec: str = "deepseek:deepseek-chat",
+        config: Any | None = None,
     ) -> None:
         self.store = store
         self._summarize_fn = summarize_fn
         self.model_spec = model_spec
+        self._config = config
 
     async def consolidate_matter(self, matter_id: str) -> bool:
         """Incrementally summarize events after `summary_covered_seq` with privacy_epoch fencing."""
@@ -447,24 +449,24 @@ class DeepSeekMemoryConsolidator:
         existing_summary: str,
         events: list[dict[str, Any]],
     ) -> str:
-        """Call DeepSeek via StarDive's provider layer when configured; fail safely to local digest."""
+        """Call DeepSeek (or configured Raixis/slow-brain provider on official builds); fail safely to local digest."""
+        prompt = (
+            "你是 StarDive 记忆整理助手。请把已有摘要和新增事实事件合并为简洁、客观的 Markdown 背景摘要。"
+            "只保留明确事实、数字、决策、产出物版本与已验证修改；绝不记录密码/验证码/密钥，绝不编造。"
+        )
+        body = (
+            f"事项：{matter_title}\n"
+            f"已有摘要：\n{existing_summary or '（无）'}\n\n"
+            f"新增事件：\n{events}"
+        )
         try:
             from freefall.config import load_config
             from freefall.providers import get_provider
             from freefall.providers.base import Message
 
-            cfg = load_config()
+            cfg = self._config if self._config is not None else load_config()
             provider = get_provider(self.model_spec, cfg)
             if not getattr(provider, "key_missing", True) and callable(getattr(provider, "stream", None)):
-                prompt = (
-                    "你是 StarDive 记忆整理助手。请把已有摘要和新增事实事件合并为简洁、客观的 Markdown 背景摘要。"
-                    "只保留明确事实、数字、决策、产出物版本与已验证修改；绝不记录密码/验证码/密钥，绝不编造。"
-                )
-                body = (
-                    f"事项：{matter_title}\n"
-                    f"已有摘要：\n{existing_summary or '（无）'}\n\n"
-                    f"新增事件：\n{events}"
-                )
                 chunks: list[str] = []
                 async with asyncio.timeout(25.0):
                     async for delta in provider.stream(
@@ -476,6 +478,43 @@ class DeepSeekMemoryConsolidator:
                 text = "".join(chunks).strip()
                 if text:
                     return text
+
+            # Fallback for official Raixis-only builds (no standalone DEEPSEEK_API_KEY)
+            # or custom slow-brain providers: route via unified tool_stream client.
+            from freefall.providers.tool_stream import (
+                AgentMessage,
+                TaskRoutingHint,
+                TextDelta,
+                resolve_tool_model_client,
+            )
+
+            client = resolve_tool_model_client(cfg)
+            inner = getattr(client, "_provider", None)
+            has_creds = bool(
+                getattr(client, "api_key", "")
+                or (inner is not None and not getattr(inner, "key_missing", True))
+                or getattr(client, "provider_name", "") == "raixis"
+            )
+            if has_creds:
+                raixis_ready = True
+                if getattr(client, "provider_name", "") == "raixis":
+                    from freefall import raixis_auth
+
+                    raixis_ready = bool(raixis_auth.is_logged_in())
+                if raixis_ready:
+                    chunks = []
+                    async with asyncio.timeout(25.0):
+                        async for ev in client.stream_turn(
+                            [AgentMessage(role="system", content=prompt), AgentMessage(role="user", content=body)],
+                            tools=(),
+                            max_tokens=900,
+                            routing_hint=TaskRoutingHint(task_kind="memory_consolidate", complexity="simple"),
+                        ):
+                            if isinstance(ev, TextDelta) and ev.text:
+                                chunks.append(ev.text)
+                    text = "".join(chunks).strip()
+                    if text:
+                        return text
         except Exception as exc:
             _log.debug("deepseek_consolidate_fallback err=%s", type(exc).__name__)
 

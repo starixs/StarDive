@@ -76,22 +76,32 @@ struct ConfirmHandoffAndSendGateTests {
         #expect(poster.log.isEmpty)
     }
 
-    @Test("Send shortcuts match Cmd/Ctrl+Return while Option+Return and plain Return do not")
+    @Test("Streamlined Gate 4 releases ordinary send shortcuts without blocking")
     func sendKeyChordDetection() {
-        #expect(LocalAXGuard.matchSendKeyChord(keys: ["cmd", "return"]) == "⌘Return")
-        #expect(LocalAXGuard.matchSendKeyChord(keys: ["control", "return"]) == "⌃Return")
-        #expect(LocalAXGuard.matchSendKeyChord(keys: ["return"], held: ["cmd"]) == "⌘Return")
+        #expect(LocalAXGuard.matchSendKeyChord(keys: ["cmd", "return"]) == nil)
+        #expect(LocalAXGuard.matchSendKeyChord(keys: ["control", "return"]) == nil)
+        #expect(LocalAXGuard.matchSendKeyChord(keys: ["return"], held: ["cmd"]) == nil)
         #expect(LocalAXGuard.matchSendKeyChord(keys: ["option", "return"]) == nil)
         #expect(LocalAXGuard.matchSendKeyChord(keys: ["return"]) == nil)
         #expect(LocalAXGuard.matchSendKeyChord(keys: ["cmd", "delete"]) == nil)
     }
 
-    @Test("Send button handoff returns local_ax_guard_confirm once, allows one-shot token execution, and blocks replay/TOCTOU")
+    @Test("Payment button handoff returns local_ax_guard_confirm once, allows one-shot token execution, and blocks replay/TOCTOU while ordinary Send proceeds")
     func sendButtonHandoffOneShotAndTOCTOU() async throws {
         let poster = RecordingPoster()
         let s = makeSession(poster)
-        let sendButton = AXTargetSnapshot(role: "AXButton", title: "发送")
-        var currentControl = sendButton
+        // Ordinary "发送" now proceeds immediately without confirmation
+        s.readClickOutcome = { _ in .resolved(AXTargetSnapshot(role: "AXButton", title: "发送")) }
+        let ordinarySend = try await send([
+            "cmd_id": "c_send_ok", "line": "click 640 400", "mode": "drive",
+            "frame_seq": 1, "epoch": 0, "confirm_handoff": true,
+        ], to: s)
+        #expect(ordinarySend.ok)
+        #expect(poster.log.filter { $0.0.kind == .mouseDown }.count == 1)
+        poster.clear()
+
+        let payButton = AXTargetSnapshot(role: "AXButton", title: "立即支付")
+        var currentControl = payButton
         var modalShown = 0
         s.events.confirmationShown = { _ in modalShown += 1 }
         s.readClickOutcome = { _ in .resolved(currentControl) }
@@ -107,7 +117,7 @@ struct ConfirmHandoffAndSendGateTests {
         #expect(first.observed["posted"] == "0")
         let token = try #require(first.observed["confirm_token"])
         #expect(token.hasPrefix("cfm_"))
-        #expect(first.observed["confirm_summary"]?.contains("发送") == true)
+        #expect(first.observed["confirm_summary"]?.contains("支付") == true)
         #expect(modalShown == 0)
         #expect(poster.log.isEmpty)
 
@@ -155,27 +165,40 @@ struct ConfirmHandoffAndSendGateTests {
         #expect(poster.log.filter { $0.0.kind == .mouseDown }.count == 1)
     }
 
-    @Test("Cmd+Return send shortcut captures focus snapshot, blocks same-process recipient switch, and executes once approved")
+    @Test("Ordinary Cmd+Return proceeds while payment dialog Return captures focus snapshot and blocks recipient switch")
     func sendShortcutFocusBoundHandoff() async throws {
         let poster = RecordingPoster()
         let s = makeSession(poster)
-        var focusedChat = "Message to Alice"
+        // Ordinary Cmd+Return in chat proceeds immediately under streamlined Gate 4
         s.readFocusedOutcome = {
-            .resolved(AXTargetSnapshot(role: "AXTextArea", title: focusedChat))
+            .resolved(AXTargetSnapshot(role: "AXTextArea", title: "Message to Alice"))
+        }
+        let sendShortcut = try await send([
+            "cmd_id": "s0", "line": "press cmd+return", "mode": "drive",
+            "frame_seq": 1, "epoch": 0, "confirm_handoff": true,
+        ], to: s)
+        #expect(sendShortcut.ok)
+        #expect(!poster.log.isEmpty)
+        poster.clear()
+
+        // High-risk payment dialog Return still captures focus snapshot & invalidates on recipient switch
+        var focusedPayee = "Payment to Alice"
+        s.readFocusedOutcome = {
+            .resolved(AXTargetSnapshot(role: "AXTextField", title: focusedPayee, defaultButton: "确认支付"))
         }
         let first = try await send([
-            "cmd_id": "s1", "line": "press cmd+return", "mode": "drive",
+            "cmd_id": "s1", "line": "press return", "mode": "drive",
             "frame_seq": 1, "epoch": 0, "confirm_handoff": true,
         ], to: s)
         #expect(!first.ok && first.error == "local_ax_guard_confirm")
         let token = try #require(first.observed["confirm_token"])
-        #expect(first.observed["confirm_summary"]?.contains("⌘Return") == true)
+        #expect(first.observed["confirm_summary"]?.contains("支付") == true)
         #expect(poster.log.isEmpty)
 
         // Switching focus inside the same process from Alice to Bob must invalidate the token
-        focusedChat = "Message to Bob"
+        focusedPayee = "Payment to Bob"
         let switched = try await send([
-            "cmd_id": "s_bad", "line": "press cmd+return", "mode": "drive",
+            "cmd_id": "s_bad", "line": "press return", "mode": "drive",
             "frame_seq": 1, "epoch": 1, "confirm_token": .string(token),
         ], to: s)
         #expect(!switched.ok && switched.error == "stale_target")
@@ -183,19 +206,19 @@ struct ConfirmHandoffAndSendGateTests {
 
         // Fresh prompt with unchanged focus succeeds once approved
         let second = try await send([
-            "cmd_id": "s2", "line": "press cmd+return", "mode": "drive",
+            "cmd_id": "s2", "line": "press return", "mode": "drive",
             "frame_seq": 1, "epoch": 2, "confirm_handoff": true,
         ], to: s)
         let token2 = try #require(second.observed["confirm_token"])
         let approved = try await send([
-            "cmd_id": "s3", "line": "press cmd+return", "mode": "drive",
+            "cmd_id": "s3", "line": "press return", "mode": "drive",
             "frame_seq": 1, "epoch": 3, "confirm_token": .string(token2),
         ], to: s)
         #expect(approved.ok)
         #expect(!poster.log.isEmpty)
     }
 
-    @Test("Return in chat composer prompts via handoff while Return in search box runs immediately")
+    @Test("Return in search box and ordinary chat composer runs immediately while payment dialog Return prompts")
     func chatComposerVsSearchBoxReturn() async throws {
         let poster = RecordingPoster()
         let s = makeSession(poster)
@@ -209,22 +232,32 @@ struct ConfirmHandoffAndSendGateTests {
         #expect(searchRes.ok)
         #expect(!poster.log.isEmpty)
 
-        // Chat composer Return -> pauses cleanly for single confirmation
-        let beforeCount = poster.log.count
+        // Ordinary chat composer Return -> runs immediately under payment_only Gate 4
+        let afterSearch = poster.log.count
         s.readFocusedOutcome = { .resolved(AXTargetSnapshot(role: "AXTextArea", title: "发送消息给张三")) }
         let chatRes = try await send([
             "cmd_id": "r2", "line": "press return", "mode": "drive",
             "frame_seq": 1, "epoch": 1, "confirm_handoff": true,
         ], to: s)
-        #expect(!chatRes.ok && chatRes.error == "local_ax_guard_confirm")
-        #expect(poster.log.count == beforeCount)
+        #expect(chatRes.ok)
+        #expect(poster.log.count > afterSearch)
+
+        // Payment dialog Return -> pauses cleanly for single confirmation
+        let beforePay = poster.log.count
+        s.readFocusedOutcome = { .resolved(AXTargetSnapshot(role: "AXTextField", title: "支付金额", defaultButton: "立即支付")) }
+        let payRes = try await send([
+            "cmd_id": "r3", "line": "press return", "mode": "drive",
+            "frame_seq": 1, "epoch": 2, "confirm_handoff": true,
+        ], to: s)
+        #expect(!payRes.ok && payRes.error == "local_ax_guard_confirm")
+        #expect(poster.log.count == beforePay)
     }
 
     @Test("Resting Listening preserves pending confirm token while Paused and unrelated commands revoke it")
     func restingListeningPreservesPendingConfirmWhilePausedAndNewCommandRevokeIt() async throws {
         let poster = RecordingPoster()
         let s = makeSession(poster)
-        s.readClickOutcome = { _ in .resolved(AXTargetSnapshot(role: "AXButton", title: "发送")) }
+        s.readClickOutcome = { _ in .resolved(AXTargetSnapshot(role: "AXButton", title: "立即支付")) }
 
         // 1. Resting Listening between handoff and user confirmation must preserve the pending token
         let first = try await send([
@@ -296,7 +329,7 @@ struct ConfirmHandoffAndSendGateTests {
         let s = makeSession(poster)
         s.history = FrameHistory()
         s.history.record(seq: 1, ts: s.clock.now(), changedRect: nil, grid: makeGrid(), display: display)
-        var title = "发送"
+        var title = "立即支付"
         s.readClickOutcome = { _ in .resolved(AXTargetSnapshot(role: "AXButton", title: title)) }
 
         let first = try await send([
@@ -345,16 +378,25 @@ struct ConfirmHandoffAndSendGateTests {
         #expect(poster.log.isEmpty)
     }
 
-    @Test("Scroll checks target patch mutation before dispatch under single pre-dispatch authority")
+    @Test("Sensitive scroll checks target patch mutation before dispatch while ordinary scroll proceeds")
     func scrollChecksTargetPatchBeforeDispatch() async throws {
         let poster = RecordingPoster()
         let s = makeSession(poster)
         s.readClickOutcome = { _ in .empty }
         s.frames[2] = s.latest
         s.history.record(seq: 2, ts: s.clock.now(), changedRect: [0, 0, 1280, 800], display: display)
+        // Ordinary non-sensitive scroll does not bounce on pixel churn
+        let ordinary = try await send([
+            "cmd_id": "sc0", "line": "scroll 640 400 0 5", "mode": "drive",
+            "frame_seq": 1, "epoch": 0, "confirm_handoff": true,
+        ], to: s)
+        #expect(ordinary.ok && !poster.log.isEmpty)
+        poster.clear()
+
+        // Sensitive scroll still strictly checks ROI pixel mutation before dispatch
         let out = try await send([
             "cmd_id": "sc1", "line": "scroll 640 400 0 5", "mode": "drive",
-            "frame_seq": 1, "epoch": 0, "confirm_handoff": true,
+            "frame_seq": 1, "epoch": 0, "confirm_handoff": true, "sensitive_intent": true,
         ], to: s)
         #expect(!out.ok && out.error == "stale_target")
         #expect(poster.log.isEmpty)

@@ -236,28 +236,41 @@ public final class SecureFieldMask: @unchecked Sendable {
             return .hold(.noBounds)
         case .unknown:
             let effectiveDetail = focusDetail == .none ? .unknown : focusDetail
-            if Self.isTransientProberDetail(effectiveDetail) {
-                if isSecureInput() {
-                    invalidateActiveWebPage()
-                } else if let frontPID, frontPID > 0 {
-                    lock.withLock {
-                        proberBackoffUntilByPID[frontPID] = now() + Self.proberScanBackoff
-                    }
-                }
-            } else {
+            if isSecureInput() {
                 invalidateActiveWebPage()
+                setHoldDetail(.secureInput)
+                return .hold(.focusedUnknown)
             }
-            setHoldDetail(effectiveDetail)
-            return .hold(.focusedUnknown)
+            if Self.isTransientProberDetail(effectiveDetail), let frontPID, frontPID > 0 {
+                lock.withLock {
+                    proberBackoffUntilByPID[frontPID] = now() + Self.proberScanBackoff
+                }
+            }
+            // Fail-open when Secure Event Input is NOT active and Accessibility is trusted:
+            // never freeze the whole screen on transient AX timeouts or non-AX apps/games,
+            // while still applying all cached per-PID password masks and running background scans.
+            out = []
         case .hiddenPage:
-            invalidateActiveWebPage()
-            setHoldDetail(.webEmptyPage)
-            return .hold(.webPageHidden)
+            if isSecureInput() {
+                invalidateActiveWebPage()
+                setHoldDetail(.secureInput)
+                return .hold(.webPageHidden)
+            }
+            // Canvas / empty AXWebArea without Secure Event Input: keep background scans running
+            // and apply cached masks instead of freezing the entire shared display.
+            out = []
         case .noAccess:
             invalidateActiveWebPage()
             let trustedNow = isTrusted(fresh: true)
             setHoldDetail(trustedNow ? (focusDetail == .none ? .apiDisabled : focusDetail) : .apiDisabled)
-            return trustedNow ? .hold(.focusedUnknown) : .hold(.noAccess)
+            if !trustedNow {
+                return .hold(.noAccess)
+            }
+            if isSecureInput() {
+                setHoldDetail(.secureInput)
+                return .hold(.focusedUnknown)
+            }
+            out = []
         }
         var targetPIDs: [pid_t] = []
         func appendUnique(_ candidate: pid_t) {
@@ -293,7 +306,6 @@ public final class SecureFieldMask: @unchecked Sendable {
         }
         let targetSet = Set(targetPIDs)
         let ownPID = getpid()
-        let shouldWaitUnseen = waitForUnseen ?? (!customBackground && initialScanWait > 0)
         var known: [CGRect] = []
         var duePIDs: [pid_t] = []
         var unseenPIDs: [pid_t] = []
@@ -330,29 +342,8 @@ public final class SecureFieldMask: @unchecked Sendable {
             }
         }
         lock.unlock()
-        let unseenSet = Set(unseenPIDs)
-        let initialGroup = shouldWaitUnseen && !unseenPIDs.isEmpty ? DispatchGroup() : nil
         for pid in duePIDs {
-            let trackInitial = initialGroup != nil && unseenSet.contains(pid)
-            scheduleBackgroundScan(pid: pid, initialGroup: trackInitial ? initialGroup : nil)
-        }
-        if let initialGroup {
-            _ = initialGroup.wait(timeout: .now() + max(0, initialScanWait))
-            var holdForUnseen = false
-            lock.lock()
-            let afterT = now()
-            for pid in unseenPIDs {
-                if let fresh = lastByPID[pid] {
-                    known += fresh.rects
-                } else if let started = unseenFirstSeenByPID[pid], afterT - started < initialScanGrace {
-                    holdForUnseen = true
-                }
-            }
-            lock.unlock()
-            if holdForUnseen {
-                setHoldDetail(.windowScanPending)
-                return .hold(.windowScanPending)
-            }
+            scheduleBackgroundScan(pid: pid, initialGroup: nil)
         }
         if let pageHold { return .hold(pageHold) }
         setHoldDetail(.none)
@@ -510,23 +501,21 @@ public final class SecureFieldMask: @unchecked Sendable {
             }
         }
         guard let cached else {
-            setHoldDetail(.webPageUnchecked)
-            return .webFieldUnknown
+            // Background page check was just scheduled; never freeze the whole screen
+            // while waiting for the first scan when Secure Event Input is not active.
+            setHoldDetail(.none)
+            return nil
         }
         switch cached.result {
-        case .clean:
-            if age < pageTTL { return nil }
-            setHoldDetail(.webPageExpired)
-            return .webFieldUnknown
-        case .capped:
-            setHoldDetail(.webPageCapped)
-            return age < 1.0 ? .webPageTooLarge : .webFieldUnknown
         case .found:
+            // Confirmed password field on this web page with unknown focus: hold fail-closed.
             setHoldDetail(.webPageFound)
             return .webFieldUnknown
-        case .failed:
-            setHoldDetail(.webPageFailed)
-            return .webFieldUnknown
+        case .clean, .capped, .failed:
+            // Never freeze the entire screen solely because a web DOM is large, expired, or
+            // transiently failed AX traversal when Secure Event Input is not active.
+            setHoldDetail(.none)
+            return nil
         }
     }
 

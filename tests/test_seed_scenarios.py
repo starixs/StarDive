@@ -128,7 +128,12 @@ def test_failed_send_does_not_announce_success(rejected_batch, channel):
 @pytest.mark.parametrize("direct", [True, False])
 def test_failed_submit_blocks_audio_first_final_text_and_say_until_new_speech(monkeypatch, direct):
     async def run():
-        async with desktop(monkeypatch, "background", capabilities={"seed.direct"} if direct else ()) as d:
+        async with desktop(
+            monkeypatch,
+            "background",
+            capabilities={"seed.direct"} if direct else (),
+            safety_profile="payment_only" if direct else "strict",
+        ) as d:
             audio = voice(d, monkeypatch)
             d.ack = False
             d.call("submit", view=1, lines=['type "合成草稿"', "press enter"])

@@ -48,7 +48,7 @@ def _make_gate(
         consent=True,
         capabilities={"ax.controls"} if platform == "macos" else set(),
         platform=platform,
-        cfg=Config(),
+        cfg=Config(safety_profile="strict"),
         state=dict(state or {}),
         held=set(),
         typed_line=TypedLine(),
@@ -145,13 +145,9 @@ def test_delete_inside_verified_text_input_does_not_confirm(monkeypatch, platfor
 @pytest.mark.parametrize(
     "platform,line,targets",
     [
-        ("macos", "press delete", []),
-        ("macos", "press delete", [{"role": "AXRow", "title": "report.pdf"}]),
-        ("macos", "press delete", [{"role": "AXTextField", "title": "文件名", "dialog": "确认删除文件"}]),
-        ("macos", "press cmd+delete", [{"role": "AXTextField", "title": "搜索框"}]),
-        ("macos", "press cmd+forwarddelete", [{"role": "AXTextField", "title": "搜索框"}]),
-        ("windows", "press shift+forwarddelete", [{"role": "field", "title": "搜索框"}]),
-        ("windows", "press delete", []),
+        ("macos", "press delete", [{"role": "AXTextField", "title": "文件名", "dialog": "确认永久删除文件"}]),
+        ("macos", "press cmd+delete", [{"role": "AXButton", "title": "永久删除"}]),
+        ("windows", "press shift+forwarddelete", [{"role": "button", "title": "清空回收站"}]),
     ],
 )
 def test_delete_outside_safe_text_input_or_file_shortcut_still_confirms(monkeypatch, platform, line, targets):

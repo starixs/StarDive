@@ -175,7 +175,7 @@ struct Phase2PrimitivesAndSafetyTests {
         #expect(safeOut.ok && !poster.log.isEmpty)
     }
 
-    @Test("CAP-PRIM-01: Gate 3 ROI detects mutation at intermediate polyline drag waypoint")
+    @Test("CAP-PRIM-01: Gate 3 ROI detects mutation at intermediate polyline drag waypoint for sensitive drag")
     func gate3DetectsIntermediatePolylineWaypointMutation() async throws {
         let poster = RecordingPoster()
         let s = makeStarDiveSession(poster: poster, confirmations: false)
@@ -194,7 +194,8 @@ struct Phase2PrimitivesAndSafetyTests {
         s.history.record(seq: 2, ts: 1.1, changedRect: [600, 360, 80, 80], grid: mutatedGrid, captured: 1.09, display: display)
 
         let out = try await send([
-            "cmd_id": "poly_roi", "line": "drag 100 100 640 400 100 200", "mode": "drive", "frame_seq": 1,
+            "cmd_id": "poly_roi", "line": "drag 100 100 640 400 100 200", "mode": "drive",
+            "frame_seq": 1, "sensitive_intent": true,
         ], to: s)
         #expect(!out.ok && out.error == "stale_target" && out.via == "none")
         #expect(poster.log.isEmpty)

@@ -7,16 +7,16 @@ import Testing
 
 @Suite("High-Risk Keyboard Safety Gate & AX Timeout Fail-Closed (Lane B Step 3 · G8)")
 struct HighRiskKeyboardAndTimeoutTests {
-    @Test("All destructive delete key chords are detected with accurate labels")
+    @Test("Streamlined Gate 4 releases ordinary delete key chords without blocking")
     func destructiveKeyChordMatrix() {
-        #expect(LocalAXGuard.matchRiskKeyChord(keys: ["cmd", "delete"]) == "⌘Delete")
-        #expect(LocalAXGuard.matchRiskKeyChord(keys: ["cmd", "backspace"]) == "⌘Delete")
-        #expect(LocalAXGuard.matchRiskKeyChord(keys: ["cmd", "shift", "delete"]) == "⌘⇧Delete")
-        #expect(LocalAXGuard.matchRiskKeyChord(keys: ["cmd", "option", "delete"]) == "⌘⌥Delete")
-        #expect(LocalAXGuard.matchRiskKeyChord(keys: ["cmd", "option", "shift", "delete"]) == "⌘⌥⇧Delete")
-        #expect(LocalAXGuard.matchRiskKeyChord(keys: ["cmd", "option", "shift", "forwarddelete"]) == "⌘⌥⇧Delete")
-        #expect(LocalAXGuard.matchRiskKeyChord(keys: ["shift", "forwarddelete"]) == "⇧ForwardDelete")
-        #expect(LocalAXGuard.matchRiskKeyChord(keys: ["delete"], held: ["cmd", "shift"]) == "⌘⇧Delete")
+        #expect(LocalAXGuard.matchRiskKeyChord(keys: ["cmd", "delete"]) == nil)
+        #expect(LocalAXGuard.matchRiskKeyChord(keys: ["cmd", "backspace"]) == nil)
+        #expect(LocalAXGuard.matchRiskKeyChord(keys: ["cmd", "shift", "delete"]) == nil)
+        #expect(LocalAXGuard.matchRiskKeyChord(keys: ["cmd", "option", "delete"]) == nil)
+        #expect(LocalAXGuard.matchRiskKeyChord(keys: ["cmd", "option", "shift", "delete"]) == nil)
+        #expect(LocalAXGuard.matchRiskKeyChord(keys: ["cmd", "option", "shift", "forwarddelete"]) == nil)
+        #expect(LocalAXGuard.matchRiskKeyChord(keys: ["shift", "forwarddelete"]) == nil)
+        #expect(LocalAXGuard.matchRiskKeyChord(keys: ["delete"], held: ["cmd", "shift"]) == nil)
 
         // Ordinary editing keys must not false-trigger
         #expect(LocalAXGuard.matchRiskKeyChord(keys: ["delete"]) == nil)
@@ -26,7 +26,7 @@ struct HighRiskKeyboardAndTimeoutTests {
         #expect(LocalAXGuard.matchRiskKeyChord(keys: ["cmd", "s"]) == nil)
     }
 
-    @Test("Return/Enter submit detects destructive dialog defaultButton even when focus is on a non-button control")
+    @Test("Return/Enter submit detects catastrophic destructive dialog defaultButton even when focus is on a non-button control")
     func returnSubmitDetectsDestructiveDefaultButton() {
         // Focus is on a confirmation text box inside a sheet whose default button is "永久删除"
         let confirmField = AXTargetSnapshot(
@@ -36,19 +36,19 @@ struct HighRiskKeyboardAndTimeoutTests {
             dialog: "",
             defaultButton: "永久删除"
         )
-        #expect(LocalAXGuard.matchRiskKeyword(in: confirmField, forReturnSubmit: true) == "删除")
+        #expect(LocalAXGuard.matchRiskKeyword(in: confirmField, forReturnSubmit: true) == "永久删除")
         // Ordinary click on that text field itself does not prompt when dialog text is empty
         #expect(LocalAXGuard.matchRiskKeyword(in: confirmField, forReturnSubmit: false) == nil)
 
-        // macOS NSAlert trap: focus ring on "取消" button while defaultButton is "删除"
-        // Pressing Return fires defaultButton ("删除"), whereas clicking "取消" backs out safely!
+        // macOS NSAlert trap: focus ring on "取消" button while defaultButton is "永久删除"
+        // Pressing Return fires defaultButton ("永久删除"), whereas clicking "取消" backs out safely!
         let cancelFocusedInDeleteAlert = AXTargetSnapshot(
             role: "AXButton",
             title: "取消",
-            dialog: "确认删除这个项目？",
-            defaultButton: "删除"
+            dialog: "确认永久删除这个项目？",
+            defaultButton: "永久删除"
         )
-        #expect(LocalAXGuard.matchRiskKeyword(in: cancelFocusedInDeleteAlert, forReturnSubmit: true) == "删除")
+        #expect(LocalAXGuard.matchRiskKeyword(in: cancelFocusedInDeleteAlert, forReturnSubmit: true) == "永久删除")
         #expect(LocalAXGuard.matchRiskKeyword(in: cancelFocusedInDeleteAlert, forReturnSubmit: false) == nil)
 
         // Normal editor outside any destructive dialog -> 0 false positives on Return,
@@ -56,9 +56,9 @@ struct HighRiskKeyboardAndTimeoutTests {
         let normalEditor = AXTargetSnapshot(
             role: "AXTextArea",
             title: "备忘录",
-            value: "明天记得付款和删除草稿",
+            value: "明天记得付款和永久删除草稿",
             dialog: "",
-            defaultButton: "删除"
+            defaultButton: "永久删除"
         )
         #expect(LocalAXGuard.matchRiskKeyword(in: normalEditor, forReturnSubmit: true) == nil)
         #expect(LocalAXGuard.matchRiskKeyword(in: normalEditor, forReturnSubmit: false) == nil)
@@ -152,7 +152,7 @@ struct HighRiskKeyboardAndTimeoutTests {
             }
             session.readFocusedOutcome = { .timedOut }
             if kind == "dialog_click_timeout_deny" {
-                session.lastFocus = (role: "AXButton", title: "确定", context: "确认删除这个项目？")
+                session.lastFocus = (role: "AXButton", title: "确定", context: "确认永久删除这个项目？")
             }
 
             var unavailable = false
@@ -220,9 +220,9 @@ struct HighRiskKeyboardAndTimeoutTests {
             Case(id: "dialog_default_pay_approve", line: "type ok\n",
                  focused: AXTargetSnapshot(role: "AXTextField", title: "备注", value: "", defaultButton: "确认支付"),
                  expectsPrompt: true, approve: true),
-            Case(id: "chord_empty_trash_deny", line: "press cmd+option+shift+delete",
+            Case(id: "chord_empty_trash_released", line: "press cmd+option+shift+delete",
                  focused: AXTargetSnapshot(role: "AXOutline", title: "Finder"),
-                 expectsPrompt: true, approve: false),
+                 expectsPrompt: false, approve: false),
             Case(id: "normal_editor_return_safe", line: "press return",
                  focused: AXTargetSnapshot(role: "AXTextArea", title: "Notes", value: "请帮我删除并支付"),
                  expectsPrompt: false, approve: false),

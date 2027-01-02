@@ -881,6 +881,101 @@
           "clients/core/tests/client_contract.rs"
         ]
       }
+    },
+    {
+      "id": "CAP-AGENTOS-03",
+      "area": "safety",
+      "rule": "R-AGENTOS-03",
+      "summary": "StarDive native slow-brain Harness (`NativeSlowBrainEngine`, default in `Session.ensure_agent_os` with `STARDIVE_SLOW_BRAIN_ENGINE=codex` fallback), unified dual-edition streaming tool-calling layer (`tool_stream.py` with `slow_brain_provider` / `raixis:star-slow-auto` protected in `CWD_CONFIG_UNTRUSTED` and official-build Raixis-only validation + sanitized `X-StarDive-*` routing headers), model-agnostic workspace/shell/artifact/web/desktop tools over `ObservedDesktopToolGate`, three-tier progressive Skill Engine (`ppt-deck`, `video-edit`), Personal Agent Step-0 `PreFlightAlignment` (`UserProfile` + `USER.md` purged on `purge_all`), and Sidecar `SlowBrainHost` 5-level concurrent input routing across voice and text with zero wire schema changes across macOS and Windows.",
+      "brain": {
+        "code": [
+          "src/freefall/config.py",
+          "src/freefall/raixis_auth.py",
+          "src/freefall/providers/tool_stream.py",
+          "src/freefall/stardive/engines/__init__.py",
+          "src/freefall/stardive/engines/host.py",
+          "src/freefall/stardive/engines/native/engine.py",
+          "src/freefall/stardive/engines/native/tools.py",
+          "src/freefall/stardive/engines/native/skills.py",
+          "src/freefall/stardive/engines/native/preflight.py",
+          "src/freefall/stardive/engines/native/context_budget.py",
+          "src/freefall/stardive/agent_os/memory_scope.py",
+          "src/freefall/stardive/agent_os/store.py",
+          "src/freefall/stardive/slow_brain.py",
+          "src/freefall/live/qwen_direct.py",
+          "src/freefall/live/qwen_native_vad.py",
+          "src/freefall/server/session.py"
+        ],
+        "tests": [
+          "tests/test_tool_stream.py",
+          "tests/test_slow_brain_skills_and_preflight.py",
+          "tests/test_native_slow_brain.py",
+          "tests/test_slow_brain_host.py",
+          "tests/test_native_slow_brain_integration.py",
+          "tests/test_client_contract.py"
+        ]
+      },
+      "macos": {
+        "status": "implemented",
+        "code": [
+          "app/Sources/FreefallClient/ClientSession.swift"
+        ],
+        "tests": [
+          "app/Tests/FreefallClientTests/ClientContractClientTests.swift"
+        ]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": [
+          "clients/core/src/session.rs"
+        ],
+        "tests": [
+          "clients/core/tests/client_contract.rs"
+        ]
+      }
+    },
+    {
+      "id": "CAP-AGENTOS-04",
+      "area": "safety",
+      "rule": "R-AGENTOS-04",
+      "summary": "Streamlined symmetric payment_only safety baseline across Brain, macOS, and Windows: Config.safety_profile & resolve_risk_profile default to payment_only with zero-latency local decider; Gate 4 (action_approval.py / LocalAXGuard.swift / ax_guard.rs / ax_guard_cases.json AXG-01..40) narrows strictly to payment/financial/tipping/virtual-currency + catastrophic irreversible destruction while releasing ordinary send/soft-delete/shortcut chords; Gate 3 64x64 ROI pixel veto applies strictly to confirmed-retry, sensitive_intent, and high-risk dialogs on both macOS and Windows so animated pages never bounce; macOS SecureFieldMask eliminates false full-screen freezes while preserving 0 ms holds on !isTrusted(), .noBounds, isSecureInput(), and .webPageFound plus 0 ms local password-rect masking.",
+      "brain": {
+        "code": [
+          "src/freefall/config.py",
+          "src/freefall/safety/gate.py",
+          "src/freefall/server/session.py",
+          "src/freefall/server/action_approval.py"
+        ],
+        "tests": [
+          "tests/test_action_approval_zh_delete.py",
+          "tests/test_terminal_and_delete_approval.py",
+          "tests/test_client_contract.py"
+        ]
+      },
+      "macos": {
+        "status": "implemented",
+        "code": [
+          "app/Sources/FreefallClient/LocalAXGuard.swift",
+          "app/Sources/FreefallClient/ClientSession.swift",
+          "app/Sources/FreefallClient/SecureFieldMask.swift"
+        ],
+        "tests": [
+          "app/Tests/FreefallClientTests/LocalAXGuardTests.swift",
+          "app/Tests/FreefallClientTests/SecureFieldMaskTests.swift",
+          "app/Tests/FreefallClientTests/ClientContractClientTests.swift"
+        ]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": [
+          "clients/core/src/ax_guard.rs",
+          "clients/core/src/session.rs"
+        ],
+        "tests": [
+          "clients/core/tests/client_contract.rs",
+          "clients/core/tests/session_fake.rs"
+        ]
+      }
     }
   ]
 }

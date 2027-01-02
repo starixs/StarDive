@@ -1561,12 +1561,43 @@ class QwenNativeVadDuplex:
                 allow_short_barge_in=allow_short_barge_in,
             )
             return
-        # Active slow-brain task (e.g. Codex deliverable generation): inject near-field
-        # user supplements/corrections (`steer` or `follow_up`) directly into `turn/steer`
-        # instead of dropping them via `barge_in_followup_absorbed` or interrupting the task.
+        # Active slow-brain task (native Harness or Codex): route concurrent voice via the shared
+        # 5-level deterministic priority classifier (QUERY_PROGRESS / FAST_BRAIN_PREEMPT / STEER_SLOW_BRAIN).
         if active_sb is not None and sb_engine is not None and decision.branch in ("steer", "follow_up"):
+            from pathlib import Path
+
+            from freefall.stardive.engines.host import (
+                ActiveSlowBrainRun,
+                ConcurrentInputAction,
+                classify_concurrent_input,
+            )
+
             probed_text = (text or "").strip()
             self._release_barge_hold(c)
+            sb_host = getattr(a.s, "slow_brain_host", None)
+            eff_run = (
+                sb_host.active_run
+                if (sb_host is not None and sb_host.active_run is not None)
+                else ActiveSlowBrainRun(
+                    task=active_sb,
+                    raw_utterance=active_sb.goal,
+                    workdir=Path("."),
+                    status="running",
+                    milestone=active_sb.milestone or "正在制作中…",
+                )
+            )
+            c_action = classify_concurrent_input(probed_text, active_run=eff_run)
+            if c_action == ConcurrentInputAction.QUERY_PROGRESS:
+                prog_msg = (
+                    sb_host.query_progress()
+                    if (sb_host is not None and sb_host.active_run is not None)
+                    else f"还在制作中，当前进度：{eff_run.milestone}"
+                )
+                if not a._closed and not a.s.stopping:
+                    with suppress(Exception):
+                        await a._emit_reply(prog_msg, text_input=False)
+                await self._discard(c, "barge_in_slow_brain_progress")
+                return
             if probed_text and not contains_sensitive_secret(probed_text) and hasattr(sb_engine, "steer_task"):
                 steered = False
                 try:

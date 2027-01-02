@@ -1584,13 +1584,13 @@ fn final_review_gate_vetoes_stale_epoch_and_annotations_and_respects_confirm_ris
     assert_eq!(r[0]["error"], "local_ax_guard_cancelled");
     assert!(h.posted.borrow().is_empty());
 
-    // Gate 3 blocks click when 64x64 ROI mutated.
+    // Gate 3 blocks sensitive click when 64x64 ROI mutated.
     *risk_outcome.borrow_mut() = AxReadOutcome::Empty;
     *mutated.borrow_mut() = true;
     let r = command(
         &mut brain,
         &mut c,
-        json!([{"cmd_id": "roi1", "line": "click 100 100", "frame_seq": 1, "mode": "drive", "epoch": 1}]),
+        json!([{"cmd_id": "roi1", "line": "click 100 100", "frame_seq": 1, "mode": "drive", "epoch": 1, "sensitive_intent": true}]),
     );
     assert_eq!(r[0]["ok"], false);
     assert_eq!(r[0]["error"], "stale_target");
@@ -1841,8 +1841,42 @@ fn tdd_zero_delivery_always_populates_observed_and_keyboard_runs_without_frame()
 
 #[test]
 fn tdd_confirm_handoff_retry_with_handoff_flag_and_without_owner_token_succeeds() {
+    struct PayButtonAx;
+    impl freefall_client_core::backend::Accessibility for PayButtonAx {
+        fn tree(
+            &mut self,
+            _: freefall_client_core::privacy::TargetBinding,
+            _: [f64; 4],
+            _: [u32; 2],
+        ) -> Result<Vec<freefall_client_core::privacy::AxNode>, String> {
+            Ok(Vec::new())
+        }
+        fn act(
+            &mut self,
+            _: freefall_client_core::privacy::TargetBinding,
+            _: &freefall_client_core::protocol::AxElement,
+            _: &freefall_client_core::backend::AxAction,
+        ) -> Result<&'static str, String> {
+            Ok("ax")
+        }
+        fn review_point(
+            &mut self,
+            _: f64,
+            _: f64,
+            _: Option<freefall_client_core::privacy::TargetBinding>,
+        ) -> freefall_client_core::ax_guard::AxReadOutcome {
+            freefall_client_core::ax_guard::AxReadOutcome::Resolved(
+                freefall_client_core::ax_guard::AxTargetSnapshot {
+                    role: "Button".into(),
+                    title: "立即支付".into(),
+                    ..Default::default()
+                },
+            )
+        }
+    }
     let (client_end, brain_end) = mem_pair();
-    let (backends, h) = fakes::backends();
+    let (mut backends, h) = fakes::backends();
+    backends.ax = Box::new(PayButtonAx);
     let mut cfg = ClientConfig::new("stardive-oss/0.1");
     cfg.mode = Mode::Drive;
     cfg.confirm = ConfirmPolicy::Defer;
@@ -1852,13 +1886,13 @@ fn tdd_confirm_handoff_retry_with_handoff_flag_and_without_owner_token_succeeds(
     c.capture_once().unwrap();
     while !brain.idle() {}
 
-    // Ctrl+Return triggers Gate 4 send-chord review and issues a `cfm_` token even without owner_token.
+    // Clicking a payment button triggers Gate 4 review and issues a `cfm_` token even without owner_token.
     let first = command(
         &mut brain,
         &mut c,
         json!([{
-            "cmd_id": "send1",
-            "line": "press ctrl+return",
+            "cmd_id": "pay1",
+            "line": "click 100 100",
             "frame_seq": 1,
             "mode": "drive",
             "epoch": 1,
@@ -1876,8 +1910,8 @@ fn tdd_confirm_handoff_retry_with_handoff_flag_and_without_owner_token_succeeds(
         &mut brain,
         &mut c,
         json!([{
-            "cmd_id": "send2",
-            "line": "press ctrl+return",
+            "cmd_id": "pay2",
+            "line": "click 100 100",
             "frame_seq": 1,
             "mode": "drive",
             "epoch": 2,
@@ -1886,7 +1920,7 @@ fn tdd_confirm_handoff_retry_with_handoff_flag_and_without_owner_token_succeeds(
         }]),
     );
     assert_eq!(retry[0]["ok"], json!(true), "{retry:?}");
-    assert_eq!(h.posted.borrow().len(), 4);
+    assert!(!h.posted.borrow().is_empty());
 }
 
 #[test]

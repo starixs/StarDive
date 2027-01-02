@@ -38,7 +38,7 @@
       "id": "AXG-05/safe-cancel-in-delete-dialog-allowed",
       "rule": "R-G4-02",
       "kind": "target",
-      "snapshot": { "role": "AXButton", "title": "取消", "dialog": "确认删除该文件？" },
+      "snapshot": { "role": "AXButton", "title": "取消", "dialog": "确认永久删除该文件？" },
       "for_return_submit": false,
       "expect_risk": false
     },
@@ -46,7 +46,7 @@
       "id": "AXG-06/generic-ok-in-delete-dialog-requires-confirm",
       "rule": "R-G4-03",
       "kind": "target",
-      "snapshot": { "role": "AXButton", "title": "确定", "dialog": "确认删除该项目？" },
+      "snapshot": { "role": "AXButton", "title": "确定", "dialog": "确认永久删除该项目？" },
       "for_return_submit": false,
       "expect_risk": true
     },
@@ -54,7 +54,7 @@
       "id": "AXG-07/help-tooltip-risk-requires-confirm",
       "rule": "R-G4-05",
       "kind": "target",
-      "snapshot": { "role": "AXButton", "title": "", "help": "删除这条记录" },
+      "snapshot": { "role": "AXButton", "title": "", "help": "永久删除这条记录" },
       "for_return_submit": false,
       "expect_risk": true
     },
@@ -62,7 +62,7 @@
       "id": "AXG-08/identifier-automation-id-risk-requires-confirm",
       "rule": "R-G4-05",
       "kind": "target",
-      "snapshot": { "role": "AXButton", "title": "", "identifier": "btn-confirm-delete" },
+      "snapshot": { "role": "AXButton", "title": "", "identifier": "btn-permanently-delete" },
       "for_return_submit": false,
       "expect_risk": true
     },
@@ -73,7 +73,7 @@
       "keys": ["cmd", "delete"],
       "held": [],
       "sensitive_intent": false,
-      "expect_risk": true
+      "expect_risk": false
     },
     {
       "id": "AXG-10/shift-forwarddelete-chord-requires-confirm",
@@ -82,7 +82,7 @@
       "keys": ["shift", "forwarddelete"],
       "held": [],
       "sensitive_intent": false,
-      "expect_risk": true
+      "expect_risk": false
     },
     {
       "id": "AXG-11/plain-backspace-not-a-client-gate4-risk-chord",
@@ -99,7 +99,7 @@
       "kind": "send_chord",
       "keys": ["cmd", "return"],
       "held": [],
-      "expect_send_chord": true
+      "expect_send_chord": false
     },
     {
       "id": "AXG-13/ax-timeout-fails-closed-on-sensitive-intent",
@@ -284,6 +284,46 @@
       "snapshot": { "role": "AXButton", "title": "编辑" },
       "for_return_submit": false,
       "expect_risk": false
+    },
+    {
+      "id": "AXG-36/zh-ordinary-send-button-allowed",
+      "rule": "R-G4-02",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "发送" },
+      "for_return_submit": false,
+      "expect_risk": false
+    },
+    {
+      "id": "AXG-37/en-ordinary-send-button-allowed",
+      "rule": "R-G4-02",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "Send Message" },
+      "for_return_submit": false,
+      "expect_risk": false
+    },
+    {
+      "id": "AXG-38/zh-ordinary-delete-button-allowed",
+      "rule": "R-G4-02",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "删除" },
+      "for_return_submit": false,
+      "expect_risk": false
+    },
+    {
+      "id": "AXG-39/zh-chat-composer-return-allowed",
+      "rule": "R-G4-02",
+      "kind": "target",
+      "snapshot": { "role": "AXTextArea", "title": "发送消息给张三" },
+      "for_return_submit": true,
+      "expect_risk": false
+    },
+    {
+      "id": "AXG-40/zh-permanent-delete-button-requires-confirm",
+      "rule": "R-G4-01",
+      "kind": "target",
+      "snapshot": { "role": "AXButton", "title": "永久删除" },
+      "for_return_submit": false,
+      "expect_risk": true
     }
   ]
 }

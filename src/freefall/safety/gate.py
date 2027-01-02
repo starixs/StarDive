@@ -2198,20 +2198,20 @@ def risk_answer(answers, name: str) -> Answer | None:
 VALID_RISK_PROFILES = frozenset({"strict", "payment_only"})
 
 
-def resolve_risk_profile(cfg: object = None, *, default: str = "strict") -> str:
-    """Resolve active safety confirmation profile (`strict` or `payment_only`).
+def resolve_risk_profile(cfg: object = None, *, default: str = "payment_only") -> str:
+    """Resolve active safety confirmation profile (`payment_only` or `strict`).
 
-    `payment_only` protects ONLY:
-      1. Payment / financial transaction / transfer / trading actions (hard confirm);
-      2. Catastrophic destructive shell/system commands (`DENY_TEXT`, hard deny).
+    `payment_only` (the default across desktop and CLI) protects ONLY:
+      1. Payment / financial transaction / transfer / trading / tipping actions (hard confirm);
+      2. Catastrophic destructive shell/system commands (`DENY_TEXT`, hard deny) and
+         irreversible destruction (e.g. permanent delete, erase/format disk, delete account).
     Outgoing messages/submits, ordinary deletes/closes, logins, and ordinary terminal commands
-    do not pop confirmation cards under `payment_only`.
+    do not pop confirmation cards under `payment_only` and require zero remote Decider calls.
 
     Precedence:
       1. Explicitly configured `cfg.safety_profile` (user config / CLI / FREEFALL_SAFETY_PROFILE);
-      2. Explicit `STARDIVE_SAFETY_PROFILE` environment variable;
-      3. App-managed desktop brain (`FREEFALL_EXIT_WITH_APP=1`) defaults to `payment_only`;
-      4. Headless CLI / unit-test fallback defaults to `strict`.
+      2. Explicit `STARDIVE_SAFETY_PROFILE` / `FREEFALL_SAFETY_PROFILE` environment variable;
+      3. Default `payment_only` (or caller's explicit `default`).
     """
     import os
 
@@ -2222,18 +2222,16 @@ def resolve_risk_profile(cfg: object = None, *, default: str = "strict") -> str:
         if isinstance(named, (set, frozenset)):
             if "safety_profile" in named:
                 raw = cfg_val
-            elif cfg_val and str(cfg_val).strip().lower() != "strict":
+            elif cfg_val and str(cfg_val).strip().lower() != "payment_only":
                 raw = cfg_val
-        elif cfg_val:
+        elif cfg_val and str(cfg_val).strip().lower() != "payment_only":
             raw = cfg_val
     if not raw:
         raw = os.environ.get("STARDIVE_SAFETY_PROFILE", "") or os.environ.get("FREEFALL_SAFETY_PROFILE", "")
-    if not raw and os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
-        raw = "payment_only"
     norm = str(raw or "").strip().lower()
     if norm in VALID_RISK_PROFILES:
         return norm
-    return default if default in VALID_RISK_PROFILES else "strict"
+    return default if default in VALID_RISK_PROFILES else "payment_only"
 
 
 _PAYMENT_BACKS_OUT = re.compile(

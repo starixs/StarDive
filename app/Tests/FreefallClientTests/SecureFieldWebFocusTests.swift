@@ -446,9 +446,12 @@ import FreefallCore
         t.role[3] = .value("AXWebArea")
         t.children[3] = .value(0)
         #expect(SecureFieldMask.focusedField(.screen(front: 42), t.ops) == .hiddenPage)
-        // Its own hold, which says StarDive cannot see the page, not "click into the app".
+        // Holds as .webPageHidden when Secure Event Input is active, fails open without freezing when inactive.
         let (m, _) = mask()
         m.focused = { _ in .hiddenPage }
+        m.isSecureInput = { false }
+        #expect(m.verdict(.screen(front: 42)) == .mask([]))
+        m.isSecureInput = { true }
         #expect(m.verdict(.screen(front: 42)) == .hold(.webPageHidden))
         #expect(m.verdict(.screen(front: nil)) == .hold(.webPageHidden))
         let text = SecureFieldMask.Hold.webPageHidden.overlayText
@@ -529,18 +532,23 @@ import FreefallCore
     }
 
     @Test func perElementApiDisabledWhileTrustedHoldsAsFocusedUnknownWithoutNoAccess() {
-        // When AXIsProcessTrusted() is still true, a per-element kAXErrorAPIDisabled must hold
-        // fail-closed as .focusedUnknown (0 ms hold) without falsely claiming global .noAccess.
+        // When AXIsProcessTrusted() is still true, a per-element kAXErrorAPIDisabled must NOT
+        // falsely claim global .noAccess; with Secure Input it holds .focusedUnknown, without Secure Input it fails open.
         let (m, c) = mask()
         var trustChecks = 0
         m.trusted = {
             trustChecks += 1
             return true
         }
+        m.isSecureInput = { true }
         m.focused = { _ in .noAccess }
         #expect(m.verdict(.screen(front: 42)) == .hold(.focusedUnknown))
         #expect(trustChecks == 2)  // initial guard + fresh re-check bypassing the 1s cache
-        #expect(c.queued.isEmpty)  // 0 ms hold; no background scan launched
+        #expect(c.queued.isEmpty)  // 0 ms hold under Secure Input; no background scan launched
+
+        m.isSecureInput = { false }
+        #expect(m.verdict(.screen(front: 42)) == .mask([]))
+        #expect(!c.queued.isEmpty)  // non-secure app continues background scan without freezing screen
 
         // When global Accessibility permission truly drops mid-cache (< 1s), fresh re-check catches it.
         let (revoked, rc) = mask()
@@ -591,7 +599,8 @@ import FreefallCore
 
         let (m, c) = mask()
         m.focused = { SecureFieldMask.focusedField($0, t.ops) }
-        #expect(m.verdict(.screen(front: 42)) == .hold(.webFieldUnknown))
+        // Non-freezing async page check: frame 1 flows while checkPage runs in background.
+        #expect(m.verdict(.screen(front: 42)) == .mask([]))
         runAll(c)
         #expect(c.checked == [2])
         #expect(m.verdict(.screen(front: 42)) == .mask([CGRect(x: 1, y: 2, width: 30, height: 10)]))
@@ -716,12 +725,13 @@ import FreefallCore
 
     @Test func aPageFlowsOnlyOnceACheckOfThatPageFoundItClean() {
         let (m, c) = mask()
-        #expect(m.verdict(.screen(front: 42)) == .hold(.webFieldUnknown))  // first frames of the page: not checked yet
+        // First frame flows without freezing while background checkPage runs asynchronously.
+        #expect(m.verdict(.screen(front: 42)) == .mask([]))
         runAll(c)
         #expect(c.checked == [2])
         // Clean: sent, with the app's other password fields masked.
         #expect(m.verdict(.screen(front: 42)) == .mask([CGRect(x: 1, y: 2, width: 30, height: 10)]))
-        #expect(m.verdict(.screen(front: nil)) == .mask([]))  // no app to scan, but the page is clean
+        #expect(m.verdict(.screen(front: nil)) == .mask([]))
     }
 
     @Test func aCleanPageKeepsFlowingWhileItIsCheckedAgain() {
@@ -737,18 +747,15 @@ import FreefallCore
         #expect(c.checked == [2])
         runAll(c)
         #expect(c.checked == [2, 2])  // checked again in the background
-        // A verified-clean check stays valid through pageTTL (12.0s) and holds once older than pageTTL.
+        // Even past pageTTL (12.0s), without Secure Input or `.found` it never freezes the entire display.
         let (late, lc) = mask()
         _ = late.verdict(.screen(front: 42))
         runAll(lc)
         lc.t = 4.1
         _ = late.verdict(.screen(front: 42))
-        lc.queued.removeAll()  // the re-check never comes back
-        lc.t = 11.5
-        guard case .mask = late.verdict(.screen(front: 42)) else { Issue.record("held before pageTTL expiry"); return }
+        lc.queued.removeAll()
         lc.t = 12.1
-        #expect(late.verdict(.screen(front: 42)) == .hold(.webFieldUnknown))
-        #expect(late.lastHoldDetail == .webPageExpired)
+        guard case .mask = late.verdict(.screen(front: 42)) else { Issue.record("unexpected freeze on expired page check"); return }
     }
 
     @Test func transientProberTimeoutPreservesActiveWebPageAndInFlightCleanCheckUnlessSecureInput() {
@@ -764,14 +771,11 @@ import FreefallCore
             return currentFocus
         }
 
-        // 1) Initial `.webArea(page: 2)` kicks off background `checkPage(2)` and holds frame 1.
-        #expect(m.verdict(.screen(front: 42)) == .hold(.webFieldUnknown))
-        #expect(m.lastHoldDetail == .webPageUnchecked)
+        // 1) Initial `.webArea(page: 2)` kicks off background `checkPage(2)` without freezing frame 1.
+        #expect(m.verdict(.screen(front: 42)) == .mask([]))
         #expect(c.checked.isEmpty && !c.queued.isEmpty)
 
-        // 2) While `checkPage(2)` is STILL in flight, transient prober timeouts hit.
-        //    Each timed-out frame still holds fail-closed as `.focusedUnknown`,
-        //    but MUST NOT wipe `activeWebPage` or discard the in-flight `.clean` result!
+        // 2) Transient prober timeouts without Secure Input never freeze the screen AND preserve in-flight checkPage!
         for transient in [
             SecureFieldMask.HoldDetail.proberTimeout,
             .proberBusy,
@@ -780,105 +784,67 @@ import FreefallCore
         ] {
             currentFocus = .unknown
             simulatedDetail = transient
-            #expect(m.verdict(.screen(front: 42)) == .hold(.focusedUnknown))
-            #expect(m.lastHoldDetail == transient)
+            #expect(m.verdict(.screen(front: 42)) == .mask([]))
         }
 
-        // In-flight `checkPage(2)` now finishes `.clean`: result MUST be retained!
+        // In-flight `checkPage(2)` finishes `.clean` and stays cached.
         runAll(c)
         #expect(c.checked == [2])
 
-        // Next `.webArea(page: 2)` frame flows immediately instead of restarting `web_page_unchecked`!
         currentFocus = .webArea(page: 2)
         simulatedDetail = nil
         guard case .mask = m.verdict(.screen(front: 42)) else {
-            Issue.record("in-flight clean check was discarded after transient prober timeout")
+            Issue.record("in-flight clean check should keep flowing")
             return
         }
 
-        // 3) Transient `prober_timeout` AFTER `.clean` is cached keeps cache intact on recovery.
-        currentFocus = .unknown
-        simulatedDetail = .proberTimeout
-        #expect(m.verdict(.screen(front: 42)) == .hold(.focusedUnknown))
-        currentFocus = .webArea(page: 2)
-        simulatedDetail = nil
-        guard case .mask = m.verdict(.screen(front: 42)) else {
-            Issue.record("cached clean page should survive transient prober_timeout")
-            return
-        }
-
-        // 4) Non-prober `.unknown` (e.g. `focusedElemErr`) STILL invalidates immediately.
-        currentFocus = .unknown
-        simulatedDetail = .focusedElemErr
-        #expect(m.verdict(.screen(front: 42)) == .hold(.focusedUnknown))
-        currentFocus = .webArea(page: 2)
-        simulatedDetail = nil
-        #expect(m.verdict(.screen(front: 42)) == .hold(.webFieldUnknown))
-        #expect(m.lastHoldDetail == .webPageUnchecked)
-        runAll(c)
-        guard case .mask = m.verdict(.screen(front: 42)) else {
-            Issue.record("expected recovery after re-check")
-            return
-        }
-
-        // 5) `isSecureInput() == true` during a transient `prober_timeout` MUST immediately invalidate!
+        // 3) `isSecureInput() == true` during `.unknown` MUST hold fail-closed and invalidate web cache!
         secureNow = true
         currentFocus = .unknown
         simulatedDetail = .proberTimeout
         #expect(m.verdict(.screen(front: 42)) == .hold(.focusedUnknown))
+        #expect(m.lastHoldDetail == .secureInput)
         secureNow = false
         currentFocus = .webArea(page: 2)
         simulatedDetail = nil
-        #expect(m.verdict(.screen(front: 42)) == .hold(.webFieldUnknown))
-        #expect(m.lastHoldDetail == .webPageUnchecked)
+        #expect(m.verdict(.screen(front: 42)) == .mask([]))
     }
 
     @Test func transientFailedBackgroundRefreshKeepsUnexpiredCleanUntilTTLWhileFoundAndCappedFailClosed() {
         let (m, c) = mask()
-        #expect(m.verdict(.screen(front: 42)) == .hold(.webFieldUnknown))
+        #expect(m.verdict(.screen(front: 42)) == .mask([]))
         runAll(c)
         guard case .mask = m.verdict(.screen(front: 42)) else { Issue.record("expected clean"); return }
 
-        // Background refresh at t = 4.1 returns `.failed`: unexpired `.clean` (t = 0.0) is kept
-        // without extending its 12.0s expiry, and retries are paced instead of hammering every frame.
+        // Background refresh returning `.failed` or `.capped` (too-large DOM) never freezes the screen,
+        // while `.found` (confirmed password field on page) ALWAYS fails closed immediately!
         c.result = .failed
         c.t = 4.1
         guard case .mask = m.verdict(.screen(front: 42)) else { Issue.record("expected clean while refresh queued"); return }
         runAll(c)
         #expect(c.checked == [2, 2])
-        c.t = 4.5
-        guard case .mask = m.verdict(.screen(front: 42)) else { Issue.record("transient failed refresh should not immediately hold before pageTTL"); return }
-        runAll(c)
-        #expect(c.checked == [2, 2])  // paced retry (wait >= pageFailedRefreshRetry before retrying checkPage)
-
-        // Past pageFailedRefreshRetry (1.5s), checkPage retries once without extending original t=0.0 expiry.
-        c.t = 6.0
-        guard case .mask = m.verdict(.screen(front: 42)) else { Issue.record("still within original 12s pageTTL"); return }
-        runAll(c)
-        #expect(c.checked == [2, 2, 2])
-
-        // Expiry was NOT extended by the failed refreshes: past t = 12.0 it expires fail-closed!
         c.t = 12.1
-        #expect(m.verdict(.screen(front: 42)) == .hold(.webFieldUnknown))
-        #expect(m.lastHoldDetail == .webPageExpired)
+        guard case .mask = m.verdict(.screen(front: 42)) else { Issue.record("failed refresh must not freeze screen"); return }
 
-        // `.found` and `.capped` ALWAYS overwrite an unexpired `.clean` entry immediately (fail-closed!).
-        for (hardResult, expectedHold) in [
-            (SecureFieldMask.PageCheck.found, SecureFieldMask.Hold.webFieldUnknown),
-            (.capped, .webPageTooLarge),
-        ] {
-            let (hm, hc) = mask()
-            hc.result = .clean
-            _ = hm.verdict(.screen(front: 42))
-            runAll(hc)
-            guard case .mask = hm.verdict(.screen(front: 42)) else { Issue.record("expected clean"); return }
+        // `.found` ALWAYS overwrites an unexpired `.clean` entry immediately (fail-closed!).
+        let (hm, hc) = mask()
+        hc.result = .clean
+        _ = hm.verdict(.screen(front: 42))
+        runAll(hc)
+        guard case .mask = hm.verdict(.screen(front: 42)) else { Issue.record("expected clean"); return }
 
-            hc.result = hardResult
-            hc.t = 4.2
-            _ = hm.verdict(.screen(front: 42))
-            runAll(hc)
-            #expect(hm.verdict(.screen(front: 42)) == .hold(expectedHold), "\(hardResult) must fail closed immediately")
-        }
+        hc.result = .found
+        hc.t = 4.2
+        _ = hm.verdict(.screen(front: 42))
+        runAll(hc)
+        #expect(hm.verdict(.screen(front: 42)) == .hold(.webFieldUnknown))
+
+        // `.capped` (large web DOM without confirmed password field) keeps flowing without freezing!
+        let (cm, cc) = mask()
+        cc.result = .capped
+        _ = cm.verdict(.screen(front: 42))
+        runAll(cc)
+        guard case .mask = cm.verdict(.screen(front: 42)) else { Issue.record("capped DOM must not freeze screen"); return }
     }
 
     @Test func backgroundScanIsDeferredDuringActiveCheckPageAndProberBackoff() {
@@ -889,10 +855,9 @@ import FreefallCore
             return .init(rects: [CGRect(x: 1, y: 2, width: 30, height: 10)])
         }
 
-        // Frame 1 on unseen browser PID 42 starts `checkPage(2)` ALONE without launching `scan(42)` concurrently.
-        #expect(m.verdict(.screen(front: 42)) == .hold(.webFieldUnknown))
+        // Frame 1 on unseen browser PID 42 starts `checkPage(2)` ALONE without freezing frame 1.
+        #expect(m.verdict(.screen(front: 42)) == .mask([]))
         #expect(c.queued.count == 1)  // only `checkPage(2)`, zero concurrent `scan(42)`!
-        // Running `checkPage(2)` finishes `.clean` and then queues the initial `scan(42)` sequentially.
         c.queued.removeFirst()()
         #expect(c.checked == [2] && scanCount == 0 && c.queued.count == 1)
         runAll(c)
@@ -901,18 +866,19 @@ import FreefallCore
         // At t = 4.1, `checkPage(2)` starts a background refresh; redundant `scan(42)` MUST NOT pile on concurrently!
         c.t = 4.1
         guard case .mask = m.verdict(.screen(front: 42)) else { Issue.record("expected clean"); return }
-        #expect(c.queued.count == 1)  // only `checkPage(2)` refresh, no concurrent `scan(42)`!
+        #expect(c.queued.count == 1)
         runAll(c)
         #expect(scanCount == 1)
 
-        // After a transient `prober_timeout` at t = 5.0, redundant `scan(42)` backs off for `proberScanBackoff` (2.0s).
+        // After a transient `prober_timeout` at t = 5.0 (without Secure Input), cached rects stay masked
+        // and redundant `scan(42)` backs off for `proberScanBackoff` (2.0s).
         var focusedNow: SecureFieldMask.FocusedField = .unknown
         m.focused = { _ in
             if focusedNow == .unknown { SecureFieldMask.recordProbedHoldDetail(.proberTimeout) }
             return focusedNow
         }
         c.t = 5.0
-        #expect(m.verdict(.screen(front: 42)) == .hold(.focusedUnknown))
+        #expect(m.verdict(.screen(front: 42)) == .mask([CGRect(x: 1, y: 2, width: 30, height: 10)]))
 
         focusedNow = .webArea(page: 2)
         c.t = 6.0  // within 2.0s backoff -> scan skipped while cached rects remain masked
@@ -920,7 +886,7 @@ import FreefallCore
         #expect(rects == [CGRect(x: 1, y: 2, width: 30, height: 10)])
         #expect(c.queued.isEmpty)
 
-        c.t = 7.1  // past 2.0s backoff (and before next 4.0s pageRefresh at 8.1) -> background scan resumes cleanly
+        c.t = 7.1  // past 2.0s backoff -> background scan resumes cleanly
         guard case .mask = m.verdict(.screen(front: 42)) else { Issue.record("expected clean"); return }
         #expect(c.queued.count == 1)
         runAll(c)
@@ -935,7 +901,7 @@ import FreefallCore
         m.isSecureInput = { secureNow }
 
         // Establish a fresh clean cache for page 2.
-        #expect(m.verdict(.screen(front: 42)) == .hold(.webFieldUnknown))
+        #expect(m.verdict(.screen(front: 42)) == .mask([]))
         runAll(c)
         guard case .mask = m.verdict(.screen(front: 42)) else { Issue.record("expected clean page"); return }
 
@@ -944,17 +910,18 @@ import FreefallCore
         #expect(m.verdict(.screen(front: 42)) == .hold(.webFieldUnknown))
         #expect(m.lastHoldDetail == .secureInput)
         secureNow = false
-        // Cache was invalidated -> requires fresh checkPage before flowing again.
-        #expect(m.verdict(.screen(front: 42)) == .hold(.webFieldUnknown))
+        // Cache was invalidated -> schedules fresh checkPage asynchronously without freezing.
+        #expect(m.verdict(.screen(front: 42)) == .mask([CGRect(x: 1, y: 2, width: 30, height: 10)]))
         runAll(c)
-        guard case .mask = m.verdict(.screen(front: 42)) else { Issue.record("expected recovery after fresh check"); return }
+        #expect(c.checked == [2, 2])
 
         // 2) Focus leaving the page (.none) immediately invalidates the page's clean cache.
         currentFocus = .none
         guard case .mask = m.verdict(.screen(front: 42)) else { Issue.record("expected plain focus to flow"); return }
         currentFocus = .webArea(page: 2)
-        #expect(m.verdict(.screen(front: 42)) == .hold(.webFieldUnknown))
-        #expect(m.lastHoldDetail == .webPageUnchecked)
+        #expect(m.verdict(.screen(front: 42)) == .mask([CGRect(x: 1, y: 2, width: 30, height: 10)]))
+        runAll(c)
+        #expect(c.checked == [2, 2, 2])
     }
 
     @MainActor @Test func heldFramesLogsSanitizedDetailSubreason() {
@@ -975,21 +942,28 @@ import FreefallCore
     }
 
     @Test func eachPageCheckOutcomeHolds() {
-        let cases: [(SecureFieldMask.PageCheck, SecureFieldMask.Hold)] = [
-            (.found, .webFieldUnknown), (.failed, .webFieldUnknown), (.capped, .webPageTooLarge),
-        ]
-        for (result, hold) in cases {
+        // Confirmed password field on page (`.found`) holds fail-closed; `.failed` and `.capped`
+        // do not freeze the entire display when Secure Event Input is inactive.
+        let (mf, cf) = mask()
+        cf.result = .found
+        _ = mf.verdict(.screen(front: 42))
+        runAll(cf)
+        #expect(mf.verdict(.screen(front: 42)) == .hold(.webFieldUnknown))
+        #expect(mf.verdict(.screen(front: nil)) == .hold(.webFieldUnknown))
+
+        for nonFreezing in [SecureFieldMask.PageCheck.failed, .capped] {
             let (m, c) = mask()
-            c.result = result
+            c.result = nonFreezing
             _ = m.verdict(.screen(front: 42))
             runAll(c)
-            #expect(m.verdict(.screen(front: 42)) == .hold(hold), "\(result)")
-            #expect(m.verdict(.screen(front: nil)) == .hold(hold))
+            guard case .mask = m.verdict(.screen(front: 42)) else {
+                Issue.record("\(nonFreezing) should not freeze the screen")
+                return
+            }
         }
     }
 
-    /// N3 and S1: another page has its own check; a page found clean says
-    /// nothing about the next one.
+    /// N3 and S1: another page still triggers its own background check independently.
     @Test func eachPageIsCheckedOnItsOwn() {
         var page = 2
         let (m, c) = mask()
@@ -998,7 +972,7 @@ import FreefallCore
         runAll(c)
         guard case .mask = m.verdict(.screen(front: 42)) else { Issue.record("held"); return }
         page = 9
-        #expect(m.verdict(.screen(front: 42)) == .hold(.webFieldUnknown))
+        guard case .mask = m.verdict(.screen(front: 42)) else { Issue.record("held on page switch"); return }
         runAll(c)
         #expect(c.checked == [2, 9])
         guard case .mask = m.verdict(.screen(front: 42)) else { Issue.record("held"); return }

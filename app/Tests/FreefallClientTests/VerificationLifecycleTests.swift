@@ -188,14 +188,21 @@ struct VerificationLifecycleTests {
         ], to: s)
         #expect(okClick.ok, "Unchanged target on live screen must not fail stale_target at 2.2s: \(okClick.error ?? "")")
 
-        // Now mutate the center ROI (640, 400) -> MUST still reject with stale_target!
+        // Now mutate the center ROI (640, 400) -> ordinary non-sensitive click still succeeds,
+        // while sensitive_intent MUST strictly reject with stale_target!
         s.recordFrame(CapturedFrame(
             jpeg: Data([0xFF, 0xD8]), seq: 3, ts: s.clock.now(), width: 1280, height: 800,
             display: geom, changedRect: [600, 360, 80, 80], captured: s.clock.now(), lumaGrid: Self.gridWithCenterPatch()
         ))
+        let ordinaryMutated = try await send([
+            "cmd_id": "c_mutated_ordinary", "line": "click 640 400", "mode": "drive", "frame_seq": 1,
+            "target": ["x": 640, "y": 400, "display": 7],
+        ], to: s)
+        #expect(ordinaryMutated.ok)
+
         let blocked = try await send([
             "cmd_id": "c_mutated", "line": "click 640 400", "mode": "drive", "frame_seq": 1,
-            "target": ["x": 640, "y": 400, "display": 7],
+            "target": ["x": 640, "y": 400, "display": 7], "sensitive_intent": true,
         ], to: s)
         #expect(!blocked.ok && blocked.error == "stale_target")
     }

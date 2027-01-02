@@ -292,6 +292,7 @@ extension PlanningTakeoverTests {
         for (change, allowed) in [([2, 2, 14, 14], false), ([77, 77, 10, 10], false),
                                   ([65, 5, 10, 10], true), ([], true)] {
             let s = seed()
+            s.readClickOutcome = { _ in .resolved(AXTargetSnapshot(role: "AXButton", title: "画布")) }
             let map = Mapping(shotW: 100, shotH: 100, display: PointerDispatchTests.display)
             s.latest = map
             s.frames[1] = map
@@ -301,7 +302,7 @@ extension PlanningTakeoverTests {
             let gate = DispatchSemaphore(value: 0)
             s.work.async { gate.wait() }
             s.handle(Envelope(type: EventType.commands, ts: 1, data: [
-                "cmds": [["cmd_id": "drag", "line": "drag 10 10 80 80", "frame_seq": 1, "mode": "drive"]]
+                "cmds": [["cmd_id": "drag", "line": "drag 10 10 80 80", "frame_seq": 1, "mode": "drive", "sensitive_intent": true]]
             ]))
             s.history.record(seq: 2, ts: s.clock.now(), changedRect: change)
             gate.signal()

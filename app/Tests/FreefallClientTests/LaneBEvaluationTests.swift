@@ -95,6 +95,7 @@ struct LaneBEvaluationTests {
                             "frame_seq": 1,
                             "frame_ts": .number(baseTs),
                             "epoch": 0,
+                            "sensitive_intent": true,
                         ]]
                     ]))
                     await waitSessionIdle(session)
@@ -200,10 +201,13 @@ struct LaneBEvaluationTests {
                     finderSession.recordFrame(CapturedFrame(jpeg: Data(), seq: 1, ts: baseTs,
                                                             width: map.shotW, height: map.shotH,
                                                             display: map.display, changedRect: nil, captured: baseTs))
+                    finderSession.readClickOutcome = { _ in
+                        .resolved(AXTargetSnapshot(role: "AXButton", title: "永久删除"))
+                    }
                     let result = try await sendReviewCommand([
                         "confirm_handoff": true,
                         "cmd_id": .string("adv_delchord_\(round)"),
-                        "line": "press cmd+shift+delete",
+                        "line": "click 500 500",
                         "mode": "drive",
                         "frame_seq": 1,
                         "frame_ts": .number(baseTs),

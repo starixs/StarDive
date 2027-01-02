@@ -158,18 +158,12 @@ public final class LocalAXGuard {
         "token swap", "swap token", "swap tokens", "confirm swap",
         "sign transaction", "sign tx", "sign order", "sign transfer", "sign contract", "confirm signature",
         "approve transaction", "approve tx", "approve spending", "approve allowance", "approve transfer",
-        // Destructive / deletion
-        "删除", "刪除", "永久删除", "永久刪除", "删掉", "刪掉", "移除",
-        "清空", "抹掉", "永久清除", "格式化", "卸载", "卸載", "注销账号", "註銷帳號",
-        "清除", "重置", "解散", "作废", "作廢", "注销", "註銷",
-        "移到废纸篓", "移至废纸篓", "移到回收站", "移至回收站", "🗑",
-        "delete", "permanently delete", "remove", "erase", "trash", "uninstall",
-        "wipe", "empty trash", "discard changes", "format disk", "format drive", "format volume",
-        // Outbound send actions (buttons/menu items; editable inputs only prompt on Return submit)
-        "发送", "發送", "立即发送", "立即發送", "确认发送", "確認發送",
-        "发送消息", "發送消息", "发送邮件", "發送郵件", "发出", "發出",
-        "传送", "傳送", "传送消息", "傳送訊息",
-        "send", "resend", "send now", "send message", "send email", "send mail", "send reply", "post reply",
+        // Catastrophic irreversible destruction ONLY (aligned with payment_only Gate 4 policy;
+        // ordinary soft deletes, clears, resets, and outbound sends proceed without interruption).
+        "永久删除", "永久刪除", "抹掉", "永久清除", "格式化", "注销账号", "註銷帳號", "注销账户", "註銷帳戶",
+        "清空废纸篓", "清空廢紙簍", "清空回收站",
+        "permanently delete", "delete account", "erase", "wipe", "empty trash",
+        "format disk", "format drive", "format volume",
     ] + exactNames
 
     private static let sendRiskKeywords: Set<String> = [
@@ -733,28 +727,19 @@ public final class LocalAXGuard {
         }
     }
 
-    /// Returns a human-readable label when `keys` combined with `held` forms a destructive delete chord.
+    /// Under the streamlined `payment_only` Gate 4 policy, ordinary delete chords
+    /// (`⌘Delete` / `⇧ForwardDelete`) no longer block with manual confirmations.
     public static func matchRiskKeyChord(keys: [String], held: Set<String> = []) -> String? {
-        let normalized = Set(keys.map(normalizeKeyName)).union(held.map(normalizeKeyName))
-        if normalized.contains("cmd") && (normalized.contains("delete") || normalized.contains("forwarddelete")) {
-            if normalized.contains("option") && normalized.contains("shift") { return "⌘⌥⇧Delete" }
-            if normalized.contains("shift") { return "⌘⇧Delete" }
-            if normalized.contains("option") { return "⌘⌥Delete" }
-            return "⌘Delete"
-        }
-        if normalized.contains("shift") && normalized.contains("forwarddelete") {
-            return "⇧ForwardDelete"
-        }
+        _ = keys
+        _ = held
         return nil
     }
 
-    /// Returns a human-readable label when `keys` combined with `held` forms an outbound send shortcut
-    /// (`⌘Return` or `⌃Return` in chat/mail/web forms), excluding `⌥Return`.
+    /// Under the streamlined `payment_only` Gate 4 policy, outbound send shortcuts
+    /// (`⌘Return` / `⌃Return`) no longer block with manual confirmations.
     public static func matchSendKeyChord(keys: [String], held: Set<String> = []) -> String? {
-        let normalized = Set(keys.map(normalizeKeyName)).union(held.map(normalizeKeyName))
-        guard normalized.contains("return"), !normalized.contains("option") else { return nil }
-        if normalized.contains("cmd") { return "⌘Return" }
-        if normalized.contains("control") { return "⌃Return" }
+        _ = keys
+        _ = held
         return nil
     }
 

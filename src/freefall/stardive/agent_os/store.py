@@ -24,6 +24,7 @@ from freefall.stardive.agent_os.models import (
     RuleScope,
     RuleStatus,
     TaskRecord,
+    UserProfile,
 )
 from freefall.stardive.context import (
     ColdMemoryStore,
@@ -1363,6 +1364,7 @@ class AgentOSStore:
                 "os_matters",
             ):
                 self.db.execute(f"DELETE FROM {tbl}")
+            self.db.execute("DELETE FROM os_meta WHERE key = 'user_profile_enc'")
             self.db.execute(
                 "INSERT INTO os_meta (key, value) VALUES ('pending_purge_epoch', '0') "
                 "ON CONFLICT(key) DO UPDATE SET value = '0'"
@@ -1371,6 +1373,150 @@ class AgentOSStore:
             matters_root = self.markdown_dir / "matters"
             if matters_root.exists():
                 shutil.rmtree(matters_root, ignore_errors=True)
+            user_md = self.markdown_dir / "USER.md"
+            if user_md.exists():
+                try:
+                    user_md.unlink()
+                except OSError:
+                    pass
         if purge_cold_store:
             self.cold_store.purge_scope("", vacuum=False)
         return new_epoch
+
+    # ------------------------------------------------------------------
+    # Personal Agent lightweight UserProfile (USER.md bidirectional view)
+    # ------------------------------------------------------------------
+
+    def user_profile_markdown_path(self) -> Path | None:
+        if self.markdown_dir is None:
+            return None
+        return self.markdown_dir / "USER.md"
+
+    def get_user_profile(self, *, import_markdown: bool = True) -> UserProfile:
+        """Read the user's lightweight role/domain/style profile, honoring privacy_epoch."""
+        if import_markdown:
+            self.import_edited_user_profile()
+        with self._lock:
+            row = self.db.execute("SELECT value FROM os_meta WHERE key = 'user_profile_enc'").fetchone()
+            epoch = self.privacy_epoch()
+        if not row or not row[0]:
+            return UserProfile(privacy_epoch=epoch)
+        try:
+            raw = json.loads(self._open(str(row[0])))
+        except ValueError:
+            return UserProfile(privacy_epoch=epoch)
+        if not isinstance(raw, dict):
+            return UserProfile(privacy_epoch=epoch)
+        stored_epoch = int(raw.get("privacy_epoch") or 0)
+        if stored_epoch != epoch:
+            return UserProfile(privacy_epoch=epoch)
+        return UserProfile(
+            role_summary=str(raw.get("role_summary") or "").strip(),
+            work_domains=tuple(str(x).strip() for x in (raw.get("work_domains") or ()) if str(x).strip()),
+            style_preferences=tuple(str(x).strip() for x in (raw.get("style_preferences") or ()) if str(x).strip()),
+            privacy_epoch=epoch,
+            updated_at=float(raw.get("updated_at") or 0.0),
+        )
+
+    def update_user_profile(
+        self,
+        *,
+        role_summary: str | None = None,
+        work_domains: Sequence[str] | None = None,
+        style_preferences: Sequence[str] | None = None,
+        expected_privacy_epoch: int | None = None,
+    ) -> UserProfile | None:
+        """Persist sanitized lightweight Personal Agent profile fenced by `privacy_epoch`."""
+        cur = self.get_user_profile(import_markdown=False)
+        eff_role = cur.role_summary if role_summary is None else str(role_summary).strip()[:160]
+        eff_domains = (
+            cur.work_domains
+            if work_domains is None
+            else tuple(dict.fromkeys(str(x).strip()[:40] for x in work_domains if str(x).strip()))[:8]
+        )
+        eff_styles = (
+            cur.style_preferences
+            if style_preferences is None
+            else tuple(dict.fromkeys(str(x).strip()[:80] for x in style_preferences if str(x).strip()))[:8]
+        )
+        if _is_unsafe_memory_text(eff_role) or any(_is_unsafe_memory_text(x) for x in (*eff_domains, *eff_styles)):
+            return None
+        now = time.time()
+        with self._lock, self.db:
+            if not self._epoch_valid_locked(expected_privacy_epoch):
+                return None
+            epoch = self.privacy_epoch()
+            payload = {
+                "role_summary": eff_role,
+                "work_domains": list(eff_domains),
+                "style_preferences": list(eff_styles),
+                "privacy_epoch": epoch,
+                "updated_at": now,
+            }
+            sealed = self._seal(json.dumps(payload, ensure_ascii=False))
+            self.db.execute(
+                "INSERT INTO os_meta (key, value) VALUES ('user_profile_enc', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (sealed,),
+            )
+        profile = UserProfile(
+            role_summary=eff_role,
+            work_domains=eff_domains,
+            style_preferences=eff_styles,
+            privacy_epoch=epoch,
+            updated_at=now,
+        )
+        self.sync_user_profile_markdown(profile)
+        return profile
+
+    def sync_user_profile_markdown(self, profile: UserProfile | None = None) -> Path | None:
+        path = self.user_profile_markdown_path()
+        if path is None:
+            return None
+        eff = profile if profile is not None else self.get_user_profile(import_markdown=False)
+        lines = [
+            "# 个人画像（USER.md）",
+            "",
+            f"- 身份：{eff.role_summary or '（未填写）'}",
+            f"- 领域：{'、'.join(eff.work_domains) if eff.work_domains else '（未填写）'}",
+            f"- 风格：{'；'.join(eff.style_preferences) if eff.style_preferences else '（未填写）'}",
+            "",
+        ]
+        _atomic_write_text(path, "\n".join(lines))
+        return path
+
+    def import_edited_user_profile(self) -> UserProfile | None:
+        path = self.user_profile_markdown_path()
+        if path is None or not path.exists():
+            return None
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            return None
+        role: str | None = None
+        domains: list[str] | None = None
+        styles: list[str] | None = None
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if line.startswith("- 身份："):
+                val = line.split("：", 1)[1].strip()
+                role = "" if val in ("（未填写）", "(未填写)") else val
+            elif line.startswith("- 领域："):
+                val = line.split("：", 1)[1].strip()
+                domains = [] if val in ("（未填写）", "(未填写)", "") else [x.strip() for x in re.split(r"[、,，]+", val) if x.strip()]
+            elif line.startswith("- 风格："):
+                val = line.split("：", 1)[1].strip()
+                styles = [] if val in ("（未填写）", "(未填写)", "") else [x.strip() for x in re.split(r"[；;]+", val) if x.strip()]
+        if role is None and domains is None and styles is None:
+            return None
+        cur = self.get_user_profile(import_markdown=False)
+        eff_role = cur.role_summary if role is None else role
+        eff_domains = cur.work_domains if domains is None else tuple(domains)
+        eff_styles = cur.style_preferences if styles is None else tuple(styles)
+        if (eff_role, eff_domains, eff_styles) == (cur.role_summary, cur.work_domains, cur.style_preferences):
+            return cur
+        return self.update_user_profile(
+            role_summary=eff_role,
+            work_domains=eff_domains,
+            style_preferences=eff_styles,
+        )

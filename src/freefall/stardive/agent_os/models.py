@@ -290,3 +290,28 @@ class ReferenceResolution:
     ambiguous: bool = False
     candidates: tuple[ArtifactRecord, ...] = ()
     clarification_prompt: str = ""
+
+
+@dataclass(frozen=True)
+class UserProfile:
+    """Lightweight Personal Agent profile (role, domains, style) fenced by privacy_epoch."""
+
+    role_summary: str = ""
+    work_domains: tuple[str, ...] = ()
+    style_preferences: tuple[str, ...] = ()
+    privacy_epoch: int = 1
+    updated_at: float = 0.0
+
+    @property
+    def is_empty(self) -> bool:
+        return not (self.role_summary.strip() or self.work_domains or self.style_preferences)
+
+    def format_brief(self) -> str:
+        lines: list[str] = []
+        if self.role_summary.strip():
+            lines.append(f"- 身份/岗位：{self.role_summary.strip()}")
+        if self.work_domains:
+            lines.append(f"- 常做领域：{'、'.join(self.work_domains)}")
+        if self.style_preferences:
+            lines.append(f"- 表达与版式风格：{'；'.join(self.style_preferences)}")
+        return "\n".join(lines)

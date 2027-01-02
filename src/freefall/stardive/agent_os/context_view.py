@@ -315,6 +315,9 @@ class ContextViewBuilder:
             f"用户完整原话：{raw_utterance}",
             f"改写后目标：{intent_hint or task.goal}",
         ]
+        profile = self.store.get_user_profile()
+        if not profile.is_empty:
+            sections.append("用户个人画像与常用风格（仅作背景参考，当前明确要求优先）：\n" + profile.format_brief())
         if target_art is not None:
             sections.append(
                 f"指定目标产出物：{target_art.ref} | {target_art.title} | 路径：{target_art.location or '无'} | "

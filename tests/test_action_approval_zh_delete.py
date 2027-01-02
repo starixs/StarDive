@@ -16,19 +16,16 @@ from freefall.server.action_approval import (
 )
 
 DESTRUCTIVE = [
-    "清除全部数据",
-    "清除浏览数据",
-    "清除历史记录",
-    "恢复出厂重置",
-    "重置",
-    "解散群聊",
-    "作废发票",
-    "注销账户",
-    "註銷帳號",
-    "作廢發票",
+    "永久删除",
+    "永久刪除",
     "永久清除搜索记录",
-    "重置所有设置",
-    "重置密码",
+    "抹掉磁盘",
+    "格式化硬盘",
+    "注销账户",
+    "注销账号",
+    "註銷帳號",
+    "清空废纸篓",
+    "清空回收站",
 ]
 SAFE = [
     "打开设置",
@@ -39,6 +36,13 @@ SAFE = [
     "清除筛选",
     "清除缓存",
     "清除格式",
+    "删除",
+    "发送",
+    "清除全部数据",
+    "清除浏览数据",
+    "重置",
+    "解散群聊",
+    "作废发票",
     # Traditional Chinese search/filter/cache controls.
     "清除搜尋",
     "清除篩選",
@@ -77,14 +81,14 @@ def test_pixel_click_on_destructive_control_asks_for_approval(title):
 
 
 def test_generic_dialog_button_with_clear_dialog_asks_for_approval():
-    button = [dict(role="AXButton", title="确定", dialog="要清除所有内容吗？")]
+    button = [dict(role="AXButton", title="确定", dialog="要永久清除所有内容吗？")]
     assert sensitive_control(button[0]) is True
     assert needs_approval(parse_line("click 20 30"), "Task: 整理文件", "", button, set()) is True
 
 
 def test_generic_button_still_uses_a_destructive_task_intent():
     button = [dict(role="AXButton", title="确定")]
-    assert needs_approval(parse_line("click 20 30"), "Task: 帮我清除浏览数据", "", button, set()) is True
+    assert needs_approval(parse_line("click 20 30"), "Task: 帮我永久清除浏览数据", "", button, set()) is True
     assert needs_approval(parse_line("click 20 30"), "Task: 打开设置", "", button, set()) is False
 
 
@@ -139,7 +143,9 @@ def test_safe_compound_controls_stay_safe_in_click_dialog_and_task_paths(text):
 
 
 def test_reset_of_whole_settings_or_password_still_asks_for_approval():
-    for text in ("重置所有设置", "重置密码", "恢复出厂重置"):
+    # Under streamlined payment_only Gate 4, ordinary reset words stay unblocked while
+    # catastrophic account/disk wipes still confirm.
+    for text in ("注销账号", "清空废纸篓", "格式化磁盘"):
         assert sensitive(text) is True
         button = [dict(role="AXButton", title=text)]
         assert sensitive_control(button[0]) is True
@@ -379,9 +385,10 @@ def test_is_spend_intent_and_is_live_room_context_helpers():
     assert is_live_room_context("把报告送给老板") is False
     assert is_live_room_context("搜索玫瑰图片") is False
 
-    # Deletion is sensitive_intent=True but NOT a spend intent.
-    assert sensitive_intent("把文件删除") is True
-    assert is_spend_intent("把文件删除") is False
+    # Catastrophic permanent deletion is sensitive_intent=True (not spend); ordinary soft delete stays unblocked.
+    assert sensitive_intent("把文件永久删除") is True
+    assert sensitive_intent("把文件删除") is False
+    assert is_spend_intent("把文件永久删除") is False
     assert is_spend_intent("发送付款提醒") is False
     assert is_spend_intent("立即支付 ¥99") is True
     assert is_spend_intent("去抖音直播间给美女送亲吻") is True

@@ -29,36 +29,35 @@ func sendReviewCommand(_ command: [String: JSONValue], to session: ClientSession
 @Suite("LocalAXGuard ClickPacing & QwenDirect LiveProvider")
 struct LocalAXGuardTests {
     @Test func combinedButtonLabelsKeepTheirAction() {
-        for name in ["删除并关闭", "Delete closed tabs", "Disclose & Pay", "立即支付", "发红包",
-                     "发送", "立即发送", "发送并关闭", "Send", "Send & Close",
-                     "Resend email", "傳送訊息", "传送文件", "发送文件", "发送位置",
-                     "发送联系人", "发送人名片", "Send status update", "Send logs to support",
-                     "发送给朋友", "Send to Alex"] {
+        // Payment and catastrophic destruction labels require confirmation.
+        for name in ["永久删除并关闭", "Delete Account", "Disclose & Pay", "立即支付", "发红包",
+                     "格式化磁盘", "清空废纸篓", "注销账号"] {
             let button = AXTargetSnapshot(role: "AXButton", title: name)
             #expect(LocalAXGuard.matchRiskKeyword(in: button) != nil, "expected risk match for \(name)")
         }
-        // Generic labels, navigation/history views, safe compounds, and cancel/draft actions never prompt on their own.
-        for name in ["已发送", "发送记录", "发送消息记录", "发送历史", "发送设置", "发送状态",
+        // Under streamlined payment_only Gate 4, ordinary send/soft-delete buttons, navigation/history views,
+        // safe compounds, and cancel/draft actions never prompt on their own.
+        for name in ["发送", "立即发送", "发送并关闭", "Send", "Send & Close", "Resend email",
+                     "删除", "删除并关闭", "Delete closed tabs",
+                     "已发送", "发送记录", "发送消息记录", "发送历史", "发送设置", "发送状态",
                      "发送方式", "Send history", "Send settings",
                      "确认", "Confirm", "取消", "关闭", "Close", "Cancel", "Save draft", "Pay schedule",
                      "支付设置", "支付宝", "清空搜索", "Payment details"] {
             #expect(LocalAXGuard.matchRiskKeyword(in: AXTargetSnapshot(role: "AXButton", title: name)) == nil,
                     "unexpected risk match for \(name)")
         }
-        // Clicking an editable chat input box only focuses it (even inside a send dialog), while Return in a chat composer prompts.
+        // Clicking or pressing Return in chat composers, search boxes, and document editors proceeds without prompts.
         let chatInput = AXTargetSnapshot(role: "AXTextArea", title: "发送消息给张三")
         #expect(LocalAXGuard.matchRiskKeyword(in: chatInput, forReturnSubmit: false) == nil)
-        #expect(LocalAXGuard.matchRiskKeyword(in: chatInput, forReturnSubmit: true) == "发送")
+        #expect(LocalAXGuard.matchRiskKeyword(in: chatInput, forReturnSubmit: true) == nil)
         let chatFocusInsideDialog = AXTargetSnapshot(role: "AXTextArea", title: "消息", dialog: "发送消息")
         #expect(LocalAXGuard.matchRiskKeyword(in: chatFocusInsideDialog, forReturnSubmit: false) == nil)
         let baiduSupportChat = AXTargetSnapshot(role: "AXTextArea", title: "输入消息给百度客服")
-        #expect(LocalAXGuard.matchRiskKeyword(in: baiduSupportChat, forReturnSubmit: true) == "发送")
-        // Electron/web chat composers exposing placeholder text via help/AXPlaceholderValue must confirm on Return,
-        // while search fields whose placeholder mentions chat ("搜索聊天记录") stay safe and document editors stay excluded.
+        #expect(LocalAXGuard.matchRiskKeyword(in: baiduSupportChat, forReturnSubmit: true) == nil)
         let placeholderChat = AXTargetSnapshot(role: "AXTextArea", title: "", label: "", help: "发给 林清河")
         #expect(LocalAXGuard.isChatOrMailComposer(placeholderChat))
         #expect(LocalAXGuard.matchRiskKeyword(in: placeholderChat, forReturnSubmit: false) == nil)
-        #expect(LocalAXGuard.matchRiskKeyword(in: placeholderChat, forReturnSubmit: true) == "发送")
+        #expect(LocalAXGuard.matchRiskKeyword(in: placeholderChat, forReturnSubmit: true) == nil)
         let placeholderSearch = AXTargetSnapshot(role: "AXTextField", title: "", label: "", help: "搜索聊天记录")
         #expect(LocalAXGuard.isSearchOrAddressField(placeholderSearch))
         #expect(!LocalAXGuard.isChatOrMailComposer(placeholderSearch))
@@ -66,7 +65,6 @@ struct LocalAXGuardTests {
         let docWithHelp = AXTargetSnapshot(role: "AXTextArea", title: "chat_notes.md", help: "按 Enter 发送")
         #expect(!LocalAXGuard.isChatOrMailComposer(docWithHelp))
         #expect(LocalAXGuard.matchRiskKeyword(in: docWithHelp, forReturnSubmit: true) == nil)
-        // Search boxes and ordinary/document editors must never prompt on Return, even if surrounding dialog mentions send.
         let searchBox = AXTargetSnapshot(role: "AXSearchField", title: "百度搜索")
         #expect(LocalAXGuard.matchRiskKeyword(in: searchBox, forReturnSubmit: true) == nil)
         let searchInsideSendDialog = AXTargetSnapshot(role: "AXSearchField", title: "搜索", dialog: "发送消息")
@@ -76,10 +74,10 @@ struct LocalAXGuardTests {
             #expect(LocalAXGuard.matchRiskKeyword(in: docEditor, forReturnSubmit: true) == nil,
                     "unexpected Return prompt in document editor \(docTitle)")
         }
-        // A dialog mentioning payment or deletion still guards generic buttons, while Cancel backs out.
-        let deleteConfirm = AXTargetSnapshot(role: "AXButton", title: "确定", dialog: "确认删除这个文件？")
-        #expect(LocalAXGuard.matchRiskKeyword(in: deleteConfirm) == "删除")
-        let deleteCancel = AXTargetSnapshot(role: "AXButton", title: "取消", dialog: "确认删除这个文件？")
+        // A dialog mentioning payment or catastrophic deletion still guards generic buttons, while Cancel backs out.
+        let deleteConfirm = AXTargetSnapshot(role: "AXButton", title: "确定", dialog: "确认永久删除这个文件？")
+        #expect(LocalAXGuard.matchRiskKeyword(in: deleteConfirm) == "永久删除")
+        let deleteCancel = AXTargetSnapshot(role: "AXButton", title: "取消", dialog: "确认永久删除这个文件？")
         #expect(LocalAXGuard.matchRiskKeyword(in: deleteCancel) == nil)
     }
 
@@ -164,11 +162,12 @@ struct LocalAXGuardTests {
 
     @Test("Chinese clear, reset and dissolve labels confirm while search clear stays safe")
     func chineseClearResetAndDissolveKeywords() {
-        for name in ["清除全部数据", "清除浏览数据", "恢复出厂重置", "重置所有设置", "重置密码", "解散群聊", "作废发票", "注销账户", "註銷帳號", "永久清除搜索记录"] {
+        for name in ["永久删除", "永久清除搜索记录", "抹掉数据", "格式化磁盘", "注销账户", "注销账号", "註銷帳號", "清空废纸篓"] {
             let button = AXTargetSnapshot(role: "AXButton", title: name)
             #expect(LocalAXGuard.matchRiskKeyword(in: button) != nil, "expected match for \(name)")
         }
         for name in [
+            "清除全部数据", "清除浏览数据", "重置所有设置", "解散群聊", "作废发票",
             "清空搜索", "清除搜索", "清除筛选", "清除缓存", "清除搜尋", "清除篩選", "清除過濾", "清除快取",
             "重置筛选", "重置过滤", "重置搜索", "重置缩放", "重置视图", "重置排序", "重置篩選", "重置搜尋", "重置縮放", "重置視圖",
             "打开设置",
@@ -176,7 +175,7 @@ struct LocalAXGuardTests {
             let button = AXTargetSnapshot(role: "AXButton", title: name)
             #expect(LocalAXGuard.matchRiskKeyword(in: button) == nil, "unexpected match for \(name)")
         }
-        let clearConfirm = AXTargetSnapshot(role: "AXButton", title: "确定", dialog: "要清除所有内容吗？")
+        let clearConfirm = AXTargetSnapshot(role: "AXButton", title: "确定", dialog: "要永久清除所有内容吗？")
         #expect(LocalAXGuard.matchRiskKeyword(in: clearConfirm) != nil)
     }
 
@@ -228,17 +227,17 @@ struct LocalAXGuardTests {
 
     @Test("Review standalone pay buttons without matching non-destructive text")
     func standaloneButtons() {
-        for name in [" PAY ", "付款", "删除"] {
+        for name in [" PAY ", "付款", "永久删除"] {
             let button = AXTargetSnapshot(role: "AXButton", title: name, label: "Dialog action")
             let named = AXTargetSnapshot(role: "AXButton", label: name)
             #expect(LocalAXGuard.matchRiskKeyword(in: button) != nil)
             #expect(LocalAXGuard.matchRiskKeyword(in: named) != nil)
             #expect(LocalAXGuard.matchRiskKeyword(in: button, riskKeywords: []) == nil)
         }
-        for name in ["确认", "Confirm", "确认时间", "Confirm email settings", "Payment details", "Pay schedule", "保存草稿"] {
+        for name in ["删除", "发送", "确认", "Confirm", "确认时间", "Confirm email settings", "Payment details", "Pay schedule", "保存草稿"] {
             #expect(LocalAXGuard.matchRiskKeyword(in: AXTargetSnapshot(role: "AXButton", title: name)) == nil)
         }
-        #expect(LocalAXGuard.matchRiskKeyword(in: AXTargetSnapshot(role: "AXTextField", value: "删除")) == nil)
+        #expect(LocalAXGuard.matchRiskKeyword(in: AXTargetSnapshot(role: "AXTextField", value: "永久删除")) == nil)
     }
 
     @Test("Generic or icon-only targets trigger semantic fallback only when intent is sensitive")
@@ -254,12 +253,14 @@ struct LocalAXGuardTests {
 
     @Test("Destructive key chords and focus-activating keys are detected accurately")
     func keyRiskDetection() {
-        #expect(LocalAXGuard.matchRiskKeyChord(keys: ["cmd", "delete"]) != nil)
-        #expect(LocalAXGuard.matchRiskKeyChord(keys: ["cmd", "shift", "delete"]) != nil)
-        #expect(LocalAXGuard.matchRiskKeyChord(keys: ["delete"], held: ["cmd"]) != nil)
-        #expect(LocalAXGuard.matchRiskKeyChord(keys: ["shift", "forwarddelete"]) != nil)
+        // Under streamlined payment_only Gate 4, ordinary delete chords and send chords no longer block.
+        #expect(LocalAXGuard.matchRiskKeyChord(keys: ["cmd", "delete"]) == nil)
+        #expect(LocalAXGuard.matchRiskKeyChord(keys: ["cmd", "shift", "delete"]) == nil)
+        #expect(LocalAXGuard.matchRiskKeyChord(keys: ["delete"], held: ["cmd"]) == nil)
+        #expect(LocalAXGuard.matchRiskKeyChord(keys: ["shift", "forwarddelete"]) == nil)
         #expect(LocalAXGuard.matchRiskKeyChord(keys: ["delete"]) == nil)
         #expect(LocalAXGuard.matchRiskKeyChord(keys: ["cmd", "return"]) == nil)
+        #expect(LocalAXGuard.matchSendKeyChord(keys: ["cmd", "return"]) == nil)
         #expect(LocalAXGuard.needsFocusReview(.press(keys: ["return"])))
         #expect(LocalAXGuard.needsFocusReview(.press(keys: ["space"])))
         #expect(LocalAXGuard.needsFocusReview(.type(text: "ok\n")))
@@ -489,13 +490,14 @@ extension LocalAXGuardTests {
             reads += 1
             if scenario == "lost" && reads > 1 { return nil }
             return AXTargetSnapshot(role: "AXButton", title: ordinary ? "保存草稿" :
-                (scenario == "changed" && reads > 1 ? "付款" : "删除"))
+                (scenario == "changed" && reads > 1 ? "付款" : "永久删除"))
         }
         session.events.confirmationShown = { _ in Issue.record("Unexpected local confirmation") }
         let line = scenario == "double" ? "double 10 10" : (scenario == "right" ? "click 10 10 right" : "click 10 10")
         let item: [String: JSONValue] = [
             "cmd_id": "c1", "line": .string(change == nil ? line : "click 640 400"),
-            "mode": .string(config.mode.rawValue), "frame_seq": 1, "confirm_handoff": .bool(scenario != "headless")
+            "mode": .string(config.mode.rawValue), "frame_seq": 1, "confirm_handoff": .bool(scenario != "headless"),
+            "sensitive_intent": .bool(change != nil),
         ]
         if scenario == "starting" || scenario == "stopping" {
             // A blocked live session drops the command before dispatch and never issues a receipt.
@@ -620,14 +622,15 @@ extension LocalAXGuardTests {
         cmdObj["confirm_handoff"] = true
         let first = try await sendReviewCommand(cmdObj, to: session)
         #expect(overlay.model.confirm == nil)
-        let expectsPrompt = !["named_safe_sensitive", "focus_safe_enter"].contains(scenario)
+        // Under streamlined payment_only Gate 4, `cmd+delete` key chords proceed without confirmation.
+        let expectsPrompt = !["named_safe_sensitive", "focus_safe_enter", "key_chord_deny", "key_chord_approve"].contains(scenario)
         #expect((first.error == "local_ax_guard_confirm") == expectsPrompt)
-        if scenario.hasSuffix("_approve") {
+        if scenario.hasSuffix("_approve") && expectsPrompt {
             let token = try #require(first.observed["confirm_token"])
             let resumed = try await sendReviewCommand(cmdObj, to: session, token: token)
             #expect(resumed.ok)
         }
-        let expectsInput = ["icon_sensitive_approve", "named_safe_sensitive", "key_chord_approve",
+        let expectsInput = ["icon_sensitive_approve", "named_safe_sensitive", "key_chord_deny", "key_chord_approve",
                             "focus_delete_approve", "focus_safe_enter"].contains(scenario)
         #expect(poster.log.isEmpty == !expectsInput)
     }

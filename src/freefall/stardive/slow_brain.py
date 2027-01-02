@@ -426,14 +426,22 @@ def _build_multimodal_provider(spec: str, cfg: Any) -> Any | None:
 def resolve_slow_brain_provider(session: Any, *, explicit_provider: Any | None = None) -> Any | None:
     """Resolve an eligible stronger multimodal provider for narrow long-form turns.
 
-    Returns None when disabled, offline/fake (unless explicitly injected), unauthenticated,
-    or lacking credentials so callers fall back transparently to Qwen realtime.
+    Prefers explicitly configured `STARDIVE_SLOW_BRAIN_MODEL` / `cfg.slow_brain_provider` when set,
+    and falls back to `cfg.provider`. Returns None when disabled, offline/fake (unless explicitly
+    injected), unauthenticated, or lacking credentials so callers fall back transparently to Qwen realtime.
     """
     if not slow_brain_enabled():
         return None
     if explicit_provider is not None:
         return explicit_provider
     cfg = getattr(session, "cfg", None)
+    env_slow = (os.environ.get("STARDIVE_SLOW_BRAIN_MODEL") or "").strip()
+    cfg_slow = str(getattr(cfg, "slow_brain_provider", "") or "").strip() if cfg is not None else ""
+    for candidate in (env_slow, cfg_slow):
+        if candidate:
+            built = _build_multimodal_provider(candidate, cfg)
+            if built is not None:
+                return built
     spec = getattr(cfg, "provider", "") if cfg is not None else ""
     return _build_multimodal_provider(spec, cfg)
 

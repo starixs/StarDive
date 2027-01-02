@@ -166,7 +166,15 @@ def test_an_open_layer_wins_the_pixel_click_over_a_smaller_control_behind_it():
 def test_an_allowed_pixel_click_on_a_risky_control_is_still_irreversible():
     brain, _, _, _ = make('done "x"\n', platform="macos")
     brain.task = "整理下载文件夹"
-    brain.table = files_table()
     frame = brain.ring.newest()
+    # Ordinary soft delete is released under streamlined Gate 4; catastrophic irreversible delete stays irreversible.
+    brain.table = files_table()
+    assert brain._is_irreversible_action(parse_line("click 70 74"), Verdict("allow"), frame) is False
+    brain.table = parse_table(
+        payload(
+            el(4, "AXLink", "Report 01", 2, 15, h=4),
+            el(15, "AXButton", "Permanently delete", 60, 70, w=40, id="delete-button"),
+        )
+    )
     assert brain._is_irreversible_action(parse_line("click 70 74"), Verdict("allow"), frame) is True
     assert brain._is_irreversible_action(parse_line("click 4 16"), Verdict("allow"), frame) is False

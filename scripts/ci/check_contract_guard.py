@@ -73,12 +73,17 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
         "src/freefall/stardive/context.py",
         "src/freefall/stardive/agent_os/context_view.py",
         "src/freefall/stardive/agent_os/conversation.py",
+        "src/freefall/stardive/agent_os/memory_scope.py",
         "src/freefall/stardive/agent_os/models.py",
+        "src/freefall/stardive/agent_os/store.py",
         "src/freefall/stardive/agent_os/takeover_resume.py",
         "src/freefall/stardive/intent.py",  # Shared read-only intent
+        "src/freefall/stardive/engines/__init__.py",
         "src/freefall/stardive/engines/base.py",
         "src/freefall/stardive/engines/codex.py",
         "src/freefall/stardive/engines/desktop_mcp.py",
+        "src/freefall/stardive/engines/host.py",
+        "src/freefall/providers/tool_stream.py",
         "src/freefall/raixis_auth.py",
         "src/freefall/agent_trace.py",
         "src/freefall/redact.py",
@@ -152,6 +157,7 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
 
 CONTRACTED_PREFIXES: tuple[str, ...] = (
     "src/freefall/safety/",
+    "src/freefall/stardive/engines/native/",
     "clients/protocol/src/",
     "clients/core/src/session/",
     "clients/brain/gate/src/",

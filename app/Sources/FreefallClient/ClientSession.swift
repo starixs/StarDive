@@ -3535,10 +3535,12 @@ public final class ClientSession {
                 hasHighRiskDialog: knownHighRiskDialog && (focusPID == nil || recipient?.pid == focusPID)
                     && focusReadAt.map { self.clock.now() - $0 <= Self.focusHintLifetime } == true
             )
-            // Keep patch freshness enabled after confirmation: cmd.frame_seq is the fresh post-approval
-            // frame, so pre-pause caret blinks are unaffected while mouseMove->mouseDown hover hijacks are caught.
-            let validatePatch = checkPatch || (requireSharedSurfaceGuard && directPixels)
+            // Gate 3 (64x64 pixel-patch ROI veto): enforce strictly on confirmed-retry (`wasApproved`),
+            // `sensitive_intent`, or active high-risk dialogs; ordinary non-sensitive clicks rely on
+            // Gate 1 (temporal/epoch), Gate 2 (readonly/display/surfaceEpoch/recipient), and Gate 4
+            // (payment/catastrophic AX review) so animated pages never bounce with false `stale_target`.
             let strictHover = wasApproved || cmd.sensitive_intent == true || failClosedOnAXFailure
+            let validatePatch = strictHover && (checkPatch || (requireSharedSurfaceGuard && directPixels))
             var checkedSeq: UInt32?
             func evaluatePatchState(afterMove: Bool = false) -> LiveTargetState {
                 guard validatePatch else { return .unchanged }

@@ -261,10 +261,17 @@ def test_risk_question_marks_element_text_as_untrusted():
 # ----------------------------------------------------------------- server
 @asynccontextmanager
 async def client(
-    mode="background", target=None, decider="local", script=None, monkeypatch=None, modes=None, platform=None
+    mode="background",
+    target=None,
+    decider="local",
+    script=None,
+    monkeypatch=None,
+    modes=None,
+    platform=None,
+    safety_profile="strict",
 ):
     """`platform`: the client's OS in session.create; None leaves it out (the brain's own OS)."""
-    hub = Hub(Config(provider="fake", decider=decider, stt="fake:search"))
+    hub = Hub(Config(provider="fake", decider=decider, stt="fake:search", safety_profile=safety_profile))
     with socket_dir() as tmp:
         async with ws_connection(hub.websocket, tmp + "/ws") as ws:
             create = dict(mode=mode, modes=modes or ["drive", "background"])

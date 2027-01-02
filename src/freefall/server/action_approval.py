@@ -66,14 +66,13 @@ _SPEND = re.compile(
     r"購入|支払|결제|구매|\b(?:pagar|comprar|payer|acheter|bezahlen|kaufen)\b",
     re.I,
 )
+# Catastrophic irreversible destruction ONLY (aligned 1:1 with macOS LocalAXGuard and Windows ax_guard
+# under the streamlined payment_only Gate 4 policy). Ordinary soft deletes, clears, resets, and sends stay unblocked.
 _DELETE = re.compile(
-    r"[删刪](?:除|掉|去|空|了|一下|这个|掉它|$)|移除|清空(?!搜索|筛选|过滤)|抹掉|永久清除|"
-    r"清除(?!搜索|搜尋|筛选|篩選|过滤|過濾|格式|缓存|快取)|格式化|卸载|注销|註銷|"
-    r"重置(?!筛选|篩選|过滤|過濾|搜索|搜尋|缩放|縮放|视图|視圖|排序)|解散|作废|作廢|"
-    r"(?:移到|移至|放入|移入)(?:废纸篓|回收站)|🗑|"
-    r"\b(?:delet(?:e|es|ing|ion)|remove|erase|trash|uninstall|wipe|empty trash|discard changes|"
-    r"format\s+(?:disk|drive|volume))\b|"
-    r"削除|삭제|\b(?:eliminar|borrar|supprimer|löschen)\b",
+    r"永久[删刪]除|永久清除|抹掉|格式化|[註注][销銷][账賬帳][号號户戶]|"
+    r"清空(?:[废廢][纸紙]篓|回收站)|"
+    r"\b(?:permanently\s+delete|delete\s+account|erase|wipe|empty\s+trash|"
+    r"format\s+(?:disk|drive|volume))\b",
     re.I,
 )
 _GENERIC = re.compile(r"确定|確定|确认|確認|继续|繼續|是|好|提交|ok|yes|confirm|continue|submit|proceed", re.I)
@@ -138,15 +137,9 @@ def sensitive_control(el):
 
 def needs_approval(cmd, context, under, elements, keys, *, intent_sensitive=None):
     if keys & {"delete", "forwarddelete"}:
-        if "cmd" in keys or ("shift" in keys and "forwarddelete" in keys):
-            return True
-        if not elements:
-            return True
-        if sensitive(under) or any(sensitive_control(el) for el in elements):
-            return True
-        if all(str(el.get("role") or "") in TEXT_INPUT_ROLES for el in elements):
-            return False
-        return True
+        # Ordinary delete/backspace shortcuts (including Cmd+Delete / Shift+ForwardDelete) no longer
+        # block under payment_only Gate 4; only confirm when the target itself is payment or catastrophic.
+        return bool(sensitive(under) or any(sensitive_control(el) for el in elements))
     if cmd.verb in ("type", "el_type"):
         # Typing a description of a purchase is not purchasing. A line
         # break, however, can activate the current dialog.

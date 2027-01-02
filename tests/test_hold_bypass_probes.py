@@ -115,7 +115,7 @@ def wire_check(reported, lines, confirmations=True, platform="macos"):
     Listening, or a new connection) while the client reports `reported`."""
 
     async def go():
-        s = Session(Config(decider="fake", confirmations=confirmations))
+        s = Session(Config(decider="fake", confirmations=confirmations, safety_profile="strict"))
         try:
             s.mode = "background"
             s.platform = platform

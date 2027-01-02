@@ -18,13 +18,20 @@ from test_server import frame
 
 
 class Desktop:
-    def __init__(self):
+    def __init__(self, *, safety_profile: str = "payment_only"):
         self.peer = Peer()
         self.commands = []
         self.messages = []
         self.ack = True
         self.change_before_send = False
-        cfg = Config(provider=ARK_SEED, live_provider=ARK_SEED, decider="local", grounder="", stt="off")
+        cfg = Config(
+            provider=ARK_SEED,
+            live_provider=ARK_SEED,
+            decider="local",
+            grounder="",
+            stt="off",
+            safety_profile=safety_profile,
+        )
         self.s = Session(cfg, ws=SimpleNamespace(send=self.receive))
         self.s.owner = True
 
@@ -79,8 +86,16 @@ class Desktop:
 
 
 @asynccontextmanager
-async def desktop(monkeypatch, mode="drive", *, capabilities=(), spoken=True, platform=None):
-    d = Desktop()
+async def desktop(
+    monkeypatch,
+    mode="drive",
+    *,
+    capabilities=(),
+    spoken=True,
+    platform=None,
+    safety_profile: str = "payment_only",
+):
+    d = Desktop(safety_profile=safety_profile)
     monkeypatch.setenv("SEED_REALTIME_API_KEY", "offline")
     monkeypatch.setenv("ARK_API_KEY", "offline")
     monkeypatch.setattr(seed, "_Connect", AsyncMock(return_value=d.peer))
@@ -596,7 +611,7 @@ def test_cold_launch_checks_bundle_when_app_name_is_localized(monkeypatch):
 @pytest.mark.parametrize("api", ["commands", "lines"])
 def test_seed_can_open_named_app_then_waits_for_its_view(monkeypatch, api):
     async def run():
-        async with desktop(monkeypatch, "drive") as d:
+        async with desktop(monkeypatch, "drive", safety_profile="strict") as d:
             d.ack = False
             d.call("open", view=1, **{api: ['open "飞书"']})
             await until(lambda: d.commands)
@@ -658,7 +673,7 @@ def test_open_app_rejects_paths_links_injection_and_missing_client_target(monkey
 @pytest.mark.parametrize("choice", ["deny", "approve", "changed", "takeover"])
 def test_manual_confirmation_is_bound_to_the_live_action(monkeypatch, choice):
     async def run():
-        async with desktop(monkeypatch, "drive") as d:
+        async with desktop(monkeypatch, "drive", safety_profile="strict") as d:
             d.call("close", view=1, line="press cmd+w")
             await until(lambda: any(k == "confirm.request" for k, _ in d.messages))
             req = next(data for kind, data in d.messages if kind == "confirm.request")
@@ -682,7 +697,7 @@ def test_manual_confirmation_is_bound_to_the_live_action(monkeypatch, choice):
 @pytest.mark.parametrize("change", ["none", "reverted", "screen", "focus", "denied", "gap"])
 def test_live_confirmation_outlives_the_ring_only_with_continuous_target_evidence(monkeypatch, change):
     async def run():
-        async with desktop(monkeypatch, "drive") as d:
+        async with desktop(monkeypatch, "drive", safety_profile="strict") as d:
             d.call("send", view=1, lines=["press enter", "press tab"])
             await until(lambda: any(k == "confirm.request" for k, _ in d.messages))
             req = next(data for kind, data in d.messages if kind == "confirm.request")
@@ -706,7 +721,7 @@ def test_live_confirmation_outlives_the_ring_only_with_continuous_target_evidenc
 
 def test_approved_click_keeps_the_confirmation_metadata_window(monkeypatch, request):
     async def run():
-        async with desktop(monkeypatch, "drive") as d:
+        async with desktop(monkeypatch, "drive", safety_profile="strict") as d:
             s = d.s
             request.addfinalizer(s.tasks.close)
             s.displays = {0: {}}
@@ -759,7 +774,7 @@ def test_approved_send_click_uses_only_the_continuously_checked_surface(monkeypa
     from PIL import Image, ImageDraw
 
     async def run():
-        async with desktop(monkeypatch, "drive") as d:
+        async with desktop(monkeypatch, "drive", safety_profile="strict") as d:
             d.s.elements.receive(
                 dict(
                     table="t1",
@@ -981,7 +996,7 @@ def test_inspect_ignores_animation_but_cannot_authorize_changed_pixels(monkeypat
 
 def test_pixel_batch_stops_on_denial_and_checks_send_button(monkeypatch):
     async def run():
-        async with desktop(monkeypatch, "drive") as d:
+        async with desktop(monkeypatch, "drive", safety_profile="strict") as d:
             d.s.elements.receive(
                 dict(
                     table="t1",
@@ -1392,7 +1407,7 @@ def test_partial_correction_cuts_an_unfinished_batch_before_asr_final(monkeypatc
 @pytest.mark.parametrize("change", ["same", "display", "pixels", "missing"])
 def test_confirmation_waits_for_split_frame_metadata(monkeypatch, change):
     async def run():
-        async with desktop(monkeypatch, "drive") as d:
+        async with desktop(monkeypatch, "drive", safety_profile="strict") as d:
             d.s.displays = {0: {}, 1: {}}
             d.call("send", view=1, line="press enter")
             await until(lambda: any(k == "confirm.request" for k, _ in d.messages))

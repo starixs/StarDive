@@ -399,7 +399,7 @@ def test_every_frame_of_a_fake_session_validates(brain_os, monkeypatch):
 
     async def run():
         ws = FakeWS()
-        s = Session(Config(provider="fake:demo", decider="fake", stt="fake:search"), ws)
+        s = Session(Config(provider="fake:demo", decider="fake", stt="fake:search", safety_profile="strict"), ws)
         sent: list = []
         create = dict(DEFS["SessionCreate"]["examples"][0])
         create["capabilities"] = [c for c in create.get("capabilities", []) if c != "ax.elements"]

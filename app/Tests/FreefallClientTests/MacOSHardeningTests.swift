@@ -190,7 +190,7 @@ struct MacOSHardeningTests {
     @Test func axGuardDetectsHelpIdentifierAndHighRiskWindowTitleWithoutRegressingSafeControls() {
         // Icon-only button exposing risk via AXHelp or AXIdentifier.
         let helpButton = AXTargetSnapshot(role: "AXButton", help: "永久删除此项目")
-        #expect(LocalAXGuard.matchRiskKeyword(in: helpButton) == "删除")
+        #expect(LocalAXGuard.matchRiskKeyword(in: helpButton) == "永久删除")
 
         let idButton = AXTargetSnapshot(role: "AXButton", identifier: "btn_confirm_payment")
         #expect(LocalAXGuard.matchRiskKeyword(in: idButton) == "confirm payment")
@@ -207,19 +207,19 @@ struct MacOSHardeningTests {
         let sentNav = AXTargetSnapshot(role: "AXButton", title: "已发送", identifier: "nav_send_box")
         #expect(LocalAXGuard.matchRiskKeyword(in: sentNav) == nil)
 
-        // Generic "确定" button inside a non-sheet AXWindow titled "确认删除" gets promoted context.
+        // Generic "确定" button inside a non-sheet AXWindow titled "确认永久删除项目" gets promoted context.
         let genericOK = AXTargetSnapshot(role: "AXButton", title: "确定")
-        let promotedDialog = LocalAXGuard.highRiskWindowContext(for: genericOK, windowTitle: "确认删除项目")
-        #expect(promotedDialog == "确认删除项目")
+        let promotedDialog = LocalAXGuard.highRiskWindowContext(for: genericOK, windowTitle: "确认永久删除项目")
+        #expect(promotedDialog == "确认永久删除项目")
         let promotedSnap = AXTargetSnapshot(role: "AXButton", title: "确定", dialog: promotedDialog)
-        #expect(LocalAXGuard.matchRiskKeyword(in: promotedSnap) == "删除")
+        #expect(LocalAXGuard.matchRiskKeyword(in: promotedSnap) == "永久删除")
 
         // Non-generic safe button, editable text area, or benign settings window must NOT promote.
         let specificBtn = AXTargetSnapshot(role: "AXButton", title: "查看详情")
-        #expect(LocalAXGuard.highRiskWindowContext(for: specificBtn, windowTitle: "确认删除项目").isEmpty)
+        #expect(LocalAXGuard.highRiskWindowContext(for: specificBtn, windowTitle: "确认永久删除项目").isEmpty)
 
         let editor = AXTargetSnapshot(role: "AXTextArea", title: "")
-        #expect(LocalAXGuard.highRiskWindowContext(for: editor, windowTitle: "确认删除项目").isEmpty)
+        #expect(LocalAXGuard.highRiskWindowContext(for: editor, windowTitle: "确认永久删除项目").isEmpty)
 
         #expect(LocalAXGuard.highRiskWindowContext(for: genericOK, windowTitle: "支付设置").isEmpty)
 
@@ -273,18 +273,8 @@ struct MacOSHardeningTests {
         let display = CGRect(x: 0, y: 0, width: 1440, height: 900)
         let rectNew = CGRect(x: 640, y: 300, width: 220, height: 26)
 
-        // 1) Fast initial scan completes within initialScanWait -> frame #1 is already masked.
-        let fast = SecureFieldMask()
-        fast.trusted = { true }
-        fast.focused = { _ in .none }
-        fast.pidOnDisplay = { pid, _ in pid == 303 }
-        fast.visibleWindowPIDs = { _ in [303] }
-        fast.waitForUnseen = true
-        fast.initialScanWait = 0.2
-        fast.scan = { pid in .init(rects: pid == 303 ? [rectNew] : []) }
-        #expect(fast.verdict(.screen(front: 303, display: display)) == .mask([rectNew]))
-
-        // 2) Slow initial scan exceeds initialScanWait -> frame #1 is held, next frame after scan is masked.
+        // Unseen window schedules async scan immediately without blocking frame #1,
+        // then masks discovered password fields on subsequent frames.
         let slow = SecureFieldMask()
         var now = 0.0
         var queued: [() -> Void] = []
@@ -294,34 +284,12 @@ struct MacOSHardeningTests {
         slow.pidOnDisplay = { pid, _ in pid == 404 }
         slow.visibleWindowPIDs = { _ in [404] }
         slow.background = { queued.append($0) }
-        slow.waitForUnseen = true
-        slow.initialScanWait = 0.01
-        slow.initialScanGrace = 0.35
         slow.scan = { pid in .init(rects: pid == 404 ? [rectNew] : []) }
 
-        #expect(slow.verdict(.screen(front: 404, display: display)) == .hold(.windowScanPending))
+        #expect(slow.verdict(.screen(front: 404, display: display)) == .mask([]))
         #expect(queued.count == 1)
         queued.removeFirst()()
         now = 0.1
         #expect(slow.verdict(.screen(front: 404, display: display)) == .mask([rectNew]))
-
-        // 3) Hung initial scan past initialScanGrace stops holding so capture never deadlocks.
-        let hung = SecureFieldMask()
-        var hungNow = 0.0
-        var hungQueued: [() -> Void] = []
-        hung.now = { hungNow }
-        hung.trusted = { true }
-        hung.focused = { _ in .none }
-        hung.pidOnDisplay = { pid, _ in pid == 505 }
-        hung.visibleWindowPIDs = { _ in [505] }
-        hung.background = { hungQueued.append($0) }
-        hung.waitForUnseen = true
-        hung.initialScanWait = 0.005
-        hung.initialScanGrace = 0.35
-        hung.scan = { _ in .init(rects: []) }
-
-        #expect(hung.verdict(.screen(front: 505, display: display)) == .hold(.windowScanPending))
-        hungNow = 0.4
-        #expect(hung.verdict(.screen(front: 505, display: display)) == .mask([]))
     }
 }

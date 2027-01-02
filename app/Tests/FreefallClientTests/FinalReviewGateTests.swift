@@ -412,7 +412,9 @@ struct FinalReviewGateTests {
         #expect(outcomes["inspect_click_ok"]?.ok == true)
         #expect(poster.log.filter { $0.0.kind == .mouseDown }.count == 1)
 
-        // Seq 4: cruise 1280x800 frame where a popup hijacked the center 64x64 ROI -> Gate 3 must veto!
+        // Seq 4: cruise 1280x800 frame where a popup hijacked the center 64x64 ROI:
+        // ordinary non-sensitive click proceeds without pixel-jitter bounce, while
+        // `sensitive_intent: true` strictly triggers Gate 3 ROI veto!
         var mutSamples = cleanSamples
         let pc = 640 * FrameGate.cols / 1280
         let pr = 400 * FrameGate.rows / 800
@@ -426,6 +428,20 @@ struct FinalReviewGateTests {
         session.recordFrame(CapturedFrame(jpeg: Data([0xFF, 0xD8]), seq: 4, ts: 1.8, width: 1280, height: 800,
                                           display: display, changedRect: [600, 360, 80, 80], captured: 1.79, lumaGrid: mutCruise))
 
+        session.handle(Envelope(type: EventType.commands, ts: 1.85, data: [
+            "cmds": [[
+                "cmd_id": "inspect_click_ordinary_ok",
+                "line": "click 1024 640",
+                "mode": "drive",
+                "frame_seq": 2,
+                "frame_ts": 1.1,
+                "epoch": 0,
+            ]]
+        ]))
+        let d2a = ContinuousClock.now + .seconds(2)
+        while session.inputUnfinished && ContinuousClock.now < d2a { await Task.yield() }
+        #expect(outcomes["inspect_click_ordinary_ok"]?.ok == true)
+
         session.handle(Envelope(type: EventType.commands, ts: 1.9, data: [
             "cmds": [[
                 "cmd_id": "inspect_click_mutated",
@@ -434,6 +450,7 @@ struct FinalReviewGateTests {
                 "frame_seq": 2,
                 "frame_ts": 1.1,
                 "epoch": 0,
+                "sensitive_intent": true,
             ]]
         ]))
         let d2 = ContinuousClock.now + .seconds(2)

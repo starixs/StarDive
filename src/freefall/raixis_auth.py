@@ -57,6 +57,7 @@ from freefall.config import (
     RAIXIS_API,
     RAIXIS_QWEN4_35B_A3B,
     RAIXIS_SEED,
+    RAIXIS_STAR_SLOW_AUTO,
     RAIXIS_STARDIVE,
     RAIXIS_TEST,
     Config,
@@ -2108,6 +2109,14 @@ def is_raixis_advisor_provider(spec: object) -> bool:
     return is_raixis_provider(spec)
 
 
+def is_raixis_slow_brain_provider(spec: object) -> bool:
+    if not isinstance(spec, str):
+        return False
+    if not spec.strip():
+        return True
+    return is_raixis_provider(spec)
+
+
 def _is_raixis_allow_entry(kind: str, entry: object) -> bool:
     if not isinstance(entry, str) or not entry.strip():
         return False
@@ -2143,6 +2152,7 @@ def enforce_raixis_config(cfg: Config, *, allow_self_test_demo: bool = False) ->
         cfg.stt = "off"
         cfg.live_provider = ""
         cfg.advisor_provider = ""
+        cfg.slow_brain_provider = ""
         cfg.grounder = ""
         cfg.allowed_providers = []
         cfg.allowed_deciders = []
@@ -2173,6 +2183,18 @@ def enforce_raixis_config(cfg: Config, *, allow_self_test_demo: bool = False) ->
     elif advisor is not None and not isinstance(advisor, str):
         raise ConfigError(
             f"{RAIXIS_ONLY_ERROR}（不支持 advisor_provider={advisor!r}；请使用 {RAIXIS_QWEN4_35B_A3B} 或 {RAIXIS_SEED}）"
+        )
+    slow_brain = getattr(cfg, "slow_brain_provider", "")
+    if isinstance(slow_brain, str) and slow_brain.strip():
+        if split_spec(slow_brain)[0] == "raixis" and not split_spec(slow_brain)[1]:
+            raise ConfigError(f"slow_brain_provider {slow_brain!r} needs a model (e.g. {RAIXIS_STAR_SLOW_AUTO})")
+        if not is_raixis_provider(slow_brain):
+            raise ConfigError(
+                f"{RAIXIS_ONLY_ERROR}（不支持 slow_brain_provider={slow_brain!r}；请使用 {RAIXIS_STAR_SLOW_AUTO} 或 {RAIXIS_SEED}）"
+            )
+    elif slow_brain is not None and not isinstance(slow_brain, str):
+        raise ConfigError(
+            f"{RAIXIS_ONLY_ERROR}（不支持 slow_brain_provider={slow_brain!r}；请使用 {RAIXIS_STAR_SLOW_AUTO} 或 {RAIXIS_SEED}）"
         )
     if not is_raixis_grounder(cfg.grounder):
         raise ConfigError(f"{RAIXIS_ONLY_ERROR}（不支持 grounder={cfg.grounder!r}；请使用 {RAIXIS_SEED}）")

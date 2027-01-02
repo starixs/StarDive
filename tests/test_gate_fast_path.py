@@ -336,7 +336,7 @@ def wire_gate_verdicts(reported, lines, gate_held=()):
     from freefall.server.session import Session
 
     async def go():
-        s = Session(Config(decider="fake"))
+        s = Session(Config(decider="fake", safety_profile="strict"))
         try:
             s.mode = "drive"
             s.platform = "macos"

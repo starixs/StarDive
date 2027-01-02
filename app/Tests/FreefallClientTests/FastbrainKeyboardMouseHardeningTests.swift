@@ -66,7 +66,7 @@ struct FastbrainKeyboardMouseHardeningTests {
     func confirmTokenSurvivesListeningAndRevokesOnPaused() async throws {
         let poster = RecordingPoster()
         let s = makeSession(mode: .drive, poster: poster, confirmations: true)
-        s.readFocusedOutcome = { .resolved(AXTargetSnapshot(role: "AXTextArea", title: "发送消息给张三")) }
+        s.readFocusedOutcome = { .resolved(AXTargetSnapshot(role: "AXTextField", title: "支付备注", defaultButton: "立即支付")) }
 
         s.handle(Envelope(type: EventType.labelUpdated, ts: 100.01, data: ["label": "Working"]))
         let first = try await send([
@@ -135,7 +135,7 @@ struct FastbrainKeyboardMouseHardeningTests {
             #expect(poster.log.filter { $0.0.kind == .mouseDown }.count == 2)
         }
 
-        // 2. Hover popup mutates target right after mouseMove BEFORE click 1 mouseDown -> MUST still veto
+        // 2. Sensitive hover popup mutates target right after mouseMove BEFORE click 1 mouseDown -> MUST still veto
         var hoverSessionRef: ClientSession?
         let hoverPoster = MutatingPoster { e in
             guard e.kind == .mouseMove, let s = hoverSessionRef else { return }
@@ -146,10 +146,11 @@ struct FastbrainKeyboardMouseHardeningTests {
             s.history.record(seq: 2, ts: 100.02, changedRect: [610, 380, 60, 40], grid: popup, captured: 100.02, display: self.display)
         }
         let hs = makeSession(mode: .drive, poster: hoverPoster, confirmations: true)
+        hs.readClickOutcome = { _ in .resolved(AXTargetSnapshot(role: "AXButton", title: "打开")) }
         hoverSessionRef = hs
         let hoverOut = try await send([
             "cmd_id": "dbl_hover", "line": "double 640 400", "mode": "drive",
-            "frame_seq": 1, "frame_ts": 100.0, "epoch": 0,
+            "frame_seq": 1, "frame_ts": 100.0, "epoch": 0, "sensitive_intent": true,
         ], to: hs)
         #expect(!hoverOut.ok && hoverOut.error == "stale_target")
         #expect(hoverPoster.log.filter { $0.0.kind == .mouseDown }.isEmpty)

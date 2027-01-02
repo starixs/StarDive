@@ -204,11 +204,12 @@ import Testing
         #expect(box.queued.count == 1)
     }
 
-    /// The holds do not change for our own app: no Accessibility, or a focus
-    /// that cannot be checked, still holds the frame before any scan.
+    /// No Accessibility or active Secure Event Input still holds the frame before any scan;
+    /// ordinary `.unknown` focus without Secure Input fails open and continues background scans.
     @Test func ownWindowsStillHoldWhenFocusIsUnknown() {
         let pid = getpid()
         let (m, box) = mask { _ in .unknown }
+        m.isSecureInput = { true }
         m.scan = { _ in Issue.record("no scan before a hold"); return .init(rects: []) }
         #expect(m.verdict(.screen(front: pid)) == .hold(.focusedUnknown))
         box.trusted = false
@@ -243,16 +244,30 @@ import Testing
     }
 
     @Test func eachFocusedFailureHoldsTheFrame() {
-        let cases: [(SecureFieldMask.FocusedField, SecureFieldMask.Hold)] = [
+        // Confirmed missing bounds on a password field always holds.
+        let (nb, nbBox) = mask { _ in .noBounds }
+        #expect(nb.verdict(.screen(front: 42)) == .hold(.noBounds))
+        #expect(nbBox.queued.isEmpty)
+
+        // When Secure Event Input is active, uncertain focus states fail closed immediately.
+        let secureCases: [(SecureFieldMask.FocusedField, SecureFieldMask.Hold)] = [
             (.unknown, .focusedUnknown),
-            (.noBounds, .noBounds),
             (.noAccess, .focusedUnknown),
             (.hiddenPage, .webPageHidden),
         ]
-        for (focused, hold) in cases {
+        for (focused, hold) in secureCases {
             let (m, box) = mask { _ in focused }
+            m.isSecureInput = { true }
             #expect(m.verdict(.screen(front: 42)) == .hold(hold))
-            #expect(box.queued.isEmpty)  // nothing else is read for a held frame
+            #expect(box.queued.isEmpty)
+        }
+        // Without Secure Event Input while Accessibility is trusted, transient unknown/hiddenPage fails open
+        // and schedules background scans rather than freezing the entire display.
+        for focused in [SecureFieldMask.FocusedField.unknown, .hiddenPage, .noAccess] {
+            let (m, box) = mask { _ in focused }
+            m.isSecureInput = { false }
+            #expect(m.verdict(.screen(front: 42)) == .mask([]))
+            #expect(!box.queued.isEmpty)
         }
         // When global Accessibility trust drops mid-cache, `.noAccess` still reports `.hold(.noAccess)`.
         var trustChecks = 0
@@ -263,11 +278,13 @@ import Testing
         }
         #expect(revoked.verdict(.screen(front: 42)) == .hold(.noAccess))
         #expect(trustChecks == 2 && revokedBox.queued.isEmpty)
-        // Unverified web area also holds at 0 ms until the background page check proves it clean.
+        // Web area schedules checkPage asynchronously without freezing frame 1, and holds immediately once `.found`.
         let (webMask, webBox) = mask { _ in .webArea(page: 77) }
         webMask.checkPage = { _ in .found }
-        #expect(webMask.verdict(.screen(front: 42)) == .hold(.webFieldUnknown))
+        #expect(webMask.verdict(.screen(front: 42)) == .mask([]))
         #expect(!webBox.queued.isEmpty)
+        while !webBox.queued.isEmpty { webBox.queued.removeFirst()() }
+        #expect(webMask.verdict(.screen(front: 42)) == .hold(.webFieldUnknown))
     }
 
     @Test func knownBoundsFocusedPasswordMasksAtZeroMsWithoutFullFrameHold() throws {
@@ -310,9 +327,9 @@ import Testing
         capture.emit(try Self.white(), width: 160, height: 120, changed: [], area: Self.area)
         #expect(frames.count == 1 && capture.holdSince == nil && capture.lastHold == nil && reports.isEmpty)
 
-        // Sustained >= 2.0 s hold (hidden web view / uncertain focus) publishes once at 2.0 s,
+        // Sustained >= 2.0 s hold (confirmed password field missing bounds) publishes once at 2.0 s,
         // then focus-leave recovery clears it and ClientSession omits frames_held & frames_held_since.
-        focused = .hiddenPage
+        focused = .noBounds
         clock = 20.0
         capture.emit(try Self.white(), width: 160, height: 120, changed: [], area: Self.area)
         #expect(frames.count == 1 && capture.holdSince == 20.0 && reports.isEmpty)
@@ -321,7 +338,7 @@ import Testing
         #expect(reports.isEmpty)
         clock = 22.0
         capture.emit(try Self.white(), width: 160, height: 120, changed: [], area: Self.area)
-        #expect(reports.count == 1 && reports[0].0 == .webPageHidden && reports[0].1 == 20.0)
+        #expect(reports.count == 1 && reports[0].0 == .noBounds && reports[0].1 == 20.0)
 
         focused = .none
         clock = 22.5
@@ -551,10 +568,12 @@ import Testing
         }
         #expect(lateSafe == .unknown && calls == 1)
 
-        // Same scope holds without re-entering; switching scope probes immediately; noAccess still rejects at once.
+        // Same scope stays cached without re-entering; with Secure Input active it holds,
+        // switching scope probes immediately, and noAccess still rejects at once.
         let (mask, _) = mask { scope in
             prober.run(limit: SecureFieldMask.focusWait, scope: scope) { calls += 1; return .unknown }
         }
+        mask.isSecureInput = { true }
         for _ in 0..<10 { #expect(mask.verdict(stopped) == .hold(.focusedUnknown)) }
         #expect(calls == 1)
         #expect(prober.run(limit: SecureFieldMask.focusWait, scope: .screen(front: 99)) { .secure(Self.secureField) } == .secure(Self.secureField))
@@ -563,7 +582,7 @@ import Testing
         noAccessBox.trusted = false
         #expect(noAccess.verdict(stopped) == .hold(.noAccess) && calls == 1)
 
-        // Still held 1 ms before expiry, probes fresh and recovers right at `limit`.
+        // Still cached 1 ms before expiry, probes fresh and recovers right at `limit`.
         clock.withLock { now = now + (SecureFieldMask.focusWait - 0.001) }
         #expect(mask.verdict(stopped) == .hold(.focusedUnknown) && calls == 1)
         clock.withLock { now = now + 0.001 }

@@ -2610,6 +2610,8 @@ class QwenDirectLiveAgent:
         self._in_background_slow_brain: bool = False
         self._slow_brain_saw_input_takeover: bool = False
         self._pending_codex_ask_query: str = ""
+        self._pending_preflight_decision: Any | None = None
+        self._pending_awaiting_task_id: str = ""
         self._codex_visible_output_dir: Path | None = None
         self._last_dispatch_pre_press_veto: bool = False
         self._last_own_floating_window_point: tuple[int, int] | None = None
@@ -4439,9 +4441,13 @@ class QwenDirectLiveAgent:
         engine = getattr(self.s, "slow_brain_engine", None)
         if coord is None or views is None or engine is None:
             return None, "none"
-        # Mirror `_resolve_slow_brain()` offline isolation: never spawn an external Codex
-        # subprocess against offline/stub test adapters unless an explicit client_factory was injected.
-        if getattr(engine, "_client_factory", None) is None:
+        # Mirror `_resolve_slow_brain()` offline isolation: never spawn an external CLI
+        # or hit real cloud APIs against offline/stub test adapters unless a fake/explicit client was injected.
+        has_injected_client = bool(
+            getattr(engine, "_client_factory", None) is not None
+            or getattr(engine, "_explicit_model_client", None) is not None
+        )
+        if not has_injected_client:
             if not isinstance(self.adapter, QwenRealtimeAdapter):
                 return None, "none"
             if self.adapter.hosted_session in ("offline", "fixture"):
@@ -4455,11 +4461,13 @@ class QwenDirectLiveAgent:
                 return None, "none"
 
         from freefall.stardive.agent_os.models import EvidenceState, TaskRecord
-        from freefall.stardive.engines.codex import (
-            is_codex_slow_brain_intent,
-            is_incomplete_codex_deliverable_request,
+        from freefall.stardive.engines.codex import is_codex_slow_brain_intent
+        from freefall.stardive.engines.native.preflight import (
+            PreFlightAlignment,
+            resolve_preflight_reply,
         )
 
+        engine_kind = str(getattr(engine, "engine_kind", "") or "stardive_native")
         eff_matter = coord.current_matter_id
         has_file_art = bool(
             eff_matter
@@ -4467,19 +4475,60 @@ class QwenDirectLiveAgent:
                 a.location for a in coord.store.list_artifacts(matter_id=eff_matter, latest_only=True, limit=6)
             )
         )
+
+        # Resume path 1: user is answering a paused `ask_user` question from the slow-brain engine.
+        resuming_awaiting_task: TaskRecord | None = None
+        pending_await_tid = self._pending_awaiting_task_id
+        if pending_await_tid and not has_desktop_action_intent(cleaned):
+            candidate_t = coord.store.get_task(pending_await_tid)
+            if candidate_t is not None and candidate_t.needs_input and candidate_t.engine_thread_id:
+                resuming_awaiting_task = candidate_t
+                self._pending_awaiting_task_id = ""
+                eff_matter = candidate_t.matter_id
+
+        # Resume path 2: user is answering a Step-0 Personal Agent pre-flight confirmation / bare-topic prompt.
+        skip_preflight_now = False
+        preflight_target_ref: str | None = None
+        use_unbound_matter = False
         pending_ask_q = self._pending_codex_ask_query
-        if pending_ask_q:
+        pending_pf = self._pending_preflight_decision
+        if resuming_awaiting_task is None and (pending_ask_q or pending_pf is not None):
             self._pending_codex_ask_query = ""
+            self._pending_preflight_decision = None
+            if pending_pf is not None and pending_pf.options and not has_desktop_action_intent(cleaned):
+                picked, extra = resolve_preflight_reply(cleaned, pending_pf)
+                if picked is not None:
+                    skip_preflight_now = True
+                    if picked.mode in ("update_artifact", "select_matter"):
+                        eff_matter = picked.matter_id
+                        if picked.artifact_ref:
+                            preflight_target_ref = picked.artifact_ref
+                        if eff_matter:
+                            coord.set_current_matter(eff_matter)
+                    elif picked.mode in ("use_profile_new", "fresh_independent"):
+                        eff_matter = None
+                        use_unbound_matter = True
+                    base_q = pending_ask_q or cleaned
+                    if extra and extra != cleaned:
+                        cleaned = f"{base_q}，{extra}".strip()
+                    elif picked.mode == "fresh_independent":
+                        cleaned = f"{base_q}（独立新主题，不带旧项目内容）".strip()
+                    else:
+                        cleaned = base_q
             if (
-                not is_codex_slow_brain_intent(cleaned, has_matter_file_artifact=has_file_art)
+                not skip_preflight_now
+                and pending_ask_q
+                and not is_codex_slow_brain_intent(cleaned, has_matter_file_artifact=has_file_art)
                 and not has_desktop_action_intent(cleaned)
             ):
                 candidate_combined = f"{pending_ask_q}，{cleaned}".strip()
                 if is_codex_slow_brain_intent(candidate_combined, has_matter_file_artifact=has_file_art):
                     cleaned = candidate_combined
+                    skip_preflight_now = True
 
-        if not is_codex_slow_brain_intent(cleaned, has_matter_file_artifact=has_file_art):
-            return None, "none"
+        if resuming_awaiting_task is None and not skip_preflight_now:
+            if not is_codex_slow_brain_intent(cleaned, has_matter_file_artifact=has_file_art):
+                return None, "none"
 
         probe = getattr(self.s, "_codex_probe_result", None)
         probe_at = float(getattr(self.s, "_codex_probe_at", 0.0) or 0.0)
@@ -4494,14 +4543,14 @@ class QwenDirectLiveAgent:
             self.s._codex_probe_result = probe
             self.s._codex_probe_at = time.monotonic()
             print(
-                f"stardive agent_os.codex probe installed={int(probe.installed)} callable={int(probe.callable)}",
+                f"stardive agent_os.{engine_kind} probe installed={int(probe.installed)} callable={int(probe.callable)}",
                 file=sys.stderr,
                 flush=True,
             )
         if not getattr(probe, "callable", False):
             return None, "none"
         # Re-check authority / frame_hold / cancel AFTER awaiting async probe so a
-        # mid-probe secure-window hold or cancellation never launches Codex.
+        # mid-probe secure-window hold or cancellation never launches slow brain.
         if (
             self._closed
             or self._cancel_event.is_set()
@@ -4524,19 +4573,34 @@ class QwenDirectLiveAgent:
                     with suppress(Exception):
                         await self.adapter.discard_native_output(set(native_vad_turn.output_ids))
 
-        if is_incomplete_codex_deliverable_request(cleaned, has_matter_file_artifact=has_file_art):
-            await _release_concurrent_native_turn()
-            ask_msg = "好的，请告诉我这份文档或演示文稿的主题和大致内容，我马上为你制作。"
-            self._pending_codex_ask_query = cleaned
-            self._pending_ask_options.clear()
-            self._awaiting_ask_reply = True
-            if native_vad_turn is not None:
-                native_vad_turn.reply_emitted = True
-            await self._emit_reply(ask_msg, text_input=text_input, kind="question")
-            return ask_msg, "asked"
+        # Step 0: Personal Agent Pre-Flight Alignment (handles bare topic + relevant matter/profile confirmation).
+        if resuming_awaiting_task is None and not skip_preflight_now:
+            host = getattr(self.s, "slow_brain_host", None)
+            pf_checker = host.preflight if host is not None else PreFlightAlignment()
+            pf_decision = pf_checker.evaluate(
+                cleaned,
+                coordinator=coord,
+                current_matter_id=eff_matter,
+                is_pure_longform=False,
+            )
+            if pf_decision.action in ("confirm_scope", "clarify_required"):
+                await _release_concurrent_native_turn()
+                ask_msg = pf_decision.question
+                if pf_decision.reason == "ambiguous_artifact_reference":
+                    return ask_msg, "done"
+                self._pending_codex_ask_query = cleaned
+                self._pending_preflight_decision = pf_decision
+                self._pending_ask_options.clear()
+                self._awaiting_ask_reply = True
+                if native_vad_turn is not None:
+                    native_vad_turn.reply_emitted = True
+                await self._emit_reply(ask_msg, text_input=text_input, kind="question")
+                return ask_msg, "asked"
+            if pf_decision.resolved_artifact_ref and not preflight_target_ref:
+                preflight_target_ref = pf_decision.resolved_artifact_ref
 
-        ref_res = coord.resolve_artifact_reference(cleaned, matter_id=eff_matter)
-        if ref_res.ambiguous and ref_res.clarification_prompt:
+        ref_res = None if use_unbound_matter else coord.resolve_artifact_reference(cleaned, matter_id=eff_matter)
+        if ref_res is not None and ref_res.ambiguous and ref_res.clarification_prompt:
             await _release_concurrent_native_turn()
             return ref_res.clarification_prompt, "done"
 
@@ -4548,32 +4612,36 @@ class QwenDirectLiveAgent:
             if data_dir
             else Path.home() / ".stardive" / "workspaces" / (eff_matter or "default")
         )
-        prior_tasks = (
-            coord.store.list_tasks(matter_id=eff_matter, limit=5) if eff_matter else []
-        )
-        resumable = next(
-            (t for t in prior_tasks if t.engine_kind == "codex" and t.engine_thread_id),
-            None,
-        )
+        resumable = resuming_awaiting_task
+        if resumable is None and eff_matter:
+            prior_tasks = coord.store.list_tasks(matter_id=eff_matter, limit=5)
+            resumable = next(
+                (t for t in prior_tasks if t.engine_kind == engine_kind and t.engine_thread_id),
+                None,
+            )
         task_id = resumable.task_id if resumable is not None else f"T-{uuid.uuid4().hex[:8]}"
         task = TaskRecord(
             task_id=task_id,
             matter_id=eff_matter,
-            goal=cleaned,
+            goal=resumable.goal if resuming_awaiting_task is not None else cleaned,
             status="queued",
             evidence_state=EvidenceState.PLANNED,
             run_id=f"run-{uuid.uuid4().hex[:8]}",
             revision=(resumable.revision + 1) if resumable is not None else 1,
-            engine_kind="codex",
+            engine_kind=engine_kind,
             engine_thread_id=resumable.engine_thread_id if resumable is not None else "",
             privacy_epoch=coord.store.privacy_epoch(),
         )
         coord.store.upsert_task(task)
+        eff_target_ref = (
+            preflight_target_ref
+            or (ref_res.resolved.ref if (ref_res is not None and ref_res.resolved is not None) else None)
+        )
         sb_view = views.build_slow_brain_view(
             task=task,
             raw_utterance=cleaned,
             intent_hint=cleaned,
-            target_artifact_ref=ref_res.resolved.ref if ref_res.resolved is not None else None,
+            target_artifact_ref=eff_target_ref,
         )
         await self.s.emit(
             "live.transcript",
@@ -4615,8 +4683,8 @@ class QwenDirectLiveAgent:
         try:
             res = await call_fn(task, sb_view, **call_kwargs)
         except Exception as exc:
-            _log.warning("codex_slow_brain_failed err=%s", type(exc).__name__)
-            print(f"stardive agent_os.codex failed err={type(exc).__name__}", file=sys.stderr, flush=True)
+            _log.warning("slow_brain_engine_failed engine=%s err=%s", engine_kind, type(exc).__name__)
+            print(f"stardive agent_os.{engine_kind} failed err={type(exc).__name__}", file=sys.stderr, flush=True)
             return None, "none"
         finally:
             self._in_background_slow_brain = False
@@ -4624,13 +4692,23 @@ class QwenDirectLiveAgent:
                 self.s._active_slow_brain_task = None
 
         print(
-            f"stardive agent_os.codex done status={res.status} evidence={res.evidence_state.value} artifacts={len(res.artifacts)}",
+            f"stardive agent_os.{engine_kind} done status={res.status} evidence={res.evidence_state.value} artifacts={len(res.artifacts)}",
             file=sys.stderr,
             flush=True,
         )
 
         if res.status in ("interrupted", "cancelled"):
             return "", "cancelled"
+
+        if res.status == "awaiting_input" and (res.final_text or "").strip():
+            ask_q = res.final_text.strip()
+            self._pending_awaiting_task_id = task.task_id
+            self._pending_ask_options.clear()
+            self._awaiting_ask_reply = True
+            if native_vad_turn is not None:
+                native_vad_turn.reply_emitted = True
+            await self._emit_reply(ask_q, text_input=text_input, kind="question")
+            return ask_q, "asked"
 
         requires_file = bool(self._CODEX_FILE_DELIVERABLE_RE.search(cleaned))
         final_text = (res.final_text or "").strip()
@@ -5844,6 +5922,8 @@ class QwenDirectLiveAgent:
             self._awaiting_ask_reply = False
             self._paused_voice_ask_goal = ""
             self._pending_codex_ask_query = ""
+            self._pending_preflight_decision = None
+            self._pending_awaiting_task_id = ""
             self._pending_confirm = None
             active_sb = getattr(self.s, "_active_slow_brain_task", None)
             sb_engine = getattr(self.s, "slow_brain_engine", None)
@@ -6020,6 +6100,8 @@ class QwenDirectLiveAgent:
         self._clear_in_flight_self_quit()
         self._awaiting_ask_reply = False
         self._pending_codex_ask_query = ""
+        self._pending_preflight_decision = None
+        self._pending_awaiting_task_id = ""
         self._pending_confirm = None
         self._checkpoint_paused = False
         self._takeover_paused = False
@@ -6086,6 +6168,8 @@ class QwenDirectLiveAgent:
             self._awaiting_ask_reply = False
             self._paused_voice_ask_goal = ""
             self._pending_codex_ask_query = ""
+            self._pending_preflight_decision = None
+            self._pending_awaiting_task_id = ""
         if self.native_vad:
             self.native_vad.takeover = scope == "input"
         if self.duplex:
@@ -6363,6 +6447,8 @@ class QwenDirectLiveAgent:
             self._awaiting_ask_reply = False
             self._paused_voice_ask_goal = ""
             self._pending_codex_ask_query = ""
+            self._pending_preflight_decision = None
+            self._pending_awaiting_task_id = ""
             self._pending_confirm = None
             active_sb = getattr(self.s, "_active_slow_brain_task", None)
             sb_engine = getattr(self.s, "slow_brain_engine", None)
@@ -6910,6 +6996,55 @@ class QwenDirectLiveAgent:
         cleaned = text.strip()
         if not cleaned or self._closed:
             return
+        # 5-level deterministic concurrent routing when a slow-brain run is active in background:
+        # STOP > ANSWER_ASK > QUERY_PROGRESS > FAST_BRAIN_PREEMPT > STEER_SLOW_BRAIN
+        active_sb = getattr(self.s, "_active_slow_brain_task", None)
+        sb_engine = getattr(self.s, "slow_brain_engine", None)
+        sb_host = getattr(self.s, "slow_brain_host", None)
+        if active_sb is not None and sb_engine is not None:
+            from freefall.stardive.engines.host import (
+                ActiveSlowBrainRun,
+                ConcurrentInputAction,
+                classify_concurrent_input,
+            )
+
+            eff_run = (
+                sb_host.active_run
+                if (sb_host is not None and sb_host.active_run is not None)
+                else ActiveSlowBrainRun(
+                    task=active_sb,
+                    raw_utterance=active_sb.goal,
+                    workdir=Path("."),
+                    status="running",
+                    milestone=active_sb.milestone or "正在整理与制作中…",
+                )
+            )
+            c_action = classify_concurrent_input(cleaned, active_run=eff_run)
+            if c_action == ConcurrentInputAction.STOP:
+                if hasattr(sb_engine, "interrupt_task"):
+                    with suppress(Exception):
+                        await sb_engine.interrupt_task(active_sb)
+                if sb_host is not None and sb_host.active_run is not None:
+                    with suppress(Exception):
+                        await sb_host.cancel_active()
+                await self._emit_reply("已停止当前制作任务。", text_input=True)
+                return
+            if c_action == ConcurrentInputAction.QUERY_PROGRESS:
+                prog_msg = (
+                    sb_host.query_progress()
+                    if (sb_host is not None and sb_host.active_run is not None)
+                    else f"还在制作中，当前进度：{eff_run.milestone}"
+                )
+                await self._emit_reply(prog_msg, text_input=True)
+                return
+            if c_action == ConcurrentInputAction.STEER_SLOW_BRAIN and hasattr(sb_engine, "steer_task"):
+                if not contains_sensitive_secret(cleaned):
+                    steered = False
+                    with suppress(Exception):
+                        steered = bool(await sb_engine.steer_task(active_sb, cleaned))
+                    if steered:
+                        await self._emit_reply("已收到补充要求，会融入当前作品继续制作。", text_input=True)
+                        return
         if self._write_worker is None or self._write_worker.done():
             self._write_worker = asyncio.create_task(self._drain_writes(), name="qwen-direct-writes")
         turn_adapter = self.adapter

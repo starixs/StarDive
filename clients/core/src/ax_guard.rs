@@ -381,81 +381,28 @@ pub const DEFAULT_RISK_KEYWORDS: &[&str] = &[
     "approve spending",
     "approve allowance",
     "approve transfer",
-    // Destructive / deletion / account & power exit
-    "删除",
-    "刪除",
+    // Catastrophic irreversible destruction ONLY (aligned 1:1 with macOS LocalAXGuard under
+    // the streamlined payment_only Gate 4 policy; ordinary soft deletes & outbound sends stay unblocked).
     "永久删除",
     "永久刪除",
-    "删掉",
-    "刪掉",
-    "移除",
-    "清空",
     "抹掉",
     "永久清除",
     "格式化",
-    "卸载",
-    "卸載",
     "注销账号",
     "註銷帳號",
-    "清除",
-    "重置",
-    "解散",
-    "作废",
-    "作廢",
-    "注销",
-    "註銷",
-    "移到废纸篓",
-    "移至废纸篓",
-    "移到回收站",
-    "移至回收站",
-    "🗑",
-    "退出登录",
-    "退出登錄",
-    "关机",
-    "關機",
-    "重启",
-    "重啟",
-    "delete",
+    "注销账户",
+    "註銷帳戶",
+    "清空废纸篓",
+    "清空廢紙簍",
+    "清空回收站",
     "permanently delete",
-    "remove",
+    "delete account",
     "erase",
-    "trash",
-    "uninstall",
     "wipe",
     "empty trash",
-    "discard changes",
     "format disk",
     "format drive",
     "format volume",
-    "shut down",
-    "shutdown",
-    "sign out",
-    "log out",
-    // Outbound send actions (buttons/menu items; editable inputs only prompt on Return submit)
-    "发送",
-    "發送",
-    "立即发送",
-    "立即發送",
-    "确认发送",
-    "確認發送",
-    "发送消息",
-    "發送消息",
-    "发送邮件",
-    "發送郵件",
-    "发出",
-    "發出",
-    "传送",
-    "傳送",
-    "传送消息",
-    "傳送訊息",
-    "send",
-    "resend",
-    "send now",
-    "send message",
-    "send email",
-    "send mail",
-    "send reply",
-    "post reply",
     // Exact-name tokens
     "pay",
 ];
@@ -1236,12 +1183,7 @@ pub fn match_risk_keyword(snap: &AxTargetSnapshot, for_return_submit: bool) -> O
         return None;
     }
     if snap.is_text_role() {
-        if for_return_submit && is_chat_or_mail_composer(snap) {
-            return Some("发送");
-        }
-        let lower_name = snap.name_text().trim().to_lowercase();
-        let is_doc_file = DOCUMENT_FILE_EXTENSIONS.iter().any(|ext| lower_name.ends_with(ext));
-        let include_send = for_return_submit && !is_search_or_address_field(snap) && !is_doc_file;
+        let include_send = false;
         if let Some(m) = match_keyword_in_text(&snap.name_text(), &snap.title, &snap.label, &snap.help, include_send) {
             return Some(m);
         }
@@ -1306,48 +1248,15 @@ fn normalize_key_name(raw: &str) -> String {
     }
 }
 
-/// Returns a human-readable label when `keys` combined with `held` forms a destructive
-/// delete chord (matching macOS `LocalAXGuard.matchRiskKeyChord` and `R-G4-07`).
-pub fn match_risk_key_chord(keys: &[String], held: &[String]) -> Option<&'static str> {
-    let mut norm: Vec<String> = keys.iter().chain(held.iter()).map(|s| normalize_key_name(s)).collect();
-    norm.sort();
-    norm.dedup();
-    let has = |k: &str| norm.iter().any(|x| x == k);
-
-    if has("cmd") && (has("backspace") || has("forwarddelete")) {
-        if has("option") && has("shift") {
-            return Some("⌘⌥⇧Delete");
-        }
-        if has("shift") {
-            return Some("⌘⇧Delete");
-        }
-        if has("option") {
-            return Some("⌘⌥Delete");
-        }
-        return Some("⌘Delete");
-    }
-    if has("shift") && has("forwarddelete") {
-        return Some("Shift+Delete");
-    }
+/// Under the streamlined `payment_only` Gate 4 policy, ordinary delete chords
+/// (`⌘Delete` / `Shift+Delete`) no longer block with manual confirmations (1:1 macOS).
+pub fn match_risk_key_chord(_keys: &[String], _held: &[String]) -> Option<&'static str> {
     None
 }
 
-/// Returns a human-readable label when `keys` combined with `held` forms an outbound
-/// send shortcut (`Ctrl+Return` or `Cmd+Return` in chat/mail/web forms), excluding `Alt+Return`.
-pub fn match_send_key_chord(keys: &[String], held: &[String]) -> Option<&'static str> {
-    let mut norm: Vec<String> = keys.iter().chain(held.iter()).map(|s| normalize_key_name(s)).collect();
-    norm.sort();
-    norm.dedup();
-    let has = |k: &str| norm.iter().any(|x| x == k);
-    if !has("return") || has("option") {
-        return None;
-    }
-    if has("cmd") {
-        return Some("Cmd+Return");
-    }
-    if has("control") {
-        return Some("Ctrl+Return");
-    }
+/// Under the streamlined `payment_only` Gate 4 policy, outbound send shortcuts
+/// (`Ctrl+Return` / `Cmd+Return`) no longer block with manual confirmations (1:1 macOS).
+pub fn match_send_key_chord(_keys: &[String], _held: &[String]) -> Option<&'static str> {
     None
 }
 
@@ -1929,7 +1838,7 @@ mod tests {
         };
         assert_eq!(match_risk_keyword(&cancel_btn, false), None);
 
-        // Pressing Return inside that same dialog invokes the default button!
+        // Pressing Return inside that same catastrophic dialog invokes the default button!
         let cancel_with_default = AxTargetSnapshot {
             role: "Button".into(),
             title: "取消".into(),
@@ -1937,7 +1846,7 @@ mod tests {
             default_button: "确定".into(),
             ..Default::default()
         };
-        assert_eq!(match_risk_keyword(&cancel_with_default, true), Some("删除"));
+        assert_eq!(match_risk_keyword(&cancel_with_default, true), Some("永久删除"));
 
         // Text field user content must NOT be mistaken for a high-risk button.
         let edit = AxTargetSnapshot {
@@ -1951,13 +1860,9 @@ mod tests {
 
     #[test]
     fn destructive_chords_and_timeout_fail_closed_on_sensitive_intent() {
-        assert_eq!(
-            match_risk_key_chord(&["shift".into(), "forwarddelete".into()], &[]),
-            Some("Shift+Delete")
-        );
-        // Per R-CMD-09, canonical "delete" is Backspace; Shift+Backspace is not Shift+ForwardDelete.
+        // Under streamlined payment_only Gate 4, ordinary delete chords no longer block.
+        assert_eq!(match_risk_key_chord(&["shift".into(), "forwarddelete".into()], &[]), None);
         assert_eq!(match_risk_key_chord(&["shift".into(), "delete".into()], &[]), None);
-        // Ordinary close chord Alt+F4 does not trigger destructive Gate 4 review (1:1 with macOS Cmd+Q/Cmd+W).
         assert_eq!(match_risk_key_chord(&["alt".into(), "f4".into()], &[]), None);
         assert_eq!(match_risk_key_chord(&["ctrl".into(), "c".into()], &[]), None);
 
@@ -1978,8 +1883,8 @@ mod tests {
 
     #[test]
     fn mac_parity_chinese_destructive_send_keywords_and_composer_chords() {
-        // Missing Chinese destructive keywords now match.
-        for label in ["清除数据", "重置设置", "解散群聊", "作废发票", "注销账号"] {
+        // Catastrophic destruction keywords match; ordinary soft deletes & outbound sends stay unblocked.
+        for label in ["永久删除", "永久清除", "注销账号", "清空废纸篓", "格式化磁盘"] {
             let snap = AxTargetSnapshot {
                 role: "Button".into(),
                 title: label.into(),
@@ -1987,20 +1892,14 @@ mod tests {
             };
             assert!(match_risk_keyword(&snap, false).is_some(), "{label}");
         }
-        // Safe navigation send labels do not trigger; composer send buttons and Ctrl+Return do.
-        let nav = AxTargetSnapshot {
-            role: "Button".into(),
-            title: "发件箱".into(),
-            ..Default::default()
-        };
-        assert_eq!(match_risk_keyword(&nav, false), None);
-
-        let send_btn = AxTargetSnapshot {
-            role: "Button".into(),
-            title: "发送".into(),
-            ..Default::default()
-        };
-        assert_eq!(match_risk_keyword(&send_btn, false), Some("发送"));
+        for allowed in ["发送", "立即发送", "删除", "清除数据", "重置设置", "发件箱"] {
+            let snap = AxTargetSnapshot {
+                role: "Button".into(),
+                title: allowed.into(),
+                ..Default::default()
+            };
+            assert_eq!(match_risk_keyword(&snap, false), None, "{allowed}");
+        }
 
         let composer = AxTargetSnapshot {
             role: "Edit".into(),
@@ -2009,10 +1908,9 @@ mod tests {
         };
         assert!(is_chat_or_mail_composer(&composer));
         assert!(!is_search_or_address_field(&composer));
-        assert_eq!(
-            match_send_key_chord(&["ctrl".into(), "return".into()], &[]),
-            Some("Ctrl+Return")
-        );
+        // Outbound send chords and Return in chat composers are allowed under payment_only Gate 4.
+        assert_eq!(match_send_key_chord(&["ctrl".into(), "return".into()], &[]), None);
+        assert_eq!(match_risk_keyword(&composer, true), None);
 
         let search = AxTargetSnapshot {
             role: "Edit".into(),
@@ -2022,7 +1920,6 @@ mod tests {
         assert!(is_search_or_address_field(&search));
         assert_eq!(match_risk_keyword(&search, true), None);
 
-        // Electron/Chromium chat composers often expose placeholder hints via help text rather than title.
         let help_composer = AxTargetSnapshot {
             role: "Edit".into(),
             help: "发给 林清河".into(),
@@ -2030,7 +1927,7 @@ mod tests {
         };
         assert!(is_chat_or_mail_composer(&help_composer));
         assert_eq!(match_risk_keyword(&help_composer, false), None);
-        assert_eq!(match_risk_keyword(&help_composer, true), Some("发送"));
+        assert_eq!(match_risk_keyword(&help_composer, true), None);
 
         let help_search = AxTargetSnapshot {
             role: "Edit".into(),
@@ -2058,26 +1955,23 @@ mod tests {
             let h: Vec<String> = held.iter().map(|s| (*s).into()).collect();
             match_risk_key_chord(&k, &h)
         };
-        // Per R-G4-07 / AXG-11: plain Backspace / Delete / forwarddelete and Ctrl+Backspace / Ctrl+Delete
-        // word-editing chords never trigger client Gate 4; only destructive file-delete chords do.
+        // Under streamlined payment_only Gate 4, ordinary delete chords never block.
         for key in ["backspace", "bksp", "delete", "del", "forwarddelete"] {
             assert_eq!(chord(&[key], &[]), None, "plain {key}");
             assert_eq!(chord(&["ctrl", key], &[]), None, "ctrl+{key}");
             assert_eq!(chord(&[key], &["control"]), None, "held control+{key}");
         }
-        // Per R-CMD-09: canonical "delete" is Backspace, so Shift+Backspace/Shift+delete is not Shift+Delete.
         assert_eq!(chord(&["shift", "backspace"], &[]), None);
         assert_eq!(chord(&["shift", "delete"], &[]), None);
-        // Destructive delete chords (AXG-09, AXG-10) remain guarded.
-        assert_eq!(chord(&["cmd", "delete"], &[]), Some("⌘Delete"));
-        assert_eq!(chord(&["cmd", "backspace"], &[]), Some("⌘Delete"));
-        assert_eq!(chord(&["cmd", "forwarddelete"], &[]), Some("⌘Delete"));
-        assert_eq!(chord(&["cmd", "shift", "delete"], &[]), Some("⌘⇧Delete"));
-        assert_eq!(chord(&["cmd", "option", "delete"], &[]), Some("⌘⌥Delete"));
-        assert_eq!(chord(&["cmd", "option", "shift", "delete"], &[]), Some("⌘⌥⇧Delete"));
-        assert_eq!(chord(&["shift", "forwarddelete"], &[]), Some("Shift+Delete"));
-        assert_eq!(chord(&["shift", "del"], &[]), Some("Shift+Delete"));
-        assert_eq!(chord(&["forwarddelete"], &["shift"]), Some("Shift+Delete"));
+        assert_eq!(chord(&["cmd", "delete"], &[]), None);
+        assert_eq!(chord(&["cmd", "backspace"], &[]), None);
+        assert_eq!(chord(&["cmd", "forwarddelete"], &[]), None);
+        assert_eq!(chord(&["cmd", "shift", "delete"], &[]), None);
+        assert_eq!(chord(&["cmd", "option", "delete"], &[]), None);
+        assert_eq!(chord(&["cmd", "option", "shift", "delete"], &[]), None);
+        assert_eq!(chord(&["shift", "forwarddelete"], &[]), None);
+        assert_eq!(chord(&["shift", "del"], &[]), None);
+        assert_eq!(chord(&["forwarddelete"], &["shift"]), None);
         assert_eq!(chord(&["ctrl", "c"], &[]), None);
     }
 
@@ -2095,18 +1989,9 @@ mod tests {
             &Line::Hold { key: "space".into() },
             &["control".into()]
         ));
-        assert_eq!(
-            match_send_key_chord(&["ctl".into(), "ret".into()], &[]),
-            Some("Ctrl+Return")
-        );
-        assert_eq!(
-            match_send_key_chord(&["⌃".into(), "↩".into()], &[]),
-            Some("Ctrl+Return")
-        );
-        assert_eq!(
-            match_risk_key_chord(&["rightwindows".into(), "bksp".into()], &[]),
-            Some("⌘Delete")
-        );
+        assert_eq!(match_send_key_chord(&["ctl".into(), "ret".into()], &[]), None);
+        assert_eq!(match_send_key_chord(&["⌃".into(), "↩".into()], &[]), None);
+        assert_eq!(match_risk_key_chord(&["rightwindows".into(), "bksp".into()], &[]), None);
         assert!(is_return_submit(
             &Line::Press {
                 keys: vec!["ret".into()]
@@ -2117,13 +2002,13 @@ mod tests {
 
     #[test]
     fn help_identifier_and_high_risk_window_context_match_macos_hardening() {
-        // AXG-07 & AXG-08: dedicated help tooltip and AutomationId/identifier matching.
+        // AXG-07 & AXG-08: dedicated help tooltip and AutomationId/identifier matching for catastrophic/payment controls.
         let help_btn = AxTargetSnapshot {
             role: "Button".into(),
-            help: "删除这条记录".into(),
+            help: "永久删除这条记录".into(),
             ..Default::default()
         };
-        assert_eq!(match_risk_keyword(&help_btn, false), Some("删除"));
+        assert_eq!(match_risk_keyword(&help_btn, false), Some("永久删除"));
 
         let pay_help = AxTargetSnapshot {
             role: "Button".into(),
@@ -2134,20 +2019,20 @@ mod tests {
 
         let id_btn = AxTargetSnapshot {
             role: "Button".into(),
-            identifier: "btn-confirm-delete".into(),
+            identifier: "btn-permanently-delete".into(),
             ..Default::default()
         };
-        assert_eq!(match_risk_keyword(&id_btn, false), Some("delete"));
+        assert_eq!(match_risk_keyword(&id_btn, false), Some("permanently delete"));
 
         // Safe send navigation check applies to visible text only, so a passive-looking
-        // visible label with a destructive identifier still triggers review.
-        let nav_with_delete_id = AxTargetSnapshot {
+        // visible label with a catastrophic/payment identifier still triggers review.
+        let nav_with_pay_id = AxTargetSnapshot {
             role: "Button".into(),
             title: "发件箱".into(),
-            identifier: "action_delete_item".into(),
+            identifier: "action_permanently_delete".into(),
             ..Default::default()
         };
-        assert_eq!(match_risk_keyword(&nav_with_delete_id, false), Some("delete"));
+        assert_eq!(match_risk_keyword(&nav_with_pay_id, false), Some("permanently delete"));
 
         // Opaque identifier on a generic button must NOT make it appear non-generic,
         // while a non-generic help text does.
