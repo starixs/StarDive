@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import os
-from http.client import HTTPException
 import tempfile
+import threading
+from http.client import HTTPException
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Protocol
 from urllib.request import urlopen
@@ -175,6 +176,8 @@ def prepare_models(
                                 progress((index + fraction) / total_models)
                     if sha.hexdigest() == digest:
                         path.replace(directory / name)
+                        if name == SPEAKER:
+                            _clear_engine_cache()
                         break
             except (OSError, ValueError, HTTPException):
                 continue
@@ -227,6 +230,43 @@ def _sherpa():
     return sherpa_onnx
 
 
+_engine_lock = threading.Lock()
+_cached_engine_key: tuple | None = None
+_cached_engine = None
+
+
+def _clear_engine_cache() -> None:
+    global _cached_engine_key, _cached_engine
+    with _engine_lock:
+        _cached_engine = None
+        _cached_engine_key = None
+
+
+def _speaker_stat_key(root: Path, extractor_cls: object) -> tuple | None:
+    path = model_dir(root) / SPEAKER
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (str(path), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, MODELS[SPEAKER][0], id(extractor_cls))
+
+
+def _load_cached_extractor(root: Path, sherpa):
+    global _cached_engine_key, _cached_engine
+    extractor_cls = sherpa.SpeakerEmbeddingExtractor
+    key = _speaker_stat_key(root, extractor_cls)
+    if key is not None and _cached_engine is not None and _cached_engine_key == key:
+        return _cached_engine
+    # Free any previous 68 MB ONNX session before verifying and loading a replacement.
+    _cached_engine = None
+    _cached_engine_key = None
+    verified = checked(root, SPEAKER)
+    engine = extractor_cls(sherpa.SpeakerEmbeddingExtractorConfig(model=str(verified), num_threads=2))
+    _cached_engine = engine
+    _cached_engine_key = _speaker_stat_key(root, extractor_cls)
+    return engine
+
+
 class SpeakerEncoder:
     cosine_similarity = staticmethod(cosine_similarity)
 
@@ -240,19 +280,15 @@ class SpeakerEncoder:
         self.root = root or default_speaker_models_root()
         self._extract = extractor or self._compute
         self._voiced = voiced_samples or self._count_speech
-        self._engine = None
 
     def _compute(self, samples):
-        if self._engine is None:
-            sherpa = _sherpa()
-            model = str(checked(self.root, SPEAKER))
-            self._engine = sherpa.SpeakerEmbeddingExtractor(
-                sherpa.SpeakerEmbeddingExtractorConfig(model=model, num_threads=2)
-            )
-        stream = self._engine.create_stream()
-        stream.accept_waveform(sample_rate=RATE, waveform=samples)
-        stream.input_finished()
-        return self._engine.compute(stream) if self._engine.is_ready(stream) else None
+        sherpa = _sherpa()
+        with _engine_lock:
+            engine = _load_cached_extractor(self.root, sherpa)
+            stream = engine.create_stream()
+            stream.accept_waveform(sample_rate=RATE, waveform=samples)
+            stream.input_finished()
+            return engine.compute(stream) if engine.is_ready(stream) else None
 
     def _count_speech(self, samples):
         cand = firered_dir(self.root)
