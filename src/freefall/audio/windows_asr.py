@@ -10,7 +10,9 @@ import shutil
 import threading
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
+DOWNLOAD_HOSTS = ("https://huggingface.co", "https://hf-mirror.com")
 SMALL = "qwen3-asr:0.6b"
 LARGE = "qwen3-asr:1.7b"
 DEFAULT = "sensevoice:small"
@@ -107,12 +109,35 @@ def _download(url, part, size, progress):
                     progress(f.tell())
 
 
-def install(spec, progress):
+def _download_hosts(hosts=None):
+    if hosts is not None:
+        return tuple(h.rstrip("/") for h in hosts if h)
+    out = []
+    override = (os.environ.get("FREEFALL_HF_ENDPOINT") or os.environ.get("HF_ENDPOINT") or "").strip().rstrip("/")
+    if override:
+        parsed = urlsplit(override)
+        if (
+            parsed.scheme == "https"
+            and parsed.netloc
+            and not parsed.username
+            and not parsed.password
+            and not parsed.query
+            and not parsed.fragment
+        ):
+            out.append(override)
+    for host in DOWNLOAD_HOSTS:
+        if host not in out:
+            out.append(host)
+    return tuple(out)
+
+
+def install(spec, progress, *, hosts=None):
     root = folder(spec)
     repo, files = MODELS[spec]
     root.mkdir(parents=True, exist_ok=True)
     total = sum(n for n, _ in files.values())
     done = 0
+    active_hosts = _download_hosts(hosts)
     for name, (size, digest) in files.items():
         path = root / name
         if not _valid(path, size, digest):
@@ -126,13 +151,21 @@ def install(spec, progress):
             if spec == SMALL and source and _valid(Path(source) / name, size, digest):
                 shutil.copyfile(Path(source) / name, part)
             else:
-                _download(
-                    f"https://huggingface.co/{repo}/{name}", part, size, lambda n, base=done: progress(base + n, total)
-                )
+                last_error = None
+                for host in active_hosts:
+                    try:
+                        _download(f"{host}/{repo}/{name}", part, size, lambda n, base=done: progress(base + n, total))
+                        last_error = None
+                        break
+                    except ModelError as exc:
+                        last_error = exc
+                if last_error is not None:
+                    raise last_error
             if not _valid(part, size, digest):
                 part.unlink(missing_ok=True)
                 raise ModelError("模型文件校验失败，请重新下载。")
             part.replace(path)
+            _clear_cache(spec)
         done += size
         progress(done, total)
 
@@ -142,44 +175,108 @@ def transcript_text(text):
     return re.sub(r"^(?:language [^<>\r\n]{1,60})?<asr_text>", "", text.strip()).strip()
 
 
+_cache_lock = threading.Lock()
+_cached_key: tuple | None = None
+_cached_recognizer = None
+
+
+def _clear_cache(spec=None):
+    global _cached_key, _cached_recognizer
+    with _cache_lock:
+        if spec is None or (_cached_key is not None and _cached_key[0] == spec):
+            _cached_recognizer = None
+            _cached_key = None
+
+
+def _fingerprint(spec, root):
+    entries = []
+    for name, (size, _) in MODELS[spec][1].items():
+        path = root / name
+        try:
+            if not path.is_file():
+                return None
+            st = path.stat()
+        except OSError:
+            return None
+        if st.st_size != size:
+            return None
+        entries.append((name, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns))
+    return tuple(entries)
+
+
+def _load_cached(spec, root):
+    global _cached_key, _cached_recognizer
+    fp = _fingerprint(spec, root)
+    if fp is None:
+        _cached_recognizer = None
+        _cached_key = None
+        raise ModelError("请先在「模型与语音 → 语音」下载所选千问模型。")
+    import sherpa_onnx as so
+
+    key = (spec, str(root), fp, id(so.OfflineRecognizer))
+    if _cached_recognizer is None or _cached_key != key:
+        # Free the previous 1-2.4 GB ONNX session before loading the replacement.
+        _cached_recognizer = None
+        _cached_key = None
+        _cached_recognizer = so.OfflineRecognizer.from_qwen3_asr(
+            conv_frontend=str(root / "conv_frontend.onnx"),
+            encoder=str(root / "encoder.int8.onnx"),
+            decoder=str(root / "decoder.int8.onnx"),
+            tokenizer=str(root / "tokenizer"),
+            num_threads=min(4, os.cpu_count() or 1),
+        )
+        _cached_key = key
+    return _cached_recognizer
+
+
 class QwenTranscription:
     def __init__(self, spec):
+        self.spec = spec
         self.root = folder(spec)
         if not installed(spec):
             raise ModelError("请先在「模型与语音 → 语音」下载所选千问模型。")
-        self.lock = threading.Lock()
-        self.recognizer = None
 
-    def _load(self):
-        import sherpa_onnx as so
-
-        with self.lock:
-            if self.recognizer is None:
-                self.recognizer = so.OfflineRecognizer.from_qwen3_asr(
-                    conv_frontend=str(self.root / "conv_frontend.onnx"),
-                    encoder=str(self.root / "encoder.int8.onnx"),
-                    decoder=str(self.root / "decoder.int8.onnx"),
-                    tokenizer=str(self.root / "tokenizer"),
-                    num_threads=min(4, os.cpu_count() or 1),
-                )
-            return self.recognizer
+    def _load(self, cancel: threading.Event | None = None):
+        if cancel is not None and cancel.is_set():
+            return None
+        with _cache_lock:
+            if cancel is not None and cancel.is_set():
+                return None
+            return _load_cached(self.spec, self.root)
 
     async def warm(self):
-        await asyncio.to_thread(self._load)
+        cancel = threading.Event()
+        try:
+            await asyncio.to_thread(self._load, cancel)
+        except asyncio.CancelledError:
+            cancel.set()
+            raise
 
-    def _decode(self, pcm, rate):
+    def _decode(self, pcm, rate, cancel: threading.Event | None = None):
         import numpy as np
 
+        pcm = pcm[: len(pcm) // 2 * 2]
+        if not pcm or (cancel is not None and cancel.is_set()):
+            return ""
         samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768
-        recognizer = self._load()
-        with self.lock:
+        with _cache_lock:
+            if cancel is not None and cancel.is_set():
+                return ""
+            recognizer = _load_cached(self.spec, self.root)
+            if cancel is not None and cancel.is_set():
+                return ""
             stream = recognizer.create_stream()
             stream.accept_waveform(rate, samples)
             recognizer.decode_stream(stream)
             return transcript_text(stream.result.text)
 
     async def transcribe(self, pcm, rate):
-        return await asyncio.to_thread(self._decode, pcm, rate)
+        cancel = threading.Event()
+        try:
+            return await asyncio.to_thread(self._decode, pcm, rate, cancel)
+        except asyncio.CancelledError:
+            cancel.set()
+            raise
 
 
 def recognizer(spec, language=""):
