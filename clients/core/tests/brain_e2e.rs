@@ -302,7 +302,7 @@ fn the_brain_this_launch_started_proves_its_owner_token_before_any_frame() {
     assert_eq!(err, freefall_client_core::session::ANOTHER_FREEFALL);
     assert_eq!(*h.grabs.borrow(), 0, "nothing captured");
 
-    // A second launch without a token (a second Start menu entry or AppImage
+    // A second launch without a token (a second Start menu entry
     // while the first brain runs): the same plain words and exit code 3, not a
     // minute of waiting for a brain that cannot get the port.
     let (backends, h) = fakes::backends();
