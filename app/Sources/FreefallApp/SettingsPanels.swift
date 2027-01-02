@@ -11,8 +11,8 @@ extension SettingsView {
                 launchNote = state.loginItem.note
             }))
             if let launchNote { PreferenceHint(launchNote) }
-            PreferenceSwitch(tr("每天检查一次更新", "Check for updates daily"),
-                             tr("仅检查新版本，下载前会先询问。", "Notifies on new releases; never downloads without asking."), $state.updateDaily)
+            PreferenceSwitch(tr("启动时自动检查更新", "Check for updates automatically"),
+                             tr("打开应用时检查新版本并弹窗提醒，下载前会先确认。", "Checks on launch and daily, prompting before downloading."), $state.updateDaily)
             PreferenceRow(tr("软件更新", "Software update")) {
                 HStack(spacing: 8) {
                     Text("v\(StarDive.version)")

@@ -23,8 +23,6 @@ FILES = [
     "assets",
     "clients/core/src",
     "clients/windows/src",
-    "clients/linux/src",
-    "clients/linux/packaging",
     "clients/windows/packaging",
     "docs/seeddive",
     "src/freefall",
@@ -258,8 +256,6 @@ def collect(source, nodes):
             plan = "独立确认与拒绝动作，保留超时"
         if path.startswith("clients/windows/packaging"):
             key = "wix"
-        if path.startswith("clients/linux/packaging"):
-            key = "desktop"
         sample = re.sub(r"\s+", " ", sample).strip()
         rows.append((area, group, path, line, column, name, scope, library, plan, key, sample[:155]))
 
@@ -287,14 +283,10 @@ def collect(source, nodes):
         area = (
             "Windows 安装与入口"
             if "windows/packaging" in path
-            else "Linux 安装与入口"
-            if "linux/packaging" in path
             else "macOS 安装与授权"
             if package
             else "Windows 命令行"
             if "clients/windows/" in path
-            else "Linux 命令行"
-            if "clients/linux/" in path
             else "Rust 客户端"
             if path.startswith("clients/")
             else "Python 服务和命令行"
