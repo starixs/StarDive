@@ -1554,9 +1554,11 @@ def build_diagnostic_report(req):
 def compact_diagnostic_report(full_report: str, max_chars: int = 1900) -> str:
     """Keep the redacted facts header plus newest log tail lines within max_chars.
 
-    Mirrors macOS `UserFeedback.compactDiagnosticReport(_:maxChars:)` so Raixis
-    `actual_result` (2000-char server cap) never truncates system facts or fails validation.
+    Give each Windows component a turn before taking a second line from
+    any current log. Rotated logs only use space left over from current logs.
     """
+    if max_chars <= 0:
+        return ""
     trimmed = (full_report or "").strip()
     if len(trimmed) <= max_chars:
         return trimmed
@@ -1565,32 +1567,39 @@ def compact_diagnostic_report(full_report: str, max_chars: int = 1900) -> str:
     header = "\n".join(lines[:split_idx])
     if len(header) >= max_chars:
         return header[: max(0, max_chars - 1)] + "…"
-    sections: list[list[str]] = []
+    generations = {}
     for line in lines[split_idx:]:
-        if line.startswith("--- ") or not sections:
-            sections.append([line])
-        else:
-            sections[-1].append(line)
+        if line.startswith("--- "):
+            # Full-report line counts no longer describe a compacted section.
+            match = re.fullmatch(r"--- ([\w-]+(?:\.(\d{1,3}))?\.log): \d+ lines kept, \d+ left out ---", line)
+            generation = int(match[2] or 0) if match else 0
+            label = f"--- {match[1]} ---" if match else line
+            body = []
+            generations.setdefault(generation, []).append((label, body, deque()))
+        elif line:
+            body.append(line)
     notice = "\n…(older lines omitted)…\n"
-    budget = max_chars - len(header) - len(notice)
-    kept_sections: list[str] = []
-    for section in sections:
-        if budget <= 0:
-            break
-        tail: list[str] = []
+    # Charge one newline per retained line, including labels, except the very first.
+    budget = max_chars - len(header) - len(notice) + 1
+    kept_sections = []
+    for generation in sorted(generations):
+        sections = generations[generation]
+        pending = deque(section for section in sections if section[1])
         truncated = False
-        for line in reversed(section):
-            if not line and not tail:
-                continue
-            sep = (0 if not kept_sections else 1) if not tail else 1
-            cost = len(line) + sep
+        while pending:
+            label, body, tail = pending.popleft()
+            line = body.pop()
+            cost = len(line) + 1 + (0 if tail else len(label) + 1)
             if cost > budget:
                 truncated = True
-                break
-            tail.append(line)
+                continue
+            tail.appendleft(line)
             budget -= cost
-        if tail:
-            kept_sections.append("\n".join(reversed(tail)))
+            if body:
+                pending.append((label, body, tail))
+        for label, _, tail in sections:
+            if tail:
+                kept_sections.extend((label, *tail))
         if truncated:
             break
     if not kept_sections:

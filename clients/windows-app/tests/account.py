@@ -730,6 +730,57 @@ class AccountTests(unittest.TestCase):
             self.assertIn("model_key: saved", structured)
             self.assertIn("last_task: state=done mode=drive steps=3 seconds=4.2", structured)
 
+    def test_compact_feedback_keeps_the_latest_line_from_each_current_log_before_rotations(self):
+        marker = "synthetic-feedback-marker"
+
+        def log(tag, size):
+            return "\n".join(f"ERROR stardive {tag}_{i:02d} " + "x" * 70 for i in range(size))
+
+        for size in (2, 60):
+            logs = [
+                ("stardive-brain.log", log("brain", size)),
+                ("stardive-brain.1.log", log("previous", 60)),
+                ("desktop-service.log", log("service", 2)),
+                ("desktop-bridge.log", log("bridge", 2)),
+                ("desktop-client.log", log("client", 2) + " " + marker),
+            ]
+            with (
+                self.subTest(brain_lines=size),
+                patch.object(bridge, "_service_logs_for_report", return_value=logs),
+                patch.object(bridge, "_saved_secrets_for_redaction", return_value=[marker]),
+                patch("freefall.hotfix.runtime_status", return_value={}),
+            ):
+                full = bridge.build_diagnostic_report({"mode": "drive"})["report"]
+                compact = bridge.compact_diagnostic_report(full)
+                self.assertEqual(bridge.compact_diagnostic_report(full, max_chars=len(full)), full)
+                self.assertLessEqual(len(compact), 1900)
+                self.assertIn("mode: drive", compact)
+                self.assertNotIn(marker, compact)
+                self.assertIn("[redacted]", compact)
+                self.assertIn(f"brain_{size - 1:02d}", compact)
+                for tag in ("service", "bridge", "client"):
+                    self.assertIn(f"desktop-{tag}.log", compact)
+                    self.assertLess(compact.index(f"{tag}_00"), compact.index(f"{tag}_01"))
+                if size == 60:
+                    self.assertNotIn("previous_", compact)
+                else:
+                    self.assertLess(compact.index("client_01"), compact.index("previous_59"))
+
+    def test_compact_feedback_only_includes_a_source_with_a_complete_line_that_fits(self):
+        full = "\n".join(
+            [
+                "Report",
+                "--- stardive-brain.log: 1 lines kept, 0 left out ---",
+                "x" * 200,
+                "--- desktop-client.log: 1 lines kept, 0 left out ---",
+                "ERROR 点击未完成",
+            ]
+        )
+        expected = "Report\n…(older lines omitted)…\n--- desktop-client.log ---\nERROR 点击未完成"
+        self.assertEqual(bridge.compact_diagnostic_report(full, len(expected)), expected)
+        self.assertEqual(bridge.compact_diagnostic_report(full, len(expected) - 1), "Report")
+        self.assertEqual(bridge.compact_diagnostic_report(full, 0), "")
+
     def test_compact_diagnostic_report_and_feedback_submit_include_diagnostics(self):
         long_lines = [f"2026-12-29 01:00:{i:02d} INFO event_line_{i} " + ("x" * 60) for i in range(60)]
         full = "\n".join(
