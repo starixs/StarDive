@@ -131,7 +131,10 @@ final class IslandSession: ObservableObject {
         let content: IslandContent?
         let revision: UInt64
     }
-    @Published private(set) var corner: Corner?
+    @Published private(set) var corner: Corner? {
+        didSet { replySize = nil }
+    }
+    private var replySize: (size: CGSize, hasOptions: Bool)?
     private var dismissedCorner: Corner?
     private var lastCornerSize: CGSize = .zero
 
@@ -215,6 +218,14 @@ final class IslandSession: ObservableObject {
         var result = phase.size
         if phase == .reply && state.surfaceStore.ephemeralSurface == nil {
             result.width = 380
+        }
+        // Level changes refresh the same card. A surface may reuse its text at a different width.
+        let hasOptions = !state.questionOptions.isEmpty
+        if phase == .reply, let replySize, replySize.size.width == result.width, replySize.hasOptions == hasOptions {
+            return replySize.size
+        }
+        defer {
+            if phase == .reply { replySize = (result, hasOptions) }
         }
         let text: String
         switch corner.content {

@@ -31,6 +31,45 @@ import Testing
     state.overlay.model.answerConfirm(false)
 }
 
+@MainActor @Test func liveReplySizingTracksCardOptionsAndSurfaceWithSameText() {
+    let state = onboardingState()
+    state.onboarded = true
+    state.status = .connected
+    state.tasks = []
+    state.live = true
+    state.liveReady = true
+    let island = IslandSession(state: state)
+    let surface = SurfaceAppTests.ephemeralCardWire()
+    state.showAnswer(surface.fallback_text, question: true)
+    island.refresh()
+    let plain = island.cornerSize
+    #expect(plain.width == 380)
+    state.micBars = 1
+    island.refresh()
+    #expect(island.cornerSize == plain)
+    state.questionOptions = ["A", "B"]
+    island.refresh()
+    #expect(island.cornerSize.height == plain.height + 40)
+    state.questionOptions = []
+    island.refresh()
+    #expect(island.cornerSize == plain)
+    // A surface can replace an ordinary answer even with the same text.
+    state.showAnswer(surface.fallback_text)
+    island.refresh()
+    #expect(island.cornerSize == plain)
+    state.surfaceStore.apply(surface)
+    island.refresh()
+    #expect(island.cornerSize.width == IslandPhase.reply.size.width)
+    state.surfaceStore.dismissEphemeral()
+    island.refresh()
+    #expect(island.cornerSize == plain)
+    state.showAnswer(String(repeating: "One more line\n", count: 24))
+    island.refresh()
+    #expect(island.cornerSize.height > plain.height)
+    island.closeCorner()
+    #expect(island.cornerSize == .zero)
+}
+
 @MainActor @Test func cornerOutputRefusalKeepsSettingsClosedUntilExplicitAction() {
     let state = onboardingState()
     state.onboarded = true
