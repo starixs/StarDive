@@ -80,7 +80,6 @@ def classify(paths: list[str] | None) -> dict[str, object]:
             "rust_matrix": ALL_RUST_MATRIX,
             "has_rust": True,
             "skip_rust_backtracking": False,
-            "linux_e2e": True,
             "swift": True,
             "install": True,
             "msi": True,
@@ -97,7 +96,6 @@ def classify(paths: list[str] | None) -> dict[str, object]:
             "rust_matrix": [],
             "has_rust": False,
             "skip_rust_backtracking": True,
-            "linux_e2e": False,
             "swift": False,
             "install": False,
             "msi": False,
@@ -115,10 +113,8 @@ def classify(paths: list[str] | None) -> dict[str, object]:
     clients_windows_hit = any(
         _matches_prefix(p, ("clients/windows/", "clients/windows-app/", "windows-ui/")) for p in norm
     )
-    clients_linux_hit = any(_matches_prefix(p, ("clients/linux/",)) for p in norm)
     clients_shared_hit = any(
-        _matches_prefix(p, ("clients/",))
-        and not _matches_prefix(p, ("clients/windows/", "clients/windows-app/", "clients/linux/"))
+        _matches_prefix(p, ("clients/",)) and not _matches_prefix(p, ("clients/windows/", "clients/windows-app/"))
         for p in norm
     )
     windows_python_hit = any("windows" in p.lower() for p in norm if _matches_prefix(p, ("src/", "tests/")))
@@ -171,7 +167,6 @@ def classify(paths: list[str] | None) -> dict[str, object]:
         if enabled
     ]
 
-    linux_e2e = global_hit or clients_shared_hit or clients_linux_hit
     swift = global_hit or app_hit
     install = global_hit or install_hit
     msi = (
@@ -200,7 +195,6 @@ def classify(paths: list[str] | None) -> dict[str, object]:
         "rust_matrix": rust_matrix,
         "has_rust": bool(rust_matrix),
         "skip_rust_backtracking": skip_rust_backtracking,
-        "linux_e2e": linux_e2e,
         "swift": swift,
         "install": install,
         "msi": msi,

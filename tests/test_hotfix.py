@@ -1023,14 +1023,6 @@ def test_packaging_ci_nsis_and_script_hardening_guards():
     win_bm = (ROOT / "clients/windows-app/src-tauri/src/brain_manager.rs").read_text(encoding="utf-8")
     assert "PortListener::StarDive | PortListener::Other | PortListener::Reserved" in win_bm
 
-    # [X-4]: Linux AppImage isolates pip, strips Pillow ImageMath, and runs pip check.
-    appimage = (ROOT / "clients/linux/packaging/build-appimage.sh").read_text(encoding="utf-8")
-    assert "PIP_CONFIG_FILE=/dev/null" in appimage
-    assert "compgen -e PIP_" in appimage
-    assert "_prune_imagemath" in appimage
-    assert "PIL/ImageMath.py" in appimage
-    assert "-I -m pip check" in appimage
-
     # [X-4]: Makefile and CI cover brain-lock-windows.txt and windows-app Rust crate.
     makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
     assert "scripts/brain-lock-windows.txt" in makefile

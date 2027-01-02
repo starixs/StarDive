@@ -36,7 +36,7 @@ Read the outcome before switching tasks. A stop or disconnect can still end the 
 
 ## Local transports
 
-Use `make venv` and `source .venv/bin/activate` from a checkout. Prefer stdio. Replace `/absolute/path/to/stardive` with the output of `command -v stardive`. For the Linux AppImage, supply `mcp` as a separate argument. Windows source installs use the executable in `.venv\Scripts`.
+Use `make venv` and `source .venv/bin/activate` from a checkout. Prefer stdio. Replace `/absolute/path/to/stardive` with the output of `command -v stardive`. Windows source installs use the executable in `.venv\Scripts`.
 
 For streamable HTTP on the same machine, start the server in a shell that holds the token. Keep the address on loopback and the token out of project files and logs. A cloud process has its own loopback interface.
 ```bash
