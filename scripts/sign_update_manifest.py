@@ -99,7 +99,6 @@ def build_manifest(
     version: str,
     macos_dmg: Path | None = None,
     windows_msi: Path | None = None,
-    linux_appimage: Path | None = None,
     team_id: str | None = STARIXS_TEAM_ID,
     windows_publisher: str | None = None,
     notes_url: str = DEFAULT_NOTES_URL,
@@ -125,18 +124,8 @@ def build_manifest(
             "size": windows_msi.stat().st_size,
             "publisher": windows_publisher,
         }
-    if linux_appimage is not None:
-        if not linux_appimage.is_file():
-            raise SystemExit(f"error: Linux AppImage not found: {linux_appimage}")
-        assets["linux-x86_64"] = {
-            "name": linux_appimage.name,
-            "sha256": _sha256(linux_appimage),
-            "size": linux_appimage.stat().st_size,
-        }
     if not assets:
-        raise SystemExit(
-            "error: at least one release artifact (--macos-dmg / --windows-msi / --linux-appimage) is required"
-        )
+        raise SystemExit("error: at least one release artifact (--macos-dmg / --windows-msi) is required")
     return {
         "schema": 1,
         "version": version,
@@ -286,7 +275,6 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--version", default="", help="semver X.Y.Z (default: pyproject.toml)")
     s.add_argument("--macos-dmg", type=Path, default=None)
     s.add_argument("--windows-msi", "--windows-exe", type=Path, default=None)
-    s.add_argument("--linux-appimage", type=Path, default=None)
     s.add_argument("--team-id", default=STARIXS_TEAM_ID, help="macOS Developer ID Team ID (pass '' for ad-hoc)")
     s.add_argument("--windows-publisher", default=None)
     s.add_argument("--notes-url", default=DEFAULT_NOTES_URL)
@@ -325,7 +313,6 @@ def main(argv: list[str] | None = None) -> int:
             version=version,
             macos_dmg=args.macos_dmg,
             windows_msi=args.windows_msi,
-            linux_appimage=args.linux_appimage,
             team_id=team,
             windows_publisher=args.windows_publisher,
             notes_url=args.notes_url,
