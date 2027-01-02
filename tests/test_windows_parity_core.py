@@ -81,6 +81,7 @@ def test_windows_stardive_defaults_to_semantic_vad_ec_matching_macos(monkeypatch
                     calibrated=True,
                     sensitivity_mode="auto",
                     snr_db=20.0,
+                    speech_rms_p50=1950.0,
                 ),
             ),
         )
