@@ -356,3 +356,11 @@ def test_voice_flush_trace_on_barge_in(monkeypatch, capsys):
     assert "voice_flush_reason=barge_in" in flush_lines[0]
     rem_tok = [t for t in flush_lines[0].split() if t.startswith("voice_rem_ms=")][0]
     assert int(rem_tok.split("=")[1]) >= 1000
+
+
+def test_speech_safe_verbs_preserves_overlays_and_ui_while_gating_vfs_patch():
+    from freefall.live.qwen_direct import OVERLAY_VERBS, _SPEECH_SAFE_VERBS
+
+    assert OVERLAY_VERBS <= _SPEECH_SAFE_VERBS
+    assert "ui" in _SPEECH_SAFE_VERBS
+    assert "vfs_patch" not in _SPEECH_SAFE_VERBS

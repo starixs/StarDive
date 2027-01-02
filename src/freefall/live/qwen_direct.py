@@ -243,16 +243,21 @@ _DUAL_VOICE_ACK_VERBS = frozenset(
 # and any new actions behind the input gate until explicitly classified.
 _VFS_VERBS = frozenset({"vfs_list", "vfs_read", "vfs_search", "vfs_patch"})
 _VFS_READ_VERBS = frozenset({"vfs_list", "vfs_read", "vfs_search"})
-_SPEECH_SAFE_VERBS = _VFS_READ_VERBS | {
-    "done",
-    "answer",
-    "ask",
-    "note",
-    "inspect",
-    "load_history",
-    "wait",
-    "confirm_deny",
-}
+_SPEECH_SAFE_VERBS = (
+    OVERLAY_VERBS
+    | _VFS_READ_VERBS
+    | {
+        "done",
+        "answer",
+        "ask",
+        "note",
+        "inspect",
+        "load_history",
+        "wait",
+        "confirm_deny",
+        "ui",
+    }
+)
 _VFS_HINT_MAX_CHARS = 2400
 _VFS_READ_HINT_CONTENT_CHARS = 2000
 
