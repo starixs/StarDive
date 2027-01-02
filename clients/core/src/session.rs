@@ -1981,6 +1981,7 @@ impl<T: Transport> Client<T> {
                     && !self.stopped()
                     && !self.screens_asleep()
                     && !self.app_quit_dispatched
+                    && !self.takeover_pending
                 {
                     self.voice_frames_received = self.voice_frames_received.saturating_add(1);
                     if let Some(voice) = self.voice_output.as_mut() {
@@ -4017,6 +4018,63 @@ mod tests {
         assert_eq!(frames[1]["data"], json!({"text": ""}));
         assert_eq!(frames[2]["type"], ev::MEMORY_SET);
         assert_eq!(frames[2]["data"], json!({"text": "", "enabled": true, "clear": true}));
+    }
+
+    #[test]
+    fn voice_out_blocked_during_takeover_pending_and_resumes_on_agent_activity() {
+        let (wire, mut peer) = crate::transport::mem_pair();
+        let (backends, _) = crate::fakes::backends();
+        let mut cfg = ClientConfig::new("stardive-windows/test");
+        cfg.mode = Mode::Drive;
+        cfg.scope = CaptureScope::FullScreen { display: 1 };
+        cfg.advertise_live = true;
+        let mut c = Client::new(cfg, wire, backends);
+        let chunks = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let flushes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        c.set_voice_output(Box::new(RecordingVoice {
+            chunks: Arc::clone(&chunks),
+            flushes: Arc::clone(&flushes),
+        }));
+        c.session = Some("s_takeover_voice".into());
+
+        // Normal downlink audio streams into VoiceOutput.
+        let pcm1 = vec![0x11u8; 320];
+        peer.send_binary(media::encode(MediaKind::VoiceOut, 0.1, 1, &pcm1))
+            .unwrap();
+        assert_eq!(c.pump(Duration::ZERO).unwrap(), None);
+        assert_eq!(chunks.lock().unwrap().len(), 1);
+
+        // User takeover sets takeover_pending and flushes speaker; in-flight stale frames must be dropped.
+        c.halt(NackScope::UserInput).unwrap();
+        let flushes_after_takeover = flushes.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(flushes_after_takeover >= 1);
+        let pcm_stale = vec![0x22u8; 320];
+        peer.send_binary(media::encode(MediaKind::VoiceOut, 0.2, 2, &pcm_stale))
+            .unwrap();
+        assert_eq!(c.pump(Duration::ZERO).unwrap(), None);
+        assert_eq!(
+            chunks.lock().unwrap().len(),
+            1,
+            "in-flight VoiceOut frames during takeover_pending must be dropped"
+        );
+
+        // A fresh agent spoken reply (even pure Q&A without Working->Listening label flip)
+        // clears takeover_pending via live.activity(who=agent, active=true) so new audio plays.
+        peer.send_text(encode(
+            ev::LIVE_ACTIVITY,
+            Some("s_takeover_voice"),
+            0.3,
+            2,
+            &json!({"who": "agent", "active": true}),
+        ))
+        .unwrap();
+        let _ = c.pump(Duration::ZERO).unwrap();
+        let pcm_new = vec![0x33u8; 320];
+        peer.send_binary(media::encode(MediaKind::VoiceOut, 0.4, 3, &pcm_new))
+            .unwrap();
+        assert_eq!(c.pump(Duration::ZERO).unwrap(), None);
+        assert_eq!(chunks.lock().unwrap().len(), 2);
+        assert_eq!(chunks.lock().unwrap()[1], (3, pcm_new));
     }
 
     #[test]

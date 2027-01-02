@@ -4050,7 +4050,7 @@ class Session:
         )
 
     async def live_start(self, provider=None, speak=False, *, record_replay=False):
-        from ..live import LiveAgent, ProviderGrounder, Resolver, fallbacks, make_backend
+        from ..live import LIVE_VENDORS, LiveAgent, ProviderGrounder, Resolver, fallbacks, make_backend
         from ..live.base import MissingLiveKey
 
         # Finish the mode change, including the previous off acknowledgement,
@@ -4303,7 +4303,8 @@ class Session:
                     candidate_agent = QwenDirectLiveAgent(
                         self,
                         candidate,
-                        speak=False,
+                        speak=bool(speak),
+                        native_audio_out=os.environ.get("STARDIVE_QWEN_NATIVE_AUDIO") == "1",
                         stream_audio_live=self.stream_audio_live_client,
                         speaker_lock=speaker_lock,
                         record_replay=record_replay,
@@ -4393,7 +4394,11 @@ class Session:
                     await _prepare_raixis_planner(cfg)
                 if self._closed or self.guard_tripped() or self._live_gen != expected_gen:
                     return
-                options = {"session_id": self.voice_session_id} if candidate == RAIXIS_REALTIME else {}
+                options: dict[str, object] = (
+                    {"session_id": self.voice_session_id} if candidate == RAIXIS_REALTIME else {}
+                )
+                if LIVE_VENDORS.get(cand_vendor) in ("openai", "qwen"):
+                    options["speak"] = bool(speak)
                 backend = make_backend(candidate, cfg, silence_ms=cfg.live_silence_ms, **options)
                 grounder = None
                 if cfg.grounder:

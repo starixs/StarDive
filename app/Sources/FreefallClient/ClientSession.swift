@@ -605,13 +605,14 @@ public final class ClientSession {
     }
 
     func receiveMedia(_ frame: MediaFrame) {
-        guard mayTalk, frame.kind == .voice, !liveBlocked, !appQuitPending, seedReply != .manual, seedReply != .playbackCanceled,
-              live != nil, !stardive, speakLive, !stopped,
+        let qwenNativeAudio = ProcessInfo.processInfo.environment["STARDIVE_QWEN_NATIVE_AUDIO"] == "1"
+        guard mayTalk, frame.kind == .voice, !takeoverPending, !appQuitPending, seedReply != .manual, seedReply != .playbackCanceled,
+              live != nil, (!stardive || qwenNativeAudio), speakLive, !stopped,
               overlay?.model.confirm?.voice != true else { return }
         if seedLive {
             seedAudioUntil = max(clock.now(), seedAudioUntil) + Double(frame.payload.count) / Self.seedPCMBytesPerSecond
-            playbackEcho.append(frame.payload, at: BuddyModel.now)
         }
+        playbackEcho.append(frame.payload, at: BuddyModel.now)
         voice.play(frame.payload)
     }
 
@@ -1264,7 +1265,7 @@ public final class ClientSession {
     /// Only the acknowledged live microphone takes this path. Use the capture
     /// clock, not the time a queued main-thread callback happens to run.
     @MainActor public func sendLiveMicrophone(_ chunk: Data, seq: UInt32, capturedAt: Double) {
-        let audio = seedLive ? playbackEcho.subtract(from: chunk, capturedAt: capturedAt) : chunk
+        let audio = live != nil ? playbackEcho.subtract(from: chunk, capturedAt: capturedAt) : chunk
         if let card = overlay?.model.confirm, card.voice, canHearDecision,
            capturedAt >= card.start + BuddyModel.approveSettle,
            capturedAt < card.start + 60, !chunk.isEmpty, chunk.count.isMultiple(of: 2),
@@ -1472,7 +1473,8 @@ public final class ClientSession {
         if mayTalk, LiveProviders.isDoubao(provider) || LiveProviders.isSeedStream(provider) || LiveProviders.isStarDive(provider) {
             requestedLiveProvider = provider
         }
-        let speak = !LiveProviders.isStarDive(provider) && (LiveProviders.isDoubao(provider) ? speaksDoubaoReplies : speakLive)
+        let qwenNativeAudio = ProcessInfo.processInfo.environment["STARDIVE_QWEN_NATIVE_AUDIO"] == "1"
+        let speak = (!LiveProviders.isStarDive(provider) || qwenNativeAudio) && (LiveProviders.isDoubao(provider) ? speaksDoubaoReplies : speakLive)
         send(EventType.liveStart, LiveStart(provider: provider, speak: speak, record_replay: recordReplay ? true : nil))
     }
 
@@ -2381,6 +2383,8 @@ public final class ClientSession {
                     } else if seedReply != .interrupted && seedReply != .manual {
                         seedReply = .idle
                     }
+                } else if a.who == "agent", a.active, a.interrupted != true, a.cancel_actions != true, !stopped {
+                    ordinaryTakeover = false
                 }
                 // Doubao uses the on-device speaker for replies, separate from streamed PCM.
                 if a.interrupted == true, LiveProviders.isDoubao(live?.provider) { stopSpeaking() }

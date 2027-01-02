@@ -2008,21 +2008,32 @@ public struct MicrophoneAudioWatch: Equatable, Sendable {
     }
 }
 
-/// Main-queue playback reference for Seed's 24 kHz mono stream. Match the
-/// waveform, never gate the mic on playback time or microphone volume alone.
+/// Main-queue adaptive playback echo canceller for 24 kHz mono live voice streams
+/// (aligned with Windows `LocalAec`: vDSP coarse delay search + multi-tap NLMS with
+/// double-talk protection; never gates the mic on playback time or volume alone).
 struct PlaybackEcho {
     private let rate = 24_000.0
     private let history = 12_000 // half a second at 24 kHz
+    private let filterLen = 256  // ~10.7 ms adaptive FIR reverb tail around coarse lag
     private var reference: [Double] = []
+    private var weights: [Double] = []
     private var end = 0.0
+    private var farEnv = 0.0
+    private var nearEnv = 0.0
+    private var echoEnv = 0.0
+    private var errEnv = 0.0
 
     mutating func append(_ pcm: Data, at now: Double) {
         guard pcm.count.isMultiple(of: 2) else { return }
         if now > end {
             // Keep short gaps on the playback timeline for delayed taps.
             let gap = Int((now - end) * rate)
-            if gap >= history { reference.removeAll() }
-            else { reference.append(contentsOf: repeatElement(0, count: gap)) }
+            if gap >= history {
+                reference.removeAll()
+                weights.removeAll(keepingCapacity: true)
+            } else {
+                reference.append(contentsOf: repeatElement(0, count: gap))
+            }
             end = now
         }
         // Retire old playback even if the microphone stops delivering.
@@ -2053,13 +2064,12 @@ struct PlaybackEcho {
         let energy = vDSP.sumOfSquares(mic)
         guard energy > 0 else { return pcm }
 
-        // Sliding normalized correlation across packet boundaries. Only
-        // subtract a fitted copy when it explains most of the mic energy.
+        // 1. Sliding normalized vDSP correlation across packet boundaries.
         var dots = [Double](repeating: 0, count: available - n + 1)
         vDSP_convD(reference, 1, mic, 1, &dots, 1, vDSP_Length(dots.count), vDSP_Length(n))
         var power = vDSP.sumOfSquares(reference.prefix(n))
-        var best = energy * 0.8
-        var match: (offset: Int, gain: Double)?
+        var bestExplained = 0.0
+        var bestMatch: (offset: Int, gain: Double)?
         for i in dots.indices {
             if i > 0 {
                 let old = reference[i - 1], new = reference[i + n - 1]
@@ -2067,14 +2077,60 @@ struct PlaybackEcho {
             }
             guard power > 0 else { continue }
             let explained = dots[i] * dots[i] / power
-            if explained > best {
-                best = explained
-                match = (i, dots[i] / power)
+            if explained > bestExplained {
+                bestExplained = explained
+                bestMatch = (i, dots[i] / power)
             }
         }
-        guard let match else { return pcm }
-        return PCMChunker.littleEndian(mic.indices.map {
-            Int16(clamping: Int((mic[$0] - match.gain * reference[match.offset + $0]).rounded()))
-        })
+        guard let match = bestMatch else { return pcm }
+
+        // Fast exact linear subtraction when direct-path correlation explains >= 80% of energy.
+        if bestExplained > energy * 0.8 {
+            return PCMChunker.littleEndian(mic.indices.map {
+                Int16(clamping: Int((mic[$0] - match.gain * reference[match.offset + $0]).rounded()))
+            })
+        }
+
+        // 2. Adaptive multi-tap NLMS for reverberant room tails (35%–80% correlation) with
+        // double-talk freeze so overlapping user speech is never attenuated.
+        guard bestExplained > energy * 0.35 else { return pcm }
+        if weights.count != filterLen {
+            weights = [Double](repeating: 0, count: filterLen)
+        }
+        let mu = 0.30
+        let eps = 1e-4
+        let scale = 1.0 / 32768.0
+        var out = [Int16](repeating: 0, count: n)
+        for k in 0..<n {
+            let d = mic[k] * scale
+            let refIdx = match.offset + k
+            let x0 = reference[refIdx] * scale
+            farEnv = 0.995 * farEnv + 0.005 * (x0 * x0)
+            nearEnv = 0.995 * nearEnv + 0.005 * (d * d)
+
+            let taps = min(filterLen, refIdx + 1)
+            var y = 0.0
+            var norm = eps
+            for t in 0..<taps {
+                let xv = reference[refIdx - t] * scale
+                y += weights[t] * xv
+                norm += xv * xv
+            }
+            let err = d - y
+            echoEnv = 0.995 * echoEnv + 0.005 * (y * y)
+            errEnv = 0.995 * errEnv + 0.005 * (err * err)
+
+            let nearLouder = nearEnv > 4.0 * max(farEnv, 1e-5)
+            let doubleTalk = echoEnv > 1e-5 && errEnv > 2.2 * echoEnv && errEnv > 1e-4
+            if !nearLouder && !doubleTalk {
+                let step = (mu * err) / norm
+                for t in 0..<taps {
+                    let xv = reference[refIdx - t] * scale
+                    weights[t] = min(4.0, max(-4.0, weights[t] * 0.999995 + step * xv))
+                }
+            }
+            out[k] = Int16(clamping: Int((err * 32768.0).rounded()))
+        }
+        return PCMChunker.littleEndian(out)
     }
 }

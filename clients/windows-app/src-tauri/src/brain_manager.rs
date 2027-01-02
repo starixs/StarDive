@@ -59,6 +59,8 @@ pub const OWNER_TOKEN_ENV: &str = "FREEFALL_OWNER_TOKEN";
 pub const SECRETS_STDIN_ENV: &str = "FREEFALL_SECRETS_STDIN";
 /// Environment variable instructing the Brain to exit immediately on stdin EOF.
 pub const EXIT_WITH_APP_ENV: &str = "FREEFALL_EXIT_WITH_APP";
+/// Enables desktop Brain support for the user's per-call Qwen voice reply switch.
+pub const QWEN_NATIVE_AUDIO_ENV: &str = "STARDIVE_QWEN_NATIVE_AUDIO";
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
@@ -1267,6 +1269,10 @@ pub fn build_child_env(
         }
     }
 
+    // Allow the desktop Brain to honor the user's per-call voice reply switch out of the box
+    // (actual playback is still gated strictly by each `live.start` request's `speak` boolean).
+    env.entry(QWEN_NATIVE_AUDIO_ENV.into()).or_insert_with(|| "1".into());
+
     for (k, v) in &fingerprint.extra_env {
         let name = k.trim();
         let val = v.trim();
@@ -1304,6 +1310,9 @@ fn build_command(
 
 fn should_scrub_inherited_env(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
+    if upper == QWEN_NATIVE_AUDIO_ENV {
+        return false;
+    }
     ["STARDIVE_", "FREEFALL_", "SEEDDIVE_", "RAIXIS_", "PYTHON"]
         .iter()
         .any(|prefix| upper.starts_with(prefix))
@@ -2823,6 +2832,9 @@ mod tests {
             env_oss.get("FREEFALL_ARK_BASE_URL").map(String::as_str),
             Some("https://custom.example/v1")
         );
+
+        // Desktop brain allows per-call user voice switch by default (`STARDIVE_QWEN_NATIVE_AUDIO=1`).
+        assert_eq!(env_off.get(QWEN_NATIVE_AUDIO_ENV).map(String::as_str), Some("1"));
         let payload_oss: serde_json::Value =
             serde_json::from_str(build_secrets_stdin_payload(&t2, &keys, &fp_official, false).trim()).unwrap();
         assert_eq!(payload_oss["owner_token"].as_str(), Some(t2.as_str()));
