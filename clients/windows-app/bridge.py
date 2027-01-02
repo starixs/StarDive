@@ -1190,9 +1190,9 @@ def _load_history(raw):
 def _save_history(entries, expected=None):
     from freefall.server import windows_storage as storage
 
-    storage.replace(
-        _history_path(), json.dumps(entries[:HISTORY_LIMIT], ensure_ascii=False, indent=2).encode(), expected
-    )
+    raw = json.dumps(entries[:HISTORY_LIMIT], ensure_ascii=False, indent=2).encode()
+    storage.replace(_history_path(), raw, expected)
+    return raw
 
 
 def _pending_history(directory):
@@ -1214,7 +1214,9 @@ def _stage_history(entry):
     if files and files[-1].name.startswith(".task-pending-v2-"):
         seq += int(files[-1].name.split("-")[3])
     pending = directory / f".task-pending-v2-{seq:020}-{entry['id']}.json"
-    storage.replace(pending, json.dumps(entry, ensure_ascii=False).encode())
+    data = json.dumps(entry, ensure_ascii=False).encode()
+    storage.replace(pending, data)
+    return pending, data
 
 
 def _history_transaction(action, new=None):
@@ -1231,7 +1233,7 @@ def _history_transaction(action, new=None):
             return []
         by_id = {item["id"]: item for item in items}
         additions = []
-        pending = []
+        pending = {}
         for file in files:
             raw = storage.read_existing(file)
             if raw is None:
@@ -1247,16 +1249,54 @@ def _history_transaction(action, new=None):
                 by_id[item["id"]] = item
             elif by_id[item["id"]] != item:
                 raise ValueError("conflicting recovered history")
-            pending.append((file, raw))
+            pending.setdefault(item["id"], []).append((file, raw))
+
+        def retire(rows, *, best_effort=False):
+            if not pending:
+                return
+            checked = False
+            for row in rows:
+                for file, raw in pending.pop(row["id"], ()):
+                    if not checked:
+                        try:
+                            current = storage.read_existing(path)
+                        except OSError:
+                            if best_effort:
+                                return
+                            raise
+                        if current != snapshot:
+                            raise storage.Changed("history changed before cleanup")
+                        checked = True
+                    try:
+                        if storage.read_existing(file) != raw:
+                            raise storage.Changed("pending history changed")
+                        file.unlink()
+                    except OSError:
+                        if not best_effort:
+                            raise
+
+        staged = None
         if new is not None:
             additions.append(new)
-        if additions:
-            # The file itself is newest-first. Wall time is for display only.
-            items = (additions[::-1] + items)[:HISTORY_LIMIT]
-            _save_history(items, snapshot)
-        for file, raw in pending:
-            if storage.read_existing(file) == raw:
-                file.unlink()
+            # If recovery must modify disk before this task's commit, journal it first.
+            keep = max(0, HISTORY_LIMIT - len(additions))
+            if len(additions) > HISTORY_LIMIT or any(row["id"] in pending for row in items[keep:]):
+                staged = _stage_history(new)
+        try:
+            for start in range(0, len(additions), HISTORY_LIMIT):
+                batch = additions[start : start + HISTORY_LIMIT]
+                # Retire retries before evicting the only receipt for their commit.
+                retire(items[HISTORY_LIMIT - len(batch) :])
+                items = (batch[::-1] + items)[:HISTORY_LIMIT]
+                snapshot = _save_history(items, snapshot)
+            if staged is not None:
+                # An old receipt can have the same id. Only retire our new file after commit.
+                pending.setdefault(new["id"], []).append(staged)
+            retire(items, best_effort=new is not None)
+        except (OSError, ValueError, RecursionError):
+            if staged is not None:
+                return None
+            raise
         return items
 
 

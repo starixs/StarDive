@@ -347,6 +347,132 @@ def test_failed_add_then_disabled_with_orphaned_retry(bridge, monkeypatch):
     assert wm.Memory("ark").snapshot() == dict(enabled=True, tasks=["kept"], preferences=[])
 
 
+@pytest.mark.parametrize("oldest_committed", [False, True])
+def test_history_cleanup_before_eviction_preserves_uncommitted_records(bridge, monkeypatch, oldest_committed):
+    path = seed(bridge, 200)
+    before = json.loads(path.read_bytes())
+    if oldest_committed:
+        # A prior recovery committed this row, but its file is still in use.
+        pending = [before[-1]]
+    else:
+        pending = [dict(id=f"p{i}", title="pending", startedAt=0) for i in range(201)]
+    for seq, row in enumerate(pending, 1):
+        file = path.parent / f".task-pending-v2-{seq:020}-{row['id']}.json"
+        file.write_text(json.dumps(row), encoding="utf-8")
+    oldest = min(path.parent.glob(".task-pending-*.json"))
+    unlink = Path.unlink
+
+    def busy(file, *args, **kwargs):
+        if file == oldest:
+            raise PermissionError("still in use")
+        return unlink(file, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "unlink", busy)
+        append(bridge, "latest", status="done", result="", started=0)
+        with pytest.raises(bridge.Failure):
+            bridge.handle_history({"action": "clear"})
+
+    for _ in range(2):
+        rows = bridge.handle_history({})["items"]
+        assert len(rows) == 200 and rows[0]["title"] == "latest"
+        assert rows[1:] == (before[:199] if oldest_committed else pending[::-1][:199])
+    assert not list(path.parent.glob(".task-pending-*.json"))
+    assert bridge.handle_history({"action": "clear"}) == {"items": []}
+    assert bridge.handle_history({}) == {"items": []}
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_history_keeps_the_arriving_task_across_interrupted_eviction(bridge, monkeypatch, committed):
+    path = seed(bridge, 200)
+    before = json.loads(path.read_bytes())
+    pending = [before[-1]] if committed else [dict(id=f"p{i}", title=f"item {i}") for i in range(200)]
+    for row in pending:
+        bridge._stage_history(row)
+
+    class Interrupted(BaseException):
+        pass
+
+    unlink = Path.unlink
+
+    def interrupt_after_removal(file, *args, **kwargs):
+        unlink(file, *args, **kwargs)
+        if file.name.startswith(".task-pending-"):
+            raise Interrupted
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "unlink", interrupt_after_removal)
+        with pytest.raises(Interrupted):
+            append(bridge, "latest")
+
+    for _ in range(2):
+        rows = bridge.handle_history({})["items"]
+        assert rows[0]["title"] == "latest"
+        assert rows[1:] == (before[:199] if committed else pending[::-1][:199])
+    assert not bridge._pending_history(path.parent)
+
+
+@pytest.mark.parametrize("action", ["append", "list"])
+@pytest.mark.parametrize("blocked", ["main", "pending", "unlink"])
+def test_history_cleanup_after_publication(bridge, monkeypatch, action, blocked):
+    path = seed(bridge, 2)
+    pending = path.parent / ".task-pending-1.json"
+    pending.write_text(json.dumps(dict(id="resume", title="resume")), encoding="utf-8")
+    save, read, remove = bridge._save_history, wm.storage.read_existing, Path.unlink
+
+    def busy_read(target):
+        if (blocked == "main" and target == path) or (blocked == "pending" and target == pending):
+            raise PermissionError("busy")
+        return read(target)
+
+    def busy_delete(target, *args, **kwargs):
+        if blocked == "unlink" and target == pending:
+            raise PermissionError("busy")
+        return remove(target, *args, **kwargs)
+
+    def publish(*args, **kwargs):
+        result = save(*args, **kwargs)
+        mp.setattr(wm.storage, "read_existing", busy_read)
+        mp.setattr(Path, "unlink", busy_delete)
+        return result
+
+    with monkeypatch.context() as mp:
+        mp.setattr(bridge, "_save_history", publish)
+        if action == "append":
+            result = bridge._history_transaction("append", dict(id="latest", title="latest", startedAt=0))
+            assert result is not None and result[0]["title"] == "latest"
+        else:
+            with pytest.raises(bridge.Failure):
+                bridge.handle_history({"action": "list"})
+
+    assert bridge._pending_history(path.parent) == [pending]
+    with pytest.raises(bridge.Failure):
+        bridge.handle_history({"action": "clear"})
+    expected = (["latest"] if action == "append" else []) + ["resume", "old", "old"]
+    for _ in range(2):
+        assert [r["title"] for r in bridge.handle_history({})["items"]] == expected
+    assert not bridge._pending_history(path.parent)
+    assert bridge.handle_history({"action": "clear"}) == {"items": []}
+    assert bridge.handle_history({}) == {"items": []}
+
+
+def test_history_eviction_does_not_remove_a_new_retry_with_the_same_id(bridge, monkeypatch):
+    path = seed(bridge, 200)
+    old = json.loads(path.read_bytes())[-1]
+    bridge._stage_history(old)
+
+    def busy(*args):
+        raise PermissionError("busy")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(bridge, "_save_history", busy)
+        bridge._history_transaction("append", dict(old, title="latest"))
+    for _ in range(2):
+        items = bridge.handle_history({})["items"]
+        assert len(items) == 200 and items[0]["title"] == "latest"
+    assert not bridge._pending_history(path.parent)
+
+
 def test_interrupted_cleanup_is_idempotent(bridge):
     path = seed(bridge)
     entry = dict(id="0", title="changed", startedAt=0)

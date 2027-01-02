@@ -7259,24 +7259,36 @@ fn persist_task_history_entry(
         }
     }
     let dir = service_home.join(".stardive");
-    if append_history(&dir, &entry).is_err() {
-        let files = pending_history(&dir).map_err(|_| "无法读取暂存目录")?;
-        let seq = files
-            .last()
-            .and_then(|name| name.strip_prefix(".task-pending-v2-"))
-            .and_then(|rest| rest.split('-').next()?.parse::<u64>().ok())
-            .unwrap_or(0)
-            .saturating_add(1);
-        let pending = dir.join(format!(".task-pending-v2-{seq:020}-{id}.json"));
-        storage::replace(
-            &pending,
-            &serde_json::to_vec(&entry).map_err(|_| "无法编码任务记录")?,
-            None,
-        )
-        .map_err(|_| "任务记录未保存，请检查存储权限。")?;
-        return Err("任务记录已暂存，恢复访问后刷新任务记录即可合并。".into());
+    append_history(&dir, &entry)
+}
+
+fn append_history(dir: &Path, entry: &Value) -> Result<(), String> {
+    let mut staged = None;
+    if commit_history(dir, entry, &mut staged).is_ok() {
+        return Ok(());
     }
-    Ok(())
+    if staged.is_none() {
+        stage_history(dir, entry)?;
+    }
+    Err("任务记录已暂存，恢复访问后刷新任务记录即可合并。".into())
+}
+
+type HistoryRetry = (PathBuf, Vec<u8>);
+type PendingHistory = BTreeMap<String, Vec<HistoryRetry>>;
+
+fn stage_history(dir: &Path, entry: &Value) -> Result<HistoryRetry, &'static str> {
+    let files = pending_history(dir).map_err(|_| "无法读取暂存目录")?;
+    let seq = files
+        .last()
+        .and_then(|name| name.strip_prefix(".task-pending-v2-"))
+        .and_then(|rest| rest.split('-').next()?.parse::<u64>().ok())
+        .unwrap_or(0)
+        .saturating_add(1);
+    let id = entry["id"].as_str().ok_or("无法编码任务记录")?;
+    let file = dir.join(format!(".task-pending-v2-{seq:020}-{id}.json"));
+    let raw = serde_json::to_vec(entry).map_err(|_| "无法编码任务记录")?;
+    storage::replace(&file, &raw, None).map_err(|_| "任务记录未保存，请检查存储权限。")?;
+    Ok((file, raw))
 }
 
 fn pending_history(dir: &Path) -> std::io::Result<Vec<String>> {
@@ -7296,10 +7308,46 @@ fn pending_history(dir: &Path) -> std::io::Result<Vec<String>> {
     Ok(files)
 }
 
-fn append_history(dir: &Path, entry: &Value) -> std::io::Result<()> {
+// The matching row is the only durable receipt once a retry has been committed.
+fn retire_history(
+    path: &Path,
+    snapshot: Option<&[u8]>,
+    pending: &mut PendingHistory,
+    rows: &[Value],
+    best_effort: bool,
+) -> std::io::Result<()> {
+    use std::io::ErrorKind::InvalidData;
+
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let mut checked = false;
+    for row in rows {
+        if let Some(files) = pending.remove(row["id"].as_str().ok_or(InvalidData)?) {
+            if !checked && storage::read(path)?.as_deref() != snapshot {
+                return Err(InvalidData.into());
+            }
+            checked = true;
+            for (file, raw) in files {
+                let removed = storage::read(&file).and_then(|current| {
+                    if current.as_ref() != Some(&raw) {
+                        return Err(InvalidData.into());
+                    }
+                    fs::remove_file(file)
+                });
+                if !best_effort {
+                    removed?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn commit_history(dir: &Path, entry: &Value, staged: &mut Option<HistoryRetry>) -> std::io::Result<()> {
     use std::io::ErrorKind::InvalidData;
     let path = dir.join("task-history.json");
-    let (_guard, snapshot) = storage::lock(&path)?;
+    let (_guard, mut snapshot) = storage::lock(&path)?;
     let mut items: Vec<Value> = match &snapshot {
         None => Vec::new(),
         Some(bytes) => serde_json::from_slice(bytes)?,
@@ -7312,7 +7360,8 @@ fn append_history(dir: &Path, entry: &Value) -> std::io::Result<()> {
     if !items.iter().all(valid) {
         return Err(InvalidData.into());
     }
-    let mut pending = Vec::new();
+    let mut additions = Vec::new();
+    let mut pending = PendingHistory::new();
     for name in pending_history(dir)? {
         let file = dir.join(&name);
         let raw = storage::read(&file)?.ok_or(InvalidData)?;
@@ -7327,26 +7376,46 @@ fn append_history(dir: &Path, entry: &Value) -> std::io::Result<()> {
         );
         if items
             .iter()
+            .chain(&additions)
             .any(|old| old["id"] == alternate || (old["id"] == item["id"] && old != &item))
         {
             item["id"] = json!(alternate);
         }
-        match items.iter().find(|old| old["id"] == item["id"]) {
-            None => items.insert(0, item),
+        let id = item["id"].as_str().ok_or(InvalidData)?.to_owned();
+        pending.entry(id).or_default().push((file, raw));
+        match items.iter().chain(&additions).find(|old| old["id"] == item["id"]) {
+            None => additions.push(item),
             Some(old) if old == &item => {}
             Some(_) => return Err(InvalidData.into()),
         }
-        pending.push((file, raw));
     }
-    // Newest first in commit order. System time can move backwards.
-    items.insert(0, entry.clone());
-    items.truncate(HISTORY_LIMIT);
-    storage::replace(&path, &serde_json::to_vec_pretty(&items)?, snapshot.as_deref())?;
-    for (file, raw) in pending {
-        if storage::read(&file).is_ok_and(|current| current.as_ref() == Some(&raw)) {
-            let _ = fs::remove_file(file);
-        }
+    additions.push(entry.clone());
+    // Journal the arriving task before the first intermediate commit or required cleanup.
+    let keep = HISTORY_LIMIT.saturating_sub(additions.len());
+    if additions.len() > HISTORY_LIMIT
+        || items
+            .iter()
+            .skip(keep)
+            .any(|row| row["id"].as_str().is_some_and(|id| pending.contains_key(id)))
+    {
+        *staged = Some(stage_history(dir, entry).map_err(std::io::Error::other)?);
     }
+
+    for batch in additions.chunks(HISTORY_LIMIT) {
+        // A failed cleanup need not block new tasks until it would lose its receipt.
+        let retained = (HISTORY_LIMIT - batch.len()).min(items.len());
+        retire_history(&path, snapshot.as_deref(), &mut pending, &items[retained..], false)?;
+        items = batch.iter().rev().cloned().chain(items).take(HISTORY_LIMIT).collect();
+        let bytes = serde_json::to_vec_pretty(&items)?;
+        storage::replace(&path, &bytes, snapshot.as_deref())?;
+        snapshot = Some(bytes);
+    }
+    // Keep our retry separate from older rows with a colliding id until it is committed.
+    if let Some(file) = staged.take() {
+        let id = entry["id"].as_str().ok_or(InvalidData)?.to_owned();
+        pending.entry(id).or_default().push(file);
+    }
+    let _ = retire_history(&path, snapshot.as_deref(), &mut pending, &items, true);
     Ok(())
 }
 
@@ -8225,6 +8294,58 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
         let data = decode_memory(&fs::read(&path).unwrap(), tag).unwrap();
         assert_eq!(data["future"], json!({"keep": [1, "ok"]}));
         assert!(!path.with_extension("pending.bin").exists());
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_locked_retry_cannot_resurface_after_the_oldest_row_is_evicted() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let home = std::env::temp_dir().join(format!("history-{:?}", windows::core::GUID::new().unwrap()));
+        fs::create_dir(&home).unwrap();
+        let dir = home.join(".stardive");
+        let history = dir.join("task-history.json");
+        let old: Vec<_> = (1..=HISTORY_LIMIT)
+            .map(|i| json!({"id":i.to_string(),"title":"old"}))
+            .collect();
+        storage::replace(&history, &serde_json::to_vec(&old).unwrap(), None).unwrap();
+        let pending = dir.join(".task-pending-old.json");
+        storage::replace(&pending, &serde_json::to_vec(old.last().unwrap()).unwrap(), None).unwrap();
+        let reader = fs::File::options().read(true).share_mode(1).open(&pending).unwrap();
+        let req = json!({"text":"latest"});
+        // The current task is staged while cleanup is blocked.
+        assert!(record_task_history(&home, &req, "done", "ok", SystemTime::now(), None).is_err());
+        assert_eq!(pending_history(&dir).unwrap().len(), 2);
+        drop(reader);
+        append_history(&dir, &json!({"id":"next","title":"next","startedAt":0})).unwrap();
+        let rows: Vec<Value> = serde_json::from_slice(&fs::read(&history).unwrap()).unwrap();
+        assert_eq!(rows.len(), HISTORY_LIMIT);
+        assert_eq!(rows[0]["title"], "next");
+        assert_eq!(rows[1]["title"], "latest");
+        assert_eq!(rows[2..], old[..HISTORY_LIMIT - 2]);
+        assert!(pending_history(&dir).unwrap().is_empty());
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn locked_journal_does_not_hold_other_committed_retries() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let home = std::env::temp_dir().join(format!("history-{:?}", windows::core::GUID::new().unwrap()));
+        fs::create_dir(&home).unwrap();
+        let dir = home.join(".stardive");
+        let older = dir.join(".task-pending-1.json");
+        let newer = dir.join(".task-pending-2.json");
+        storage::replace(&older, br#"{"id":"1","title":"older"}"#, None).unwrap();
+        storage::replace(&newer, br#"{"id":"2","title":"newer"}"#, None).unwrap();
+        let reader = fs::File::options().read(true).share_mode(1).open(&newer).unwrap();
+        append_history(&dir, &json!({"id":"3","title":"latest"})).unwrap();
+        assert!(newer.exists());
+        assert!(!older.exists());
+        drop(reader);
+        append_history(&dir, &json!({"id":"4","title":"next"})).unwrap();
+        let rows: Vec<Value> = serde_json::from_slice(&fs::read(dir.join("task-history.json")).unwrap()).unwrap();
+        let titles: Vec<_> = rows.iter().map(|row| row["title"].as_str().unwrap()).collect();
+        assert_eq!(titles, ["next", "latest", "newer", "older"]);
+        assert!(pending_history(&dir).unwrap().is_empty());
         fs::remove_dir_all(home).unwrap();
     }
 
