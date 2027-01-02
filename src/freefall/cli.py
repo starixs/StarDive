@@ -436,7 +436,10 @@ def _is_loopback(url: str) -> bool:
         return False
 
 
-def _local_server_status(r, url: str) -> str:
+_MODEL_NOT_LISTED = " (configured model not listed)"
+
+
+def _local_server_status(r, url: str, *, model: str = "") -> str:
     if r.status_code != 200:
         return f"HTTP {r.status_code} ({url})"
     try:
@@ -450,13 +453,20 @@ def _local_server_status(r, url: str) -> str:
         return f"reachable at {url} (0 models)"
     if not isinstance(data, list):
         return f"unexpected response ({url})"
-    return f"reachable at {url} ({len(data)} models)"
+    if not model:
+        return f"reachable at {url} ({len(data)} models)"
+    ids = [
+        item["id"] for item in data if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip()
+    ]
+    status = f"reachable at {url} ({len(ids)} models)"
+    return status + _MODEL_NOT_LISTED if ids and model not in ids else status
 
 
 async def _local_servers(cfg: Config, transport=None) -> list[tuple[str, str]]:
     import httpx
 
     out = []
+    selected, model = split_spec(cfg.provider)
     # Loopback servers skip HTTP(S)_PROXY: a proxy cannot reach this Mac's localhost.
     async with (
         httpx.AsyncClient(timeout=0.5, trust_env=False, transport=transport) as local_c,
@@ -468,14 +478,17 @@ async def _local_servers(cfg: Config, transport=None) -> list[tuple[str, str]]:
             except ValueError as exc:
                 out.append((vendor, f"misconfigured: {exc}"))
                 continue
-            c = local_c if _is_loopback(url) else remote_c
+            loopback = _is_loopback(url)
+            c = local_c if loopback else remote_c
+            # These local servers expose exact IDs. Ollama has its own tag rules.
+            check_id = loopback and vendor == selected and vendor in {"lmstudio", "vllm"}
             # A gateway that asks for a key (public #1283): the vendor's own key,
             # to that vendor's configured address only.
             key = cfg.api_key(vendor)
             headers = {"authorization": f"Bearer {key}"} if key else None
             try:
                 r = await c.get(f"{url}/models", headers=headers)
-                out.append((vendor, _local_server_status(r, url)))
+                out.append((vendor, _local_server_status(r, url, model=model if check_id else "")))
             except Exception:
                 out.append((vendor, f"not running ({url})"))
     return out
@@ -742,7 +755,7 @@ def _model_fixes(
         fixes.append(f"The configured model {cfg.provider} needs {env}. Set {env} in your environment{hint}.")
     elif vendor in LOCAL_SERVERS and vendor not in local_up:
         name, start = LOCAL_SERVERS[vendor]
-        fixes.append(f"The configured model {cfg.provider} needs {name}. Run {start} and load the model.")
+        fixes.append(f"The configured model needs {name}. Run {start} and load the model.")
     app_name, app_key_saved = app
     app_vendor = APP_PROVIDERS.get((app_name or "").lower(), "")
     if app_name and (official or app_vendor == "raixis"):
@@ -949,6 +962,7 @@ def cmd_doctor(args) -> int:
     official = raixis_auth.is_official_build()
     keys: set[str] = set()
     up: set[str] = set()
+    unlisted = None
     if official or _is_raixis_spec(cfg.provider):
         signed_in = raixis_auth.is_logged_in()
         print_report(
@@ -974,6 +988,8 @@ def cmd_doctor(args) -> int:
         local = asyncio.run(_local_servers(cfg))
         up.update(_local_up(local))
         for vendor, status in local:
+            if status.endswith(_MODEL_NOT_LISTED):
+                unlisted = vendor
             print_report(status, first=f"  {vendor:<18} ", rest=" " * 20)
     from freefall.datadir import report as data_folder_report
 
@@ -997,6 +1013,7 @@ def cmd_doctor(args) -> int:
         how = "StarDive.app starts one by itself; by hand: stardive serve"
     print_report("Brain on 127.0.0.1:8765: " + ("running" if brain_up else f"not running ({how})"), rest="  ")
     failed_pings = []
+    selected_ping = None
     if args.ping:
         print("\nPing (tiny text requests, charges may apply):")
         if official:
@@ -1013,6 +1030,8 @@ def cmd_doctor(args) -> int:
             emit(f"  {spec:<40} {message}")
             if not ok:
                 failed_pings.append(spec)
+            if unlisted and split_spec(spec) == split_spec(cfg.provider):
+                selected_ping = ok
     point_line, point_fix = pointer_check(cfg)
     print_report(f"Pointer lane: {point_line}", rest="  ")
     voice_line, voice_fix = voice_check(cfg)
@@ -1029,6 +1048,17 @@ def cmd_doctor(args) -> int:
             print(f"\nNote (only for stardive run in this terminal, StarDive.app does not need it): {fix}")
     if failed_pings:
         fixes.append(f"Check the ping results above for {', '.join(failed_pings)}. Verify the model and access.")
+    if unlisted:
+        message = f"{LOCAL_SERVERS[unlisted][0]} did not list the configured model ID."
+        if selected_ping:
+            print_report(f"Note: {message} It answered the text ping and may be an alias.")
+        elif selected_ping is False:
+            print_report(f"Note: {message} The text ping failed. Check the exact ID or select a listed model.")
+        else:
+            fixes.append(
+                f"{message} Check the exact ID or test a possible alias with "
+                f"stardive doctor --ping --ping-spec {unlisted}:MODEL_ID (charges may apply)."
+            )
     if point_fix:
         fixes.append(point_fix)
     if voice_fix:
