@@ -2462,6 +2462,15 @@ def _analyze_lifecycle_clauses(goal_text: str | None) -> tuple[tuple[str, ...], 
             seg = cm.group(1).strip()
             if not seg or "'" in seg:
                 break
+            if _norm_app_key(seg) not in _ALIAS_TO_GROUP_IDX and _EN_COMMA_INTERNAL_VERB_RE.search(seg):
+                break
+            first_word = re.split(r"[\s._-]+", seg, maxsplit=1)[0].casefold()
+            if first_word in _EN_COMMA_STOP_FIRST_WORDS:
+                if first_word in ("this", "that", "these", "those") and _is_generic_window_or_tab_target(seg, kind):
+                    generic_kinds.add(kind)
+                    cur = cm.end()
+                    continue
+                break
             if _is_self_quit_candidate(seg):
                 if kind in ("quit", "close"):
                     has_self_quit = True
@@ -2471,11 +2480,6 @@ def _analyze_lifecycle_clauses(goal_text: str | None) -> tuple[tuple[str, ...], 
                 generic_kinds.add(kind)
                 cur = cm.end()
                 continue
-            first_word = re.split(r"[\s._-]+", seg, maxsplit=1)[0].casefold()
-            if first_word in _EN_COMMA_STOP_FIRST_WORDS:
-                break
-            if _norm_app_key(seg) not in _ALIAS_TO_GROUP_IDX and _EN_COMMA_INTERNAL_VERB_RE.search(seg):
-                break
             sub_targets, sub_generic, sub_self = _split_target_candidates(seg, kind=kind)
             if sub_self and kind in ("quit", "close"):
                 has_self_quit = True

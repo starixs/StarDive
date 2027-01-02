@@ -1712,6 +1712,28 @@ def test_review_round2_p1_p2_regressions(monkeypatch) -> None:
     assert extract_lifecycle_target_apps("close Chrome, and finally open Notes") == ("Chrome",)
     assert extract_lifecycle_target_apps("close Chrome, actually open Notes") == ("Chrome",)
     assert extract_lifecycle_target_apps("close Chrome, maybe open Notes") == ("Chrome",)
+    # R4 P1-1: Verb/negated comma clauses must NOT pollute generic_kinds or self-quit!
+    for strict_en_comma in (
+        "close Chrome, and open this file",
+        "close Chrome, open this window",
+        "close Chrome, edit this document",
+        "close Chrome, check this page",
+        "close Chrome, open the settings dialog",
+        "close Chrome, not this window",
+        "close Chrome, never close this tab",
+        "close Chrome, do not close this tab",
+        "close Chrome, not SeedDive",
+    ):
+        dec_strict = evaluate_focus_gate(
+            "cmd+w",
+            goal_text=strict_en_comma,
+            state={"frontmost_app": "Calculator", "frontmost_bundle": "com.apple.calculator"},
+            platform="macos",
+            mode="drive",
+        )
+        assert dec_strict.allowed is False and dec_strict.self_quit_redirect is False, (
+            f"Comma clause disarmed focus gate: {strict_en_comma!r} -> {dec_strict}"
+        )
 
     # R2 P2-1: Compound Chinese lifecycle verbs split cleanly into both apps (never "最小化计算器"!)
     assert extract_lifecycle_target_apps("关闭微信和最小化计算器") == ("微信", "计算器")
