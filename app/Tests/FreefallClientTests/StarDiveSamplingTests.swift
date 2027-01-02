@@ -1353,7 +1353,7 @@ import Testing
 
     @MainActor
     @Test(arguments: ["stale_target", "stale_context"])
-    func zeroDeliveryRefusalArmsFreshSnapshotEvenOnStaticScreen(errorCode: String) async throws {
+    func zeroDeliveryRefusalArmsFreshSnapshotEvenOnStaticScreen(errorCode: String) throws {
         var config = SessionConfig()
         config.captureEnabled = false
         config.inputTap = false
@@ -1364,7 +1364,7 @@ import Testing
         var snapshotCalls = 0
         let staticPB = try Self.buffer(fill: Self.grayBGRA(130))
         let c = Self.makeCapturer(maxFPS: 4, heartbeat: 10.0, stardive: false, clockNow: { now }, box: box)
-        c.actionQuietDelay = 0.01
+        c.actionQuietDelay = 10  // Drive the armed fallback on its capture queue below.
         c.snapshot = { _, done in
             snapshotCalls += 1
             done(staticPB)
@@ -1380,12 +1380,18 @@ import Testing
         #expect(box.frames.count == 1)
 
         let refusedAt = session.clock.now()
-        now = refusedAt + 0.05
         let cmd = WireCommand(cmdID: "refused", line: "click 10 10", frameSeq: 1, mode: "drive")
         session.inFlight = cmd
         session.finish(cmd, ExecOutcome(ok: false, error: errorCode, via: "none"))
 
-        await box.waitForCount(2)
+        let requestedAt = session.clock.now().nextUp
+        try c.queue.sync {
+            try #require(c.hasActionFallback)
+            now = requestedAt
+            c.flushActionBoundary()
+        }
+        c.queue.sync {}  // The synchronous snapshot fixture enqueues one completion.
+        try #require(box.frames.count == 2)
         let fresh = try #require(box.frames.last)
         #expect(snapshotCalls == 1)
         #expect(try #require(fresh.captured) > refusedAt)
@@ -1431,7 +1437,7 @@ import Testing
     }
 
     @MainActor
-    @Test func pausedTypedTakeoverAfterObservedEpochTriggersFreshSnapshotOnStaticScreen() async throws {
+    @Test func pausedTypedTakeoverAfterObservedEpochTriggersFreshSnapshotOnStaticScreen() throws {
         var config = SessionConfig()
         config.mode = .drive
         config.recordInputOnly = true
@@ -1444,7 +1450,7 @@ import Testing
         var snapshotCalls = 0
         let staticPB = try Self.buffer(fill: Self.grayBGRA(140), stardive: false)
         let c = Self.makeCapturer(maxFPS: 4, heartbeat: 10.0, stardive: false, clockNow: { now }, box: box)
-        c.actionQuietDelay = 0.01
+        c.actionQuietDelay = 10  // Drive the armed fallback on its capture queue below.
         c.snapshot = { _, done in
             snapshotCalls += 1
             done(staticPB)
@@ -1463,10 +1469,16 @@ import Testing
             "cmds": [["cmd_id": "typed-wait", "line": "wait 2000", "mode": "drive"]]
         ]))
         let beforeInterrupt = session.clock.now()
-        now = beforeInterrupt + 0.05
         session.userInput(.interrupt)
 
-        await box.waitForCount(2)
+        let requestedAt = session.clock.now().nextUp
+        try c.queue.sync {
+            try #require(c.hasActionFallback)
+            now = requestedAt
+            c.flushActionBoundary()
+        }
+        c.queue.sync {}  // The synchronous snapshot fixture enqueues one completion.
+        try #require(box.frames.count == 2)
         let post = try #require(box.frames.last)
         #expect(snapshotCalls == 1)
         #expect(try #require(post.captured) > beforeInterrupt)
