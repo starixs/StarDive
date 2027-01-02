@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
+from contextlib import ExitStack
 from pathlib import Path
 
 
@@ -13,7 +14,7 @@ def load_env_file(path: str | Path) -> dict[str, str]:
     p = Path(path).expanduser()
     if not p.exists():
         return out
-    for raw in p.read_text(encoding="utf-8").splitlines():
+    for raw in p.read_text(encoding="utf-8-sig").splitlines():
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -125,9 +126,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.env_file is not None and not args.env_file.expanduser().is_file():
         parser.error("Missing --env-file")
     env = load_env_file(args.env_file or "~/.config/seeddive/stardive_eval.env")
-    for k, v in env.items():
-        os.environ.setdefault(k, v)
+    with ExitStack() as cleanup:
+        for k, v in env.items():
+            if k not in os.environ:
+                os.environ[k] = v
+                cleanup.callback(os.environ.pop, k, None)
+        return _run_benchmark(args)
 
+
+def _run_benchmark(args: argparse.Namespace) -> int:
     if args.cmd == "grounding":
         from .eval.grounding_bench import run_grounding_cli
 

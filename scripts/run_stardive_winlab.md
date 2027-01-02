@@ -7,7 +7,8 @@ a local timeline offline and never executes the recorded actions.
 All six experiments require an open-source build and explicit `--allow-paid`.
 They can send rendered images and audio to metered providers. Select models
 deliberately. The default can run multiple providers. Use a dedicated
-`--env-file`. Existing environment variables take precedence.
+`--env-file` in UTF-8 with or without a BOM. Existing environment variables take
+precedence. Settings loaded from the file apply only to this invocation.
 
 - `grounding` uses a generated image and text prompts.
 - `eval` uses a mock desktop with 10 `feishu` and 2 `betatest` cases.
