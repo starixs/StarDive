@@ -642,7 +642,10 @@ public final class MetalTileDiffer {
         redacted: [TilePixelRect],
         allowed: [TilePixelRect]?
     ) -> TileDiffResult? {
-        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        // Each unaligned read below consumes one complete BGRA pixel.
+        guard CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_32BGRA,
+              width <= CVPixelBufferGetWidth(pb), height <= CVPixelBufferGetHeight(pb),
+              CVPixelBufferLockBaseAddress(pb, .readOnly) == kCVReturnSuccess else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
         guard let rawBase = CVPixelBufferGetBaseAddress(pb) else { return nil }
         let base = rawBase.assumingMemoryBound(to: UInt8.self)
@@ -668,6 +671,7 @@ public final class MetalTileDiffer {
         var missingFineOnChangedTile = false
         var minGx = Int.max, minGy = Int.max, maxGx = -1, maxGy = -1
 
+        var tileRedactions: [TilePixelRect] = []
         pendingMaskedBGRA.withUnsafeMutableBufferPointer { curOut in
             let dst = curOut.baseAddress!
             baselineMaskedBGRA.withUnsafeBufferPointer { prevIn in
@@ -678,6 +682,10 @@ public final class MetalTileDiffer {
                     for gx in 0..<Self.cols {
                         let x0 = (gx * width) / Self.cols
                         let x1 = max(x0 + 1, ((gx + 1) * width) / Self.cols)
+                        let mask = hasMask
+                            ? Self.maskForTile(x0: x0, y0: y0, x1: x1, y1: y1, redacted: redacted,
+                                               allowed: allowList, matching: &tileRedactions)
+                            : .visible
                         var sr = 0, sg = 0, sb = 0
                         var finePixels = 0
                         var peakDelta = 0
@@ -688,33 +696,21 @@ public final class MetalTileDiffer {
                             let py32 = Int32(py)
                             for px in x0..<x1 {
                                 let dstOff = outRow + px * 4
-                                let cb: UInt8
-                                let cg: UInt8
-                                let cr: UInt8
-                                if hasMask && Self.isMasked(x: Int32(px), y: py32, redacted: redacted, allowed: allowList) {
-                                    cb = 0; cg = 0; cr = 0
-                                    dst[dstOff + 0] = 0
-                                    dst[dstOff + 1] = 0
-                                    dst[dstOff + 2] = 0
-                                    dst[dstOff + 3] = 0
-                                } else {
-                                    let o = px * 4
-                                    cb = row[o + 0]
-                                    cg = row[o + 1]
-                                    cr = row[o + 2]
-                                    dst[dstOff + 0] = cb
-                                    dst[dstOff + 1] = cg
-                                    dst[dstOff + 2] = cr
-                                    dst[dstOff + 3] = 255
-                                    sb &+= Int(cb)
-                                    sg &+= Int(cg)
-                                    sr &+= Int(cr)
+                                var pixel = SIMD4<UInt8>.zero
+                                if mask == .visible || (mask == .partial && !Self.isMasked(
+                                    x: Int32(px), y: py32, redacted: tileRedactions, allowed: allowList
+                                )) {
+                                    pixel = UnsafeRawPointer(row).loadUnaligned(fromByteOffset: px * 4, as: SIMD4<UInt8>.self)
+                                    pixel.w = 255
+                                    sb &+= Int(pixel.x)
+                                    sg &+= Int(pixel.y)
+                                    sr &+= Int(pixel.z)
                                 }
+                                UnsafeMutableRawPointer(dst).storeBytes(of: pixel, toByteOffset: dstOff, as: SIMD4<UInt8>.self)
                                 if let prev = prevPtr {
-                                    let db = abs(Int(cb) - Int(prev[dstOff + 0]))
-                                    let dg = abs(Int(cg) - Int(prev[dstOff + 1]))
-                                    let dr = abs(Int(cr) - Int(prev[dstOff + 2]))
-                                    let d = max(dr, max(dg, db))
+                                    let prior = UnsafeRawPointer(prev).loadUnaligned(fromByteOffset: dstOff, as: SIMD4<UInt8>.self)
+                                    let delta = pointwiseMax(pixel, prior) &- pointwiseMin(pixel, prior)
+                                    let d = Int(max(delta.x, max(delta.y, delta.z)))
                                     if d > peakDelta { peakDelta = d }
                                     if d >= Self.finePixelDeltaThreshold {
                                         finePixels &+= 1
@@ -818,6 +814,32 @@ public final class MetalTileDiffer {
             backend: .cpuFallback,
             commitToken: token
         )
+    }
+
+    private enum TileMask { case visible, hidden, partial }
+
+    // A tile is visible only if a single allowed rectangle covers all of it
+    // (or there is no window mask) and no redaction touches any of its pixels.
+    // For partial tiles, only rectangles intersecting this tile can mask a pixel in it.
+    // Keep the per-pixel test for every ambiguous edge or overlap.
+    private static func maskForTile(x0: Int, y0: Int, x1: Int, y1: Int,
+                                    redacted: [TilePixelRect], allowed: [TilePixelRect],
+                                    matching: inout [TilePixelRect]) -> TileMask {
+        func covers(_ rect: TilePixelRect) -> Bool {
+            Int(rect.x0) <= x0 && Int(rect.x1) >= x1 && Int(rect.y0) <= y0 && Int(rect.y1) >= y1
+        }
+        func intersects(_ rect: TilePixelRect) -> Bool {
+            Int(rect.x0) < x1 && Int(rect.x1) > x0 && Int(rect.y0) < y1 && Int(rect.y1) > y0
+        }
+        matching.removeAll(keepingCapacity: true)
+        for rect in redacted where intersects(rect) {
+            if covers(rect) { return .hidden }
+            matching.append(rect)
+        }
+        if !allowed.isEmpty && !allowed.contains(where: covers) {
+            return allowed.contains(where: intersects) ? .partial : .hidden
+        }
+        return matching.isEmpty ? .visible : .partial
     }
 
     private static func isMasked(x: Int32, y: Int32, redacted: [TilePixelRect], allowed: [TilePixelRect]) -> Bool {

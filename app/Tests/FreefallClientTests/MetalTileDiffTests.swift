@@ -167,6 +167,53 @@ import Testing
         }
     }
 
+    @Test func cpuTileDiffChecksTheBufferExtentBeforeReadingPixels() throws {
+        let pb = try Self.makePixelBuffer(width: 97, height: 65, ioSurface: false) { _, _ in (1, 2, 3) }
+        let cpu = MetalTileDiffer(forceCPU: true)
+        #expect(cpu.compute(pb, width: 98, height: 65) == nil)
+        #expect(cpu.compute(pb, width: 97, height: 66) == nil)
+        #expect(cpu.compute(pb, width: 97, height: 65) != nil)
+    }
+
+    @Test(arguments: [19, 97], [false, true])
+    func cpuTileMasksMatchPaintingHiddenPixelsBlack(width: Int, useAllowList: Bool) throws {
+        // Odd dimensions and thin redactions in separate tiles, with or without an allow list.
+        let height = 65
+        let allowed = [
+            TilePixelRect(x0: 0, y0: 0, x1: Int32(width / 2), y1: 64),
+            TilePixelRect(x0: Int32(width / 3), y0: 27, x1: Int32(width), y1: 65),
+        ]
+        let redacted = [
+            TilePixelRect(x0: 2, y0: 1, x1: 3, y1: 64),
+            TilePixelRect(x0: 3, y0: 6, x1: 12, y1: 16),
+            TilePixelRect(x0: Int32(width - 1), y0: 0, x1: Int32(width), y1: 65),
+        ]
+        func color(_ x: Int, _ y: Int) -> (UInt8, UInt8, UInt8) {
+            (UInt8(x + 40), UInt8(y + 80), 180)
+        }
+        let original = try Self.makePixelBuffer(width: width, height: height, ioSurface: false, fill: color)
+        let painted = try Self.makePixelBuffer(width: width, height: height, ioSurface: false) { x, y in
+            let visible = !useAllowList || (x < width / 2 && y < 64) || (x >= width / 3 && y >= 27)
+            let hidden = x == width - 1 || (x == 2 && (1..<64).contains(y))
+                || ((3..<12).contains(x) && (6..<16).contains(y))
+            return visible && !hidden ? color(x, y) : (0, 0, 0)
+        }
+
+        let cpu = MetalTileDiffer(forceCPU: true)
+        let initial = try #require(cpu.compute(original, width: width, height: height))
+        cpu.commit(initial)
+        let expected = try #require(cpu.compute(painted, width: width, height: height))
+        let actual = try #require(cpu.compute(original, width: width, height: height,
+                                              redacted: redacted, allowed: useAllowList ? allowed : nil))
+        #expect(actual == expected)
+        #expect(actual.rgbChangeRatio > 0)
+        #expect(cpu.compute(original, width: width, height: height, allowed: []) == nil)
+        cpu.commit(actual)
+        let unchanged = try #require(cpu.compute(painted, width: width, height: height))
+        #expect(unchanged.lumaChangeRatio == 0)
+        #expect(unchanged.rgbChangeRatio == 0)
+    }
+
     @Test func screenCapturerEmitsValidatedTileMetaAndRespectsOptOut() throws {
         var frames: [CapturedFrame] = []
         let capturer = ScreenCapturer(options: CaptureOptions(), clock: SessionClock()) { frames.append($0) }
