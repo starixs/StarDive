@@ -53,6 +53,54 @@ def web(data, seen=None):
     return httpx.Client(transport=httpx.MockTransport(handler))
 
 
+@pytest.mark.parametrize("use_copy", [False, True])
+def test_space_shortfall_precedes_local_copy_and_http(files, tmp_path, monkeypatch, use_copy):
+    target = tmp_path / "staging" / "speech"
+    cache = tmp_path / "other" / "tiny" / "onnx"
+    cache.mkdir(parents=True)
+    (cache / "a.onnx").write_bytes(files["a.onnx"])
+    requests, progress = [], []
+
+    def space(path):
+        assert path == target and path.is_dir()
+        return SimpleNamespace(free=3000)
+
+    monkeypatch.setattr(local_speech.shutil, "disk_usage", space)
+    with web(files, requests) as client:
+        with pytest.raises(local_speech.LocalSpeechError, match=r"5010 bytes.*3000 bytes.*2010 more bytes"):
+            local_speech.install(
+                SPEC, progress.append, copies=[tmp_path / "other"] if use_copy else [], http=client, dest=target
+            )
+        assert not client.is_closed
+    assert not requests and not progress and not list(target.iterdir())
+    assert (cache / "a.onnx").read_bytes() == files["a.onnx"]
+
+
+@pytest.mark.parametrize("free", [9, 10, None])
+def test_install_space_counts_only_missing_files_and_tolerates_unknown_capacity(files, monkeypatch, free):
+    folder = local_speech.model_dir(SPEC)
+    folder.mkdir(parents=True)
+    existing = folder / "a.onnx"
+    existing.write_bytes(files["a.onnx"])
+    requests = []
+
+    def space(path):
+        if free is None:
+            raise OSError("space unavailable")
+        return SimpleNamespace(free=free)
+
+    monkeypatch.setattr(local_speech.shutil, "disk_usage", space)
+    with web(files, requests) as client:
+        if free == 9:
+            with pytest.raises(local_speech.LocalSpeechError, match=r"10 bytes.*1 more byte and try again"):
+                local_speech.install(SPEC, http=client)
+            assert not requests and not (folder / "vocab.txt").exists()
+        else:
+            assert local_speech.install(SPEC, http=client) == folder
+            assert len(requests) == 1 and requests[0].endswith("/vocab.txt")
+    assert existing.read_bytes() == files["a.onnx"]
+
+
 def test_install_retries_only_the_file_interrupted_mid_download(files, monkeypatch):
     folder = local_speech.model_dir(SPEC)
     first, second = files["a.onnx"], files["vocab.txt"]
