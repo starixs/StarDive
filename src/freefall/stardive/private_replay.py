@@ -31,6 +31,7 @@ _STRUCTURAL_KEYS = frozenset(
         "trajectory",
         "sha256",
         "tier",
+        "inspect_src",
         "direction",
         "type",
         "phase",
