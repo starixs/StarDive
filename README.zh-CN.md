@@ -314,6 +314,7 @@ FREEFALL_PROVIDER=ollama:qwen3-vl:4b-instruct .venv/bin/stardive mcp
 
 | 想确认什么 | 在仓库根目录运行 |
 |---|---|
+| 配置文件里的模型为何未生效 | `.venv/bin/stardive doctor --provider-source`，沿用原来的 `--config` 参数。只显示来源，不输出配置值或探测账号、设备和服务。若被 `FREEFALL_PROVIDER` 覆盖，可在当前终端取消该环境变量。检查不会切换账号或更改官方版所用服务。 |
 | 系统能否截到真实浮窗 | `make ui-check`（模拟数据构建并只截浮窗，退出码 0 代表有效 PNG） |
 | 检查某页面的浅/深色外观 | `app/scripts/ui-shots.sh check privacy dark`（支持 `island` / `popover` / `settings` / `privacy` / `history`） |
 | 追踪浮窗出现或消失时机 | 另开终端运行 `make ui-log`，复现后 `Ctrl+C`（不含对话正文） |

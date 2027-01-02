@@ -179,6 +179,8 @@ def _desktop_profile(cfg: Config, overrides: dict, app_spec: str | None) -> None
         if seed and "seed_trace" not in cfg.named:
             cfg.seed_trace = True
         cfg.provider = spec
+        if app_spec:
+            cfg.provider_source = "app"
         cfg.provider_note = ""
         cfg.pointer = ""
         cfg.confirmations = True
@@ -759,6 +761,8 @@ def _model_fixes(
 def doctor_notes(cfg: Config) -> list[str]:
     """Things that work but could be better. Not problems."""
     notes = []
+    if cfg.provider_source.startswith("FREEFALL_PROVIDER"):
+        notes.append(f"CLI planner source: {cfg.provider_source}. Unset FREEFALL_PROVIDER to use the file or default.")
     if not _vendor_has_key(cfg, cfg.decider):
         if _is_raixis_spec(cfg.decider):
             notes.append(
@@ -919,6 +923,24 @@ def _port_open(host: str, port: int) -> bool:
 
 
 def cmd_doctor(args) -> int:
+    if getattr(args, "provider_source", False):
+        # Config warnings may include private paths or values. Do not run probes,
+        # even when --ping was passed to the same invocation.
+        from contextlib import redirect_stderr
+        from io import StringIO
+
+        try:
+            with redirect_stderr(StringIO()):
+                cfg = load_config(args.config)
+        except (ValueError, OSError, RuntimeError, OverflowError) as exc:
+            if args.config is not None and isinstance(exc.__cause__, FileNotFoundError):
+                emit("error: selected config file is missing", file=sys.stderr)
+            else:
+                emit("error: cannot determine planner source. Check the configuration.", file=sys.stderr)
+            return 2
+        emit(f"CLI planner source: {cfg.provider_source}")
+        return 0
+
     cfg = _config_from_args(args)
     print(f"stardive {__version__} doctor\n")
     print_report(f"Permissions of {_host_app()}, the app that runs this terminal (only for stardive run here):")
@@ -1709,6 +1731,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     d = sub.add_parser("doctor", help="check permissions, model access and local setup")
     common(d)
+    d.add_argument(
+        "--provider-source",
+        action="store_true",
+        help="show only the CLI planner setting's source, without values or probes. Release restrictions still apply",
+    )
     d.add_argument(
         "--ping",
         action="store_true",

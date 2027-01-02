@@ -309,6 +309,8 @@ Starts with `freefall_status` (no frame capture), then `freefall_observe` after 
 
 <blockquote>
 
+If changing the CLI planner in a config file has no effect, run `.venv/bin/stardive doctor --provider-source` with the same `--config` option. It reports the source without printing values or probing accounts, devices or servers. Unset `FREEFALL_PROVIDER` in the same shell if it overrides your file. This check does not change your account or the service allowed by the official build.
+
 Run `make venv` once, then use offline checks: `make ui-check` (mock window capture), `app/scripts/ui-shots.sh check privacy dark` (theme inspection), `make ui-log` (macOS window lifecycle events), `app/scripts/render-stardive.sh` (bilingual layout render without Screen Recording), and `make seed-trace` / `make test-seed-trace` (synthetic voice trace replay).
 
 </blockquote>

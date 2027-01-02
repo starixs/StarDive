@@ -397,6 +397,9 @@ class Config:
     kept_local: list[str] = field(default_factory=list, repr=False, compare=False)
     # How the app's planner choice and the user's config met (`_app_provider`).
     provider_note: str = field(default="", repr=False, compare=False)
+    # Source labels only, including when the environment and the file agree.
+    # Adapted from codingfeng-fufu, Freefall PR 3542 (33570f770952, MIT).
+    provider_source: str = field(default="built-in default", repr=False, compare=False)
 
     bailian_workspace: str = ""
     bailian_platform: str = "beijing"
@@ -514,7 +517,7 @@ class Config:
 
     def public_dict(self) -> dict[str, Any]:
         """Config for logs. Contains env var names only, never values."""
-        out = {f.name: getattr(self, f.name) for f in fields(self)}
+        out = {f.name: getattr(self, f.name) for f in fields(self) if f.name != "provider_source"}
         out["named"] = sorted(self.named)  # JSON has no sets
         return out
 
@@ -566,7 +569,7 @@ def _checked_ollama(value: Any) -> dict[str, Any]:
     return dict(value)
 
 
-INTERNAL_FIELDS = frozenset({"named", "kept_local", "provider_note"})
+INTERNAL_FIELDS = frozenset({"named", "kept_local", "provider_note", "provider_source"})
 
 
 def _apply(cfg: Config, data: dict[str, Any]) -> set[str]:
@@ -688,6 +691,7 @@ def _app_provider(cfg: Config, app: str, user_named: bool) -> None:
             "service, so the app's choice is used (change it in Settings > Models)"
         )
     cfg.provider = app
+    cfg.provider_source = "app"
 
 
 def load_config(
@@ -720,7 +724,10 @@ def load_config(
             data = tomllib.loads(p.read_bytes().decode("utf-8-sig"))
             if path is None and p == CWD_CONFIG:
                 data = _only_adds_exclusions(cfg, _untrusted(data))
-            named |= _apply(cfg, data)
+            applied = _apply(cfg, data)
+            named |= applied
+            if "provider" in applied:
+                cfg.provider_source = "--config" if path is not None else "user config"
         except (OSError, ValueError) as exc:
             detail = exc.strerror if isinstance(exc, OSError) else str(exc)
             raise ConfigError(f"cannot read config {p}: {detail}") from exc
@@ -731,13 +738,18 @@ def load_config(
         raw = os.environ.get(env)
         if raw is not None and not isinstance(getattr(cfg, f.name), dict):
             setattr(cfg, f.name, _coerce(getattr(cfg, f.name), raw, env))
+            if f.name == "provider":
+                cfg.provider_source = f"{env} (overrides {cfg.provider_source})" if "provider" in named else env
             named.add(f.name)
     for env, name in FREEFALL_ENVS.items():
         if os.environ.get(env):
             setattr(cfg, name, _coerce(getattr(cfg, name), os.environ[env], env))
             named.add(name)
     if overrides:
-        named |= _apply(cfg, {k: v for k, v in overrides.items() if v is not None})
+        applied = _apply(cfg, {k: v for k, v in overrides.items() if v is not None})
+        named |= applied
+        if "provider" in applied:
+            cfg.provider_source = "--provider"
     if app_provider and not (overrides or {}).get("provider"):
         _app_provider(cfg, app_provider, "provider" in named)
         named.add("provider")
