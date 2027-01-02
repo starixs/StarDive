@@ -599,6 +599,8 @@ class _PendingConfirm:
     crop_region: tuple[float, float, float, float] | None = None
     crop_box: tuple[int, int, int, int] | None = None
     crop_src_dim: tuple[int, int] | None = None
+    closed_lifecycle_apps: tuple[tuple[str, str], ...] = ()
+    opened_workspace_apps: tuple[tuple[str, str], ...] = ()
 
 
 def _replay_norm_key(cmd: ActionCommand) -> str | None:
@@ -1890,7 +1892,7 @@ class QwenDirectLiveAgent:
         self._last_vfs_hint: str = ""
         self._last_focus_gate_decision: FocusGateDecision | None = None
         self._turn_closed_lifecycle_apps: list[tuple[str, str]] = []
-        self._turn_opened_workspace_app: tuple[str, str] | None = None
+        self._turn_opened_workspace_apps: list[tuple[str, str]] = []
         self.speaker_lock = speaker_lock or SpeakerExecutionLock(
             str(getattr(session, "voice_session_id", None) or uuid.uuid4()), None
         )
@@ -3913,6 +3915,8 @@ class QwenDirectLiveAgent:
         self._cancel_ltm_distillation()
         self._memory_revoked = True
         self._paused_voice_ask_goal = ""
+        self._turn_closed_lifecycle_apps = []
+        self._turn_opened_workspace_apps = []
         self.context._dialogue_enabled = False
         self._voice_question = ""
         self.context.voice_floor = None
@@ -5364,6 +5368,8 @@ class QwenDirectLiveAgent:
 
     def _reset_replay_state(self) -> None:
         self._replay_lock.reset()
+        self._turn_closed_lifecycle_apps = []
+        self._turn_opened_workspace_apps = []
 
     async def _run_utterance(
         self,
@@ -5463,6 +5469,7 @@ class QwenDirectLiveAgent:
         restore_self_quit_confirm = False
         self_quit_explicitly_resolved = False
         confirm_text_input = text_input and not spoken_fallback
+        is_confirm_cont = False
         if audio_pcm or text_input:
             if (
                 pending_confirm_for_turn is not None
@@ -5486,6 +5493,9 @@ class QwenDirectLiveAgent:
             )
             if not is_confirm_cont:
                 self._reset_replay_state()
+        else:
+            self._turn_closed_lifecycle_apps = []
+            self._turn_opened_workspace_apps = []
         if audio_pcm:
             await self.s.emit("live.activity", who="user", active=False)
         await self.s.label("Working")
@@ -5521,8 +5531,7 @@ class QwenDirectLiveAgent:
         user_echo_type_guard_retries = 0
         calc_func_type_guard_retries = 0
         focus_mismatch_retries = 0
-        self._turn_closed_lifecycle_apps = []
-        self._turn_opened_workspace_app = None
+        confirmed_goal_text: str | None = None
         calc_guidance_injected = False
         schedule_guidance_injected = False
         audit_guidance_injected = False
@@ -5884,10 +5893,22 @@ class QwenDirectLiveAgent:
                 confirm_approve_reply, pending_confirm_for_turn, text_input=confirm_text_input
             )
         )
+        approving_confirm_direct = bool(
+            pending_confirm_for_turn is not None
+            and _pending_confirm_verb(pending_confirm_for_turn) != "quit_self"
+            and not declining
+            and bool(confirm_approve_reply)
+            and _is_confirm_approve_phrase(
+                confirm_approve_reply, pending_confirm_for_turn, text_input=confirm_text_input
+            )
+        )
         self_quit_emitted = False
         if declining or approving_self_quit_direct:
             # Do not create/complete a task goal for a refusal or confirmed self-quit.
             voice_goal = ""
+        elif approving_confirm_direct:
+            # Do not overwrite the active task goal with a bare approval phrase (e.g. "可以"/"允许").
+            voice_goal = pending_confirm_for_turn.goal_text
         elif voice_goal:
             had_failures = bool(self.context.failures)
             prev_goal_text = self.context.active_primary_goal_text
@@ -6303,6 +6324,9 @@ class QwenDirectLiveAgent:
                                 await self._reject_blocked(reason, clear_ink=False, text_input=text_input)
                                 early_confirm_done = True
                             else:
+                                if approved_item.closed_lifecycle_apps or approved_item.opened_workspace_apps:
+                                    self._turn_closed_lifecycle_apps = list(approved_item.closed_lifecycle_apps)
+                                    self._turn_opened_workspace_apps = list(approved_item.opened_workspace_apps)
                                 step_t0_confirm = time.monotonic()
                                 rcpt, ctrl = await self._dispatch_dsl(
                                     approved_item.cmd,
@@ -6387,6 +6411,7 @@ class QwenDirectLiveAgent:
                                     early_confirm_done = True
                                 else:
                                     action_steps += 1
+                                    confirmed_goal_text = approved_item.goal_text
                                     turn_verbs.append(approved_item.cmd.verb)
                                     last_receipt = f"{approved_item.cmd.verb}->{rcpt}"
                                     self.context.remember_action(approved_item.cmd.raw, rcpt)
@@ -7065,12 +7090,16 @@ class QwenDirectLiveAgent:
                     and not (voice_goal or local_transcript or native_turn_tx)
                 )
                 step_goal_text = (
-                    voice_goal
-                    or user_note
-                    or local_transcript
-                    or native_turn_tx
-                    or ("" if is_steering_voice_step else self.context.active_primary_goal_text)
-                    or ""
+                    confirmed_goal_text
+                    if confirmed_goal_text is not None
+                    else (
+                        voice_goal
+                        or user_note
+                        or local_transcript
+                        or native_turn_tx
+                        or ("" if is_steering_voice_step else self.context.active_primary_goal_text)
+                        or ""
+                    )
                 )
                 calc_note = ""
                 if (
@@ -7428,6 +7457,7 @@ class QwenDirectLiveAgent:
                     nonlocal no_change_done_retries, recipient_type_guard_retries, ai_meta_type_guard_retries
                     nonlocal roi_mutated_done_retries, hollow_done_retries, user_echo_type_guard_retries
                     nonlocal calc_func_type_guard_retries, focus_mismatch_retries
+                    nonlocal confirmed_goal_text
                     nonlocal overlay_draw_canvas_guard_retries, own_floating_window_retries
                     nonlocal consecutive_stale_click_vetoes
                     nonlocal turn_recipient_typed, turn_recipient_selected
@@ -7735,6 +7765,10 @@ class QwenDirectLiveAgent:
                                     self._clear_in_flight_self_quit()
                                     rcpt, control = await self._execute_confirmed_self_quit()
                                 else:
+                                    if approved_item.closed_lifecycle_apps or approved_item.opened_workspace_apps:
+                                        self._turn_closed_lifecycle_apps = list(approved_item.closed_lifecycle_apps)
+                                        self._turn_opened_workspace_apps = list(approved_item.opened_workspace_apps)
+                                    confirmed_goal_text = approved_item.goal_text
                                     rcpt, control = await self._dispatch_dsl(
                                         approved_item.cmd,
                                         raw_frame,
@@ -8359,8 +8393,12 @@ class QwenDirectLiveAgent:
                                     )
                                 rcpt, control = "done_needs_hires_verify", "inspect"
                             else:
-                                dispatch_goal = live_native_tx or step_goal_text
-                                if not dispatch_goal and resuming_pure_voice_goal and isinstance(self.adapter, QwenRealtimeAdapter):
+                                dispatch_goal = (
+                                    confirmed_goal_text
+                                    if confirmed_goal_text is not None
+                                    else (live_native_tx or step_goal_text)
+                                )
+                                if not dispatch_goal and confirmed_goal_text is None and resuming_pure_voice_goal and isinstance(self.adapter, QwenRealtimeAdapter):
                                     dispatch_goal = str(
                                         getattr(self.adapter, "_active_voice_goal", "")
                                         or getattr(self.adapter, "_pinned_voice_transcript", "")
@@ -11188,7 +11226,7 @@ class QwenDirectLiveAgent:
                     held_keys=merged_held,
                     background_target=bg_target,
                     completed_apps=self._turn_closed_lifecycle_apps,
-                    multi_step_active_app=self._turn_opened_workspace_app,
+                    multi_step_active_apps=self._turn_opened_workspace_apps,
                 )
                 if not focus_dec.allowed:
                     self._last_focus_gate_decision = focus_dec
@@ -11299,6 +11337,9 @@ class QwenDirectLiveAgent:
                 and self._target_valid()
             ):
                 # The existing target is still in front. No need to launch it again.
+                open_rec = (self._opened[0], self._opened[1] or "")
+                if open_rec not in self._turn_opened_workspace_apps:
+                    self._turn_opened_workspace_apps.append(open_rec)
                 return "already_open_foreground", "observe"
             pointer_before = self._physical_pointer_norm(raw_frame)
             verified_local_pixel_diff = False
@@ -11356,6 +11397,8 @@ class QwenDirectLiveAgent:
                             crop_region=crop_region,
                             crop_box=crop_box,
                             crop_src_dim=crop_src_dim,
+                            closed_lifecycle_apps=tuple(self._turn_closed_lifecycle_apps),
+                            opened_workspace_apps=tuple(self._turn_opened_workspace_apps),
                         )
                         self._checkpoint_paused = True
                         self._pending_ask_options.clear()
@@ -11423,9 +11466,20 @@ class QwenDirectLiveAgent:
                     name, bundle = step.opened
                     self._opened = (name or parsed.args["text"], bundle)
                     self._opened_windows_wire = None
-                    self._turn_opened_workspace_app = (name or parsed.args["text"], bundle or "")
-                elif pre_dispatch_lifecycle_app is not None and any(pre_dispatch_lifecycle_app):
-                    self._turn_closed_lifecycle_apps.append(pre_dispatch_lifecycle_app)
+                elif pre_dispatch_lifecycle_app is not None and self._opened is not None:
+                    # An acknowledged window-lifecycle shortcut intentionally dismisses the
+                    # latched app; release the latch so its expected exit does not trip
+                    # post-action target_valid -> effect_unknown.
+                    self._opened = None
+                    self._opened_windows_wire = None
+
+                def _commit_focus_lifecycle_progress() -> None:
+                    if parsed.verb == "open" and self._opened is not None:
+                        rec = (self._opened[0], self._opened[1] or "")
+                        if rec not in self._turn_opened_workspace_apps:
+                            self._turn_opened_workspace_apps.append(rec)
+                    elif pre_dispatch_lifecycle_app is not None and any(pre_dispatch_lifecycle_app):
+                        self._turn_closed_lifecycle_apps.append(pre_dispatch_lifecycle_app)
 
                 def record_barrier() -> None:
                     if barrier is None:
@@ -11781,6 +11835,7 @@ class QwenDirectLiveAgent:
                                     status="dispatched",
                                     evidence_seq=post_open.seq,
                                 )
+                                _commit_focus_lifecycle_progress()
                                 return "already_open_foreground", "observe"
                     if (
                         changed is not None
@@ -11879,6 +11934,7 @@ class QwenDirectLiveAgent:
                                 status="dispatched",
                                 **({"evidence_seq": post_frame.seq} if post_frame is not None else {}),
                             )
+                            _commit_focus_lifecycle_progress()
                             return "dispatched_check_new_frame", "observe"
                     if post_frame is None:
                         self._trace("receipt", step=self.context.step_count, status="dispatched")
@@ -11890,6 +11946,7 @@ class QwenDirectLiveAgent:
                         self._trace(
                             "receipt", step=self.context.step_count, status="dispatched", evidence_seq=post_frame.seq
                         )
+                    _commit_focus_lifecycle_progress()
                     return "dispatched_no_visual_change", "observe"
                 if parsed.verb == "open" and confirm_token is None:
                     self._replay_lock.unlock(key, norm_key, clear_unconfirmed=True)
@@ -11901,6 +11958,7 @@ class QwenDirectLiveAgent:
                     self.flywheel.record_image("evidence", self.context.step_count, changed.seq, changed.jpeg)
                 self._last_action_pixel_changed = verified_local_pixel_diff
                 self._last_action_local_roi_mutated = local_roi_mutated
+                _commit_focus_lifecycle_progress()
                 if step.text_verified:
                     self._trace("receipt", step=self.context.step_count, status="verified", evidence_seq=changed.seq)
                     return "field_value_verified", "observe"

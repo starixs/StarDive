@@ -1272,3 +1272,387 @@ def test_pure_voice_step0_does_not_force_user_text_from_frontmost_note(monkeypat
         await agent.close()
 
     asyncio.run(_run())
+
+
+def test_review_round1_p0_p1_p2_regressions(monkeypatch) -> None:
+    """Comprehensive regression suite covering every P0 / P1 / P2 finding from Round 1 review."""
+    # P0-1: Wake-word commands must NEVER trigger self_quit_redirect!
+    for wake_close in (
+        "StarDive 关闭当前窗口",
+        "StarDive, close this window",
+        "StarDive, close this tab",
+        "SeedDive 关掉这个标签页",
+        "SeedDive 关闭小窗口",
+        "星潜，关掉弹窗",
+        "星潛，關閉這個視窗",
+    ):
+        dec = evaluate_focus_gate(
+            "cmd+w",
+            goal_text=wake_close,
+            state={"frontmost_app": "Safari", "frontmost_bundle": "com.apple.Safari"},
+            platform="macos",
+            mode="drive",
+        )
+        assert dec.allowed is True and dec.self_quit_redirect is False, f"Wake-word false quit_self: {wake_close!r} -> {dec}"
+
+    # P0-1 multi-step wake-word + "你自己关掉飞书" must NOT set self_quit_redirect after Feishu closes!
+    for wake_multi in (
+        "StarDive 关掉飞书，再打开计算器",
+        "SeedDive, close Feishu and open Calculator",
+        "你自己关掉飞书吧",
+    ):
+        dec_after = evaluate_focus_gate(
+            "cmd+w",
+            goal_text=wake_multi,
+            state={"frontmost_app": "Calculator", "frontmost_bundle": "com.apple.calculator"},
+            platform="macos",
+            mode="drive",
+            completed_apps=[("Lark", "com.electron.lark")],
+            multi_step_active_apps=[("计算器", "com.apple.calculator")],
+        )
+        assert dec_after.allowed is True and dec_after.self_quit_redirect is False, (
+            f"Multi-step wake-word false quit_self: {wake_multi!r} -> {dec_after}"
+        )
+
+    # P1-1: Minimize / hide StarDive must NEVER redirect to quit_self!
+    for min_hide_self in (
+        "最小化 StarDive",
+        "隐藏 StarDive",
+        "把 StarDive 最小化",
+        "把 SeedDive 隐藏起来",
+        "把 SeedDive 縮到最小",
+        "隱藏 StarDive",
+        "minimize StarDive",
+        "hide SeedDive",
+    ):
+        dec = evaluate_focus_gate(
+            "cmd+m",
+            goal_text=min_hide_self,
+            state={"frontmost_app": "Calculator", "frontmost_bundle": "com.apple.calculator"},
+            platform="macos",
+            mode="drive",
+        )
+        assert dec.self_quit_redirect is False, f"Minimize/hide redirected to quit_self: {min_hide_self!r}"
+
+    # P1-2: "本软件"/"本程序"/"本应用" self-quit must block & redirect, and "不要让/叫"/"don't let/make" negate!
+    for self_alias in ("关闭本软件", "退出本程序", "退出本应用", "關閉本軟體", "退出本程式"):
+        dec = evaluate_focus_gate(
+            "cmd+q",
+            goal_text=self_alias,
+            state={"frontmost_app": "Calculator", "frontmost_bundle": "com.apple.calculator"},
+            platform="macos",
+            mode="drive",
+        )
+        assert dec.allowed is False and dec.self_quit_redirect is True, f"Missed self-quit alias: {self_alias!r}"
+    for neg_self in (
+        "不要让 StarDive 退出",
+        "不要叫 SeedDive 退出",
+        "don't let StarDive quit",
+        "don't make SeedDive exit",
+    ):
+        dec = evaluate_focus_gate(
+            "cmd+q",
+            goal_text=neg_self,
+            state={"frontmost_app": "Calculator", "frontmost_bundle": "com.apple.calculator"},
+            platform="macos",
+            mode="drive",
+        )
+        assert dec.allowed is True, f"Negation bypassed on {neg_self!r}"
+
+    # P1-5: Non-window lifecycle phrases must NOT pollute generic_kinds and disarm cross-app protection!
+    for mixed_non_window in (
+        ("cmd+q", "把飞书关掉，然后退出登录"),
+        ("cmd+q", "把飞书关掉，然后退出全屏"),
+        ("cmd+q", "把飞书关掉，然后退出 StarDive 账号"),
+        ("cmd+q", "关闭微信，然后退出会议"),
+        ("cmd+w", "关闭微信，顺便关闭免打扰"),
+        ("cmd+w", "关闭 StarDive 通知，把飞书关掉"),
+    ):
+        combo, goal = mixed_non_window
+        dec = evaluate_focus_gate(
+            combo,
+            goal_text=goal,
+            state={"frontmost_app": "Calculator", "frontmost_bundle": "com.apple.calculator"},
+            platform="macos",
+            mode="drive",
+        )
+        assert dec.allowed is False, f"Non-window clause disarmed focus gate: {goal!r} ({combo})"
+
+    # P1-6: multi_step_active_apps matches by bundle ID across localized app names (drive + background)!
+    assert evaluate_focus_gate(
+        "cmd+w",
+        goal_text="先关闭飞书，再打开腾讯会议",
+        state={"frontmost_app": "TencentMeeting", "frontmost_bundle": "com.tencent.meeting"},
+        platform="macos",
+        mode="drive",
+        completed_apps=[("Lark", "com.electron.lark")],
+        multi_step_active_apps=[("腾讯会议", "com.tencent.meeting")],
+    ).allowed is True
+    assert evaluate_focus_gate(
+        "cmd+w",
+        goal_text="先关闭飞书，再打开腾讯会议",
+        state={},
+        background_target={"app": "VooV Meeting", "bundle": "com.tencent.meeting"},
+        platform="macos",
+        mode="background",
+        completed_apps=[("Lark", "com.electron.lark")],
+        multi_step_active_apps=[("腾讯会议", "com.tencent.meeting")],
+    ).allowed is True
+
+    # P1-7: Verb + 了, possessed window qualifiers, English plural/possessive windows, mid-phrase participle
+    assert extract_lifecycle_target_app("关闭了飞书") == "飞书"
+    assert extract_lifecycle_target_app("关掉了飞书") == "飞书"
+    assert extract_lifecycle_target_app("關閉了飛書") == "飛書"
+    assert extract_lifecycle_target_app("退出了微信") == "微信"
+    assert extract_lifecycle_target_app("最小化了计算器") == "计算器"
+    assert extract_lifecycle_target_app("隐藏了飞书") == "飞书"
+    assert extract_lifecycle_target_app("把你自己打开的飞书关掉") == "飞书"
+    for non_app_p17 in (
+        "把左边的窗口关掉",
+        "把右边的窗口关掉",
+        "把左邊的視窗關掉",
+        "把临时的窗口关掉",
+        "把空白的窗口关掉",
+        "把下载的窗口关掉",
+        "关闭左边的窗口",
+        "close my window",
+        "close extra windows",
+        "close small windows",
+        "close popup windows",
+        "close all open windows",
+    ):
+        assert extract_lifecycle_target_app(non_app_p17) is None, f"Should not extract app from {non_app_p17!r}"
+
+    # P2-1: Known desktop apps not swallowed by generic suffix rejection & blocked in Chrome Cmd+W
+    for real_app_goal, expected in (
+        ("关闭金山文档", "金山文档"),
+        ("关闭腾讯文档", "腾讯文档"),
+        ("关闭印象笔记", "印象笔记"),
+        ("关闭有道云笔记", "有道云笔记"),
+        ("关闭腾讯视频", "腾讯视频"),
+        ("关闭控制面板", "控制面板"),
+        ("close Control Panel", "Control Panel"),
+        ("關閉預覽程式", "預覽程式"),
+    ):
+        assert extract_lifecycle_target_app(real_app_goal) == expected
+    for popular_app_goal in (
+        "关闭腾讯会议",
+        "关闭百度网盘",
+        "关闭小红书",
+        "关闭活动监视器",
+        "关闭 Cursor",
+        "关闭 Discord",
+        "关闭 Spotify",
+    ):
+        assert evaluate_focus_gate(
+            "cmd+w",
+            goal_text=popular_app_goal,
+            state={"frontmost_app": "Google Chrome", "frontmost_bundle": "com.google.Chrome"},
+            platform="macos",
+            mode="drive",
+        ).allowed is False, f"Popular desktop app bypassed Chrome Cmd+W guard: {popular_app_goal!r}"
+
+    # P2-2: Enumeration separators (`、`, `,`) keep all targets
+    assert extract_lifecycle_target_apps("关闭微信、飞书") == ("微信", "飞书")
+    assert extract_lifecycle_target_apps("把微信、飞书关掉") == ("微信", "飞书")
+    assert extract_lifecycle_target_apps("close Chrome, Slack") == ("Chrome", "Slack")
+    assert extract_lifecycle_target_apps("close Chrome, Slack, and Notes") == ("Chrome", "Slack", "Notes")
+    assert extract_lifecycle_target_apps("close Chrome, then open Notes") == ("Chrome",)
+    assert extract_lifecycle_target_apps("close Chrome, open Notes") == ("Chrome",)
+
+    # P1-3 + P1-4 + P2-3: Runtime cross-turn confirm preservation, post-confirm goal retention,
+    # multi-workspace retention (open BEFORE close), and no premature commit on failed verification!
+    async def _run() -> None:
+        from test_qwen_direct_session import _FakeWS, _StubAdapter, _jpeg
+
+        brain_host.as_brain_host(monkeypatch, "macos")
+        holder: list[Session | None] = [None]
+        sent_cmds: list[dict] = []
+
+        class _ConfirmMultiWS(_FakeWS):
+            def __init__(self, h):
+                super().__init__(h)
+                self.require_confirm_for: set[str] = set()
+                self.on_cmd = None
+
+            async def send(self, raw) -> None:
+                import json
+
+                msg = json.loads(raw) if isinstance(raw, str) else {"binary": len(raw)}
+                self.messages.append(msg)
+                s = self._session_holder[0]
+                if s is None or msg.get("type") != "computer.commands":
+                    return
+                for item in (msg.get("data") or {}).get("cmds") or []:
+                    sent_cmds.append(dict(item))
+                    line = str(item.get("line") or "")
+                    if line in self.require_confirm_for and not item.get("confirm_token"):
+                        s.resolve(
+                            item["cmd_id"],
+                            {
+                                "ok": False,
+                                "error": "local_ax_guard_confirm",
+                                "observed": {
+                                    "via": "none",
+                                    "posted": "0",
+                                    "confirm_token": f"cfm_{len(sent_cmds)}",
+                                    "confirm_summary": f"执行 {line}",
+                                },
+                            },
+                        )
+                        return
+                    if callable(self.on_cmd):
+                        self.on_cmd(s, line, item)
+                    else:
+                        s.resolve(item["cmd_id"], {"ok": True, "observed": {"via": "hid-events", "posted": "1"}})
+                    seq = s.ring.seq + 1
+                    image = _jpeg(color=(seq * 25 % 255, 70, 130))
+                    asyncio.get_running_loop().call_soon(s.media, HEADER.pack(1, float(seq), seq) + image)
+
+        ws = _ConfirmMultiWS(holder)
+        cfg = Config(stt="none", provider="fake:scripted", decider="local")
+        session = Session(cfg, ws)
+        holder[0] = session
+        session.mode = "drive"
+        session.modes.add("drive")
+        session.platform = "macos"
+        session.owner = True
+        session.owner_proof = True
+        session.capabilities.update({"input.open_app", "ax.controls", "input.local_confirm"})
+        monkeypatch.setattr(Session, "direct_live_client", property(lambda self: True))
+
+        # --- Test P1-3: Cross-turn confirm replay preserves completed_apps & opened_workspace_apps ---
+        ws.require_confirm_for = {"press cmd+w"}
+
+        def _handle_p13(s, line, item):
+            if line == 'open "计算器"':
+                s.state = {"frontmost_app": "Calculator", "frontmost_bundle": "com.apple.calculator"}
+                s.resolve(
+                    item["cmd_id"],
+                    {
+                        "ok": True,
+                        "observed": {
+                            "via": "workspace",
+                            "open": "app",
+                            "opened_app": "计算器",
+                            "opened_bundle": "com.apple.calculator",
+                        },
+                    },
+                )
+            else:
+                s.resolve(item["cmd_id"], {"ok": True, "observed": {"via": "hid-events", "posted": "1"}})
+
+        ws.on_cmd = _handle_p13
+        session.state = {"frontmost_app": "Lark", "frontmost_bundle": "com.electron.lark"}
+        adapter = _StubAdapter(["key cmd+m\n", "open 计算器\n", "key cmd+w\n"])
+        agent = QwenDirectLiveAgent(session, "qwen-direct:qwen3.8-omni-flash-realtime", adapter=adapter, max_steps=6)
+        session.live = agent
+        await agent.start()
+        session.media(HEADER.pack(1, 0.1, 1) + _jpeg(1280, 800))
+
+        await agent.run_text_once("先关闭飞书，再打开计算器")
+        assert agent._pending_confirm is not None
+        assert len(agent._pending_confirm.closed_lifecycle_apps) == 1
+        assert len(agent._pending_confirm.opened_workspace_apps) == 1
+
+        # Turn 2 user confirms -> replayed cmd+w MUST SUCCEED (not fail with focus_mismatch_app)!
+        adapter._replies = ["done 已完成。\n"]
+        await agent.run_text_once("确认")
+        replayed = [c for c in sent_cmds if c.get("confirm_token")]
+        assert len(replayed) == 1 and replayed[0]["line"] == "press cmd+w"
+        assert agent.stats.get("last_error") != "focus_mismatch_app"
+
+        # --- Test P1-4: Post-confirm follow-up steps with "可以" keep original goal and block stray cmd+m ---
+        sent_cmds.clear()
+        ws.require_confirm_for = {"press cmd+q"}
+
+        def _handle_p14(s, line, item):
+            if line == "press cmd+q":
+                s.state = {"frontmost_app": "Calculator", "frontmost_bundle": "com.apple.calculator"}
+            s.resolve(item["cmd_id"], {"ok": True, "observed": {"via": "hid-events", "posted": "1"}})
+
+        ws.on_cmd = _handle_p14
+        session.state = {"frontmost_app": "Lark", "frontmost_bundle": "com.electron.lark"}
+        adapter._replies = ["key cmd+q\n"]
+        await agent.run_text_once("先关闭飞书，再关闭微信")
+        assert agent._pending_confirm is not None
+
+        # User replies "可以" -> early confirm executes cmd+q on Lark -> Calculator becomes frontmost ->
+        # follow-up step tries key cmd+m -> MUST BE BLOCKED because original goal still targets 微信!
+        adapter._replies = ["key cmd+m\n", "done 停止。\n"]
+        await agent.run_text_once("可以")
+        dispatched_lines_p14 = [c["line"] for c in sent_cmds]
+        assert "press cmd+m" not in dispatched_lines_p14, (
+            f"Post-confirm '可以' lost original goal and leaked cmd+m to Calculator: {dispatched_lines_p14}"
+        )
+
+        # --- Test P2-3: open BEFORE close retains earlier workspace app ---
+        sent_cmds.clear()
+        ws.require_confirm_for = set()
+
+        def _handle_p23(s, line, item):
+            if line == 'open "计算器"':
+                s.state = {"frontmost_app": "Calculator", "frontmost_bundle": "com.apple.calculator"}
+                s.resolve(
+                    item["cmd_id"],
+                    {
+                        "ok": True,
+                        "observed": {
+                            "via": "workspace",
+                            "open": "app",
+                            "opened_app": "计算器",
+                            "opened_bundle": "com.apple.calculator",
+                        },
+                    },
+                )
+            elif line == 'open "飞书"':
+                s.state = {"frontmost_app": "Lark", "frontmost_bundle": "com.electron.lark"}
+                s.resolve(
+                    item["cmd_id"],
+                    {
+                        "ok": True,
+                        "observed": {
+                            "via": "workspace",
+                            "open": "app",
+                            "opened_app": "飞书",
+                            "opened_bundle": "com.electron.lark",
+                        },
+                    },
+                )
+            elif line == "press cmd+q":
+                s.state = {"frontmost_app": "Calculator", "frontmost_bundle": "com.apple.calculator"}
+                s.resolve(item["cmd_id"], {"ok": True, "observed": {"via": "hid-events", "posted": "1"}})
+            else:
+                s.resolve(item["cmd_id"], {"ok": True, "observed": {"via": "hid-events", "posted": "1"}})
+
+        ws.on_cmd = _handle_p23
+        session.state = {"frontmost_app": "Safari", "frontmost_bundle": "com.apple.Safari"}
+        adapter._replies = ["open 计算器\n", "open 飞书\n", "key cmd+q\n", "key cmd+w\n", "done 好了。\n"]
+        await agent.run_text_once("先打开计算器，再关闭飞书")
+        assert [c["line"] for c in sent_cmds] == ['open "计算器"', 'open "飞书"', "press cmd+q", "press cmd+w"]
+
+        # Failed post-action verification (effect_unknown via post-ACK frame_hold) must NOT commit closed_lifecycle_apps!
+        from freefall.stardive.dsl import ActionCommand
+
+        agent._turn_closed_lifecycle_apps = []
+        session.state = {"frontmost_app": "Lark", "frontmost_bundle": "com.electron.lark"}
+        frame_p23 = session.ring.newest()
+        orig_hold = session.frame_hold
+
+        def _hold_after_ack(s, line, item):
+            s.resolve(item["cmd_id"], {"ok": True, "observed": {"via": "hid-events", "posted": "1"}})
+            monkeypatch.setattr(s, "frame_hold", lambda f: "window_lost")
+
+        ws.on_cmd = _hold_after_ack
+        rcpt_fail, ctrl_fail = await agent._dispatch_dsl(
+            ActionCommand("key", {"combo": "cmd+q"}, raw="key cmd+q"),
+            frame_p23,
+            0.1,
+            goal_text="关闭飞书",
+        )
+        monkeypatch.setattr(session, "frame_hold", orig_hold)
+        assert (rcpt_fail, ctrl_fail) == ("effect_unknown", "failed")
+        assert agent._turn_closed_lifecycle_apps == []
+        await agent.close()
+
+    asyncio.run(_run())

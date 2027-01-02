@@ -690,7 +690,7 @@ WindowLifecycleKind = Literal["quit", "close", "minimize", "hide"]
 
 _MAX_BUNDLE_CHARS = 80
 _APP_SUFFIX_RE = re.compile(
-    r"(?:\.(?:app|exe)|\s*(?:应用程序|應用程式|应用|應用|软件|軟體|程序|程式|客户端|客戶端|窗口|視窗|app|application|window))$",
+    r"(?:\.(?:app|exe)|\s*(?:应用程序|應用程式|应用|應用|软件|軟體|程序|程式|客户端|客戶端|窗口|視窗|app|application|windows?))$",
     re.I,
 )
 _APP_NORM_STRIP_RE = re.compile(r"[\s._\-/·•()\[\]{}'\"“”‘’]+")
@@ -758,6 +758,7 @@ _BILINGUAL_APP_GROUPS: tuple[frozenset[str], ...] = (
     frozenset({"calendar", "日历", "日曆", "行事曆", "ical"}),
     frozenset({"mail", "邮件", "郵件", "applemail"}),
     frozenset({"foxmail"}),
+    frozenset({"outlook", "microsoftoutlook"}),
     frozenset({"messages", "信息", "訊息", "imessage"}),
     frozenset(
         {
@@ -769,23 +770,57 @@ _BILINGUAL_APP_GROUPS: tuple[frozenset[str], ...] = (
             "系統偏好設定",
         }
     ),
+    frozenset({"controlpanel", "控制面板", "控制台"}),
     frozenset({"terminal", "终端", "終端", "終端機", "iterm", "iterm2", "windowsterminal"}),
     frozenset({"vscode", "visualstudiocode", "code"}),
+    frozenset({"cursor"}),
     frozenset({"xcode"}),
     frozenset({"visualstudio"}),
+    frozenset({"pycharm"}),
+    frozenset({"docker", "dockerdesktop"}),
     frozenset({"music", "音乐", "音樂", "applemusic"}),
     frozenset({"neteasemusic", "网易云音乐", "網易雲音樂", "163music"}),
+    frozenset({"spotify"}),
     frozenset({"photos", "照片"}),
     frozenset({"freeform", "无边记", "無邊記"}),
-    frozenset({"wps", "wpsoffice"}),
+    frozenset({"wps", "wpsoffice", "金山文档", "金山文檔"}),
+    frozenset({"tencentdocs", "腾讯文档", "騰訊文檔"}),
+    frozenset({"feishudocs", "飞书文档", "飛書文檔"}),
+    frozenset({"shimo", "石墨文档", "石墨文檔"}),
+    frozenset({"evernote", "印象笔记", "印象筆記"}),
+    frozenset({"youdaonote", "有道云笔记", "有道雲筆記"}),
+    frozenset({"siyuan", "思源笔记", "思源筆記"}),
+    frozenset({"tencentvideo", "腾讯视频", "騰訊視頻", "騰訊影片"}),
+    frozenset({"tencentmeeting", "voovmeeting", "腾讯会议", "騰訊會議"}),
+    frozenset({"baidunetdisk", "百度网盘", "百度網盤"}),
+    frozenset({"aliyundrive", "alipan", "阿里云盘", "阿里雲盤"}),
+    frozenset({"xiaohongshu", "rednote", "小红书", "小紅書"}),
+    frozenset({"jianyingpro", "capcut", "剪映"}),
+    frozenset({"activitymonitor", "活动监视器", "活動監視器"}),
+    frozenset({"taskmanager", "任务管理器", "工作管理員"}),
+    frozenset({"reminders", "提醒事项", "提醒事項"}),
+    frozenset({"textedit", "文本编辑", "文字編輯"}),
+    frozenset({"maps", "地图", "地圖"}),
+    frozenset({"weather", "天气", "天氣"}),
+    frozenset({"clock", "时钟", "時鐘"}),
+    frozenset({"預覽程式", "applepreview"}),
     frozenset({"excel", "microsoftexcel"}),
     frozenset({"word", "microsoftword"}),
     frozenset({"powerpoint", "microsoftpowerpoint", "ppt"}),
     frozenset({"1password"}),
     frozenset({"slack"}),
+    frozenset({"discord"}),
+    frozenset({"telegram"}),
+    frozenset({"teams", "microsoftteams"}),
     frozenset({"zoom", "zoomus"}),
     frozenset({"notion"}),
     frozenset({"obsidian"}),
+    frozenset({"figma"}),
+    frozenset({"postman"}),
+    frozenset({"linear"}),
+    frozenset({"typora"}),
+    frozenset({"photoshop", "adobephotoshop"}),
+    frozenset({"premiere", "adobepremiere"}),
 )
 
 _ALIAS_TO_GROUP_IDX: dict[str, int] = {
@@ -1117,6 +1152,7 @@ _NON_APP_LIFECYCLE_NOUNS: frozenset[str] = frozenset(
         "current",
         "active",
         "window",
+        "windows",
         "thiswindow",
         "currentwindow",
         "activewindow",
@@ -1268,6 +1304,10 @@ _GENERIC_WINDOW_QUALIFIERS: frozenset[str] = frozenset(
         "右邊",
         "上",
         "下",
+        "上面",
+        "下面",
+        "上方",
+        "下方",
         "前",
         "后",
         "後",
@@ -1319,10 +1359,292 @@ _GENERIC_WINDOW_QUALIFIERS: frozenset[str] = frozenset(
         "untitled",
         "current",
         "active",
+        "inactive",
+        "open",
+        "opened",
+        "unused",
+        "remaining",
+        "visible",
+        "background",
+        "my",
+        "your",
+        "our",
+        "its",
+        "their",
         "this",
         "that",
         "all",
         "the",
+    }
+)
+
+# Narrow allowlists for `generic_kinds` relaxation in mixed multi-step goals:
+# ONLY genuine window/tab/page/popup/dialog/document/current-app phrases may add a
+# generic lifecycle kind — settings toggles, notifications, login/account, fullscreen,
+# or meetings must NEVER disarm cross-app shortcut protection!
+_GENERIC_QUIT_TARGET_NOUNS: frozenset[str] = frozenset(
+    {
+        "当前应用",
+        "當前應用",
+        "目前應用",
+        "这个应用",
+        "這個應用",
+        "那个应用",
+        "那個應用",
+        "应用",
+        "應用",
+        "应用程序",
+        "應用程式",
+        "当前程序",
+        "當前程式",
+        "程序",
+        "程式",
+        "软件",
+        "軟體",
+        "浏览器",
+        "瀏覽器",
+        "网页浏览器",
+        "網頁瀏覽器",
+        "当前窗口",
+        "當前視窗",
+        "目前視窗",
+        "所有窗口",
+        "所有視窗",
+        "全部窗口",
+        "全部視窗",
+        "app",
+        "thisapp",
+        "currentapp",
+        "activeapp",
+        "application",
+        "browser",
+        "webbrowser",
+        "allwindows",
+    }
+)
+_GENERIC_WINDOW_OR_TAB_NOUNS: frozenset[str] = (
+    _GENERIC_QUIT_TARGET_NOUNS
+    | frozenset(
+        {
+            "这个窗口",
+            "這個視窗",
+            "那个窗口",
+            "那個視窗",
+            "窗口",
+            "視窗",
+            "小窗",
+            "小窗口",
+            "小視窗",
+            "浮窗",
+            "浮动窗口",
+            "浮動視窗",
+            "悬浮窗",
+            "懸浮窗",
+            "新窗口",
+            "新視窗",
+            "子窗口",
+            "子視窗",
+            "主窗口",
+            "主視窗",
+            "页面",
+            "頁面",
+            "这个页面",
+            "這個頁面",
+            "当前页面",
+            "當前頁面",
+            "网页",
+            "網頁",
+            "这个网页",
+            "這個網頁",
+            "标签页",
+            "標籤頁",
+            "分頁",
+            "这个标签页",
+            "這個標籤頁",
+            "当前标签页",
+            "當前標籤頁",
+            "所有标签页",
+            "所有標籤頁",
+            "全部标签页",
+            "全部標籤頁",
+            "标签",
+            "標籤",
+            "弹窗",
+            "彈窗",
+            "这个弹窗",
+            "這個彈窗",
+            "对话框",
+            "對話框",
+            "文件",
+            "檔案",
+            "这个文件",
+            "這個檔案",
+            "文档",
+            "文檔",
+            "这个文档",
+            "這個文檔",
+            "周报",
+            "週報",
+            "周报文档",
+            "週報文檔",
+            "週報檔案",
+            "週報文件",
+            "日报",
+            "日報",
+            "月报",
+            "月報",
+            "年报",
+            "年報",
+            "报告",
+            "報告",
+            "表格",
+            "演示文稿",
+            "幻灯片",
+            "投影片",
+            "簡報",
+            "草稿",
+            "文件夹",
+            "資料夾",
+            "百度贴吧",
+            "百度貼吧",
+            "贴吧",
+            "貼吧",
+            "百度",
+            "知乎",
+            "微博",
+            "豆瓣",
+            "淘宝",
+            "淘寶",
+            "github",
+            "官网",
+            "官網",
+            "网站",
+            "網站",
+            "首页",
+            "首頁",
+            "主页",
+            "主頁",
+            "它",
+            "这个",
+            "這個",
+            "那个",
+            "那個",
+            "this",
+            "that",
+            "it",
+            "window",
+            "windows",
+            "thiswindow",
+            "currentwindow",
+            "activewindow",
+            "smallwindow",
+            "floatingwindow",
+            "popupwindow",
+            "newwindow",
+            "childwindow",
+            "tab",
+            "tabs",
+            "thistab",
+            "currenttab",
+            "alltabs",
+            "page",
+            "thispage",
+            "webpage",
+            "site",
+            "website",
+            "dialog",
+            "modal",
+            "popup",
+            "file",
+            "document",
+            "report",
+            "spreadsheet",
+        }
+    )
+)
+_GENERIC_CLOSE_ZH_SUFFIXES = (
+    "窗口",
+    "視窗",
+    "小窗",
+    "浮窗",
+    "弹窗",
+    "彈窗",
+    "对话框",
+    "對話框",
+    "标签页",
+    "標籤頁",
+    "分頁",
+    "网页",
+    "網頁",
+    "页面",
+    "頁面",
+    "文档",
+    "文檔",
+    "文件",
+    "檔案",
+    "表格",
+    "工作表",
+    "工作簿",
+    "演示文稿",
+    "幻灯片",
+    "投影片",
+    "簡報",
+    "报告",
+    "報告",
+    "周报",
+    "週報",
+    "日报",
+    "日報",
+    "月报",
+    "月報",
+    "年报",
+    "年報",
+    "草稿",
+    "贴吧",
+    "貼吧",
+    "网站",
+    "網站",
+    "站点",
+    "站點",
+    "官网",
+    "官網",
+    "首页",
+    "首頁",
+    "主页",
+    "主頁",
+    "页",
+    "頁",
+)
+_GENERIC_CLOSE_EN_SUFFIXES = frozenset(
+    {
+        "window",
+        "windows",
+        "dialog",
+        "popup",
+        "modal",
+        "tab",
+        "tabs",
+        "page",
+        "webpage",
+        "site",
+        "website",
+        "file",
+        "files",
+        "document",
+        "documents",
+        "doc",
+        "docs",
+        "report",
+        "reports",
+        "spreadsheet",
+        "sheet",
+        "sheets",
+        "slide",
+        "slides",
+        "deck",
+        "draft",
+        "pdf",
+        "browser",
     }
 )
 
@@ -1528,17 +1850,20 @@ _NON_APP_EN_SUFFIX_WORDS = frozenset(
     }
 )
 _PRE_PARTICIPLE_APP_PREFIX_RE = re.compile(
-    r"(?:正在运行的|正在運行的|正在执行的|正在執行的|当前打开的|當前打開的|目前打開的|目前開啟的|"
-    r"打开着的|打開著的|開啟著的|打开的|打開的|開啟的|刚才(?:的|那个|那個)?|剛才(?:的|那個)?|"
+    r"(?:(?:(?:你)?自己|你|我)?(?:正在运行的|正在運行的|正在执行的|正在執行的|"
+    r"当前打开的|當前打開的|目前打開的|目前開啟的|打开着的|打開著的|開啟著的|"
+    r"打开的|打開的|開啟的)|"
+    r"刚才(?:的|那个|那個)?|剛才(?:的|那個)?|"
     r"刚刚(?:的|那个|那個)?|剛剛(?:的|那個)?)\s*"
 )
 _LEADING_DEMO_PREFIX_RE = re.compile(
     r"^(?:一下|掉|这个|這個|那个|那個|当前|當前|目前|所有|全部|多余的?|多餘的?|"
     r"另一个|另一個|其他的?|其它的?|刚才(?:的|那个|那個)?|剛才(?:的|那個)?|"
-    r"正在运行的|正在運行的|当前打开的|當前打開的|打开着的|打開著的|打开的|打開的|開啟的|the\s+)\s*",
+    r"(?:(?:你)?自己|你|我)?(?:正在运行的|正在運行的|当前打开的|當前打開的|打开着的|打開著的|打开的|打開的|開啟的)|"
+    r"(?:the|my|your|our|its|their)\s+)\s*",
     re.I,
 )
-_WINDOW_TAIL_RE = re.compile(r"^(.*?)\s*(?:窗口|視窗|window)$", re.I)
+_WINDOW_TAIL_RE = re.compile(r"^(.*?)\s*(?:窗口|視窗|windows?)$", re.I)
 _INTERNAL_MULTISTEP_VERB_RE = re.compile(
     r"(?:打开|打開|开启|開啟|启动|啟動|保存|儲存|写完|寫完|算完|发完|發完|看完|"
     r"切到|切换|切換|点击|點擊|输入|輸入|复制|複製|粘贴|貼上|发送|發送|发给|發給|"
@@ -1554,10 +1879,10 @@ _SELF_QUIT_NON_APP_POSSESSED_RE = re.compile(
 # Negative prefixes immediately preceding a lifecycle verb (tolerating short intervening adverbs).
 _NEG_PREFIX_ZH_RE = re.compile(
     r"(?:不要|别|別|勿|无需|無需|不用|切勿|千万别|千萬別|没让你|沒讓你|不是让你|不是讓你)"
-    r"(?:\s*(?:先|再|误|誤|不小心|随便|隨便|直接|去|把|将|將)){0,3}\s*$"
+    r"(?:\s*(?:先|再|误|誤|不小心|随便|隨便|直接|去|把|将|將|让|讓|叫)){0,3}\s*$"
 )
 _NEG_PREFIX_EN_RE = re.compile(
-    r"(?:\b(?:don'?t|do\s+not|never|not\s+to)\s+(?:(?:accidentally|ever|just|first|immediately)\s+){0,2})$",
+    r"(?:\b(?:don'?t|do\s+not|never|not\s+to)\s+(?:(?:accidentally|ever|just|first|immediately|let|make)\s+){0,2})$",
     re.I,
 )
 
@@ -1567,45 +1892,59 @@ _ZH_LIFECYCLE_VERB = (
 )
 
 # Chinese patterns (Simplified + Traditional):
-# 1) "把飞书关掉吧" / "把計算機關掉" / "把飞书的设置窗口关了" / "將行事曆縮到最小"
+# 1) "把飞书关掉吧" / "把計算機關掉" / "把微信、飞书关掉" / "把飞书的设置窗口关了" / "將行事曆縮到最小"
 #    Forbid inner 把/将/將 so multi-step "把飞书打开再把微信关掉" matches only "把微信关掉".
 _ZH_BA_LIFECYCLE_RE = re.compile(
     r"(?:把|将|將)\s*"
-    r"((?:(?!(?:把|将|將))[A-Za-z0-9\u4e00-\u9fff])(?:(?!(?:把|将|將))[A-Za-z0-9\u4e00-\u9fff ._-]){0,28}?)"
+    r"((?:(?!(?:把|将|將))[A-Za-z0-9\u4e00-\u9fff])(?:(?!(?:把|将|將))[A-Za-z0-9\u4e00-\u9fff ._\-、]){0,32}?)"
     r"(?:的([^\s，,。！？；;!?、\n]{1,12}?))?"
     r"\s*" + _ZH_LIFECYCLE_VERB + r"(?:一下|起来|起來|掉|了|吧|啊|呀|呢|哦|嘛)*"
 )
-# 2) "关闭飞书" / "關閉飛書" / "結束微信" / "隱藏備忘錄" / "关闭飞书去打开计算器"
+# 2) "关闭飞书" / "关闭了飞书" / "關閉飛書" / "关闭微信、飞书" / "結束微信" / "隱藏備忘錄" / "关闭飞书去打开计算器"
 _ZH_VERB_LIFECYCLE_RE = re.compile(
-    _ZH_LIFECYCLE_VERB + r"\s*(?:一下|掉)?\s*"
-    r"([A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff ._-]{0,28}?)"
+    _ZH_LIFECYCLE_VERB + r"\s*(?:一下|掉|了)?\s*"
+    r"([A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff ._\-、]{0,32}?)"
     r"(?:的([^\s，,。！？；;!?、\n]{1,12}?))?"
-    r"(?=(?:应用程序|應用程式|应用|應用|软件|軟體|程序|程式|客户端|客戶端)?(?:[，,。！？；;!?、\n]|$|"
+    r"(?=(?:[，,。！？；;!?\n]|$|"
     r"然后|然後|之后|之後|以后|以後|之前|以前|后|後|再|并|並|并且|並且|接着|接著|顺便|順便|同时|同時|"
     r"去|打开|打開|开启|開啟|启动|啟動|切到|切换|切換|"
-    r"(?:以及|和|与|與|跟)\s*(?:再|然后|然後|关闭|關閉|关掉|關掉|退出|結束|结束|打开|打開|开启|開啟|切到|切换|切換|不要|别|別)|"
+    r"(?:以及|和|与|與|跟|、)\s*(?:再|然后|然後|关闭|關閉|关掉|關掉|退出|結束|结束|打开|打開|开启|開啟|切到|切换|切換|不要|别|別)|"
     r"(?<!贴)(?<!貼)(?<!酒)(?<!网)(?<!網)吧|啊|呀|呢|哦|嘛))"
 )
-# English patterns: "close Feishu", "quit Google Chrome", "close Chrome to open Notes", "quit Slack for now"
-_EN_VERB_LIFECYCLE_RE = re.compile(
-    r"\b(?P<verb>close|quit|exit|minimize|minimise|hide|terminate|shut\s+down)\s+(?:the\s+)?"
-    r"([A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff ._-]{0,40}?)"
-    r"(?=\s*(?:,|;|\.|!|\?|&|"
+# English patterns: "close Feishu", "close Chrome, Slack, and Notes", "close Chrome to open Notes"
+_EN_CLAUSE_BREAK_LOOKAHEAD = (
+    r"(?:,\s*(?:then|and\s+then|open|launch|start|switch|focus|activate|"
+    r"go|use|check|click|type|send|search|find|close|quit|exit|minimize|minimise|hide|"
+    r"don'?t|do\s+not|never|please|now)\b|;|\.|!|\?|&|"
     r"\band\s+(?:then\s+)?(?:close|quit|exit|minimize|minimise|hide|open|launch|start|switch|focus|activate|"
     r"go|use|check|click|type|send|search|find|don'?t|do\s+not|never)\b|"
     r"\bthen\b|\bafter\b|\bbefore\b|\bplease\b|\bnow\b|\bfirst\b|\bto\b|\bfor\b|\bright\b|\bso\b|"
-    r"\bwhen\b|\bwhile\b|\bif\b|\bwithout\b|$))",
+    r"\bwhen\b|\bwhile\b|\bif\b|\bwithout\b|$)"
+)
+_EN_VERB_LIFECYCLE_RE = re.compile(
+    r"\b(?P<verb>close|quit|exit|minimize|minimise|hide|terminate|shut\s+down)\s+(?:the\s+)?"
+    r"([A-Za-z0-9\u4e00-\u9fff](?:(?!(?:,\s*(?:then|and\s+then|open|launch|start|switch|focus|activate|"
+    r"go|use|check|click|type|send|search|find|close|quit|exit|minimize|minimise|hide|"
+    r"don'?t|do\s+not|never|please|now)\b))[A-Za-z0-9\u4e00-\u9fff ._\-,]){0,48}?)"
+    r"(?=\s*" + _EN_CLAUSE_BREAK_LOOKAHEAD + ")",
     re.I,
 )
-# Vocative self-quit forms like "StarDive 退出" / "SeedDive 关掉" / "SeedDive quit" / "星潜退出"
+# Vocative self-quit forms ONLY when the verb terminates the clause (never matching wake-word commands
+# like "StarDive, close this window" / "SeedDive 关掉飞书" / "你自己关掉飞书").
 _SELF_QUIT_VOCATIVE_CLAUSE_RE = re.compile(
-    r"(?:(?:star\s?dive|seed\s?dive|星潜|星潛)[，,\s]*(?:彻底|徹底|直接|完全)?(?:退出|关掉|關掉|关闭|關閉|退掉|退了|关了|關了|结束|結束|"
-    r"\b(?:quit|exit|close|terminate|shut\s+down)\b)|"
-    r"(?:把|让|讓)?(?:你)?自己(?:彻底|徹底|直接|完全)?(?:退出|关掉|關掉|关闭|關閉|退掉|退了|关了|關了|结束|結束)|"
-    r"(?:^|[，,。！？；;!\s])(?:你(?:彻底|徹底|直接|完全)?退出|退出你)(?:[，,。！？；;!\s吧啊呀了]|$))",
+    r"(?:"
+    r"(?:star\s?dive|seed\s?dive|星潜|星潛)[，,\s]*(?:彻底|徹底|直接|完全)?"
+    r"(?:(?:退出|关掉|關掉|关闭|關閉|退掉|退了|关了|關了|结束|結束)(?:(?:你)?自己)?(?:一下|掉|了吧|了|吧|啊|呀|呢|哦|嘛)*|"
+    r"\b(?:quit|exit|close|terminate|shut\s+down)\b(?:\s+yourself)?(?:\s+(?:please|now))?)"
+    r"|"
+    r"(?:把|让|讓)(?:你)?自己(?:彻底|徹底|直接|完全)?"
+    r"(?:退出|关掉|關掉|关闭|關閉|退掉|退了|关了|關了|结束|結束)(?:一下|掉|了吧|了|吧|啊|呀|呢|哦|嘛)*"
+    r"|"
+    r"(?:^|[，,。！？；;!\s])(?:你(?:彻底|徹底|直接|完全)?退出|退出你)(?:一下|掉|了吧|了|吧|啊|呀|呢|哦|嘛)*"
+    r")(?=$|\s*(?:[，,。！？；;!?.\n]|然后|然後|再|并|並|并且|並且|\band\b|\bthen\b))",
     re.I,
 )
-_CONJUNCTION_SPLIT_RE = re.compile(r"\s*(?:以及|和|与|與|跟|\band\b)\s*", re.I)
+_CONJUNCTION_SPLIT_RE = re.compile(r"\s*(?:以及|和|与|與|跟|、|,\s*and\b|,|\band\b)\s*", re.I)
 _CLAUSE_BREAK_PREFIX_RE = re.compile(
     r"^(?:(?:then|close|quit|exit|minimize|minimise|hide|open|launch|start|switch|focus|activate|"
     r"go|use|check|click|type|send|search|find|run|create|edit|read|write|show|"
@@ -1793,11 +2132,71 @@ def _is_self_quit_candidate(raw_candidate: str) -> bool:
     if not cand:
         return False
     cand = _LEADING_DEMO_PREFIX_RE.sub("", cand).strip()
-    cand = re.sub(r"\s*(?:都|吧|啊|呀|呢|哦|嘛|一下|起来|起來|please|first|now)$", "", cand, flags=re.I).strip()
+    cand = re.sub(
+        r"\s*(?:都|(?<!贴)(?<!貼)(?<!酒)(?<!网)(?<!網)吧|啊|呀|呢|哦|嘛|一下|起来|起來|please|first|now)$",
+        "",
+        cand,
+        flags=re.I,
+    ).strip()
     if _SELF_QUIT_NON_APP_POSSESSED_RE.search(cand):
         return False
+    # Check raw normalized form BEFORE stripping app/software suffixes so "本软件"/"本程序"/"本应用" match.
+    raw_norm = _APP_NORM_STRIP_RE.sub("", cand).casefold()
+    if raw_norm in _SELF_QUIT_TARGET_KEYS:
+        return True
+    return _norm_app_key(cand) in _SELF_QUIT_TARGET_KEYS
+
+
+def _is_generic_window_prefix(win_prefix: str) -> bool:
+    win_prefix_norm = _APP_NORM_STRIP_RE.sub("", win_prefix).casefold()
+    if (
+        not win_prefix_norm
+        or win_prefix_norm in _GENERIC_WINDOW_QUALIFIERS
+        or win_prefix_norm in _NON_APP_LIFECYCLE_NOUNS
+    ):
+        return True
+    words = [w.casefold() for w in win_prefix.split() if w]
+    if words and all(
+        w in _GENERIC_WINDOW_QUALIFIERS or w in _NON_APP_LIFECYCLE_NOUNS for w in words
+    ):
+        return True
+    return False
+
+
+def _is_generic_window_or_tab_target(raw_candidate: str, kind: WindowLifecycleKind) -> bool:
+    """Return True ONLY when a rejected non-app candidate genuinely denotes a generic
+    window/tab/page/popup/dialog/document/current-app lifecycle target compatible with `kind`.
+    Prevents settings toggles, notifications, login/account, fullscreen, or meetings from
+    polluting `generic_kinds` and disarming cross-app shortcut protection."""
+    cand = raw_candidate.strip(" \t\r\n'\"“”‘’()（）[]【】`")
+    if not cand or _INTERNAL_MULTISTEP_VERB_RE.search(cand):
+        return False
+    if _SELF_QUIT_NON_APP_POSSESSED_RE.search(cand):
+        return False
+    cand = _LEADING_DEMO_PREFIX_RE.sub("", cand).strip()
+    cand = re.sub(
+        r"\s*(?:都|(?<!贴)(?<!貼)(?<!酒)(?<!网)(?<!網)吧|啊|呀|呢|哦|嘛|一下|起来|起來|please|first|now)$",
+        "",
+        cand,
+        flags=re.I,
+    ).strip()
+    if not cand:
+        return False
+    raw_norm = _APP_NORM_STRIP_RE.sub("", cand).casefold()
     norm = _norm_app_key(cand)
-    return norm in _SELF_QUIT_TARGET_KEYS
+    if kind == "quit":
+        return raw_norm in _GENERIC_QUIT_TARGET_NOUNS or norm in _GENERIC_QUIT_TARGET_NOUNS
+    if raw_norm in _GENERIC_WINDOW_OR_TAB_NOUNS or norm in _GENERIC_WINDOW_OR_TAB_NOUNS:
+        return True
+    win_match = _WINDOW_TAIL_RE.match(cand)
+    if win_match is not None and _is_generic_window_prefix(win_match.group(1).strip()):
+        return True
+    words = cand.split()
+    if words and words[-1].lower() in _GENERIC_CLOSE_EN_SUFFIXES:
+        return True
+    if any(cand.endswith(suf) for suf in _GENERIC_CLOSE_ZH_SUFFIXES):
+        return True
+    return False
 
 
 def _clean_extracted_target(raw_candidate: str) -> str | None:
@@ -1815,21 +2214,21 @@ def _clean_extracted_target(raw_candidate: str) -> str | None:
         flags=re.I,
     ).strip()
     cand = re.sub(r"(?:的(?:设置|設置|設定|主|当前|當前|目前)?(?:窗口|視窗)|的(?:窗口|視窗))$", "", cand).strip()
-    # Reject generic qualified windows (e.g. "小窗口", "小視窗", "新窗口", "small window", "floating window")
-    # BEFORE stripping the trailing "窗口"/"視窗"/"window" suffix!
+    # Reject generic qualified windows (e.g. "小窗口", "小視窗", "small window", "small windows",
+    # "my window", "all open windows") BEFORE stripping the trailing "窗口"/"視窗"/"windows?" suffix!
     win_match = _WINDOW_TAIL_RE.match(cand)
     if win_match is not None:
         win_prefix = win_match.group(1).strip()
-        win_prefix_norm = _APP_NORM_STRIP_RE.sub("", win_prefix).casefold()
-        if (
-            not win_prefix_norm
-            or win_prefix_norm in _GENERIC_WINDOW_QUALIFIERS
-            or win_prefix_norm in _NON_APP_LIFECYCLE_NOUNS
-        ):
+        if _is_generic_window_prefix(win_prefix):
             return None
         cand = win_prefix
+    # Allow explicitly registered multi-word / localized apps (e.g. "預覽程式", "控制面板", "Safari浏览器")
+    # before generic suffix stripping/rejection!
+    raw_norm = _APP_NORM_STRIP_RE.sub("", cand).casefold()
+    if raw_norm in _ALIAS_TO_GROUP_IDX:
+        return cand
     cand = re.sub(
-        r"\s*(?:应用程序|應用程式|应用|應用|软件|軟體|程序|程式|客户端|客戶端|窗口|視窗|app|application|window)$",
+        r"\s*(?:应用程序|應用程式|应用|應用|软件|軟體|程序|程式|客户端|客戶端|窗口|視窗|app|application|windows?)$",
         "",
         cand,
         flags=re.I,
@@ -1848,8 +2247,6 @@ def _clean_extracted_target(raw_candidate: str) -> str | None:
     norm = _norm_app_key(cand)
     if not norm or norm in _NON_APP_LIFECYCLE_NOUNS:
         return None
-    # Allow explicitly registered multi-word / localized apps (e.g. "System Settings", "Safari浏览器")
-    # before generic suffix rejection.
     if norm in _ALIAS_TO_GROUP_IDX:
         return cand
     if words and words[-1].lower() in _NON_APP_EN_SUFFIX_WORDS:
@@ -1859,14 +2256,14 @@ def _clean_extracted_target(raw_candidate: str) -> str | None:
     return cand
 
 
-def _split_target_candidates(raw_candidate: str) -> tuple[list[str], bool, bool]:
-    """Return `(external_targets, saw_generic_non_app, saw_self_quit)` from a raw lifecycle object span."""
+def _split_target_candidates(raw_candidate: str, *, kind: WindowLifecycleKind) -> tuple[list[str], bool, bool]:
+    """Return `(external_targets, saw_generic_window_or_tab, saw_self_quit)` from a raw lifecycle object span."""
     cleaned_raw = raw_candidate.strip()
     if not cleaned_raw:
         return [], False, False
     # Keep a single valid app name intact if it contains no conjunctions; split lists like
-    # "Feishu and Calculator" or "飞书和计算器" into separate targets, breaking immediately once
-    # a non-target verb/negation clause starts (e.g. "close Chrome and open Notes").
+    # "Feishu and Calculator", "Chrome, Slack, and Notes", or "微信、飞书" into separate targets,
+    # breaking immediately once a non-target verb/negation clause starts (e.g. "close Chrome and open Notes").
     parts = _CONJUNCTION_SPLIT_RE.split(cleaned_raw)
     out: list[str] = []
     saw_generic = False
@@ -1883,7 +2280,7 @@ def _split_target_candidates(raw_candidate: str) -> tuple[list[str], bool, bool]
         target = _clean_extracted_target(stripped)
         if target is not None:
             out.append(target)
-        elif not _INTERNAL_MULTISTEP_VERB_RE.search(stripped):
+        elif _is_generic_window_or_tab_target(stripped, kind):
             saw_generic = True
     return out, saw_generic, saw_self_quit
 
@@ -1895,7 +2292,7 @@ def _analyze_lifecycle_clauses(goal_text: str | None) -> tuple[tuple[str, ...], 
     cleaned = clean_transcript(goal_text or "")
     if not cleaned:
         return (), frozenset(), False
-    # Normalize participial prefixes like "把正在运行的飞书关掉" -> "把飞书关掉" before possessed-noun parsing.
+    # Normalize participial prefixes like "把正在运行的飞书关掉" / "把你自己打开的飞书关掉" -> "把飞书关掉".
     cleaned = _PRE_PARTICIPLE_APP_PREFIX_RE.sub("", cleaned)
 
     ba_spans: list[tuple[int, int]] = []
@@ -1910,11 +2307,18 @@ def _analyze_lifecycle_clauses(goal_text: str | None) -> tuple[tuple[str, ...], 
             if _is_self_quit_candidate(raw_obj) and _SELF_QUIT_NON_APP_POSSESSED_RE.search(possessed):
                 return
             if not _ALLOWED_POSSESSED_WINDOW_RE.fullmatch(possessed):
-                # e.g. "把浏览器里的这个标签页关掉" / "把微信里的弹窗关掉" -> explicit generic close clause
-                generic_kinds.add(kind)
+                # e.g. "把浏览器里的这个标签页关掉" -> generic close; "把系统的深色模式关掉" -> NOT generic!
+                if _is_generic_window_or_tab_target(possessed, kind):
+                    generic_kinds.add(kind)
                 return
-        targets, saw_generic, saw_self = _split_target_candidates(raw_obj)
-        if saw_self and not possessed:
+            # Possessed window like "把左边的窗口关掉" / "把临时的窗口关掉": reject generic qualifiers!
+            stripped_owner = _LEADING_DEMO_PREFIX_RE.sub("", raw_obj.strip()).strip()
+            if _is_generic_window_prefix(stripped_owner):
+                if kind != "quit":
+                    generic_kinds.add(kind)
+                return
+        targets, saw_generic, saw_self = _split_target_candidates(raw_obj, kind=kind)
+        if saw_self and not possessed and kind in ("quit", "close"):
             has_self_quit = True
         if saw_generic:
             generic_kinds.add(kind)
@@ -1986,15 +2390,18 @@ def _strip_helper_suffixes(name: str) -> str:
 
 
 def _alias_keys_and_groups(name: str) -> tuple[set[str], set[int]]:
+    raw_norm = _APP_NORM_STRIP_RE.sub("", (name or "").strip()).casefold()
     norm = _norm_app_key(name)
-    if not norm:
-        return set(), set()
-    keys = {norm}
+    keys: set[str] = set()
     groups: set[int] = set()
-    gidx = _ALIAS_TO_GROUP_IDX.get(norm)
-    if gidx is not None:
-        groups.add(gidx)
-        keys.update(_BILINGUAL_APP_GROUPS[gidx])
+    for candidate in (raw_norm, norm):
+        if not candidate:
+            continue
+        keys.add(candidate)
+        gidx = _ALIAS_TO_GROUP_IDX.get(candidate)
+        if gidx is not None:
+            groups.add(gidx)
+            keys.update(_BILINGUAL_APP_GROUPS[gidx])
     return keys, groups
 
 
@@ -2106,6 +2513,24 @@ def matches_frontmost_app(
     return bool(t_words and f_words and t_words == f_words)
 
 
+def _matches_workspace_app_record(
+    rec: tuple[str, str],
+    fg_app: str,
+    fg_bundle: str,
+) -> bool:
+    rec_name, rec_bundle = rec
+    if rec_name and matches_frontmost_app(rec_name, fg_app, fg_bundle):
+        return True
+    if rec_bundle and fg_bundle:
+        if rec_bundle.strip().casefold() == fg_bundle.strip().casefold():
+            return True
+        rec_prods = set(_extract_bundle_product_tokens(rec_bundle))
+        fg_prods = set(_extract_bundle_product_tokens(fg_bundle))
+        if rec_prods and fg_prods and (rec_prods & fg_prods):
+            return True
+    return False
+
+
 def evaluate_focus_gate(
     combo_or_keys: Any,
     *,
@@ -2117,6 +2542,7 @@ def evaluate_focus_gate(
     background_target: Any = None,
     completed_apps: Any = (),
     multi_step_active_app: tuple[str, str] | None = None,
+    multi_step_active_apps: Any = (),
 ) -> FocusGateDecision:
     """Block window-lifecycle shortcuts when the goal explicitly targets a different app (or
     self-quit of StarDive/SeedDive) than the live active app in `client.state` (or
@@ -2168,8 +2594,8 @@ def evaluate_focus_gate(
                 frontmost_bundle=fg_bundle,
             )
 
-    # Multi-step goal contains BOTH an explicit app target AND a generic UI/window/tab lifecycle
-    # clause matching this shortcut kind (e.g. "先关闭飞书，再关掉这个标签页" with Cmd+W):
+    # Multi-step goal contains BOTH an explicit app target AND a genuine generic window/tab
+    # lifecycle clause matching this shortcut kind (e.g. "先关闭飞书，再关掉这个标签页" with Cmd+W):
     # allow so the generic close clause does not deadlock, while still blocking mismatched Cmd+Q.
     if shortcut_kind in generic_kinds:
         return FocusGateDecision(
@@ -2194,8 +2620,8 @@ def evaluate_focus_gate(
         )
 
     # Multi-step runtime completion: if every explicit close target in this turn was ALREADY acted on
-    # AND the turn has explicitly moved on to an opened workspace app that is currently in focus,
-    # do not deadlock subsequent window shortcuts in that workspace app.
+    # AND the turn has explicitly opened a workspace app that is currently in focus (matched by name
+    # or bundle ID), do not deadlock subsequent window shortcuts in that workspace app.
     completed_list = list(completed_apps) if completed_apps else []
     remaining_targets = [
         t
@@ -2206,6 +2632,12 @@ def evaluate_focus_gate(
             if isinstance(c_app, str) and isinstance(c_bundle, str)
         )
     ]
+    active_workspace_records: list[tuple[str, str]] = []
+    if multi_step_active_app is not None:
+        active_workspace_records.append(multi_step_active_app)
+    if multi_step_active_apps:
+        active_workspace_records.extend(multi_step_active_apps)
+
     if not remaining_targets:
         if has_self_quit:
             return FocusGateDecision(
@@ -2217,9 +2649,7 @@ def evaluate_focus_gate(
                 frontmost_bundle=fg_bundle,
                 self_quit_redirect=True,
             )
-        if multi_step_active_app is not None and matches_frontmost_app(
-            multi_step_active_app[0], fg_app, fg_bundle
-        ):
+        if any(_matches_workspace_app_record(rec, fg_app, fg_bundle) for rec in active_workspace_records):
             return FocusGateDecision(
                 allowed=True,
                 shortcut_kind=shortcut_kind,
