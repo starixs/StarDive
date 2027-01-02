@@ -5,6 +5,7 @@ import json
 import sys
 import tempfile
 import types
+from contextlib import ExitStack
 from pathlib import Path
 from unittest import mock
 
@@ -48,9 +49,19 @@ def test_client_log_rotation_and_symlink_refusal():
         # Symlink target must be refused cleanly.
         real = Path(tmp) / "other.log"
         real.write_text("keep", encoding="utf-8")
-        (log_dir / "desktop-client.log").unlink()
-        (log_dir / "desktop-client.log").symlink_to(real)
-        assert bridge._open_client_log(max_bytes=50, backups=2) is None
+        link = log_dir / "desktop-client.log"
+        link.unlink()
+        with ExitStack() as stack:
+            try:
+                link.symlink_to(real)
+            except OSError as exc:
+                if sys.platform != "win32" or getattr(exc, "winerror", None) != 1314:
+                    raise
+                # Keep the shared target real when this account cannot create symlinks.
+                link.hardlink_to(real)
+                is_symlink = Path.is_symlink
+                stack.enter_context(mock.patch.object(Path, "is_symlink", lambda p: p == link or is_symlink(p)))
+            assert bridge._open_client_log(max_bytes=50, backups=2) is None
         assert real.read_text(encoding="utf-8") == "keep"
 
 
