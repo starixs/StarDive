@@ -96,8 +96,15 @@ const sleep=ms=>new Promise(done=>setTimeout(done,ms));
     await settings.screenshot({path:path.join(evidence,"settings.png")});
     await island.screenshot({path:path.join(evidence,"island.png"),omitBackground:true});
     const click=(p,s)=>p.locator(s).evaluate(b=>b.click());
+    await click(settings,'#uiLanguage [data-lang="zh-Hans"]'); // Later checks match Chinese UI text.
     const official=await settings.evaluate(()=>window.__TAURI__.core.invoke("official_build"));
-    assert.match(await settings.textContent("#modelSummary"),official?/锐识|未登录|积分/:/Ollama/);
+    const checkModel=async(provider,model)=>{
+      assert.equal(await settings.getAttribute(`[data-provider="${provider}"]`,"aria-pressed"),"true");
+      assert.ok(model);
+      assert.equal((await settings.textContent("#modelSummary")).replace(/\s*〉$/,""),model);
+    };
+    if(official)assert.match(await settings.textContent("#modelSummary"),/锐识|未登录|积分/);
+    else await checkModel("ollama",await settings.inputValue("#ollamaModel"));
     await click(settings,'button[data-jump="2"]');
     if(official){
       assert.equal(await settings.locator("[data-provider]").count(),0);
@@ -135,7 +142,7 @@ const sleep=ms=>new Promise(done=>setTimeout(done,ms));
       }
       await settings.reload();
       await settings.waitForSelector("#modes button");
-      assert.match(await settings.textContent("#modelSummary"),/方舟/);
+      await checkModel("ark",await settings.getAttribute("#providerModel","placeholder"));
       await click(settings,'button[data-jump="2"]');
       await settings.waitForFunction(()=>document.querySelector("#keyNote").textContent.includes("已在本机加密保存"));
       await settings.fill("#providerKey","discard-this-draft");
@@ -144,7 +151,8 @@ const sleep=ms=>new Promise(done=>setTimeout(done,ms));
       assert.equal(await settings.isVisible("#gatewayVoice"),false);
       await settings.screenshot({path:path.join(evidence,"speech.png")});
       await click(settings,'#tabs button:first-child');
-      await click(settings,'[data-provider="deepseek"]');
+      // Returning to this tab disables provider buttons until the key status refreshes.
+      await settings.click('[data-provider="deepseek"]');
       await settings.waitForFunction(()=>document.querySelector("#keyNote").textContent.includes("尚未保存"));
       assert.ok(fs.readFileSync(file).equals(encrypted));
       assert.equal(await provider(),"deepseek");
@@ -173,10 +181,12 @@ const sleep=ms=>new Promise(done=>setTimeout(done,ms));
     assert.equal(await settings.inputValue("#target"),"");
     await island.locator("#prompt").fill("Sample 007");
     await island.locator("#prompt").press("Enter");
-    await answer.waitForFunction(()=>document.querySelector("#reading").textContent.includes("请选择"));
+    await answer.waitForFunction(()=>document.querySelector("#reading").textContent.includes("选择共享范围"));
     await click(island,"#keyboard");
+    await island.waitForSelector("#prompt");
     assert.equal(await island.inputValue("#prompt"),"Sample 007");
     await click(island,"#stop");
+    await island.waitForSelector("#editor",{state:"hidden"});
     await island.waitForFunction(()=>["暂停聆听","开始说话","点麦克风说话"].some(t=>document.querySelector("#caption strong").textContent.includes(t))||document.querySelector("#caption strong").textContent==="");
     await click(settings,'nav button:first-child');
     await click(settings,'button[data-mode="background"]');
