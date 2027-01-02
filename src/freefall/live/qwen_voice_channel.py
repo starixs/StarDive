@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
 import certifi
-from websockets.exceptions import ConnectionClosed
+from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from freefall import raixis_auth
 from freefall.live.qianwen import DEFAULT_MODEL
@@ -36,6 +36,7 @@ from freefall.stardive.adapters.qwen_realtime import (
     ws_connect,
     ws_proxy,
 )
+from freefall.stardive.context import contains_sensitive_secret
 
 _log = logging.getLogger(__name__)
 
@@ -47,7 +48,8 @@ _VOICE_SYSTEM_PROMPT = (
     "2. 收到 [中途问题]：自然简短地说明卡在哪里或向用户提问，不超过25个字。\n"
     "3. 收到 [核实完成]：简洁汇报已完成结果（例如「已经为您打开网页了。」），一般不超过25个字；"
     "若标注「刚才已说过开场白」，切勿再重复说「好的这就为您打开」。\n"
-    "4. 收到 [直接回答]：自然清晰地口语回答，长内容请提炼重点。"
+    "4. 收到 [直接回答]：自然清晰地口语回答，长内容请提炼重点。\n"
+    "5. 收到 [停止确认]：立刻用一句极简自然口语回应（例如「好的，已停止。」），不超过6个字。"
 )
 
 _SECRET_HINT_RE = re.compile(r"(?i)(?:sk-[a-z0-9_-]{6,}|密码|口令|验证码|token|secret|password|bearer)")
@@ -84,18 +86,48 @@ def _clean_text(raw: str, *, limit: int = 240) -> str:
     return text
 
 
+def _sanitize_open_target(target: str) -> str:
+    raw = (target or "").strip()
+    if not raw:
+        return ""
+    if contains_sensitive_secret(raw) or _SECRET_HINT_RE.search(raw):
+        return ""
+    low = raw.lower()
+    if low.startswith(("http://", "https://", "mailto:")):
+        # Never forward URL query parameters, fragments, credentials, or private paths to voice.
+        return "网页"
+    if any(ch in raw for ch in ("?", "&", "#", "@", "/", "\\", ":")):
+        return "目标"
+    return _clean_text(raw, limit=30)
+
+
 def _safe_ack_prompt(*, goal_hint: str, verb: str, target: str, sensitive: bool) -> str:
-    if sensitive or verb == "type" or _SECRET_HINT_RE.search(goal_hint or "") or _SECRET_HINT_RE.search(target or ""):
+    if (
+        sensitive
+        or verb == "type"
+        or contains_sensitive_secret(goal_hint or "")
+        or contains_sensitive_secret(target or "")
+        or _SECRET_HINT_RE.search(goal_hint or "")
+        or _SECRET_HINT_RE.search(target or "")
+    ):
         return "[开始执行] 正在为您处理当前操作，请用一句不超过10字的极简口语回应。"
     clean_goal = _clean_text(goal_hint, limit=60)
-    clean_target = _clean_text(target, limit=30) if verb == "open" else ""
+    clean_target = _sanitize_open_target(target) if verb == "open" else ""
     action_label = f"打开{clean_target}" if clean_target else _VERB_LABELS.get(verb, "执行操作")
     if clean_goal:
         return f"[开始执行] 用户要求「{clean_goal}」，已开始{action_label}。请自然简短应一声，不超过12字。"
     return f"[开始执行] 已开始{action_label}。请自然简短应一声，不超过12字。"
 
 
-def _safe_reply_prompt(*, text: str, kind: str, ack_already_spoken: bool) -> str:
+def _safe_reply_prompt(*, text: str, kind: str, ack_already_spoken: bool, sensitive: bool = False) -> str:
+    if kind == "stop":
+        return "[停止确认] 已停止。请简短自然地应一声「好的，已停止」，不超过6个字。"
+    if sensitive or contains_sensitive_secret(text or "") or _SECRET_HINT_RE.search(text or ""):
+        if kind == "issue":
+            return "[中途问题] 当前操作涉及敏感信息，请用极简中文口语提醒用户查看屏幕文字卡片，绝不复述具体内容。"
+        if kind == "qa":
+            return "[直接回答] 回复内容涉及敏感信息，已显示在屏幕文字卡片中。请用极简中文口语提醒用户查看文字。"
+        return "[核实完成] 操作涉及敏感内容，结果已显示在屏幕文字卡片中。请用极简中文口语提醒用户查看屏幕。"
     clean = _clean_text(text, limit=320)
     if kind == "issue":
         return f"[中途问题] {clean}\n请用自然简短的中文口语告知用户。"
@@ -168,6 +200,8 @@ class QwenVoiceChannel:
         voice: str = "Tina",
         rate: int = 24000,
         timeout_s: float = 15.0,
+        idle_timeout_s: float | None = None,
+        max_total_timeout_s: float | None = None,
         ack_finish_wait_s: float = 2.5,
         ws_factory: Callable[[], Awaitable[Any]] | None = None,
         on_audio_delta: Callable[[bytes], Awaitable[None] | None] | None = None,
@@ -181,6 +215,10 @@ class QwenVoiceChannel:
         self.voice = (voice or "Tina").strip() or "Tina"
         self.rate = rate
         self.timeout_s = timeout_s
+        self.idle_timeout_s = float(idle_timeout_s) if idle_timeout_s is not None else min(float(timeout_s), 10.0)
+        self.max_total_timeout_s = (
+            float(max_total_timeout_s) if max_total_timeout_s is not None else max(float(timeout_s), 90.0)
+        )
         self.ack_finish_wait_s = ack_finish_wait_s
         self._ws_factory = ws_factory
         self.on_audio_delta = on_audio_delta
@@ -229,18 +267,30 @@ class QwenVoiceChannel:
         )
         if not token:
             raise RuntimeError("missing Raixis access token for voice channel")
-        return await hosted_connect(
-            url,
-            additional_headers={
-                **raixis_auth.client_headers(),
-                "Authorization": f"Bearer {token}",
-                "X-SeedDive-Session-Id": self.hosted_session,
-            },
-            proxy=ws_proxy(url),
-            ssl=ssl.create_default_context(cafile=certifi.where()) if url.startswith("wss:") else None,
-            open_timeout=10,
-            max_size=16 * 1024 * 1024,
-        )
+        can_refresh = not env_token
+        while True:
+            try:
+                return await hosted_connect(
+                    url,
+                    additional_headers={
+                        **raixis_auth.client_headers(),
+                        "Authorization": f"Bearer {token}",
+                        "X-SeedDive-Session-Id": self.hosted_session,
+                    },
+                    proxy=ws_proxy(url),
+                    ssl=ssl.create_default_context(cafile=certifi.where()) if url.startswith("wss:") else None,
+                    open_timeout=10,
+                    max_size=16 * 1024 * 1024,
+                )
+            except (InvalidStatus, raixis_auth.RaixisAuthError) as exc:
+                status = exc.response.status_code if isinstance(exc, InvalidStatus) else exc.status_code
+                if status != 401 or not can_refresh:
+                    raise
+                can_refresh = False
+                session = await asyncio.to_thread(
+                    raixis_auth.refresh_saved_session, api_base_url=base, failed_access_token=token
+                )
+                token = session.access_token
 
     async def _ensure_connected(self) -> Any:
         if self._closed:
@@ -326,11 +376,20 @@ class QwenVoiceChannel:
         with suppress(Exception):
             await ws.send(json.dumps({"type": "response.cancel"}))
 
+    def has_pending_reply(self) -> bool:
+        return self._reply_task is not None and not self._reply_task.done()
+
     def begin_turn(self, turn_id: int, *, goal_hint: str = "", sensitive: bool = False) -> None:
         if self._closed:
             return
+        # Swallow any unstarted or lingering reply from a previous turn (e.g., "已停止")
+        # as soon as the user immediately cuts in with a new voice task.
+        if self.has_pending_reply():
+            self.interrupt(reason="barge_in")
         self._turn_id = turn_id
-        self._turn_sensitive = bool(sensitive or _SECRET_HINT_RE.search(goal_hint or ""))
+        self._turn_sensitive = bool(
+            sensitive or contains_sensitive_secret(goal_hint or "") or _SECRET_HINT_RE.search(goal_hint or "")
+        )
         self._ack_triggered = False
         self._ack_audio_started = False
         self._ack_finished.set()
@@ -379,6 +438,7 @@ class QwenVoiceChannel:
         *,
         kind: str = "done",
         is_action_task: bool = False,
+        sensitive: bool = False,
     ) -> None:
         cleaned = _clean_text(text, limit=320)
         if self._closed or not cleaned:
@@ -388,6 +448,9 @@ class QwenVoiceChannel:
         if kind == "issue":
             self.stats.issues_spoken += 1
             voice_src = "dual_issue"
+        elif kind == "stop":
+            self.stats.qa_spoken += 1
+            voice_src = "dual_qa"
         elif is_action_task or kind == "done":
             self.stats.completions_spoken += 1
             voice_src = "dual_done"
@@ -396,6 +459,7 @@ class QwenVoiceChannel:
             voice_src = "dual_qa"
         epoch = self._epoch
         prev_reply = self._reply_task
+        is_sensitive = bool(sensitive or self._turn_sensitive)
         self._reply_task = asyncio.create_task(
             self._coordinate_and_speak_reply(
                 epoch=epoch,
@@ -404,6 +468,7 @@ class QwenVoiceChannel:
                 kind=kind,
                 voice_src=voice_src,
                 prev_reply=prev_reply,
+                sensitive=is_sensitive,
             ),
             name=f"qwen-voice-reply-{turn_id}-{voice_src}",
         )
@@ -417,6 +482,7 @@ class QwenVoiceChannel:
         kind: str,
         voice_src: str,
         prev_reply: asyncio.Task[None] | None,
+        sensitive: bool = False,
     ) -> None:
         if prev_reply is not None and not prev_reply.done():
             with suppress(Exception, asyncio.CancelledError):
@@ -452,7 +518,7 @@ class QwenVoiceChannel:
         if self._closed or epoch != self._epoch:
             return
 
-        prompt = _safe_reply_prompt(text=text, kind=kind, ack_already_spoken=ack_spoken)
+        prompt = _safe_reply_prompt(text=text, kind=kind, ack_already_spoken=ack_spoken, sensitive=sensitive)
         await self._run_utterance(
             epoch=epoch,
             turn_id=turn_id,
@@ -515,7 +581,8 @@ class QwenVoiceChannel:
 
                     active_response_id = ""
                     cancel_sent = False
-                    deadline = time.monotonic() + self.timeout_s
+                    total_deadline = time.monotonic() + self.max_total_timeout_s
+                    cancel_deadline: float | None = None
                     while True:
                         if self._closed or epoch != self._epoch:
                             await self._drop_ws_locked(send_cancel=self._in_flight_response)
@@ -524,8 +591,12 @@ class QwenVoiceChannel:
                             aborted_early = True
                             cancel_sent = True
                             await self._send_response_cancel()
-                            deadline = min(deadline, time.monotonic() + 0.5)
-                        rem = deadline - time.monotonic()
+                            cancel_deadline = time.monotonic() + 0.5
+                        now_mono = time.monotonic()
+                        total_rem = total_deadline - now_mono
+                        rem = min(self.idle_timeout_s, total_rem)
+                        if cancel_deadline is not None:
+                            rem = min(rem, cancel_deadline - now_mono)
                         if rem <= 0:
                             if aborted_early:
                                 await self._drop_ws_locked(send_cancel=False)
@@ -550,7 +621,7 @@ class QwenVoiceChannel:
                                     aborted_early = True
                                     cancel_sent = True
                                     await self._send_response_cancel()
-                                    deadline = min(deadline, time.monotonic() + 0.5)
+                                    cancel_deadline = time.monotonic() + 0.5
                                     continue
                                 raw = recv_task.result()
                             except BaseException:

@@ -157,9 +157,13 @@ public final class ClientSession {
     /// in Settings silences the session that is already open.
     public var speakLive: Bool {
         didSet {
-            if oldValue, !speakLive {
+            guard oldValue != speakLive else { return }
+            if !speakLive {
                 voiceTakeoverFence = .clear
                 flushVoice()
+            }
+            if mayTalk, live != nil, stardive, Self.qwenNativeAudioEnabled {
+                send(EventType.livePlayback, LivePlayback(speak: speakLive))
             }
         }
     }

@@ -141,7 +141,6 @@ RECEIPTS = frozenset(
         "pre_click_not_executed",
         "done_needs_hires_verify",
         "hollow_done_retry",
-        "mid_task_plain_reply_retry",
         "roi_coord_frame_mismatch",
         "stale_context",
         "own_floating_window",

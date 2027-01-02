@@ -579,7 +579,6 @@ const __TAURI__ = {{
       }}
       if (name === "native_mic_start") return Promise.resolve({{ ok: true, mode: "wasapi", deviceId: "mic-1" }});
       if (name === "native_mic_stop") return Promise.resolve();
-      if (name === "native_mic_gate") return Promise.resolve();
       if (name === "answer_available") return Promise.resolve(true);
       if (name === "island_activity") return Promise.resolve(false);
       return Promise.resolve();
@@ -862,7 +861,7 @@ const __TAURI__ = {{
       if (name === "answer_available") return Promise.resolve(true);
       if (name === "answer_publish") {{ publishedCards.push(args.card); return Promise.resolve(); }}
       if (name === "native_mic_start") return Promise.resolve({{ ok: true, mode: "wasapi", deviceId: "mic-1" }});
-      if (name === "native_mic_stop" || name === "native_mic_gate" || name === "island_activity" || name === "island_focus") return Promise.resolve();
+      if (name === "native_mic_stop" || name === "island_activity" || name === "island_focus") return Promise.resolve();
       if (name === "request" && args.req.op === "live") {{
         activeLiveStream = args.req.stream;
         return new Promise((res, rej) => {{ resolveLiveReq = res; rejectLiveReq = rej; }});

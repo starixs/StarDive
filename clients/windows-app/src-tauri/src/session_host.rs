@@ -729,6 +729,10 @@ enum HostCmd {
         active: bool,
         by_idle_silence: bool,
     },
+    LivePlayback {
+        stream_id: String,
+        enabled: bool,
+    },
     StopTask,
     LiveText {
         stream_id: String,
@@ -1314,6 +1318,8 @@ fn process_pre_reconnect_cmd(
     cmd: HostCmd,
     stream_id: &str,
     user_muted: &mut bool,
+    live_speak: &mut bool,
+    can_play: bool,
     deferred_cmds: &mut std::collections::VecDeque<HostCmd>,
     mut on_mute: impl FnMut(bool),
     mut on_stop_task: impl FnMut(),
@@ -1330,6 +1336,15 @@ fn process_pre_reconnect_cmd(
                 if !active {
                     on_mute(by_idle_silence);
                 }
+            }
+            Ok(())
+        }
+        HostCmd::LivePlayback {
+            stream_id: sid,
+            enabled,
+        } => {
+            if sid == stream_id {
+                *live_speak = enabled && can_play;
             }
             Ok(())
         }
@@ -1892,6 +1907,10 @@ impl SessionHost {
         if !play {
             self.voice_player.flush();
         }
+        let _ = self.send_cmd(HostCmd::LivePlayback {
+            stream_id: stream.to_string(),
+            enabled: play,
+        });
         Ok(())
     }
 
@@ -2795,6 +2814,7 @@ fn run_session_worker(
                 let _ = reply.send(Err("当前没有待确认操作".into()));
             }
             Ok(HostCmd::LiveAudio { .. })
+            | Ok(HostCmd::LivePlayback { .. })
             | Ok(HostCmd::LiveText { .. })
             | Ok(HostCmd::StopTask)
             | Ok(HostCmd::ConfirmDecision { .. }) => {
@@ -4803,6 +4823,7 @@ fn execute_live(
     let mut saw_live_state = false;
     let mut audio = LiveMic::Listening;
     let mut user_muted = false;
+    let mut live_speak = speak_voice;
     let mut need_stop_drain = false;
     let mut pacer = FramePacer::default();
     if first_sent {
@@ -4932,7 +4953,7 @@ fn execute_live(
                             fail_closed_confirm(app, &mut session.client, &mut pending_confirm, Some(&mut turn_trace));
                         }
                         if let Err(err) =
-                            audio.request(&mut session.client, active, by_idle_silence, live_provider, speak_voice)
+                            audio.request(&mut session.client, active, by_idle_silence, live_provider, live_speak)
                         {
                             fail_closed_confirm(app, &mut session.client, &mut pending_confirm, Some(&mut turn_trace));
                             let _ = session.client.release_input();
@@ -4943,6 +4964,17 @@ fn execute_live(
                             }
                             return Err(msg);
                         }
+                    }
+                    Ok(HostCmd::LivePlayback {
+                        stream_id: sid,
+                        enabled,
+                    }) if sid == stream_id => {
+                        live_speak = enabled && speak_voice;
+                        voice_enabled.store(live_speak, Ordering::Release);
+                        if !live_speak {
+                            voice_player.flush();
+                        }
+                        let _ = session.client.set_live_playback(live_speak);
                     }
                     Ok(HostCmd::StopTask) => {
                         let handoff = live_turn_handoff_active(turn_starting_until, Instant::now());
@@ -5860,6 +5892,8 @@ fn execute_live(
                                 cmd,
                                 &stream_id,
                                 &mut user_muted,
+                                &mut live_speak,
+                                speak_voice,
                                 &mut deferred_cmds,
                                 |by_idle_silence| {
                                     bridge.active.store(false, Ordering::Release);
@@ -5959,8 +5993,8 @@ fn execute_live(
                         audio = LiveMic::Listening;
                         saw_live_state = false;
                         live_state_started = Instant::now();
-                        voice_enabled.store(speak_voice, Ordering::Release);
-                        re_session.client.start_live(Some(live_provider), speak_voice)?;
+                        voice_enabled.store(live_speak, Ordering::Release);
+                        re_session.client.start_live(Some(live_provider), live_speak)?;
                         re_session.client.pump(Duration::from_millis(50))
                     }
                 })();
@@ -9708,6 +9742,7 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
         // Pre-reconnect command drain applies mute immediately, preserves MemorySync/LiveText,
         // drops queued LiveText on StopTask, and aborts immediately on Disconnect/Shutdown.
         let mut muted = false;
+        let mut live_speak = true;
         let mut mute_calls = Vec::new();
         let mut stopped_turns = 0usize;
         let mut fastbrain_clears = 0usize;
@@ -9720,6 +9755,8 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
             },
             "live-1",
             &mut muted,
+            &mut live_speak,
+            true,
             &mut deferred,
             |idle| mute_calls.push(idle),
             || stopped_turns += 1,
@@ -9729,12 +9766,30 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
         assert!(muted);
         assert_eq!(mute_calls, vec![true]);
         process_pre_reconnect_cmd(
+            HostCmd::LivePlayback {
+                stream_id: "live-1".into(),
+                enabled: false,
+            },
+            "live-1",
+            &mut muted,
+            &mut live_speak,
+            true,
+            &mut deferred,
+            |_| {},
+            || {},
+            || {},
+        )
+        .unwrap();
+        assert!(!live_speak, "mid-call playback mute must persist across reconnect");
+        process_pre_reconnect_cmd(
             HostCmd::LiveText {
                 stream_id: "live-1".into(),
                 text: "打开设置".into(),
             },
             "live-1",
             &mut muted,
+            &mut live_speak,
+            true,
             &mut deferred,
             |_| {},
             || {},
@@ -9750,6 +9805,8 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
             },
             "live-1",
             &mut muted,
+            &mut live_speak,
+            true,
             &mut deferred,
             |_| {},
             || {},
@@ -9762,6 +9819,8 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
             HostCmd::StopTask,
             "live-1",
             &mut muted,
+            &mut live_speak,
+            true,
             &mut deferred,
             |_| {},
             || stopped_turns += 1,
@@ -9775,6 +9834,8 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
             HostCmd::Disconnect,
             "live-1",
             &mut muted,
+            &mut live_speak,
+            true,
             &mut deferred,
             |_| {},
             || {},
@@ -9785,6 +9846,8 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
             HostCmd::Shutdown,
             "live-1",
             &mut muted,
+            &mut live_speak,
+            true,
             &mut deferred,
             |_| {},
             || {},

@@ -50,9 +50,9 @@ const SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x0000_0003_0000_0010_8000_00aa
 
 use crate::audio::{
     AudioDeviceInfo, HighPassFilter, LinearResampler, LocalAec, MAX_PLAYBACK_QUEUE_SAMPLES, Pcm20msPacketizer,
-    PcmPacketizer, SampleFormat, StreamFormat, TARGET_SAMPLE_RATE, enqueue_playback_samples, match_device,
-    max_render_pending_samples, mix_to_mono_f32, pcm16_mono_stream_to_f32, pop_playback_batch, push_render_pending,
-    write_mono_f32_to_output,
+    PcmPacketizer, SampleFormat, StreamFormat, TARGET_SAMPLE_RATE, enqueue_playback_samples, is_render_underrun,
+    match_device, max_render_pending_samples, mix_to_mono_f32, pcm16_mono_stream_to_f32, pop_playback_batch,
+    push_render_pending, write_mono_f32_to_output,
 };
 
 /// Callback invoked for each legacy 24 kHz mono PCM16 wire packet (2732-char base64)
@@ -1774,7 +1774,6 @@ fn run_render_worker(
         }
 
         if !in_scratch.is_empty() {
-            idle_since = None;
             resampled.clear();
             resampler.process(&in_scratch, &mut resampled);
             push_render_pending(&mut pending_out, &resampled);
@@ -1799,7 +1798,7 @@ fn run_render_worker(
 
         let avail = stream.buffer_frames.saturating_sub(padding) as usize;
         if avail > 0 && !pending_out.is_empty() {
-            if had_active_write && padding == 0 && idle_since.is_none() {
+            if is_render_underrun(had_active_write, padding, idle_since.is_some()) {
                 render_underruns.fetch_add(1, Ordering::Relaxed);
             }
             idle_since = None;
@@ -1841,6 +1840,10 @@ fn run_render_worker(
                 }
             }
             continue;
+        }
+
+        if !pending_out.is_empty() && padding > 0 {
+            idle_since = None;
         }
 
         if pending_out.is_empty() && !has_more {

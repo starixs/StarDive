@@ -79,6 +79,12 @@ pub fn push_render_pending(pending_out: &mut VecDeque<f32>, samples: &[f32]) {
     pending_out.extend(samples.iter().copied());
 }
 
+/// Return true only when `padding == 0` occurs during active mid-utterance playback,
+/// excluding normal inter-utterance idle gaps (< 2 s) where `idle_since` was set.
+pub fn is_render_underrun(had_active_write: bool, padding: u32, was_idle: bool) -> bool {
+    had_active_write && padding == 0 && !was_idle
+}
+
 /// Inspect the playback queue under lock before popping samples:
 /// - When `flush_epoch != *seen_flush`, advances `*seen_flush` and returns `true`
 ///   WITHOUT popping from `queue` so samples pushed AFTER `flush()` (e.g. a new
@@ -1404,5 +1410,17 @@ mod tests {
         });
         assert_eq!(emitted_b64.len(), 1);
         assert_eq!(emitted_b64[0].len(), 2732);
+    }
+
+    #[test]
+    fn render_underrun_excludes_short_inter_utterance_idle_gaps() {
+        // Utterance 1 drained cleanly into idle (< 2 s) before utterance 2 arrives -> NOT an underrun.
+        assert!(!is_render_underrun(true, 0, true));
+        // First write on freshly opened stream -> NOT an underrun.
+        assert!(!is_render_underrun(false, 0, false));
+        // Hardware still had buffered frames -> NOT an underrun.
+        assert!(!is_render_underrun(true, 240, false));
+        // Genuine mid-utterance drain while active (not idle) -> IS an underrun.
+        assert!(is_render_underrun(true, 0, false));
     }
 }

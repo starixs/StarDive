@@ -45,7 +45,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
      if(name==="panel")panels.push(args.action);
      if(name==="live_playback")(window.playback??=[]).push(args.enabled);
      if(name==="native_mic_start"&&window.enableNativeMic)return {ok:true};
-     if(name==="native_mic_stop"||name==="native_mic_gate")return null;
+     if(name==="native_mic_stop")return null;
      if(name==="request"&&args.req.op==="live"){
       window.liveRequests++;window.req=args.req;
       return new Promise(resolve=>window.finishLive=resolve);
@@ -322,7 +322,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
     window.__TAURI__={event:{listen(name,fn){handlers[name]=fn;return ()=>{};}},core:{invoke:async(name,args)=>{
      if(name==="official_build"||name==="confirmation_default")return true;
      if(name==="native_mic_start")return {ok:true};
-     if(name==="native_mic_stop"||name==="native_mic_gate"||name==="island_activity"||name==="island_shape"||name==="set_overlay_visible"||name==="set_voice_shortcut")return null;
+     if(name==="native_mic_stop"||name==="island_activity"||name==="island_shape"||name==="set_overlay_visible"||name==="set_voice_shortcut")return null;
      if(name==="request"&&args.req.op==="live"){window.req=args.req;return new Promise(resolve=>window.finishLive=resolve);}
     }}};
    });
@@ -377,7 +377,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
      if(name==="native_mic_stop"){window.micStops++;return null;}
      if(name==="island_activity"){window.activities.push(args.active);return null;}
      if(name==="panel"){window.panels.push(args.action);return null;}
-     if(name==="native_mic_gate"||name==="island_shape"||name==="set_overlay_visible"||name==="set_voice_shortcut")return null;
+     if(name==="island_shape"||name==="set_overlay_visible"||name==="set_voice_shortcut")return null;
      if(name==="request"&&args.req.op==="live"){window.req=args.req;return new Promise(resolve=>window.finishLive=resolve);}
     }}};
    });

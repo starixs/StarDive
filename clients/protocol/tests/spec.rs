@@ -186,6 +186,7 @@ fn client_payloads_round_trip_with_every_field() {
     check::<InputAudioEnd>(&s, "InputAudioEnd");
     check::<InputTextAppend>(&s, "InputTextAppend");
     check::<LiveStop>(&s, "LiveStop");
+    check::<LivePlayback>(&s, "LivePlayback");
     check::<CommandResults>(&s, "CommandResults");
     check::<CommandResult>(&s, "CommandResult");
     check::<InputNack>(&s, "InputNack");
@@ -362,6 +363,12 @@ fn client_event_data_must_be_an_object() {
         ClientEvent::decode("live.stop", json!({"keep_task": true})).unwrap(),
         ClientEvent::LiveStop(LiveStop { keep_task: Some(true) })
     );
+    assert_eq!(
+        ClientEvent::decode("live.playback", json!({"speak": false})).unwrap(),
+        ClientEvent::LivePlayback(LivePlayback { speak: false })
+    );
+    assert!(ClientEvent::decode("live.playback", json!({})).is_err());
+    assert!(ClientEvent::decode("live.playback", json!({"speak": false, "extra": 1})).is_err());
     assert!(ClientEvent::decode("live.stop", json!([])).is_err());
 
     let frame = Incoming::parse(r#"{"type":"media.frame.meta","data":{"seq":1}}"#).unwrap();

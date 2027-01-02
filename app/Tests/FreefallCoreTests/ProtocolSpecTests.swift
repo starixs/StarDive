@@ -36,6 +36,7 @@ import Testing
         "FrameMeta": { _ = try JSONDecoder().decode(FrameMeta.self, from: $0) },
         "LiveStart": { _ = try JSONDecoder().decode(LiveStart.self, from: $0) },
         "LiveStop": { _ = try JSONDecoder().decode(LiveStop.self, from: $0) },
+        "LivePlayback": { _ = try JSONDecoder().decode(LivePlayback.self, from: $0) },
         "AXElementInfo": { _ = try JSONDecoder().decode(AXElementInfo.self, from: $0) },
         "AXResult": { _ = try JSONDecoder().decode(AXResult.self, from: $0) },
         "SessionCreated": { _ = try JSONDecoder().decode(SessionCreated.self, from: $0) },
@@ -139,6 +140,7 @@ import Testing
         #expect(try keys(InputTextAppend(text: "click", liveProvider: LiveProviders.qwenDirect)).isSubset(of: known("InputTextAppend")))
         #expect(try keys(LiveStop()).isSubset(of: known("LiveStop")))
         #expect(try keys(LiveStop(keepTask: true)).isSubset(of: known("LiveStop")))
+        #expect(try keys(LivePlayback(speak: false)).isSubset(of: known("LivePlayback")))
         #expect(try keys(UIAction(surfaceID: "countdown_1", action: "timer_done", epoch: 3, context: ["ok": .bool(true)])).isSubset(of: known("UIAction")))
     }
 }

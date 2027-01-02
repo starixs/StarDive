@@ -1491,6 +1491,14 @@ impl<T: Transport> Client<T> {
         self.send(ev::LIVE_STOP, &payload)
     }
 
+    /// Update live voice playback mid-call (`live.playback`) without stopping the mic or tasks.
+    pub fn set_live_playback(&mut self, speak: bool) -> Result<(), String> {
+        if !speak {
+            self.flush_voice();
+        }
+        self.send(ev::LIVE_PLAYBACK, &brain::LivePlayback { speak })
+    }
+
     /// Reserve a unique envelope for the desktop's independent stop path.
     /// No command or release is claimed before its outcome is known.
     pub fn emergency_notice(&mut self) -> impl FnOnce() -> String + Send + use<T> {
@@ -4149,6 +4157,14 @@ mod tests {
         assert_eq!(c.pump(Duration::ZERO).unwrap(), None);
         assert_eq!(chunks.lock().unwrap().len(), 2);
         assert_eq!(chunks.lock().unwrap()[1], (4, pcm_new));
+
+        // Mid-call `set_live_playback(false)` flushes local speaker and emits `live.playback`.
+        let flushes_before_mute = flushes.load(std::sync::atomic::Ordering::Relaxed);
+        c.set_live_playback(false).unwrap();
+        assert!(flushes.load(std::sync::atomic::Ordering::Relaxed) > flushes_before_mute);
+        let frames = drain(&mut peer);
+        assert_eq!(frames.last().unwrap()["type"], ev::LIVE_PLAYBACK);
+        assert_eq!(frames.last().unwrap()["data"], json!({"speak": false}));
     }
 
     #[test]

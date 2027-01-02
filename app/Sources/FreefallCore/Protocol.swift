@@ -16,6 +16,7 @@ public enum EventType {
     public static let mediaFrameMeta = "media.frame.meta"
     public static let liveStart = "live.start"
     public static let liveStop = "live.stop"
+    public static let livePlayback = "live.playback"
     public static let axResult = "ax.result"
     /// The user's local memory as short planner context ("" = none).
     public static let memorySet = "memory.set"
@@ -274,6 +275,15 @@ public struct LiveStop: Codable, Equatable, Sendable {
     public var keep_task: Bool?
     public init(keepTask: Bool? = nil) {
         self.keep_task = keepTask
+    }
+}
+
+public struct LivePlayback: Codable, Equatable, Sendable {
+    /// True enables live voice replies when supported by the active live agent;
+    /// false immediately stops server-side voice synthesis and clears playback.
+    public var speak: Bool
+    public init(speak: Bool) {
+        self.speak = speak
     }
 }
 

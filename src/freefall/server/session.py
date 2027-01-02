@@ -2332,6 +2332,18 @@ class Session:
                 if set(d) - {"keep_task"}:
                     raise ValueError("unknown live.stop field")
                 await self.live_stop(keep_task=keep_task, explicit=True)
+            case "live.playback":
+                speak_flag = d.get("speak")
+                if not isinstance(speak_flag, bool):
+                    raise ValueError("invalid speak flag")
+                if set(d) - {"speak"}:
+                    raise ValueError("unknown live.playback field")
+                live = self.live
+                setter = getattr(live, "set_speak", None)
+                if setter is not None:
+                    res = setter(speak_flag)
+                    if asyncio.iscoroutine(res):
+                        await res
             case "ax.result":
                 self.resolve(d["query_id"], d)
             case "task.activate" | "task.dismiss" | "task.finish":

@@ -1787,10 +1787,13 @@ class QwenDirectLiveAgent:
         self._slow_provider = slow_provider
         # Execution channel stays pure-text; when voice replies are enabled (`speak=True`),
         # an independent audio-only QwenVoiceChannel handles spoken responses asynchronously.
-        self.speak = bool(speak) and (bool(native_audio_out) or os.environ.get("STARDIVE_QWEN_NATIVE_AUDIO") == "1")
+        self._native_audio_out = bool(native_audio_out) or os.environ.get("STARDIVE_QWEN_NATIVE_AUDIO") == "1"
+        self.speak = bool(speak) and self._native_audio_out
+        self._voice_channel_override = voice_channel
         self._voice_channel: QwenVoiceChannel | None = None
         self._active_voice_turn_id: int = 0
         self._active_voice_turn_had_action: bool = False
+        self._allowed_stop_reply_epoch: int | None = None
         self._playback_until: float = 0.0
         self._active_spoken_text: str = ""
         self._spoken_text_at: float = 0.0
@@ -1839,6 +1842,7 @@ class QwenDirectLiveAgent:
         _, model = split_spec(spec)
         self.model = model or DEFAULT_MODEL
         hosted = spec == RAIXIS_STARDIVE
+        self._hosted = hosted
         if not hosted and raixis_auth.is_official_build():
             raise ProviderError(raixis_auth.RAIXIS_ONLY_ERROR)
         self.adapter: ModelSessionAdapter
@@ -1882,43 +1886,7 @@ class QwenDirectLiveAgent:
             self.adapter.live_context = self._current_live_context
 
         if self.speak:
-            if voice_channel is not None:
-                self._voice_channel = voice_channel
-                if self._voice_channel.on_audio_delta is None:
-                    self._voice_channel.on_audio_delta = self._on_dual_voice_audio_delta
-                if self._voice_channel.on_spoken_text is None:
-                    self._voice_channel.on_spoken_text = self._note_spoken_text
-                if self._voice_channel.on_trace is None:
-                    self._voice_channel.on_trace = self._emit_dual_voice_trace
-            elif hosted:
-                self._voice_channel = QwenVoiceChannel(
-                    hosted_session=session.voice_session_id,
-                    model=self.model,
-                    rate=self.rate,
-                    on_audio_delta=self._on_dual_voice_audio_delta,
-                    on_spoken_text=self._note_spoken_text,
-                    on_trace=self._emit_dual_voice_trace,
-                )
-            else:
-                vc_key = (
-                    session.cfg.api_key("dashscope")
-                    or os.environ.get("QWEN_API_KEY")
-                    or os.environ.get("DASHSCOPE_API_KEY")
-                    or ""
-                )
-                vc_host = "dashscope.aliyuncs.com"
-                if hasattr(session.cfg, "qwen_host"):
-                    with suppress(Exception):
-                        vc_host = session.cfg.qwen_host()
-                self._voice_channel = QwenVoiceChannel(
-                    api_key=vc_key,
-                    host=vc_host,
-                    model=self.model,
-                    rate=self.rate,
-                    on_audio_delta=self._on_dual_voice_audio_delta,
-                    on_spoken_text=self._note_spoken_text,
-                    on_trace=self._emit_dual_voice_trace,
-                )
+            self._voice_channel = self._build_voice_channel()
 
         self.backend = SimpleNamespace(name=spec if hosted else f"qwen-direct:{self.model}", max_fps=4.0)
 
@@ -2544,8 +2512,69 @@ class QwenDirectLiveAgent:
     def is_voice_playing(self) -> bool:
         return bool(self.speak and time.monotonic() < self._playback_until)
 
+    def _build_voice_channel(self) -> QwenVoiceChannel:
+        if self._voice_channel_override is not None and not getattr(self._voice_channel_override, "_closed", False):
+            vc = self._voice_channel_override
+            if vc.on_audio_delta is None:
+                vc.on_audio_delta = self._on_dual_voice_audio_delta
+            if vc.on_spoken_text is None:
+                vc.on_spoken_text = self._note_spoken_text
+            if vc.on_trace is None:
+                vc.on_trace = self._emit_dual_voice_trace
+            return vc
+        if self._hosted:
+            return QwenVoiceChannel(
+                hosted_session=self.s.voice_session_id,
+                model=self.model,
+                rate=self.rate,
+                on_audio_delta=self._on_dual_voice_audio_delta,
+                on_spoken_text=self._note_spoken_text,
+                on_trace=self._emit_dual_voice_trace,
+            )
+        vc_key = (
+            self.s.cfg.api_key("dashscope")
+            or os.environ.get("QWEN_API_KEY")
+            or os.environ.get("DASHSCOPE_API_KEY")
+            or ""
+        )
+        vc_host = "dashscope.aliyuncs.com"
+        if hasattr(self.s.cfg, "qwen_host"):
+            with suppress(Exception):
+                vc_host = self.s.cfg.qwen_host()
+        return QwenVoiceChannel(
+            api_key=vc_key,
+            host=vc_host,
+            model=self.model,
+            rate=self.rate,
+            on_audio_delta=self._on_dual_voice_audio_delta,
+            on_spoken_text=self._note_spoken_text,
+            on_trace=self._emit_dual_voice_trace,
+        )
+
+    async def set_speak(self, enabled: bool) -> None:
+        """Update mid-call voice playback cleanly via the `live.playback` protocol event."""
+        if self._closed:
+            return
+        want = bool(enabled) and self._native_audio_out
+        if not want:
+            self.speak = False
+            self._allowed_stop_reply_epoch = None
+            self._playback_until = 0.0
+            self._active_spoken_text = ""
+            self._spoken_text_at = 0.0
+            vc = self._voice_channel
+            self._voice_channel = None
+            if vc is not None:
+                with suppress(Exception):
+                    await vc.close()
+            return
+        self.speak = True
+        if self._voice_channel is None:
+            self._voice_channel = self._build_voice_channel()
+
     def _flush_voice_playback(self, *, cancel_actions: bool, reason: str = "other") -> asyncio.Task[Any] | None:
         rem_ms = max(0, round((self._playback_until - time.monotonic()) * 1000))
+        self._allowed_stop_reply_epoch = None
         self._playback_until = 0.0
         self._active_spoken_text = ""
         self._spoken_text_at = 0.0
@@ -2575,13 +2604,29 @@ class QwenDirectLiveAgent:
         return None
 
     async def _emit_voice_pcm(self, pcm: bytes, *, ignore_cancel: bool = False) -> None:
-        if not pcm or self._closed or (not ignore_cancel and self._cancel_event.is_set()):
+        allow_stop = (
+            self._allowed_stop_reply_epoch is not None and self._allowed_stop_reply_epoch == self._interrupt_seq
+        )
+        if (
+            not pcm
+            or self._closed
+            or not self.speak
+            or (not ignore_cancel and self._cancel_event.is_set() and not allow_stop)
+        ):
             return
         ep = self._interrupt_seq
         now = time.monotonic()
         if now >= self._playback_until:
             await self.s.emit("live.activity", who="agent", active=True, epoch=ep)
-            if self._closed or (not ignore_cancel and self._cancel_event.is_set()) or self._interrupt_seq != ep:
+            allow_stop_after = (
+                self._allowed_stop_reply_epoch is not None and self._allowed_stop_reply_epoch == self._interrupt_seq
+            )
+            if (
+                self._closed
+                or not self.speak
+                or (not ignore_cancel and self._cancel_event.is_set() and not allow_stop_after)
+                or self._interrupt_seq != ep
+            ):
                 return
         chunk_ms = (len(pcm) / float(self.rate * 2)) * 1000.0
         self._playback_until = max(now, self._playback_until) + chunk_ms / 1000.0
@@ -5112,18 +5157,32 @@ class QwenDirectLiveAgent:
             await self.s.emit("say", text=text, **extra)
         else:
             await self.s.emit("live.transcript", role="agent", text=text, final=True, **extra)
-            if self._voice_channel is not None and not self._closed and not self._cancel_event.is_set():
-                v_kind = (
-                    "issue"
-                    if kind in ("question", "issue")
-                    else ("done" if self._active_voice_turn_had_action else "qa")
-                )
-                self._voice_channel.speak_reply(
-                    self._active_voice_turn_id or self.stats["turns"],
-                    text,
-                    kind=v_kind,
-                    is_action_task=self._active_voice_turn_had_action,
-                )
+            if self._voice_channel is not None and self.speak and not self._closed:
+                if kind == "stop":
+                    self._allowed_stop_reply_epoch = self._interrupt_seq
+                    self._voice_channel.speak_reply(
+                        self._active_voice_turn_id or self.stats["turns"],
+                        text,
+                        kind="stop",
+                        is_action_task=False,
+                    )
+                elif not self._cancel_event.is_set():
+                    v_kind = (
+                        "issue"
+                        if kind in ("question", "issue")
+                        else ("done" if self._active_voice_turn_had_action else "qa")
+                    )
+                    self._voice_channel.speak_reply(
+                        self._active_voice_turn_id or self.stats["turns"],
+                        text,
+                        kind=v_kind,
+                        is_action_task=self._active_voice_turn_had_action,
+                        sensitive=bool(
+                            getattr(self.context, "_turn_sensitive", False)
+                            or getattr(self.context, "_turn_sensitive_secret", False)
+                            or contains_sensitive_secret(text)
+                        ),
+                    )
 
     async def _loop(self) -> None:
         interrupted_seq = None
@@ -5882,7 +5941,10 @@ class QwenDirectLiveAgent:
         self.context._turn_sensitive_secret = turn_has_secret
         self._active_voice_turn_id = self.stats["turns"]
         self._active_voice_turn_had_action = False
+        self._allowed_stop_reply_epoch = None
         if self._voice_channel is not None and not text_input:
+            if self._voice_channel.has_pending_reply():
+                self._flush_voice_playback(cancel_actions=False, reason="barge_in")
             self._voice_channel.begin_turn(
                 self._active_voice_turn_id,
                 goal_hint=voice_text or local_transcript or "",
@@ -5997,7 +6059,7 @@ class QwenDirectLiveAgent:
                     self.adapter.retire_active_goal()
                 self.stats["barge_aborts"] = int(self.stats.get("barge_aborts", 0)) + 1
                 native_vad_turn.reply_emitted = True
-                await self._emit_reply("已停止", text_input=False)
+                await self._emit_reply("已停止", text_input=False, kind="stop")
                 if not self._closed and not self.s.stopping and not self._has_queued_task():
                     await self.s.label("Listening")
                 self._emit_diag_trace(

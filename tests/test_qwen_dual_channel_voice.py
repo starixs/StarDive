@@ -921,3 +921,234 @@ def test_dual_channel_no_premature_ack_when_blocked_by_readonly_or_confirm_gate(
             await agent3.close()
 
     asyncio.run(run())
+
+
+def test_dual_channel_privacy_redacts_reply_prompts_and_open_targets():
+    async def run():
+        fake_ws = _FakeVoiceSocket(first_audio_delay_s=0.01, chunk_delay_s=0.01, chunks_per_turn=1)
+        vc = QwenVoiceChannel(ws_factory=lambda: asyncio.sleep(0, result=fake_ws))
+        await vc.prewarm()
+
+        # 1) open target with URL query params or private filesystem path must never leak into ack prompt.
+        vc.begin_turn(1, goal_hint="打开登录页面")
+        vc.notify_action_started(
+            1,
+            goal_hint="打开登录页面",
+            verb="open",
+            target="https://mail.example.com/auth?token=abc123xyz&user=alice",
+        )
+        await vc.wait_idle(timeout=2.0)
+
+        vc.begin_turn(2, goal_hint="打开文档")
+        vc.notify_action_started(
+            2,
+            goal_hint="打开文档",
+            verb="open",
+            target=r"C:\Users\alice\private\passwords.docx",
+        )
+        await vc.wait_idle(timeout=2.0)
+
+        # 2) Reply containing secret must be redacted even on a non-sensitive turn.
+        vc.begin_turn(3, goal_hint="查看配置", sensitive=False)
+        vc.speak_reply(3, "配置里的密钥是 sk-live-secret987654，已复制。", kind="done", is_action_task=True)
+        await vc.wait_idle(timeout=2.0)
+
+        # 3) Reply on a sensitive turn must be redacted even without an explicit secret prefix.
+        vc.begin_turn(4, goal_hint="查询银行卡余额", sensitive=True)
+        vc.speak_reply(4, "当前账户余额为 88421 元。", kind="qa", is_action_task=False)
+        await vc.wait_idle(timeout=2.0)
+        await vc.close()
+
+        assert len(fake_ws.user_prompts) == 4
+        joined = "\n".join(fake_ws.user_prompts)
+        for leaked in ("abc123xyz", "alice", "passwords.docx", "sk-live-secret987654", "88421"):
+            assert leaked not in joined, f"sensitive value {leaked!r} leaked into voice prompt: {joined}"
+
+    asyncio.run(run())
+
+
+def test_dual_channel_hosted_401_refreshes_token_and_long_stream_uses_idle_timeout(monkeypatch):
+    from types import SimpleNamespace
+    from websockets.exceptions import InvalidStatus
+    from freefall.live import qwen_voice_channel as qvc_mod
+
+    async def run():
+        # 1) Hosted 401 triggers raixis_auth.refresh_saved_session and retries with refreshed token.
+        monkeypatch.delenv("RAIXIS_ACCESS_TOKEN", raising=False)
+        monkeypatch.setattr(raixis_auth, "api_base", lambda: "https://api.raixis.example")
+        monkeypatch.setattr(raixis_auth, "client_headers", lambda: {"X-Client": "test"})
+        monkeypatch.setattr(raixis_auth, "get_access_token", lambda **kw: "stale-tok-1")
+        refresh_calls: list[str] = []
+
+        def _fake_refresh(**kw):
+            refresh_calls.append(str(kw.get("failed_access_token") or ""))
+            return SimpleNamespace(access_token="fresh-tok-2")
+
+        monkeypatch.setattr(raixis_auth, "refresh_saved_session", _fake_refresh)
+        seen_auth_headers: list[str] = []
+        ok_ws = _FakeVoiceSocket(first_audio_delay_s=0.01, chunk_delay_s=0.01, chunks_per_turn=1)
+
+        async def _fake_hosted_connect(url, **kw):
+            hdr = str((kw.get("additional_headers") or {}).get("Authorization") or "")
+            seen_auth_headers.append(hdr)
+            if len(seen_auth_headers) == 1:
+                raise InvalidStatus(SimpleNamespace(status_code=401, reason_phrase="Unauthorized", headers={}))
+            return ok_ws
+
+        monkeypatch.setattr(qvc_mod, "hosted_connect", _fake_hosted_connect)
+        vc = QwenVoiceChannel(hosted_session="sess-hosted-1")
+        assert await vc.prewarm() is True
+        assert refresh_calls == ["stale-tok-1"]
+        assert seen_auth_headers == ["Bearer stale-tok-1", "Bearer fresh-tok-2"]
+        await vc.close()
+
+        # 2) Streaming reply exceeding idle_timeout_s in total wall-clock succeeds as long as chunks arrive on time.
+        long_ws = _FakeVoiceSocket(first_audio_delay_s=0.05, chunk_delay_s=0.06, chunks_per_turn=5)
+        vc_long = QwenVoiceChannel(
+            ws_factory=lambda: asyncio.sleep(0, result=long_ws),
+            idle_timeout_s=0.18,
+            max_total_timeout_s=2.0,
+        )
+        await vc_long.prewarm()
+        vc_long.begin_turn(1, goal_hint="长回答")
+        vc_long.speak_reply(1, "这是一段持续流式返回的长回复。", kind="qa", is_action_task=False)
+        await vc_long.wait_idle(timeout=3.0)
+        await vc_long.close()
+        assert vc_long.stats.errors == 0
+        assert vc_long.stats.frames_total == 5
+
+        # 3) A genuinely stalled stream still times out promptly at idle_timeout_s.
+        stall_ws = _FakeVoiceSocket(first_audio_delay_s=0.5, chunk_delay_s=0.01, chunks_per_turn=1)
+        vc_stall = QwenVoiceChannel(
+            ws_factory=lambda: asyncio.sleep(0, result=stall_ws),
+            idle_timeout_s=0.12,
+            max_total_timeout_s=2.0,
+        )
+        await vc_stall.prewarm()
+        vc_stall.begin_turn(1, goal_hint="卡死测试")
+        vc_stall.speak_reply(1, "测试超时。", kind="qa", is_action_task=False)
+        await vc_stall.wait_idle(timeout=2.0)
+        await vc_stall.close()
+        assert vc_stall.stats.errors == 1
+
+    asyncio.run(run())
+
+
+def test_dual_channel_busy_stop_speaks_stopped_and_swallows_on_immediate_barge_in(monkeypatch):
+    monkeypatch.setattr(raixis_auth, "is_official_build", lambda: False)
+
+    async def run():
+        # 1) Busy abort: `_interrupt_for_voice(stop=True)` sets `_cancel_event`, yet stop confirmation still speaks.
+        holder: list[Session | None] = [None]
+        s, ws = _make_session(holder, monkeypatch)
+        sockets: list[_FakeVoiceSocket] = []
+
+        async def _dial():
+            sock = _FakeVoiceSocket(first_audio_delay_s=0.01, chunk_delay_s=0.01, chunks_per_turn=1)
+            sockets.append(sock)
+            return sock
+
+        vc = QwenVoiceChannel(ws_factory=_dial)
+        exec_adapter = _ScriptedExecAdapter(["done 已完成\n"])
+        agent = s.live = QwenDirectLiveAgent(
+            s,
+            adapter=exec_adapter,
+            speak=True,
+            native_audio_out=True,
+            voice_channel=vc,
+            stream_dsl_deltas=False,
+        )
+        await agent.start()
+        try:
+            agent._interrupt_for_voice(stop=True)
+            assert agent._cancel_event.is_set()
+            await agent._emit_reply("已停止", text_input=False, kind="stop")
+            await vc.wait_idle(timeout=3.0)
+            voice_frames = [p for kind, p in ws.media if kind == 3]
+            assert len(voice_frames) >= 1, "busy stop must still speak stop confirmation when user stays quiet"
+            assert any("[停止确认]" in p for sock in sockets for p in sock.user_prompts)
+
+            # 2) If user immediately barges in with a new task BEFORE "已停止" starts audio, swallow "已停止"!
+            ws.media.clear()
+            slow_sockets: list[_FakeVoiceSocket] = []
+
+            async def _dial_slow():
+                delay = 0.35 if not slow_sockets else 0.01
+                sock = _FakeVoiceSocket(first_audio_delay_s=delay, chunk_delay_s=0.01, chunks_per_turn=1)
+                slow_sockets.append(sock)
+                return sock
+
+            await vc.close()
+            vc2 = QwenVoiceChannel(ws_factory=_dial_slow)
+            vc2.on_audio_delta = agent._on_dual_voice_audio_delta
+            vc2.on_spoken_text = agent._note_spoken_text
+            vc2.on_trace = agent._emit_dual_voice_trace
+            agent._voice_channel = vc2
+            await vc2.prewarm()
+
+            agent._interrupt_for_voice(stop=True)
+            await agent._emit_reply("已停止", text_input=False, kind="stop")
+            await asyncio.sleep(0.02)
+            # User immediately cuts in with a new task before "已停止" emits any audio!
+            agent._cancel_event.clear()
+            exec_adapter._replies = ["done 已经打开记事本。\n"]
+            await agent._run_utterance(bytes(640), local_transcript="帮我打开记事本")
+            await vc2.wait_idle(timeout=3.0)
+            # Old slow stop socket was interrupted/closed before emitting audio; new task spoke cleanly!
+            assert slow_sockets[0].closed is True
+            assert vc2.stats.barge_cancels >= 1
+            assert any("已经打开记事本" in p for sock in slow_sockets for p in sock.user_prompts)
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_dual_channel_live_playback_protocol_toggles_server_voice_mid_call(monkeypatch):
+    monkeypatch.setattr(raixis_auth, "is_official_build", lambda: False)
+
+    async def run():
+        holder: list[Session | None] = [None]
+        s, ws = _make_session(holder, monkeypatch)
+        sockets: list[_FakeVoiceSocket] = []
+
+        async def _dial():
+            sock = _FakeVoiceSocket(first_audio_delay_s=0.01, chunk_delay_s=0.01, chunks_per_turn=1)
+            sockets.append(sock)
+            return sock
+
+        vc = QwenVoiceChannel(ws_factory=_dial)
+        exec_adapter = _ScriptedExecAdapter(["done 第一句。\n", "done 第二句静音。\n"])
+        agent = s.live = QwenDirectLiveAgent(
+            s,
+            adapter=exec_adapter,
+            speak=True,
+            native_audio_out=True,
+            voice_channel=vc,
+            stream_dsl_deltas=False,
+        )
+        await agent.start()
+        try:
+            await agent._run_utterance(bytes(640), local_transcript="你好")
+            await vc.wait_idle(timeout=3.0)
+            assert len(sockets) == 1
+            assert sum(1 for k, _ in ws.media if k == 3) >= 1
+
+            # Client sends `live.playback {speak: false}` mid-call -> server immediately stops voice channel!
+            await s.receive(json.dumps({"type": "live.playback", "data": {"speak": False}}))
+            assert agent.speak is False
+            assert agent._voice_channel is None
+            assert sockets[0].closed is True
+            assert agent._playback_until == 0.0
+
+            ws.media.clear()
+            await agent._run_utterance(bytes(640), local_transcript="再来一句")
+            assert sum(1 for k, _ in ws.media if k == 3) == 0, "server must emit zero audio after live.playback(false)"
+            assert any(
+                e.get("type") == "live.transcript" and "第二句静音" in (e.get("data") or {}).get("text", "")
+                for e in ws.events
+            )
+        finally:
+            await agent.close()
+
+    asyncio.run(run())

@@ -350,6 +350,14 @@ extension HeadlessLiveTests {
         sOn.handle(Envelope(type: EventType.liveState, ts: 1, data: ["on": true, "provider": .string(provider)]))
         sOn.receiveMedia(frame)
         #expect(outputOn.queued == [frame.payload])
+        // Mid-call mute flushes local playback and notifies Brain via `live.playback` to stop server synthesis.
+        sOn.speakLive = false
+        #expect(outputOn.queued.isEmpty)
+        let pbOff = try #require(sentOn.last { $0.type == EventType.livePlayback }).payload(LivePlayback.self)
+        #expect(pbOff.speak == false)
+        sOn.speakLive = true
+        let pbOn = try #require(sentOn.last { $0.type == EventType.livePlayback }).payload(LivePlayback.self)
+        #expect(pbOn.speak == true)
         sOn.say("fast-brain subtitle only")
         #expect(speechOn.spoken.isEmpty)
         sOn.stopLive()

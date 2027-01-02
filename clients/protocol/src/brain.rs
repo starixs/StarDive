@@ -100,6 +100,12 @@ pub struct LiveStop {
     pub keep_task: Option<bool>,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct LivePlayback {
+    pub speak: bool,
+}
+
 /// Canonical `CommandResult.observed.via` channels (aligned 1:1 with `x-observed-via`).
 pub const OBSERVED_VIA: &[&str] = &[
     "ax-press",
@@ -430,6 +436,7 @@ pub enum ClientEvent {
     FrameMeta(FrameMeta),
     LiveStart(LiveStart),
     LiveStop(LiveStop),
+    LivePlayback(LivePlayback),
     AxResult(AxResult),
     MemorySet(MemorySet),
     RoutinesSet(RoutinesSet),
@@ -532,6 +539,7 @@ impl ClientEvent {
             }
             ev::LIVE_START => ClientEvent::LiveStart(d(kind, data)?),
             ev::LIVE_STOP => ClientEvent::LiveStop(d(kind, data)?),
+            ev::LIVE_PLAYBACK => ClientEvent::LivePlayback(d(kind, data)?),
             ev::AX_RESULT => ClientEvent::AxResult(d(kind, data)?),
             ev::MEMORY_SET => ClientEvent::MemorySet(d(kind, data)?),
             ev::ROUTINES_SET => ClientEvent::RoutinesSet(d(kind, data)?),
@@ -559,6 +567,7 @@ impl ClientEvent {
             ClientEvent::FrameMeta(_) => ev::FRAME_META,
             ClientEvent::LiveStart(_) => ev::LIVE_START,
             ClientEvent::LiveStop(_) => ev::LIVE_STOP,
+            ClientEvent::LivePlayback(_) => ev::LIVE_PLAYBACK,
             ClientEvent::AxResult(_) => ev::AX_RESULT,
             ClientEvent::MemorySet(_) => ev::MEMORY_SET,
             ClientEvent::RoutinesSet(_) => ev::ROUTINES_SET,

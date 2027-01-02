@@ -73,7 +73,7 @@
         "type": {"enum": [
           "session.create", "input.text.append", "input.audio.end", "computer.command.results", "computer.input.nack",
           "task.activate", "task.dismiss", "task.finish", "confirm.reply", "client.state", "media.frame.meta",
-          "live.start", "live.stop", "ax.result", "memory.set", "answer.insert", "draw.event", "routines.set", "ui.action",
+          "live.start", "live.stop", "live.playback", "ax.result", "memory.set", "answer.insert", "draw.event", "routines.set", "ui.action",
           "session.created", "computer.label.updated", "computer.commands", "computer.safety.started",
           "computer.safety.finished", "confirm.request", "ink.draw", "say", "task.updated", "clock.report", "error",
           "live.state", "live.transcript", "live.activity", "ax.query", "frame.request", "ui.surface", "ui.surface.close", "app.quit"
@@ -95,6 +95,7 @@
         {"if": {"properties": {"type": {"const": "media.frame.meta"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/FrameMeta"}}}},
         {"if": {"properties": {"type": {"const": "live.start"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/LiveStart"}}}},
         {"if": {"properties": {"type": {"const": "live.stop"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/LiveStop"}}}},
+        {"if": {"properties": {"type": {"const": "live.playback"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/LivePlayback"}}}},
         {"if": {"properties": {"type": {"const": "ax.result"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/AXResult"}}}},
         {"if": {"properties": {"type": {"const": "memory.set"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/MemorySet"}}}},
         {"if": {"properties": {"type": {"const": "routines.set"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/RoutinesSet"}}}},
@@ -133,6 +134,15 @@
         "keep_task": {"type": "boolean", "description": "True stops only voice listening/audio input without cancelling an in-flight task."}
       },
       "examples": [{}, {"keep_task": true}]
+    },
+    "LivePlayback": {
+      "x-events": ["live.playback"], "x-direction": "client-to-brain", "x-swift": "LivePlayback",
+      "description": "Update live voice playback state mid-call without restarting the microphone or cancelling active tasks. Setting speak=false immediately stops server-side voice synthesis.",
+      "type": "object", "required": ["speak"], "additionalProperties": false,
+      "properties": {
+        "speak": {"type": "boolean", "description": "True enables live voice replies when supported by the active live agent; false immediately stops server-side voice synthesis and clears playback."}
+      },
+      "examples": [{"speak": false}, {"speak": true}]
     },
     "Rect": {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4},
     "Size": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 2, "maxItems": 2},

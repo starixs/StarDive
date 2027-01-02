@@ -294,7 +294,6 @@ class NativeVoiceTurn:
     transcript: str = ""
     transcript_partial: str = ""
     output_ids: set[str] = field(default_factory=set)
-    tool_calls: list[tuple[str, str]] = field(default_factory=list)
     response_ready: asyncio.Event = field(default_factory=asyncio.Event)
     telemetry: TurnTelemetry | None = None
     error: BaseException | None = None
@@ -1102,7 +1101,7 @@ class QwenNativeVadDuplex:
                 if isinstance(a.adapter, QwenRealtimeAdapter):
                     a.adapter.retire_active_goal()
             await self._discard(c, "barge_in_abort")
-            await a._emit_reply("已停止", text_input=False)
+            await a._emit_reply("已停止", text_input=False, kind="stop")
             if not a._closed and not a.s.stopping and not a._has_queued_task():
                 await a.s.label("Listening")
             return
