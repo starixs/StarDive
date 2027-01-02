@@ -293,7 +293,18 @@ const {chromium}=require("playwright");
     await advance(13000);
     await shape(412,58);
     assert.equal(await hideCalls(),hidesBeforeLive,"active unmuted live mic must never auto-hide island");
+    const checkPendingMic=async text=>{
+      assert.equal(await island.isDisabled("#mic"),true);
+      assert.equal(await island.innerText("#caption small"),text);
+      assert.equal(await island.getAttribute("#mic","title"),text);
+      assert.equal(await island.getAttribute("#mic","aria-label"),text);
+      const count=()=>island.evaluate(()=>calls.filter(c=>c.name==="live_audio").length);
+      const before=await count();
+      await send("voice-toggle");
+      assert.equal(await count(),before);
+    };
     await send("voice-toggle");
+    await checkPendingMic("正在暂停收音");
     assert.equal(await island.innerText("#caption strong"),"暂停聆听");
     assert.equal(await island.evaluate(()=>calls.findLast(c=>c.name==="live_audio").args.active),false);
     // P1-3: While pendingAudio is waiting on server acknowledgement with no active task, Stop must call panel("stop"), not no-op stop-task-only.
@@ -305,6 +316,7 @@ const {chromium}=require("playwright");
     }),"stop");
     await island.mouse.move(0,0);
     await voice({kind:"audio_paused",paused:true,taskActive:true});
+    assert.equal(await island.isEnabled("#mic"),true);
     assert.equal(await island.isVisible("#stop"),true);
     const hidesWhileTaskActive=await hideCalls();
     await advance(6100);
@@ -317,7 +329,10 @@ const {chromium}=require("playwright");
     assert.equal(await island.evaluate(()=>calls.findLast(c=>c.name==="live_audio").args.active),false);
     await send("voice-toggle");
     assert.equal(await island.evaluate(()=>calls.findLast(c=>c.name==="live_audio").args.active),true);
+    await checkPendingMic("正在恢复收音");
     await voice({kind:"state",on:true});
+    assert.equal(await island.isEnabled("#mic"),true);
+    assert.equal(await island.getAttribute("#mic","aria-label"),"静音麦克风");
     await voice({kind:"status",label:"Listening"});
     // Wave 9: Streaming non-final agent transcript must route to CornerAnswer and NEVER print "星图锐识" on the island!
     await voice({kind:"transcript",role:"agent",text:"正在为你查看当前页面…",final:false});

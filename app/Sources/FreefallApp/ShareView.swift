@@ -79,6 +79,12 @@ struct DisclosureView: View {
         if !state.draft.isEmpty {
             return tr("草稿已保留。确认后请再点发送。", "Your draft is saved. Send it after confirming.")
         }
+        if state.voiceKeptLocal || state.voiceStaysLocal {
+            if state.usesPushToTalkShortcut && state.shortcutNote == nil {
+                return tr("确认后请再次按住快捷键说话，或打字发送指令。", "After confirming, use push to talk again or type your request.")
+            }
+            return tr("确认后请打字发送指令。", "After confirming, type your request.")
+        }
         return tr("确认后请再次开麦或发送指令。", "After confirming, unmute or send a request.")
     }
     var body: some View {

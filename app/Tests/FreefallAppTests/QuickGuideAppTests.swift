@@ -39,6 +39,21 @@ import Testing
         #expect(AppState.starterTasks.first { $0.id == "organize-todos" }?.title == tr("整理待办", "Extract to-dos"))
     }
 
+    @Test func disclosureUsesPushToTalkOrTypingForLocalSpeech() {
+        let state = onboardingState(edition: .openSource)
+        state.needsDisclosure = true
+        state.voiceLocal = true
+        let view = DisclosureView(state: state)
+        #expect(view.nextStep?.contains(tr("按住", "push to talk")) == true)
+        state.shortcutNote = "Unavailable"
+        #expect(view.nextStep == tr("确认后请打字发送指令。", "After confirming, type your request."))
+        state.voiceLocal = false
+        state.brainReportsVoiceLocal = true
+        #expect(view.nextStep == tr("确认后请打字发送指令。", "After confirming, type your request."))
+        state.draft = "fixture"
+        #expect(view.nextStep?.contains(tr("草稿", "draft")) == true)
+    }
+
     @Test func onboardingStep2AdvancesWithoutPrematureConnectAndCompletesOnStep3() {
         let state = onboardingState(edition: .official)
         state.consent = Disclosure.Consent()

@@ -744,7 +744,14 @@ function createIslandView({snapshot,edit,send,submit,changeMode,pause,stopTask,c
     mic.dataset.style=unified?(connected&&!muted?"on":"off"):"plain";
     mic.innerHTML=recording?svg("M12 2a10 10 0 1 0 .1 0M9 9h6v6H9z"):
       svg(unified&&(!connected||muted)?"M2 2l20 20M9 5a3 3 0 0 1 6 0v7M5 11a7 7 0 0 0 12 5M12 18v4m-4 0h8":"M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0zM5 11a7 7 0 0 0 14 0M12 18v4m-4 0h8");
-    if(unified){
+    // The host owns the pause/resume acknowledgement. The mic is disabled until then.
+    const pendingAudio=unified&&connected?live.pendingAudio:null;
+    const micHint=pendingAudio==="pause"?tr("正在暂停收音","Muting microphone"):
+      pendingAudio==="resume"?tr("正在恢复收音","Resuming microphone"):"";
+    if(micHint){
+      mic.title=micHint;
+      mic.setAttribute("aria-label",micHint);
+    }else if(unified){
       if(connected&&!muted){
         mic.title=runningTask
           ?tr("暂停收音"+(vk?"（"+vk+"）":"")+"，不影响正在执行的任务（点右侧停止按钮"+(tk?"（"+tk+"）":"")+"可终止任务）",
@@ -826,7 +833,9 @@ function createIslandView({snapshot,edit,send,submit,changeMode,pause,stopTask,c
     }else if(unified){
       head.textContent=tr("暂停聆听","Listening paused");
       const bySilence=Boolean(live?.pausedByIdleSilence||state.pausedByIdleSilence);
-      if(bySilence){
+      if(micHint&&!editing&&!card?.question&&card?.kind!=="problem"&&!live.hearing&&!live.problem){
+        sub.textContent=micHint;
+      }else if(bySilence){
         sub.textContent=vk
           ?tr("静默超时已静音 · "+vk+" 或点麦恢复","Muted after silence · "+vk+" or click mic")
           :tr("静默超时已静音 · 点麦克风恢复","Muted after silence · Click mic to unmute");
