@@ -78,6 +78,7 @@ DEICTIC_PT = re.compile(r"\b(?:[nd]?(?:isso|isto|aquilo)|[nd]?(?:ess|est|aquel)[
 # How long a run or batch that ends on an error, a cancel or a closed
 # connection waits for the move back and release that let go of the mouse.
 LET_GO_TIMEOUT_S = 3.0
+REPLAN_CLOSE_TIMEOUT_S = 0.25
 # The CLI input monitor's interrupt for a key the user pressed. While a
 # terminal confirmation is open it is the user's answer, not a takeover.
 # The Return (or keypad Enter) that closed the prompt can reach the monitor's
@@ -577,6 +578,7 @@ class Brain:
         self._changes_at_mutation: int | None = None  # the ring's change count before that command
         self._seq_at_mutation: int | None = None  # the ring's newest frame seq before that command
         self._watchers: list[asyncio.Task] = []  # app-response clocks, outlive their turn
+        self._closing_replans: set[asyncio.Task] = set()
         self._hold: asyncio.Event | None = None  # set = the next turn's commands may run
         self._held_reply = False  # a fully parsed reply with no actions or task changes
         self._turn_mutated = False
@@ -2459,6 +2461,8 @@ class Brain:
             takeover.cancel()
             if replan_task:
                 replan_task.cancel()
+                self._closing_replans.add(replan_task)
+                replan_task.add_done_callback(self._replan_closed)
             self._turn_zooms = None
             aclose = getattr(stream, "aclose", None)
             if stopped and aclose:
@@ -3079,6 +3083,34 @@ class Brain:
             return False, "oscillation"
         return True, reason
 
+    def _replan_closed(self, task: asyncio.Task) -> None:
+        self._closing_replans.discard(task)
+        if not task.cancelled():
+            task.exception()
+
+    async def _drain_replans(self) -> None:
+        # The HTTP response may still be releasing its pool lease after
+        # cancellation. Give all such closes one shared budget, after input
+        # release and before the CLI closes the pool.
+        closing = tuple(self._closing_replans)
+        if not closing:
+            return
+        prior = sys.exception()
+        try:
+            try:
+                await asyncio.wait(closing, timeout=REPLAN_CLOSE_TIMEOUT_S)
+            finally:
+                pending = [task for task in closing if not task.done()]
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    # Let cooperative cancellation release the lease without
+                    # waiting for a transport that ignores cancellation.
+                    await asyncio.wait(pending, timeout=0)
+        except asyncio.CancelledError:
+            if not isinstance(prior, asyncio.CancelledError):
+                raise
+
     async def _replan_watch(self, request_t: float) -> None:
         """Mid-stream stale-plan detection: an unexpected screen change (not
         right after our own action) triggers a `needs_replan` question."""
@@ -3108,6 +3140,9 @@ class Brain:
             answers = await self._decide(
                 [dq.needs_replan()], text=f"Task: {self.task}\nPlan so far: {plan}", images=[f]
             )
+            # A late close error can replace cancellation inside the decider.
+            if asyncio.current_task() in self._closing_replans:
+                return
             if answers and (answers[0].probability or 0) >= 0.6:
                 self.print(f"needs_replan p={answers[0].probability:.2f}: stopping this turn")
                 self.feedback.append("The screen changed unexpectedly; re-plan from the new screenshot.")
@@ -3686,6 +3721,7 @@ class Brain:
                 finally:
                     await asyncio.gather(*self._watchers, return_exceptions=True)
                     self._watchers = []
+                    await self._drain_replans()
             if expired:
                 # Count finished lines even if a turn never returned its count.
                 # A pointer line and its substeps share the same turn and index.
