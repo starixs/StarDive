@@ -3076,6 +3076,7 @@ function settings(){
     }catch{}
   });
   let historyItems=[], historySelected=null, historyError="", historyVersion=0, historyLoaded=false;
+  let historyClearing=false;
   function historyGroup(ts){
     const d=new Date(ts), now=new Date();
     const start=new Date(now.getFullYear(),now.getMonth(),now.getDate()).getTime();
@@ -3212,6 +3213,9 @@ function settings(){
     $("historyList").querySelector(".historyItem.active")?.focus({preventScroll:false});
   });
   async function loadHistory(action="list"){
+    // Reopening this page must not supersede a pending clear with an older list.
+    if(historyClearing)return;
+    historyClearing=action==="clear";
     const version=++historyVersion;
     $("historyClear").disabled=$("historyRefresh").disabled=true;
     $("historyCancel").hidden=true;
@@ -3228,6 +3232,7 @@ function settings(){
       if(version!==historyVersion)return;
       historyError=(e?.message||String(e))||"无法读取任务记录，请刷新。";
     }
+    historyClearing=false;
     $("historyRefresh").disabled=false;
     $("historyClear").disabled=!!historyError||!historyItems.length;
     renderHistory();
