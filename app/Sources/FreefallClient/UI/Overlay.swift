@@ -483,7 +483,12 @@ public final class OverlayController {
     public func show() {
         drawing.show()
         rebuild()
-        model.onNeedsDisplay = { [weak self] in self?.schedule(interval: 1.0 / 60) }
+        model.onNeedsDisplay = { [weak self] in
+            guard let self, self.timer != nil else { return }
+            self.schedule(interval: 1.0 / 60)
+        }
+        // Answer cards and drawings can arrive without a companion state change.
+        drawing.store.onFirstItem = model.onNeedsDisplay
         lastPointer = Displays.pointer
         lastPointerMovedAt = BuddyModel.now
         schedule(interval: 1.0 / 60)
@@ -547,7 +552,9 @@ public final class OverlayController {
 
     func step() {
         let now = BuddyModel.now
-        let pointer = Displays.pointer
+        // The island normally has no pointer consumer. Share one read between
+        // marker expiry, drawing hit testing and the classic overlay when needed.
+        lazy var pointer = Displays.pointer
         let idle = model.isIdleStatic && drawing.store.items.isEmpty && model.pillRect == nil
         let tracksPointer = !islandMode && model.showsPointer && model.followPointer
         let pointerMoved = tracksPointer && (abs(pointer.x - lastPointer.x) > 0.5 || abs(pointer.y - lastPointer.y) > 0.5)
@@ -556,7 +563,7 @@ public final class OverlayController {
             lastPointerMovedAt = now
         }
         if !idle || pointerMoved || (tracksPointer && now - lastPointerMovedAt < 0.6) {
-            model.advance(pointer: pointer, now: now)
+            model.advance(now: now) { pointer }
             if !drawing.store.items.isEmpty { drawing.step(pointer: pointer, now: now) }
             schedule(interval: 1.0 / 60)
         } else {

@@ -124,6 +124,60 @@ import Testing
         #expect(model.state == .idle && model.labelText.isEmpty)
     }
 
+    @Test(arguments: [BuddyState.paused, .listening])
+    func silentIslandRestsUntilTheGuideOrMeterNeedsIt(_ state: BuddyState) throws {
+        let model = BuddyModel(initialPointer: .zero)
+        model.announceStatus = { _, _ in }
+        if state == .paused { model.showStoppedHint(announce: false) }
+        else { model.setLabel("Listening") }
+        #expect(model.state == state && !model.isIdleStatic) // classic overlay
+        model.islandMode = true
+        #expect(model.isIdleStatic)
+
+        var wakes = 0
+        model.onNeedsDisplay = { wakes += 1 }
+        model.setMicLevel(0.0015)
+        #expect(wakes == 0 && model.isIdleStatic)
+        model.setMicLevel(0.003)
+        #expect(wakes == 1 && !model.isIdleStatic)
+        model.setMicLevel(0.35)
+        model.advance(pointer: .zero, now: 1)
+        model.setMicLevel(0)
+        #expect(!model.isIdleStatic) // meter still releasing
+        for tick in 1...120 {
+            model.advance(pointer: .zero, now: 1 + Double(tick) / 60)
+        }
+        #expect(model.isIdleStatic)
+
+        wakes = 0
+        model.point(to: .zero)
+        #expect(wakes == 1 && !model.isIdleStatic)
+        let end = try #require(model.holdUntil)
+        model.advance(pointer: .zero, now: end)
+        #expect(model.isIdleStatic)
+        model.preview(to: .zero, commandID: "preview")
+        #expect(wakes == 2 && !model.isIdleStatic)
+    }
+
+    @Test func onlyTheFirstAcceptedDrawingWakesTheOverlay() throws {
+        let store = DrawingStore()
+        var wakes = 0
+        store.onFirstItem = { wakes += 1 }
+        let place = DrawPlacement(rect: CGRect(x: 10, y: 20, width: 60, height: 40))
+        func addBox() throws {
+            try store.add(DrawItem(spec: DrawSpec(shape: .box), place: place, start: 1))
+        }
+        try addBox()
+        try addBox()
+        #expect(wakes == 1)
+        store.setPaused(true)
+        #expect(throws: DrawError.self) { try addBox() }
+        #expect(wakes == 1)
+        store.setPaused(false)
+        try addBox()
+        #expect(wakes == 2)
+    }
+
     @Test(arguments: [0.03, 0.35])
     func microphoneMeterSettlesAfterSilenceAndCanRestart(_ level: Double) {
         let model = BuddyModel(initialPointer: .zero)

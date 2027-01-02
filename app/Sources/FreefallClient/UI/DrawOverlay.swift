@@ -12,6 +12,7 @@ public final class DrawingStore: ObservableObject {
     @Published public private(set) var paused = false
     /// Card and answer frames as laid out (global points), for clicks.
     public var cardFrames: [String: CGRect] = [:]
+    var onFirstItem: (() -> Void)?
     var onEmpty: (() -> Void)?
     /// Elements drawings follow (`box #N`), re-read by the tracker.
     var elements: [String: AXNode] = [:]
@@ -48,6 +49,7 @@ public final class DrawingStore: ObservableObject {
     /// Add a drawing. Throws `draw_limit` (too many kept or on screen) or `draw_paused`.
     public func add(_ item: DrawItem, element: AXNode? = nil) throws {
         if paused { throw DrawError.limit("draw_paused: the user turned drawing off") }
+        let wasEmpty = items.isEmpty
         // Unanchored replies share the same reading position. Keep named
         // answers, anchored cards and all other ink independently editable.
         var released = false
@@ -61,6 +63,7 @@ public final class DrawingStore: ObservableObject {
         if item.spec.keep && item.name == nil { anonymousKeeps.insert(item.id) }
         if let element { elements[item.id] = element }
         now = BuddyModel.now
+        if wasEmpty { onFirstItem?() }
         if released && hasDrawingTask() { onEvent?(DrawEvent(kind: .dismissed, byUser: false)) }
     }
 
