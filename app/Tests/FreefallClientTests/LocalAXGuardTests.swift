@@ -476,3 +476,19 @@ extension LocalAXGuardTests {
         #expect(poster.log.isEmpty == !expectsInput)
     }
 }
+
+extension LocalAXGuardTests {
+    @Test("Traditional Chinese uninstall and trash labels confirm while routine labels stay safe")
+    func traditionalUninstallAndTrashKeywords() {
+        for name in ["卸載", "卸載應用程式", "移到廢紙簍", "移至廢紙簍", "移到回收筒", "移至資源回收筒"] {
+            let button = AXTargetSnapshot(role: "AXButton", title: name)
+            #expect(LocalAXGuard.matchRiskKeyword(in: button) != nil, "expected match for \(name)")
+        }
+        for name in ["安裝應用程式", "載入", "查看資源回收筒", "清除搜尋", "清除快取"] {
+            let button = AXTargetSnapshot(role: "AXButton", title: name)
+            #expect(LocalAXGuard.matchRiskKeyword(in: button) == nil, "unexpected match for \(name)")
+        }
+        let trashConfirm = AXTargetSnapshot(role: "AXButton", title: "確定", dialog: "要將「舊版設計稿」移到廢紙簍嗎？")
+        #expect(LocalAXGuard.matchRiskKeyword(in: trashConfirm) != nil)
+    }
+}
