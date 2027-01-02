@@ -1990,6 +1990,17 @@ _EN_COMMA_STOP_FIRST_WORDS = frozenset(
         "yep",
         "sure",
         "done",
+        "actually",
+        "finally",
+        "maybe",
+        "perhaps",
+        "wait",
+        "anyway",
+        "however",
+        "instead",
+        "later",
+        "soon",
+        "probably",
         "close",
         "quit",
         "exit",
@@ -2031,6 +2042,11 @@ _SELF_QUIT_VOCATIVE_CLAUSE_RE = re.compile(
     r"|"
     r"(?:^|[，,。！？；;!\s])(?:你(?:彻底|徹底|直接|完全)?退出|退出你)(?:一下|掉|了吧|了|吧|啊|呀|呢|哦|嘛)*"
     r")(?=$|\s*(?:[，,。！？；;!?.\n]|然后|然後|再|并|並|并且|並且|\band\b|\bthen\b))",
+    re.I,
+)
+_EN_COMMA_INTERNAL_VERB_RE = re.compile(
+    r"\b(?:open|launch|start|switch|focus|activate|close|quit|exit|minimize|minimise|hide|"
+    r"click|type|send|search|check|run|create|edit|read|write|show|don'?t|never)\b",
     re.I,
 )
 _CONJUNCTION_SPLIT_RE = re.compile(r"\s*(?:以及|和|与|與|跟|、|\band\b)\s*", re.I)
@@ -2436,6 +2452,7 @@ def _analyze_lifecycle_clauses(goal_text: str | None) -> tuple[tuple[str, ...], 
         _consume_match(m.start(), m.group(2), (m.group(3) or "").strip(), m.group("verb"))
 
     def _extract_en_comma_continuations(text: str, pos: int, kind: WindowLifecycleKind) -> list[tuple[int, str]]:
+        nonlocal has_self_quit
         extras: list[tuple[int, str]] = []
         cur = pos
         while cur < len(text):
@@ -2445,11 +2462,26 @@ def _analyze_lifecycle_clauses(goal_text: str | None) -> tuple[tuple[str, ...], 
             seg = cm.group(1).strip()
             if not seg or "'" in seg:
                 break
+            if _is_self_quit_candidate(seg):
+                if kind in ("quit", "close"):
+                    has_self_quit = True
+                cur = cm.end()
+                continue
+            if _is_generic_window_or_tab_target(seg, kind):
+                generic_kinds.add(kind)
+                cur = cm.end()
+                continue
             first_word = re.split(r"[\s._-]+", seg, maxsplit=1)[0].casefold()
             if first_word in _EN_COMMA_STOP_FIRST_WORDS:
                 break
-            sub_targets, _, _ = _split_target_candidates(seg, kind=kind)
-            if not sub_targets:
+            if _norm_app_key(seg) not in _ALIAS_TO_GROUP_IDX and _EN_COMMA_INTERNAL_VERB_RE.search(seg):
+                break
+            sub_targets, sub_generic, sub_self = _split_target_candidates(seg, kind=kind)
+            if sub_self and kind in ("quit", "close"):
+                has_self_quit = True
+            if sub_generic:
+                generic_kinds.add(kind)
+            if not (sub_targets or sub_generic or sub_self):
                 break
             for t in sub_targets:
                 extras.append((cm.start(), t))

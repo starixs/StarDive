@@ -1692,6 +1692,26 @@ def test_review_round2_p1_p2_regressions(monkeypatch) -> None:
     # Comma-separated real app lists still work!
     assert extract_lifecycle_target_apps("close Chrome, Slack") == ("Chrome", "Slack")
     assert extract_lifecycle_target_apps("close Chrome, Slack, and Notes") == ("Chrome", "Slack", "Notes")
+    # R3 P2-1: Oxford-comma self-quit & generic-tab parity + adverb-prefixed action clauses rejected!
+    dec_oxford_self = evaluate_focus_gate(
+        "cmd+q",
+        goal_text="close Chrome, Slack, and SeedDive",
+        state={"frontmost_app": "Calculator", "frontmost_bundle": "com.apple.calculator"},
+        platform="macos",
+        mode="drive",
+        completed_apps=[("Google Chrome", "com.google.Chrome"), ("Slack", "com.tinyspeck.slackmacgap")],
+    )
+    assert dec_oxford_self.allowed is False and dec_oxford_self.self_quit_redirect is True
+    assert evaluate_focus_gate(
+        "cmd+w",
+        goal_text="close Chrome, and this tab",
+        state={"frontmost_app": "Safari", "frontmost_bundle": "com.apple.Safari"},
+        platform="macos",
+        mode="drive",
+    ).allowed is True
+    assert extract_lifecycle_target_apps("close Chrome, and finally open Notes") == ("Chrome",)
+    assert extract_lifecycle_target_apps("close Chrome, actually open Notes") == ("Chrome",)
+    assert extract_lifecycle_target_apps("close Chrome, maybe open Notes") == ("Chrome",)
 
     # R2 P2-1: Compound Chinese lifecycle verbs split cleanly into both apps (never "最小化计算器"!)
     assert extract_lifecycle_target_apps("关闭微信和最小化计算器") == ("微信", "计算器")
