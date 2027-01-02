@@ -438,6 +438,35 @@ const {chromium}=require("playwright");
       return out;
     });
     assert.deepEqual(enSetupText,["Try your first request","Background · Click mic to speak, or keyboard to type"]);
+    // An interrupted draft is replaced in place. The next request still gets a fresh answer.
+    {
+      const {draft,interruption,next_draft,next_answer}=require("../../../protocol/client-contract/live_longform_cases.json");
+      await island.goto("https://island.invalid/island.html");
+      await island.click("#mic");
+      await island.waitForFunction(()=>window.stream);
+      await voice({kind:"state",on:true});
+      await voice({kind:"user_turn",active:false});
+      await voice({kind:"transcript",...draft});
+      const partial=await display("reply");
+      assert.equal(partial.text,draft.text);
+      await voice({kind:"transcript",...interruption});
+      const notice=await display("reply");
+      assert.equal(notice.id,partial.id);
+      assert.equal(notice.text,interruption.text);
+      assert.equal(notice.question,false);
+      await voice({kind:"user_turn",active:false});
+      assert.equal(await island.evaluate(()=>card),null);
+      await voice({kind:"transcript",...next_draft});
+      const nextPartial=await display("reply");
+      assert.equal(nextPartial.text,next_draft.text);
+      await voice({kind:"transcript",...next_answer});
+      const completed=await display("reply");
+      assert.equal(completed.id,nextPartial.id);
+      assert.equal(completed.text,next_answer.text);
+      await voice({kind:"state",on:false});
+      await island.evaluate(()=>finishLive({muted:true,text:""}));
+      await island.waitForFunction(()=>calls.findLast(c=>c.name==="island_activity")?.args?.active===false);
+    }
     // The host joins every answer from one call. A new turn without a reply must stay clear on idle mute.
     await island.goto("https://island.invalid/island.html");
     await island.click("#mic");

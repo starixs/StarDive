@@ -76,6 +76,7 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
         "src/freefall/raixis_auth.py",
         "src/freefall/agent_trace.py",
         "src/freefall/redact.py",
+        "src/freefall/stardive/lazy_transport.py",
         "src/freefall/stardive/slow_brain.py",
         "src/freefall/secrets_store.py",
         "src/freefall/stardive/focus_policy.py",  # R-FILE-01 hollow delivery classification

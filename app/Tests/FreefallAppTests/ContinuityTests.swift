@@ -162,6 +162,38 @@ struct ContinuityTests {
         return (state, client)
     }
 
+    @Test func interruptedLongAnswerDoesNotCompleteOrBlockTheNextTurn() throws {
+        let (state, client) = liveTranscriptSession()
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let data = try Data(contentsOf: root.appendingPathComponent("protocol/client-contract/live_longform_cases.json"))
+        let cases = try JSONDecoder().decode(JSONValue.self, from: data)
+        let draft = try #require(cases["draft"])
+        let interruption = try #require(cases["interruption"])
+        let nextDraft = try #require(cases["next_draft"])
+        let next = try #require(cases["next_answer"])
+        let completed = state.completedUserTaskCount
+        let speech: JSONValue = ["who": "user", "active": false]
+
+        client.handle(Envelope(type: EventType.liveActivity, ts: 1, data: speech))
+        client.handle(Envelope(type: EventType.liveTranscript, ts: 2, data: draft))
+        #expect(state.answer == draft["text"]?.string)
+        client.handle(Envelope(type: EventType.liveTranscript, ts: 3, data: interruption))
+        #expect(state.answer == interruption["text"]?.string)
+        #expect(!state.answerIsProblem && state.questionOptions.isEmpty)
+        #expect(state.completedUserTaskCount == completed && state.liveReady)
+
+        client.handle(Envelope(type: EventType.liveActivity, ts: 4, data: speech))
+        #expect(state.answer == nil)
+        client.handle(Envelope(type: EventType.liveTranscript, ts: 5, data: nextDraft))
+        #expect(state.answer == nextDraft["text"]?.string)
+        #expect(state.completedUserTaskCount == completed && state.liveReady)
+        client.handle(Envelope(type: EventType.liveTranscript, ts: 6, data: next))
+        #expect(state.answer == next["text"]?.string)
+        #expect(state.completedUserTaskCount == completed + 1)
+    }
+
     @Test func qwenLiveAfterReplyUserTranscriptPreservesAgentReplyAndQuestionOptions() {
         let (state, client) = liveTranscriptSession()
 

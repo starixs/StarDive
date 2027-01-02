@@ -419,8 +419,10 @@ async def run_slow_brain_answer(
     chunks: list[str] = []
     last_emit_t = 0.0
     last_emit_len = 0
-    stream = provider.stream(messages, **stream_kwargs)
+    stream = None
     try:
+        # Some providers open the stream synchronously before yielding deltas.
+        stream = provider.stream(messages, **stream_kwargs)
         async with asyncio.timeout(timeout_s):
             async for delta in stream:
                 if cancel_event is not None and cancel_event.is_set():

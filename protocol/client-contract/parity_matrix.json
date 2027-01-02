@@ -38,16 +38,20 @@
       "id": "CAP-PROTO-03",
       "area": "protocol",
       "rule": "R-SESS-13",
-      "summary": "Unified persistent WebSocket session across text and Live voice, with seed.direct gated by provider!=raixis || qwen_realtime and explicit platform-scoped seed.jev opt-in (macOS/experimental test gateway or saved Jev key only; Windows keeps advertise_jev=false by default and never advertises seed.jev unsolicited).",
+      "summary": "Unified persistent WebSocket session across text and Live voice, with seed.direct gated by provider!=raixis || qwen_realtime and explicit platform-scoped seed.jev opt-in (macOS/experimental test gateway or saved Jev key only; Windows keeps advertise_jev=false by default and never advertises seed.jev unsolicited). One long-form attempt per transcript in a voice turn. A draft stays visible across transcript corrections until replaced by an answer or a non-final interruption notice. A late connection from the same audio pump or utterance prewarm preserves the draft and single final answer. Recheck ownership after cleanup and leave successor sockets untouched. Before a draft, report a hold or scope change once to the original request. Stop, takeover, revocation and replacement suppress late feedback.",
+      "brain": {
+        "code": ["src/freefall/live/qwen_direct.py", "src/freefall/live/qwen_native_vad.py", "src/freefall/live/qwen_duplex.py", "src/freefall/stardive/lazy_transport.py", "src/freefall/stardive/adapters/qwen_realtime.py", "src/freefall/stardive/slow_brain.py"],
+        "tests": ["tests/test_live_longform_handoff.py", "tests/test_smart_memory_and_slowbrain.py"]
+      },
       "macos": {
         "status": "implemented",
         "code": ["app/Sources/FreefallApp/AppState.swift", "app/Sources/FreefallClient/ClientSession.swift"],
-        "tests": ["app/Tests/FreefallAppTests/QwenDirectEntryTests.swift", "app/Tests/FreefallAppTests/SeedJevOptInTests.swift"]
+        "tests": ["app/Tests/FreefallAppTests/QwenDirectEntryTests.swift", "app/Tests/FreefallAppTests/SeedJevOptInTests.swift", "app/Tests/FreefallAppTests/ContinuityTests.swift"]
       },
       "windows": {
         "status": "implemented",
-        "code": ["clients/windows-app/src-tauri/src/session_host.rs", "clients/core/src/session.rs"],
-        "tests": ["tests/test_brain_contract_deplatform.py", "clients/core/tests/jev_opt_in.rs"]
+        "code": ["clients/windows-app/src-tauri/src/session_host.rs", "clients/core/src/session.rs", "clients/windows-app/ui/app.js"],
+        "tests": ["tests/test_brain_contract_deplatform.py", "clients/core/tests/jev_opt_in.rs", "clients/core/tests/client_contract.rs", "clients/windows-app/tests/answer.cjs"]
       }
     },
     {

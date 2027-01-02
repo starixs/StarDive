@@ -41,6 +41,8 @@ class _Turn:
     deadline: float
     ws: object | None = None
     initial_ws: object | None = None
+    warmup: _Warmup | None = None
+    opening: bool = False
     opened: bool = False
     queue: asyncio.Queue[bytes | _Commit] = field(default_factory=lambda: asyncio.Queue(maxsize=MAX_TURN_QUEUE_ITEMS))
     size: int = 0
@@ -106,19 +108,75 @@ class LazyTransport:
         if not self._closed and self._turn is None:
             self._idle = asyncio.create_task(self._expire(key))
 
-    def _turn_owns_socket(self, t: _Turn, current: object | None) -> bool:
-        if current is None:
-            return False
-        if t.ws is not None and current is t.ws:
-            return True
-        if t.opened:
-            return False
+    def _same_warmup(self, warmup: _Warmup, key: tuple[int, int]) -> bool:
+        # Duplex increments the wire epoch once on this utterance's first send.
         return (
-            current is not t.initial_ws
-            and self._last == t.key
-            and self._last_prewarm_key <= t.key
-            and self._turn in (None, t)
+            warmup.utterance_id == key[1]
+            and warmup.epoch > self._cancelled
+            and key[0] in (warmup.epoch, warmup.epoch + 1)
         )
+
+    def voice_owner(self, epoch: int, utterance_id: int) -> Callable[[bool], bool]:
+        """Snapshot this turn before yielding to a concurrent answer. Never checks or grants upload permission."""
+        key, turn, warmup = (epoch, utterance_id), self._turn, self._warmup
+        adapter, last, last_warmup = self._adapter, self._last, self._last_prewarm_key
+        initial = turn.initial_ws if turn else adapter._ws
+        source = turn.warmup if turn else warmup
+
+        def owns(retired: bool = False) -> bool:
+            if (
+                self._closed
+                or self._adapter is not adapter
+                or self._last != last
+                or self._last_prewarm_key != last_warmup
+                or (self._warmup is not None and self._warmup is not warmup)
+                or (self._turn is not None and self._turn is not turn)
+                or (turn is not None and (turn.key != key or turn.text_ready is not None))
+            ):
+                return False
+            ws, handshake = adapter._ws, adapter._handshake_ws
+            if retired:
+                return (
+                    self._cancelled == epoch
+                    and self._turn is None
+                    and self._warmup is None
+                    and ws is None
+                    and handshake is None
+                )
+            if epoch <= self._cancelled or (ws is not None and handshake is not None):
+                return False
+            # A completed preview has already vacated its slot. A cancelled
+            # or displaced pump cannot keep the request alive by dropping it.
+            if turn and self._turn is None and not (turn.committing and turn.task.done()):
+                return False
+            current = ws if ws is not None else handshake
+            if current is None:
+                return True
+            if turn and turn.opened and current is not turn.ws:
+                return False
+            if ws is initial and ws is not None:
+                return True
+            return (turn is not None and adapter.opened_by(current, turn.task)) or (
+                source is not None and self._same_warmup(source, key) and adapter.opened_by(current, source.task)
+            )
+
+        return owns
+
+    def _turn_owns_socket(self, t: _Turn, current: object | None) -> bool:
+        if current is None or getattr(self._adapter, "_handshake_ws", None) is not None:
+            return False
+        if current is t.ws:
+            return True
+        if t.opened or self._last != t.key or self._last_prewarm_key > t.key or self._turn not in (None, t):
+            return False
+        # While dial is suspended, a successor may publish before cancel()
+        # or _open's finally runs. Only accept this pump or its own prewarm.
+        if getattr(self._adapter, "_socket_origin", None) is not None:
+            return self._adapter.opened_by(current, t.task) or (
+                t.warmup is not None and self._adapter.opened_by(current, t.warmup.task)
+            )
+        # Custom adapters may publish directly during open(), without a handshake.
+        return t.opening and current is not t.initial_ws
 
     def _begin(self, key, start, *, text_allowed: Callable[[], bool] | None = None):
         if self._closed or key[0] <= self._cancelled or key <= self._last:
@@ -137,6 +195,8 @@ class LazyTransport:
             text_ready=asyncio.Event() if text_allowed is not None else None,
             text_allowed=text_allowed,
         )
+        if self._warmup is not None and self._same_warmup(self._warmup, key):
+            t.warmup = self._warmup
         t.task = asyncio.create_task(self._pump(t))
         return t
 
@@ -202,6 +262,8 @@ class LazyTransport:
         if asyncio.get_running_loop().time() >= deadline:
             raise TimeoutError("handshake expired")
         ws_before = getattr(self._adapter, "_ws", None)
+        if turn is not None:
+            turn.opening = True
         try:
             async with asyncio.timeout_at(deadline):
                 if turn is not None and turn.text_ready is not None:
@@ -223,8 +285,10 @@ class LazyTransport:
                 and self._turn in (None, turn)
             ):
                 ws_after = getattr(self._adapter, "_ws", None)
-                if ws_after is not None and ws_after is not ws_before:
+                if ws_after is not ws_before and self._turn_owns_socket(turn, ws_after):
                     turn.ws = ws_after
+            if turn is not None:
+                turn.opening = False
         if asyncio.get_running_loop().time() >= deadline:
             raise TimeoutError("handshake expired")
 
@@ -358,9 +422,7 @@ class LazyTransport:
                 # on the same utterance's first send()/stream(). Treat an uncancelled
                 # prewarm for the same utterance_id within that +1 handoff as the same turn
                 # so a terminal refusal (e.g. 401/402/403) fails fast without double-dialing.
-                same_turn = (
-                    warmup.utterance_id == t.key[1] and warmup.epoch > self._cancelled and t.key[0] <= warmup.epoch + 1
-                )
+                same_turn = self._same_warmup(warmup, t.key)
                 if same_turn or not warmup.task.done():
                     try:
                         async with asyncio.timeout_at(t.deadline) as cm:

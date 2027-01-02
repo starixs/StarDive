@@ -162,6 +162,8 @@ def test_non_triggering_paths_pass_without_declarations(guard, tmp_path, files):
         "src/freefall/server/windows_memory.py",
         "src/freefall/server/__init__.py",
         "src/freefall/live/qwen_direct.py",
+        "src/freefall/live/qwen_duplex.py",
+        "src/freefall/live/qwen_native_vad.py",
         "src/freefall/live/seed_trace.py",
         "src/freefall/raixis_auth.py",
         "src/freefall/redact.py",

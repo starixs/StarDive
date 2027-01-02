@@ -12,7 +12,7 @@ from contextlib import suppress
 from copy import copy
 from dataclasses import dataclass, field
 from functools import partial
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Callable, Literal
 
 from freefall.audio import local_speech
 from freefall.live.speaker_lock import SpeakerExecutionLock
@@ -60,6 +60,7 @@ class Speech:
     probe: asyncio.Task | None = None
     verification: asyncio.Task | None = None
     preview: asyncio.Task | None = None
+    preview_ws: object | None = field(default=None, repr=False)
     preview_t0: float | None = None
     preview_session_t: float | None = None
     preview_submit_t: float | None = None
@@ -198,7 +199,7 @@ class QwenDuplex:
         self.worker = None
         self.draining = None
         self.cleanup = set()
-        self._pending_preview_retire = False
+        self._pending_preview_ws: object | None = None
         self._pending_preview_tasks: set[asyncio.Task] = set()
         self.holds: dict[int, asyncio.Task] = {}
         self._last_gate_error_at = -_GATE_ERROR_EMIT_COOLDOWN_S
@@ -634,6 +635,31 @@ class QwenDuplex:
         if not self.holds:
             self.agent._speech_ready.set()
 
+    def voice_owner(self, speech: Speech, *, prestreamed: bool) -> Callable[[bool], bool]:
+        """Bind a concurrent answer to the active speech and its transport generation."""
+        transport, epoch, key = self.transport, self.wire_epoch, speech.key
+        session, speech_epoch = self.agent.s, self.epoch
+        session_id, owner = session.voice_session_id, session.owner
+        owns_turn = transport.voice_owner(epoch, int(key[1]))
+
+        def owns(retired: bool) -> bool:
+            return (
+                not self._closed
+                and self.agent.s is session
+                and session.voice_session_id == session_id
+                and session.owner == owner
+                and self.epoch == speech_epoch
+                and self.active is speech
+                and speech.key == key
+                and self.transport is transport
+                and transport._adapter is self.agent.adapter
+                and self.wire_epoch == epoch + int(retired)
+                and self.owner is (speech if prestreamed and not retired else None)
+                and owns_turn(retired)
+            )
+
+        return owns
+
     async def clear_active_audio(self):
         """Clear pre-streamed uncommitted audio on the active turn without tearing down the warm WS."""
         epoch = self.wire_epoch
@@ -651,8 +677,8 @@ class QwenDuplex:
 
     def retire(self, reason, *, preserve_goal: bool = True):
         _log.info("duplex_retire reason=%s epoch=%s wire_epoch=%s", reason, self.epoch, self.wire_epoch)
-        epoch = self.wire_epoch
-        self.transport.mark_cancelled(epoch)
+        transport, epoch = self.transport, self.wire_epoch
+        transport.mark_cancelled(epoch)
         self.wire_epoch += 1
         owner, self.owner = self.owner, None
         previews: list[asyncio.Task] = []
@@ -663,18 +689,19 @@ class QwenDuplex:
                 if p is not None and id(p) not in seen_previews:
                     seen_previews.add(id(p))
                     previews.append(p)
+                    # A completed prediction has vacated the transport slot.
+                    # Only its actual socket can contain those conversation items.
+                    self._pending_preview_ws = getattr(cand, "preview_ws", getattr(self.agent.adapter, "_ws", None))
         pending_tasks = getattr(self, "_pending_preview_tasks", None)
         if pending_tasks is None:
             pending_tasks = set()
             self._pending_preview_tasks = pending_tasks
         for p in previews:
             pending_tasks.add(p)
-        if previews:
-            self._pending_preview_retire = True
         self.agent.context.previewing = False
 
         async def cancel():
-            await self.transport.cancel(epoch, reason)
+            await transport.cancel(epoch, reason)
             to_await = list(pending_tasks) if pending_tasks else list(previews)
             if to_await:
                 await asyncio.gather(*to_await, return_exceptions=True)
@@ -682,12 +709,12 @@ class QwenDuplex:
                     pending_tasks.discard(p)
             # Completed predictions already left the transport slot.
             # Drop their remote conversation items before reuse even across back-to-back retires.
-            if self.wire_epoch == epoch + 1 and getattr(self, "_pending_preview_retire", False):
-                self._pending_preview_retire = False
+            if self.wire_epoch == epoch + 1 and getattr(self, "_pending_preview_ws", None) is not None:
+                ws, self._pending_preview_ws = self._pending_preview_ws, None
                 keep_goal = (
                     preserve_goal and not self.agent._memory_revoked and not getattr(self.agent, "_closed", False)
                 )
-                if getattr(self.agent.adapter, "_ws", None) is not None:
+                if self.agent.adapter._ws is ws and getattr(self.agent.adapter, "_handshake_ws", None) is None:
                     await self.agent.adapter.retire_socket(abort=True, preserve_goal=keep_goal)
 
         task = asyncio.create_task(cancel())
@@ -1202,6 +1229,7 @@ class QwenDuplex:
         ):
             return
         c.frame = frame
+        c.preview_ws = getattr(getattr(a, "adapter", None), "_ws", None)
         c.preview_t0 = time.monotonic()
         c.preview_session_t = a.s.clock.now()
         c.preview_submit_t = None
@@ -1293,6 +1321,7 @@ class QwenDuplex:
             )
             try:
                 await self.transport.commit(epoch, int(c.key[1]), audio_pcm=pcm, frame=scaled, on_delta=hold)
+                c.preview_ws = getattr(a.adapter, "_ws", None)
             finally:
                 still_owner_epoch = epoch == self.wire_epoch and not getattr(a, "_closed", False)
                 if preview_tracked and hasattr(a, "_end_frame_upload"):
@@ -1509,8 +1538,9 @@ class QwenDuplex:
                 utterance_started_at=c.created_mono,
             )
         finally:
-            a.context.steering = False
-            self.active = None
+            if self.active is c:
+                a.context.steering = False
+                self.active = None
             if self.owner is c:
                 await self.retire("unfinished")
 

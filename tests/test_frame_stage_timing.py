@@ -424,10 +424,9 @@ def test_qwen_direct_records_timing_on_error_without_stale_telemetry_and_omits_f
 def test_duplex_preview_anchors_preview_frame_and_preserves_model_latency():
     """M1: duplex preview must anchor to c.frame (not later heartbeat) and record non-zero submit_tok_ms."""
 
-    class _FakePreviewTransport:
-        def __init__(self, adapter: QwenRealtimeAdapter) -> None:
-            self._adapter = adapter
+    from freefall.stardive.lazy_transport import LazyTransport
 
+    class _FakePreviewTransport(LazyTransport):
         async def commit(self, epoch, uid, *, audio_pcm, frame, on_delta):
             await asyncio.sleep(0.06)
             self._adapter.last_telemetry = TurnTelemetry(
@@ -476,7 +475,7 @@ def test_duplex_preview_anchors_preview_frame_and_preserves_model_latency():
         )
         speaker = SpeakerExecutionLock(s.id, None)
         duplex = QwenDuplex(agent, speaker, None, None)
-        duplex.transport = _FakePreviewTransport(adapter)
+        duplex.transport = _FakePreviewTransport(adapter, agent.context)
         agent.duplex = duplex
         s.live = agent
         await agent.start()

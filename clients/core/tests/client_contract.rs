@@ -2005,6 +2005,29 @@ fn error_feedback_and_command_result_schema_cases_match_rust_protocol() {
 }
 
 #[test]
+fn interrupted_longform_updates_are_not_final_answers() {
+    let cases: Value = load_contract_json("live_longform_cases.json");
+    assert_ne!(cases["draft"]["text"], cases["interruption"]["text"]);
+    assert_eq!(cases["next_draft"]["text"], cases["next_answer"]["text"]);
+    for (name, expected_final) in [
+        ("draft", false),
+        ("interruption", false),
+        ("next_draft", false),
+        ("next_answer", true),
+    ] {
+        let raw = json!({"type": "live.transcript", "data": cases[name]}).to_string();
+        let freefall_protocol::BrainEvent::LiveTranscript(line) = freefall_protocol::BrainEvent::parse(&raw).unwrap()
+        else {
+            panic!("expected agent transcript for {name}");
+        };
+        assert_eq!(line.role, brain::Speaker::Agent);
+        assert_eq!(line.is_final, Some(expected_final));
+        assert_eq!(line.text, cases[name]["text"].as_str().unwrap());
+        assert!(line.kind.is_none() && line.confirm_id.is_none() && line.options.is_none());
+    }
+}
+
+#[test]
 fn open_resolution_contract_fixture_and_sanitized_open_diagnostics() {
     // 1. Validate protocol/client-contract/open_resolution.json schema and coverage.
     let doc: Value = load_contract_json("open_resolution.json");

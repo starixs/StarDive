@@ -739,6 +739,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         # Set before open. The callback must hand off raw data without blocking.
         self.wire_observer: WireObserver | None = None
         self._socket_ordinal = 0
+        self._socket_origin: tuple[weakref.ReferenceType[asyncio.Task], object | None] | None = None
         self._session_lock = asyncio.Lock()
         self._handshake_ws: ClientConnection | _ObservedSocket | None = None
         self._ws: ClientConnection | _ObservedSocket | None = None
@@ -804,7 +805,16 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         """True when the open WS has server-retained image tokens that `item.delete` cannot clear."""
         return self._ws is not None and getattr(self, "_ws_observed_image_tokens", 0) > 0
 
+    def opened_by(self, ws: object, task: asyncio.Task) -> bool:
+        """Only the task that actually dialled this socket can claim its handshake or publication."""
+        origin = self._socket_origin
+        return origin is not None and origin[1] is ws and origin[0]() is task
+
     def _reset_socket_state(self, *, preserve_goal: bool = False) -> None:
+        # A detach invalidates even a suspended dial. Keep its weak identity
+        # until the next dial so late teardown cannot claim an unrelated socket.
+        if self._socket_origin is not None:
+            self._socket_origin = (self._socket_origin[0], None)
         self._sent_any_audio = False
         self._acked_system_prompt = None
         self._acked_turn_detection = None
@@ -1224,6 +1234,10 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
     async def _connect(self, system_prompt: str, *, text_ready: Callable[[], Awaitable[str]] | None = None) -> None:
         self._system_prompt = system_prompt
         phases = _ConnectionPhases()
+        task = asyncio.current_task()
+        # A hot socket must not retain a finished pump and its audio queue.
+        opener = weakref.ref(task) if task is not None else None
+        self._socket_origin = opening = (opener, None) if opener else None
         raw = await self._dial()
         phases.connected = phases.now()
 
@@ -1236,9 +1250,12 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             ws: ClientConnection | _ObservedSocket = _ObservedSocket(raw, self._socket_ordinal, self.wire_observer)
         else:
             ws = raw
-        self._handshake_ws = ws
+        claimed = self._socket_origin is opening and self._ws is None and self._handshake_ws is None
         try:
-            task = asyncio.current_task()
+            if not claimed:
+                raise asyncio.CancelledError
+            self._handshake_ws = ws
+            self._socket_origin = (opener, ws) if opener else None
             if task and task.cancelling():
                 raise asyncio.CancelledError
             await wait_for_qwen_session(ws, "session.created", 10, on_error=check)
@@ -1256,6 +1273,8 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 await self._ws_send(ws, update)
                 await wait_for_qwen_session(ws, "session.updated", on_error=check)
                 phases.ack = phases.now()
+                if self._ws is not None:
+                    raise asyncio.CancelledError
                 if self._handshake_ws is ws and prompt == self._system_prompt:
                     self._acked_system_prompt = prompt
                     self._acked_turn_detection = None
@@ -1266,7 +1285,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     return
             raise asyncio.CancelledError
         except BaseException:
-            if text_ready is not None and self._handshake_ws is not ws:
+            if claimed and text_ready is not None and self._handshake_ws is not ws:
                 # A concurrent stop detached this unpublished socket and owns its close.
                 raise
             if self._handshake_ws is ws:
