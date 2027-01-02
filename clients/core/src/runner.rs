@@ -42,9 +42,9 @@ pub struct Args {
 
 impl Args {
     /// A run with no task and no stay only checks the connection: the fake
-    /// backends stand in, so no screen backend (on Wayland the share dialog)
-    /// is opened and no frame is sent. --stay is not one: it holds the
-    /// session for a driver that reads this client's real captures.
+    /// backends stand in, so no screen backend is opened and no frame is sent.
+    /// --stay is not one: it holds the session for a driver that reads this
+    /// client's real captures.
     pub fn connection_check(&self) -> bool {
         self.text.is_none() && self.stay == 0
     }
@@ -56,11 +56,6 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
 
 /// Only a flag in option position requests help. Values such as `--text -h` stay literal.
 fn parse_options(args: &[String]) -> Result<Option<Args>, String> {
-    parse_options_for(args, true)
-}
-
-fn parse_options_for(args: &[String], supports_background: bool) -> Result<Option<Args>, String> {
-    let usage = if supports_background { USAGE } else { LINUX_USAGE };
     let mut help = false;
     let mut a = Args {
         fake: false,
@@ -79,20 +74,13 @@ fn parse_options_for(args: &[String], supports_background: bool) -> Result<Optio
             arg if matches!(arg.split('=').next(), Some("--provider" | "--model")) => {
                 return Err(format!(
                     "Sign in with a Raixis account and select a model on the brain with --provider raixis:MODEL.\n\
-                     Use --brain URL to connect this client to a running brain.\n{usage}"
+                     Use --brain URL to connect this client to a running brain.\n{USAGE}"
                 ));
             }
             "--text" => a.text = Some(value()?),
             "--mode" => {
                 let raw = value()?;
-                let mode = Mode::parse(&raw).ok_or(if supports_background {
-                    "mode is drive or background"
-                } else {
-                    "mode is drive"
-                })?;
-                if !supports_background && mode == Mode::Background {
-                    return Err(LINUX_BACKGROUND_UNSUPPORTED.into());
-                }
+                let mode = Mode::parse(&raw).ok_or("mode is drive or background")?;
                 a.mode = mode;
             }
             "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
@@ -100,7 +88,7 @@ fn parse_options_for(args: &[String], supports_background: bool) -> Result<Optio
             "--fake" => a.fake = true,
             "--yes" => a.yes = true,
             "--help" | "-h" => help = true,
-            other => return Err(format!("unknown argument {other}\n{usage}")),
+            other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
     if a.text.as_ref().is_some_and(|text| text.trim().is_empty()) {
@@ -116,13 +104,9 @@ fn parse_options_for(args: &[String], supports_background: bool) -> Result<Optio
 
 pub const USAGE: &str =
     "usage: [--fake] [--brain URL] [--text TEXT | --stay SECONDS] [--mode drive|background] [--seconds N] [--yes]";
-pub const LINUX_USAGE: &str =
-    "usage: [--fake] [--brain URL] [--text TEXT | --stay SECONDS] [--mode drive] [--seconds N] [--yes]";
-pub const LINUX_BACKGROUND_UNSUPPORTED: &str =
-    "background mode is not supported on Linux in single-screen mode; use --mode drive";
 
-/// Print a local help page without starting a service, opening a capture
-/// portal or requesting input permissions. Keep machine-readable runs quiet.
+/// Print a local help page without starting a service or requesting input
+/// permissions. Keep machine-readable runs quiet.
 pub fn local_help(args: &[String], name: &str, platform: &str, extra: Option<&str>) -> bool {
     let [arg] = args else { return false };
     print_local(arg, name, platform, extra)
@@ -130,7 +114,7 @@ pub fn local_help(args: &[String], name: &str, platform: &str, extra: Option<&st
 
 /// A help request prints the same local page, after all options have passed validation.
 pub fn parse_cli(args: &[String], name: &str, platform: &str, extra: Option<&str>) -> Result<Option<Args>, String> {
-    let command = parse_options_for(args, platform != "Linux")?;
+    let command = parse_options(args)?;
     if command.is_none() {
         print_local("--help", name, platform, extra);
     }
@@ -139,27 +123,20 @@ pub fn parse_cli(args: &[String], name: &str, platform: &str, extra: Option<&str
 
 fn format_local_help(name: &str, platform: &str, extra: Option<&str>) -> String {
     let version = env!("CARGO_PKG_VERSION");
-    let supports_background = platform != "Linux";
     let mut out = format!(
         "StarDive {version}   /   {platform} preview\n\n\
-usage: {name} [--text TEXT | --stay SECONDS] [--brain URL]\n"
+usage: {name} [--text TEXT | --stay SECONDS] [--brain URL]\n\
+       [--mode drive|background]\n\
+       [--fake] [--seconds N] [--yes]\n"
     );
-    if supports_background {
-        out.push_str("       [--mode drive|background]\n");
-    } else {
-        out.push_str("       [--mode drive]\n");
-    }
-    out.push_str("       [--fake] [--seconds N] [--yes]\n");
     if let Some(line) = extra {
         out.push_str(line);
         out.push('\n');
     }
     out.push_str(
-        "\n  drive        Operate the desktop with real input (default). Move the mouse or press Esc twice to stop.\n",
+        "\n  drive        Operate the desktop with real input (default). Move the mouse or press Esc twice to stop.\n\
+         \x20 background   Send input to windows on the selected screen. Press Esc twice to stop.\n",
     );
-    if supports_background {
-        out.push_str("  background   Send input to windows on the selected screen. Press Esc twice to stop.\n");
-    }
     out.push_str("\n--text runs one task. A positive --stay keeps the session open for MCP.\n");
     out.push_str("Both share the selected screen only.\n");
     out.push_str("--fake uses a synthetic desktop. --yes accepts the data recipients.\n");
@@ -1210,8 +1187,8 @@ mod tests {
 
     #[test]
     fn a_bare_launch_connects_and_sends_no_frame() {
-        // The Linux menu entry runs `freefall` with no arguments: it used to
-        // send one full-screen frame before looking at --text.
+        // A bare launch (the Windows Start menu check) runs with no arguments:
+        // it must check the connection without sending a full-screen frame.
         let (url, brain) = stub_brain(anthropic_brain());
         let a = parse_args(&s(&["--brain", &url])).unwrap();
         let path = consent_file("bare");
@@ -1301,18 +1278,11 @@ mod tests {
         use crate::transport::mem_pair;
         use serde_json::json;
 
-        let cases = [
-            (
-                "stardive-windows/0.2",
-                "missing_key",
-                "No key for OpenRouter. Run setx OPENROUTER_API_KEY <your key> in a terminal, then start StarDive again.",
-            ),
-            (
-                "stardive-linux/0.2",
-                "missing_key",
-                "No key for OpenRouter. Run export OPENROUTER_API_KEY=<your key>, then start StarDive from that terminal.",
-            ),
-        ];
+        let cases = [(
+            "stardive-windows/0.2",
+            "missing_key",
+            "No key for OpenRouter. Run setx OPENROUTER_API_KEY <your key> in a terminal, then start StarDive again.",
+        )];
         for (client, code, message) in cases {
             let (transport, mut brain) = mem_pair();
             let mut c = Client::new(ClientConfig::new(client), transport, fakes::backends().0);
@@ -1811,32 +1781,11 @@ mod tests {
     }
 
     #[test]
-    fn linux_help_omits_background_mode_while_windows_keeps_it() {
-        let linux_help = format_local_help("stardive-linux", "Linux", None);
-        assert!(linux_help.contains("[--mode drive]"));
-        assert!(!linux_help.contains("drive|background"));
-        assert!(!linux_help.contains("  background"));
-
+    fn windows_help_and_background_guards() {
         let win_help = format_local_help("stardive-windows", "Windows", None);
         assert!(win_help.contains("[--mode drive|background]"));
         assert!(win_help.contains("  background"));
 
-        // Linux parse_cli rejects unknown modes without advertising background,
-        // uses LINUX_USAGE on unknown flags, and rejects `--mode background --help`.
-        assert_eq!(
-            parse_cli(&s(&["--mode", "foo"]), "stardive-linux", "Linux", None)
-                .err()
-                .as_deref(),
-            Some("mode is drive")
-        );
-        let bad_flag = parse_cli(&s(&["--bogus"]), "stardive-linux", "Linux", None).unwrap_err();
-        assert!(bad_flag.contains(LINUX_USAGE) && !bad_flag.contains("drive|background"));
-        assert_eq!(
-            parse_cli(&s(&["--mode", "background", "--help"]), "stardive-linux", "Linux", None)
-                .err()
-                .as_deref(),
-            Some(LINUX_BACKGROUND_UNSUPPORTED)
-        );
         // Unverified non-fake Windows background run fails cleanly with both owner env vars named.
         let unverified = parse_args(&s(&[
             "--mode",
@@ -1861,7 +1810,7 @@ mod tests {
         );
         // Non-Windows real background run is refused up front.
         let non_win_err = run_with_output(
-            "stardive-linux/0.0.29",
+            "StarDive.app/0.0.29",
             &unverified,
             crate::fakes::backends().0,
             RunHooks::fake(),

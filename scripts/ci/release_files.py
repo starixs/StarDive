@@ -17,7 +17,6 @@ from pathlib import Path
 
 INSTALLERS = (
     "StarDive-macOS.dmg",
-    "StarDive-linux-x86_64.AppImage",
     "StarDive-windows-x64.msi",
     "StarDive-windows-x64.exe",
 )

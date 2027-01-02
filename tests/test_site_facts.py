@@ -15,11 +15,11 @@ def read(path):
 
 def test_current_desktop_and_preview_platforms_are_distinguished():
     platforms = read("docs/base/README.md")
-    for name in ["macOS", "Windows", "Linux"]:
+    for name in ["macOS", "Windows"]:
         assert name in platforms
-    assert "Windows x64 预览" in platforms and "Linux x86_64 预览" in platforms
+    assert "Windows x64 预览" in platforms
     assert "仅源码" in platforms and "未附新版安装包" in platforms
-    assert "macOS, Windows and Linux" in read("docs/llms.txt")
+    assert "macOS and Windows" in read("docs/llms.txt")
 
 
 def test_windows_desktop_and_cli_have_distinct_documentation_links():
