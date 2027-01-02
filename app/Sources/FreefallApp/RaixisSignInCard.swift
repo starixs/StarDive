@@ -42,7 +42,7 @@ struct RaixisCreditWarning: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            if !isStatic { state.refreshLowCreditBalance() }
+            if !isStatic { state.refreshLowCreditBalance(onActivation: true) }
         }
     }
 }

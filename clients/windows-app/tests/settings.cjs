@@ -262,9 +262,27 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
         return {choices:["Sample"],notes};
       }
       if(req.op==="funnel"){funnel.push(req);return {ok:true,stage:req.stage};}
-      if(req.op==="recharge")return {};
+      if(req.op==="recharge"){
+        if(window.failRecharge){window.failRecharge=false;throw Error("打开失败");}
+        if(window.holdRecharge)await new Promise((resolve,reject)=>{
+          window.holdRecharge=false;
+          window.finishRecharge=resolve;
+          window.rejectRecharge=()=>reject(Error("打开失败"));
+        });
+        return {};
+      }
       if(req.op==="whoami"){
-        if(window.holdBalance)await new Promise(resolve=>{window.holdBalance=false;window.finishBalance=resolve;});
+        if(sessionStorage.firstBalance){
+          const signed=sessionStorage.firstBalance==="signed";
+          sessionStorage.removeItem("firstBalance");
+          await new Promise(resolve=>{window.releaseFirstBalance=resolve;});
+          return {signed,name:"示例账号",credits:7,debt:0};
+        }
+        if(window.holdBalance)await new Promise((resolve,reject)=>{
+          window.holdBalance=false;
+          window.finishBalance=resolve;
+          window.failBalance=reject;
+        });
         if(window.offline)throw new Error("服务暂不可用");
         return window.account||{signed:true,name:"示例账号",credits:123,debt:0};
       }
@@ -382,6 +400,43 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await snap("general");
   assert.deepEqual(await page.evaluate(()=>calls.filter(x=>x==="whoami")),["whoami"]);
   assert.equal(await page.textContent("#profile"),"示例账号 · 123 积分");
+  // A live call can end while the initial account lookup has not returned yet.
+  for(const signed of [false,true]){
+    await page.evaluate(signed=>{sessionStorage.firstBalance=signed?"signed":"unsigned";},signed);
+    await page.reload();
+    await page.waitForFunction(()=>typeof window.releaseFirstBalance==="function");
+    await page.evaluate(()=>{
+      dispatchEvent(new StorageEvent("storage",{key:"raixisBalanceRefresh"}));
+      window.releaseFirstBalance();
+    });
+    await page.waitForFunction(()=>!document.getElementById("whoami").disabled);
+    assert.equal(await page.evaluate(()=>calls.filter(x=>x==="whoami").length),signed?2:1);
+    assert.equal(await page.textContent("#profile"),signed?"示例账号 · 123 积分":"未登录");
+  }
+  // A completed task can both invalidate a read and ask for a replacement.
+  for(const [reason,signals,expected] of [
+    ["账号状态已更新，请重新检查。",3,2],
+    ["账号状态已更新，请重新检查。",0,1],
+    ["网络中断",3,1],
+    ["账号已更改，请重新开始。",3,1]
+  ]){
+    const count=await page.evaluate(({reason,signals})=>{
+      const before=calls.length;
+      window.holdBalance=true;
+      const refresh=()=>dispatchEvent(new StorageEvent("storage",{key:"raixisBalanceRefresh"}));
+      refresh();
+      for(let i=0;i<signals;i++)refresh();
+      window.failBalance(reason);
+      return before;
+    },{reason,signals});
+    await page.waitForFunction(()=>!document.getElementById("whoami").disabled);
+    assert.equal(await page.evaluate(n=>calls.slice(n).filter(x=>x==="whoami").length,count),expected);
+    assert.equal(await page.textContent("#accountBadge"),expected===2?"已登录":"未同步");
+    if(expected===1){
+      await page.evaluate(()=>dispatchEvent(new StorageEvent("storage",{key:"raixisBalanceRefresh"})));
+      await page.waitForFunction(()=>document.getElementById("accountBadge").textContent==="已登录");
+    }
+  }
   // Top-up is external. A successful browser launch is not proof that credits arrived.
   await page.evaluate(()=>{
     window.account={signed:true,name:"示例账号",credits:0,debt:12};
@@ -391,6 +446,61 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   assert.match(await page.innerText("#accountBannerText"),/欠费 12 积分/);
   assert.equal(await page.isVisible("#balanceRefresh"),true);
   await snap("credit-debt");
+  // The banner and the account page share one pending browser launch.
+  const beforeRecharge=await page.evaluate(()=>{
+    const count=calls.length;
+    window.holdRecharge=true;
+    document.getElementById("accountBannerAction").click();
+    document.getElementById("accountLowCreditsRecharge").click();
+    return count;
+  });
+  const launches=()=>page.evaluate(n=>calls.slice(n).filter(op=>op==="recharge").length,beforeRecharge);
+  assert.equal(await launches(),1);
+  assert.equal(await page.isDisabled("#recharge"),true);
+  assert.equal(await page.isDisabled("#accountLowCreditsRecharge"),true);
+  assert.equal(await page.isDisabled("#accountLowCreditsRefresh"),false);
+  await page.click("#balanceRefresh");
+  assert.equal(await page.isDisabled("#accountLowCreditsRefresh"),true);
+  await page.evaluate(()=>{
+    dispatchEvent(new Event("focus"));
+    dispatchEvent(new StorageEvent("storage",{key:"raixisBalanceRefresh"}));
+    dispatchEvent(new StorageEvent("storage",{key:"raixisBalanceRefresh"}));
+  });
+  const creditActions=()=>page.evaluate(n=>calls.slice(n).filter(x=>x==="whoami"||x==="recharge"),beforeRecharge);
+  assert.deepEqual(await creditActions(),["recharge"]);
+  assert.equal(await page.isDisabled("#accountBannerAction"),true);
+  await page.evaluate(()=>window.finishRecharge());
+  await page.waitForFunction(()=>!document.getElementById("accountBannerAction").disabled);
+  assert.deepEqual(await creditActions(),["recharge","whoami"]);
+  assert.equal(await page.isDisabled("#accountLowCreditsRecharge"),false);
+  assert.equal(await page.isDisabled("#accountLowCreditsRefresh"),false);
+  assert.equal(await launches(),1);
+  assert.equal(await page.isVisible("#balanceError"),false);
+
+  // A failed launch can be retried without losing the current balance notice.
+  const accountNote=await page.textContent("#accountNote");
+  await page.evaluate(()=>window.failRecharge=true);
+  await page.click("#accountBannerAction");
+  await page.waitForSelector("#balanceError");
+  await page.click("#accountBannerAction");
+  assert.equal(await launches(),3);
+  assert.equal(await page.textContent("#accountNote"),accountNote);
+  assert.equal(await page.isVisible("#balanceError"),false);
+
+  // A pending refresh must still run after a failed launch and own the error message.
+  await page.evaluate(()=>{
+    window.holdRecharge=true;
+    document.getElementById("accountBannerAction").click();
+    window.offline=true;
+  });
+  await page.click("#balanceRefresh");
+  await page.evaluate(()=>window.rejectRecharge());
+  await page.waitForSelector("#balanceError");
+  await page.waitForFunction(()=>!document.getElementById("accountBannerAction").disabled);
+  assert.match(await page.textContent("#balanceError"),/刷新失败/);
+  await page.evaluate(()=>{window.offline=false;});
+  await page.click("#balanceRefresh");
+  await page.waitForSelector("#balanceError",{state:"hidden"});
   await page.click("#accountBannerAction");
   assert.equal(await page.evaluate(()=>calls.at(-1)),"recharge");
   assert.equal(await page.isVisible("#accountBanner"),true);
@@ -408,6 +518,29 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.evaluate(()=>{account.credits=123;account.debt=1;});
   await page.click("#balanceRefresh");
   assert.match(await page.innerText("#accountBannerText"),/欠费 1 积分/);
+  // A lookup in progress can still return a pre-settlement balance.
+  const pendingAt=await page.evaluate(()=>{
+    const n=calls.length;
+    account.debt=0;
+    window.holdBalance=true;
+    dispatchEvent(new Event("focus"));
+    for(let i=0;i<3;i++)dispatchEvent(new StorageEvent("storage",{key:"raixisBalanceRefresh"}));
+    return n;
+  });
+  const lookups=()=>page.evaluate(n=>calls.slice(n).filter(x=>x==="whoami").length,pendingAt);
+  assert.equal(await lookups(),1);
+  await page.evaluate(()=>{
+    const finish=window.finishBalance;
+    window.finishBalance=null;
+    window.holdBalance=true;
+    finish();
+  });
+  await page.waitForFunction(()=>typeof window.finishBalance==="function"||!document.getElementById("balanceRefresh").disabled);
+  assert.equal(await lookups(),2);
+  await page.evaluate(()=>{account.debt=2;window.finishBalance();});
+  await page.waitForFunction(()=>!document.getElementById("balanceRefresh").disabled);
+  assert.match(await page.innerText("#accountBannerText"),/欠费 2 积分/);
+  assert.equal(await lookups(),2);
   const before=await page.evaluate(()=>{
     account.debt=0;
     window.holdBalance=true;
@@ -442,6 +575,24 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.evaluate(()=>{window.account={signed:true,name:"示例账号",credits:123,debt:0,realtime:true};});
   await page.evaluate(()=>window.handlers["refresh-account"]());
   await page.waitForFunction(()=>document.querySelector("#profile").textContent==="示例账号 · 123 积分");
+  // Login preempts a balance read waiting for recharge. Only the newer read may resume.
+  const beforePreemption=await page.evaluate(()=>{
+    const before=calls.length;
+    window.holdRecharge=true;
+    document.querySelector("#recharge").click();
+    window.handlers["refresh-account"]();
+    window.handlers["login-account"]();
+    return before;
+  });
+  await page.waitForFunction(()=>!document.querySelector("#whoami").disabled&&window.account.credits===0);
+  await page.evaluate(()=>{
+    window.account={signed:true,name:"示例账号",credits:123,debt:0,realtime:true};
+    window.handlers["refresh-account"]();
+    window.finishRecharge();
+  });
+  await page.waitForFunction(()=>document.querySelector("#profile").textContent==="示例账号 · 123 积分");
+  assert.deepEqual(await page.evaluate(n=>calls.slice(n).filter(op=>["recharge","login","whoami"].includes(op)),
+    beforePreemption),["recharge","login","whoami"]);
   await page.click('nav button:first-child');
   console.log("PASS credit debt, retry, zero balance, focus refresh, coalescing and recovery");
   assert.equal(await page.innerText("#modelRowLabel"),"锐识账号");

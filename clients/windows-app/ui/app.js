@@ -2039,18 +2039,42 @@ function settings(){
     if(!$("memoryOn").closest("section").hidden)memoryAction("read");
   });
   const buttons=official?["login","whoami","logout","recharge"].map($):[];
-  let accountBusy=false,accountOp=null,accountToken=0,lowCredits=false;
+  let accountBusy=false,accountOp=null,accountToken=0,lowCredits=false,balanceLookup=null;
   try{if(localStorage.getItem(RAIXIS_AUTH_STATE_KEY)==="signing_in")localStorage.removeItem(RAIXIS_AUTH_STATE_KEY);}catch{}
   const balanceRefresh=$("balanceRefresh"),balanceError=$("balanceError");
+  const cardRecharge=$("accountLowCreditsRecharge"),cardRefresh=$("accountLowCreditsRefresh");
+  let openingRecharge=null,rechargeNotice=null;
+  function syncRechargeButtons(){
+    $("recharge").disabled=accountBusy||!!openingRecharge;
+    if(cardRecharge)cardRecharge.disabled=accountBusy||!!openingRecharge;
+    if(cardRefresh)cardRefresh.disabled=accountBusy;
+    $("accountBannerAction").disabled=accountBusy||(lowCredits&&!!openingRecharge);
+  }
   async function recharge(){
-    if(!official)return;
-    try{await request("recharge");}
-    catch(e){
-      $("accountNote").textContent=String(e);
+    if(!official||openingRecharge||accountBusy)return;
+    const note=$("accountNote");
+    // Keep the account notice across retries. A newer lookup owns its own feedback.
+    rechargeNotice??={note:note.textContent,error:balanceError.textContent,hidden:balanceError.hidden};
+    try{
+      openingRecharge=request("recharge");
+      syncRechargeButtons();
+      await openingRecharge;
+      if(!rechargeNotice)return;
+      note.textContent=rechargeNotice.note;
+      balanceError.textContent=rechargeNotice.error;
+      balanceError.hidden=rechargeNotice.hidden;
+      rechargeNotice=null;
+    }catch(e){
+      if(!rechargeNotice)return;
+      note.textContent=String(e);
       if(lowCredits){
         balanceError.textContent="未能打开充值页，请稍后重试。";
         balanceError.hidden=false;
       }
+    }finally{
+      openingRecharge=null;
+      syncRechargeButtons();
+      globalThis.StarDiveI18n?.applyDocument?.(document,p.uiLanguage);
     }
   }
   async function accountAction(op){
@@ -2071,16 +2095,25 @@ function settings(){
     const myToken=++accountToken;
     accountBusy=true;
     accountOp=op;
+    rechargeNotice=null;
+    balanceLookup=op==="whoami"?{changed:false}:null;
     balanceRefresh.disabled=true;
     balanceRefresh.textContent="刷新中…";
     balanceError.hidden=true;
-    $("accountBannerAction").disabled=true;
+    syncRechargeButtons();
     syncSetup();
     $("cancelLogin").hidden=op!=="login";
     buttons.forEach(x=>x.disabled=true);
     $("accountNote").textContent=op==="whoami"?"正在同步账号…":op==="login"?"请在浏览器中完成登录授权…":"正在退出…";
     if(op==="login"){try{localStorage.setItem(RAIXIS_AUTH_STATE_KEY,"signing_in");}catch{}}
     try{
+      if(balanceLookup&&openingRecharge){
+        // Opening the page invalidates older account reads. Coalesce requests
+        // made during launch into this one read, even when the launch fails.
+        await openingRecharge.catch(()=>{});
+        if(myToken!==accountToken)return;
+        balanceLookup.changed=false;
+      }
       const a=await request(op);
       if(myToken!==accountToken)return;
       signedIn=a.signed===true;
@@ -2167,6 +2200,9 @@ function settings(){
       render();
     }catch(e){
       if(myToken!==accountToken)return;
+      // If a task invalidated this read, the queued notification still needs
+      // one fresh lookup. Keep sign-out and ordinary failures on their usual paths.
+      if(balanceLookup?.changed&&signedIn&&String(e)==="账号状态已更新，请重新检查。")return;
       if(op==="whoami"&&lowCredits){
         // Keep the last known balance until the server confirms recovery or sign-out.
         balanceError.textContent="刷新失败，显示上次余额。请检查网络后重试。";
@@ -2191,33 +2227,42 @@ function settings(){
       $("accountNote").textContent=String(e);
     }finally{
       if(myToken===accountToken){
+        const changed=balanceLookup?.changed;
+        balanceLookup=null;
         accountBusy=false;
         accountOp=null;
         balanceRefresh.disabled=false;
         balanceRefresh.textContent="刷新余额";
-        $("accountBannerAction").disabled=false;
         $("cancelLogin").hidden=true;
         buttons.forEach(x=>x.disabled=false);
+        syncRechargeButtons();
         if(op==="login"&&signedIn)loginPending=true;
         if(!signedIn)loginPending=false;
         updateFeedbackUiVisibility?.();
         syncSetup();
         checkVoiceGuide();
         globalThis.StarDiveI18n?.applyDocument?.(document,p.uiLanguage);
+        if(changed&&signedIn&&p.provider==="raixis")accountAction("whoami");
       }
     }
   }
   if(official){
     buttons.filter(b=>b.id!=="recharge").forEach(b=>b.onclick=()=>accountAction(b.id));
     $("recharge").onclick=recharge;
-    if($("accountLowCreditsRecharge"))$("accountLowCreditsRecharge").onclick=recharge;
-    if($("accountLowCreditsRefresh"))$("accountLowCreditsRefresh").onclick=()=>accountAction("whoami");
+    if(cardRecharge)cardRecharge.onclick=recharge;
+    if(cardRefresh)cardRefresh.onclick=()=>accountAction("whoami");
     balanceRefresh.onclick=()=>accountAction("whoami");
     window.addEventListener("focus",()=>{
       if(lowCredits&&p.provider==="raixis")accountAction("whoami");
     });
     $("cancelLogin").onclick=()=>panel("cancel-login");
-    addEventListener("storage",e=>{if(e.key==="raixisBalanceRefresh"&&p.provider==="raixis")accountAction("whoami");});
+    addEventListener("storage",e=>{
+      if(e.key!=="raixisBalanceRefresh"||p.provider!=="raixis")return;
+      // A task or live call ended after the current lookup started. Coalesce those
+      // notifications into one fresh read without replaying focus events.
+      if(balanceLookup)balanceLookup.changed=true;
+      else accountAction("whoami");
+    });
   }
   // Keys are submitted only to the native settings channel. Never store them in preferences or task requests.
   let keyBusy=false, keySaved=false, keyStatusProvider="";
