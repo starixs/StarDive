@@ -290,8 +290,7 @@ final class AppState: ObservableObject {
         didSet {
             guard edition == .openSource else { return }
             refreshTestScope()
-            defaults.set(provider, forKey: "provider")
-            if !pickingFirstModel { providerPickedForMe = false }  // the user chose: never picked again
+            saveSourceChoice()
         }
     }
     @Published var model: String {
@@ -301,9 +300,30 @@ final class AppState: ObservableObject {
                 if usesRaixis { defaults.set(model, forKey: "officialModel") }
                 return
             }
-            defaults.set(model, forKey: "model")
-            if !pickingFirstModel { providerPickedForMe = false }  // a typed model is kept at the next launch too
+            saveSourceChoice(modelID: model)
         }
+    }
+    /// A source build can start with a different provider in memory while
+    /// the shared defaults still hold the official build's legacy pair.
+    private var legacySourceProvider: String? {
+        guard edition == .openSource, let saved = defaults.string(forKey: "provider"),
+              !edition.allows(providerName: saved) else { return nil }
+        return saved
+    }
+
+    private func saveSourceChoice(modelID: String? = nil) {
+        let legacyProvider = legacySourceProvider
+        if let saved = legacyProvider {
+            guard !pickingFirstModel else { return }
+            // Match the official launcher's exact fallback before replacing either key.
+            if saved == RaixisAccount.providerName, defaults.object(forKey: "officialModel") == nil,
+               let legacy = defaults.string(forKey: "model") {
+                defaults.set(legacy, forKey: "officialModel")
+            }
+        }
+        if legacyProvider != nil || modelID == nil { defaults.set(provider, forKey: "provider") }
+        if let modelID { defaults.set(modelID, forKey: "model") }
+        if !pickingFirstModel { providerPickedForMe = false }
     }
     /// Custom base URL for local OpenAI-compatible servers (Ollama, llama-server, LM Studio, vLLM).
     /// Empty falls back to FREEFALL_OLLAMA_BASE_URL / ~/.config/stardive/config.toml / http://127.0.0.1:11434/v1.
@@ -2808,7 +2828,10 @@ final class AppState: ObservableObject {
         guard testRun == nil || name != RaixisAccount.providerName else { return }
         providerPickedForMe = false  // the user chose, even the card the app had picked
         if name == ChatGPTPlan.providerName { setUseChatGPTPlan(true); return }
-        guard provider != name else { return }
+        guard provider != name else {
+            if legacySourceProvider != nil { saveSourceChoice(modelID: model) }
+            return
+        }
         if name == "Demo" {
             useDemoModel()
         } else {

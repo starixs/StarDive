@@ -123,6 +123,56 @@ import Testing
         #expect(rows.first?.isVerified == true)
     }
 
+    @Test @MainActor func editingTheMigratedModelKeepsEachEditionsSelection() throws {
+        for saved in [RaixisAccount.providerName, "raixis"] {
+            for pinned in [nil, "official-pick"] as [String?] {
+                let suite = "PlannerModelSelectTests.\(UUID().uuidString)"
+                let store = try #require(UserDefaults(suiteName: suite))
+                defer { store.removePersistentDomain(forName: suite) }
+                store.set(saved, forKey: "provider")
+                store.set("previous", forKey: "model")
+                if let pinned { store.set(pinned, forKey: "officialModel") }
+                let official = AppState(store: store, edition: .official).model
+                let state = AppState(store: store, edition: .openSource)
+                state.applyBrainSettings = {}
+                let selected = state.provider
+                #expect(store.string(forKey: "provider") == saved)
+                #expect(store.string(forKey: "officialModel") == pinned)
+
+                #expect(control(state).applyCustom("my-model"))
+                let reopened = AppState(store: store, edition: .openSource)
+                #expect(reopened.provider == selected && reopened.model == "my-model")
+                #expect(!reopened.providerPickedForMe)
+                #expect(AppState(store: store, edition: .official).model == official)
+                if saved != RaixisAccount.providerName {
+                    #expect(store.string(forKey: "officialModel") == pinned)
+                }
+            }
+        }
+    }
+
+    @Test(arguments: ["Local", "OpenRouter"])
+    @MainActor func firstModelRefinementWaitsForAnExplicitChoiceToReplaceLegacySettings(_ suggested: String) throws {
+        let suite = "PlannerModelSelectTests.\(UUID().uuidString)"
+        let store = try #require(UserDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+        store.set(RaixisAccount.providerName, forKey: "provider")
+        store.set("previous", forKey: "model")
+        store.set(true, forKey: "providerPickedForMe")
+        let state = AppState(store: store, edition: .openSource)
+        state.applyBrainSettings = {}
+        state.applyFirstModel((suggested, "suggested"))
+        #expect(store.string(forKey: "provider") == RaixisAccount.providerName)
+        #expect(store.string(forKey: "model") == "previous")
+        #expect(store.object(forKey: "officialModel") == nil)
+
+        state.chooseModel("Local")
+        let reopened = AppState(store: store, edition: .openSource)
+        #expect(reopened.provider == "Local" && !reopened.providerPickedForMe)
+        if suggested == "Local" { #expect(reopened.model == "suggested") }
+        #expect(AppState(store: store, edition: .official).model == "previous")
+    }
+
     @Test @MainActor func qwenMenuChangesOnlyTheDesktopModel() throws {
         let suite = "PlannerModelSelectTests.\(UUID().uuidString)"
         let store = try #require(UserDefaults(suiteName: suite))
