@@ -230,3 +230,37 @@ def test_desktop_grid_hits_retina_marker(y):
     with decode(view) as wire:
         assert wire.size == (view.width, view.height)
         assert wire.getpixel((wire.width // 2, round(y * wire.height / image.height)))[0] > 200
+
+
+def test_payload_reuse_is_bounded_to_one_stream_and_frame_geometry(monkeypatch):
+    from freefall.live.seed_view import ViewEncoder
+
+    frame = capture((640, 400))
+    copy = replace(frame, seq=18, t=14, jpeg=bytes(bytearray(frame.jpeg)), changed=False)
+    encoder = ViewEncoder()
+    packed = []
+    save = Image.Image.save
+
+    def count(image, *args, **kwargs):
+        packed.append(image.size)
+        return save(image, *args, **kwargs)
+
+    monkeypatch.setattr(Image.Image, "save", count)
+    first = encoder.encode(frame, {})
+    next_view = encoder.encode(copy, {}, cursor=(80, 40))
+    assert next_view.image == first.image and next_view.frame_id == "frame_18"
+    assert next_view._jpeg is copy.jpeg and not next_view.matches(frame)
+    assert len(packed) == 1
+    for invalid in (replace(copy, t=-1), replace(copy, seq=True), replace(copy, width=639)):
+        with pytest.raises(ValueError):
+            encoder.encode(invalid, {})
+
+    encoder.encode(replace(copy, meta=dict(copy.meta, scale=1)), {})
+    for generation in (4, 5):
+        changed = replace(copy, meta=dict(copy.meta, hold_generation=generation))
+        encoder.encode(changed, {})
+    assert len(packed) == 4
+    encoder.encode(copy, {})  # The first of four entries was evicted.
+    ViewEncoder().encode(copy, {})
+    assert len(packed) == 6
+    assert encode_view(copy, {}, pixels=encoder.pixels).image == first.image

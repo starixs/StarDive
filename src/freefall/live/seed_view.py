@@ -227,25 +227,7 @@ def visible_change(before: SeedView, after: SeedView) -> dict:
         return {}
 
 
-class ViewEncoder:
-    """One bounded pixel cache per stream. Each capture retains its own VIEW."""
-
-    def __init__(self):
-        self.pixels = lru_cache(maxsize=3)(_scaled_pixels)
-
-    def encode(self, frame, displays, **kwargs):
-        return encode_view(frame, displays, pixels=self.pixels, **kwargs)
-
-
-def encode_view(
-    frame: Frame,
-    displays: dict,
-    *,
-    cursor: tuple[int, int] | None = None,
-    pixels=_scaled_pixels,
-) -> SeedView:
-    """Encode one shared-screen capture without covering any shared pixels."""
-    del displays, cursor
+def _validated_view(frame: Frame) -> tuple[int, bytes, _Geometry, tuple[int, int]]:
     seq, jpeg, stamp = frame.seq, frame.jpeg, frame.t
     if type(seq) is not int or not 0 <= seq <= _UINT32:
         raise ValueError("invalid frame sequence")
@@ -257,10 +239,45 @@ def encode_view(
         raise ValueError("frame exceeds session limit")
     ratio = min(1, max(720 / w, 720 / h), _MAX_EDGE / w, _MAX_EDGE / h)
     width, height = max(1, round(w * ratio)), max(1, round(h * ratio))
-    image = pixels(jpeg, source, (width, height))
+    return seq, jpeg, source, (width, height)
+
+
+def _payload(image: Image.Image) -> str:
     out = BytesIO()
     image.save(out, "JPEG", quality=75, subsampling=0)
-    return SeedView(seq, width, height, base64.b64encode(out.getvalue()).decode("ascii"), source, jpeg)
+    return base64.b64encode(out.getvalue()).decode("ascii")
+
+
+def _prepared(jpeg, source, size, *, encoded=False):
+    # Keep the three-argument pixel hook without caching a second copy on the usual path.
+    image = _scaled_pixels(jpeg, source, size)
+    return _payload(image) if encoded else image
+
+
+class ViewEncoder:
+    """Three entries per stream. Each capture retains its own VIEW."""
+
+    def __init__(self):
+        self.pixels = lru_cache(maxsize=3)(_prepared)
+
+    def encode(self, frame, displays, *, cursor=None):
+        del displays, cursor
+        seq, jpeg, source, size = _validated_view(frame)
+        image = self.pixels(jpeg, source, size, encoded=True)
+        return SeedView(seq, *size, image, source, jpeg)
+
+
+def encode_view(
+    frame: Frame,
+    displays: dict,
+    *,
+    cursor: tuple[int, int] | None = None,
+    pixels=_scaled_pixels,
+) -> SeedView:
+    """Encode one shared-screen capture without covering any shared pixels."""
+    del displays, cursor
+    seq, jpeg, source, size = _validated_view(frame)
+    return SeedView(seq, *size, _payload(pixels(jpeg, source, size)), source, jpeg)
 
 
 def source_line(view: SeedView, cmd) -> str:
