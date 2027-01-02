@@ -583,10 +583,18 @@ def parse_dsl_line(line: str) -> ActionCommand | None:
             combo = _parse_single_quoted(rest)
         else:
             raw_combo = rest.rstrip(".")
-            if " " in raw_combo and "+" not in raw_combo:
-                toks = raw_combo.split()
-                if 2 <= len(toks) <= 4 and all(normalize_key(t) in MODIFIERS for t in toks[:-1]):
-                    raw_combo = "+".join(toks)
+            # Whitespace around "+" is not a separator ("cmd + +" is cmd and
+            # "+"), while any remaining whitespace still separates key groups
+            # ("ctrl shift+t" -> "ctrl+shift+t"). As on main, a whitespace
+            # boundary is only a chord separator when every earlier group
+            # names modifiers, so prose like "key a b" is not a key press.
+            raw_combo = re.sub(r"\s*\+\s*", "+", raw_combo)
+            toks = raw_combo.split()
+            if len(toks) > 1 and (
+                2 <= len(toks) <= 4
+                and all(all(normalize_key(part) in MODIFIERS for part in tok.split("+")) for tok in toks[:-1])
+            ):
+                raw_combo = "+".join(toks)
             if verb_word[:1].isupper():
                 combo = raw_combo if parse_combo(raw_combo) is not None else ""
             else:
