@@ -7,13 +7,14 @@ TCP on Windows, see ws_test_server) and the test plays the client.
 import asyncio
 import json
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import pytest
 
 from freefall.brain.prompt import build_context, system_prompt
 from freefall.commands import Command, LineParser, Rejected, describe_command, parse_line
 from freefall.config import Config
-from freefall.elements import ElementStore, ElementTable, parse_table
+from freefall.elements import MAX_ELEMENTS, ElementStore, ElementTable, parse_table
 from freefall.providers.fake import FakeProvider
 from freefall.safety.gate import SafetyGate
 from freefall.server import Hub
@@ -23,6 +24,9 @@ from freefall.types import Frame
 from test_server import ack, frame, send, until
 from ws_test_server import socket_dir, ws_connection
 from brain_host import as_brain_host
+
+ROOT = Path(__file__).resolve().parents[1]
+ELEMENTS_FIXTURE = ROOT / "clients" / "brain" / "lines" / "tests" / "fixtures" / "elements_cases.json"
 
 
 @pytest.fixture(autouse=True)
@@ -140,6 +144,39 @@ def test_table_privacy_and_validation():
             parse_table(bad)
     many = parse_table(dict(payload(), elements=[dict(FIELD, n=i) for i in range(1, 200)]))
     assert len(many) == 150 and many.truncated
+
+
+def test_table_is_truncated_only_when_a_visible_element_is_dropped():
+    base = dict(n=1, role="AXButton", title="Row", x=0, y=0, w=10, h=10)
+    offscreen = dict(base, x=-50)  # centre x = -45: outside the frame
+    secure = dict(base, secure=True)
+    visible = [dict(base, n=i) for i in range(1, MAX_ELEMENTS + 1)]
+
+    assert len(table(*visible)) == MAX_ELEMENTS and not table(*visible).truncated
+    # Extra elements the client sent but the model may not see never make the
+    # list "incomplete": every visible element is still listed.
+    for skipped in (offscreen, secure):
+        t = table(*visible, dict(skipped, n=MAX_ELEMENTS + 1))
+        assert len(t) == MAX_ELEMENTS and not t.truncated
+        t = table(*visible, *[dict(skipped, n=MAX_ELEMENTS + i) for i in range(1, 5)])
+        assert len(t) == MAX_ELEMENTS and not t.truncated
+        t = table(*visible[: MAX_ELEMENTS - 1], dict(skipped, n=500), dict(base, n=MAX_ELEMENTS))
+        assert len(t) == MAX_ELEMENTS and not t.truncated
+        # A visible element past the cap is a real truncation, even with
+        # skipped elements before or after it.
+        t = table(*visible, dict(skipped, n=500), dict(base, n=MAX_ELEMENTS + 1))
+        assert len(t) == MAX_ELEMENTS and t.truncated
+        t = table(*visible, dict(base, n=MAX_ELEMENTS + 1), dict(skipped, n=500))
+        assert len(t) == MAX_ELEMENTS and t.truncated
+    # The client's own flag still marks a short table truncated.
+    assert parse_table(dict(payload(FIELD), truncated=True)).truncated
+
+
+def test_table_truncation_matches_shared_rust_fixture():
+    for case in json.loads(ELEMENTS_FIXTURE.read_text(encoding="utf-8"))["cases"]:
+        t = parse_table(case["data"])
+        assert len(t) == case["expect_count"], case["name"]
+        assert t.truncated is case["expect_truncated"], case["name"]
 
 
 def test_at_prefers_an_open_layer_then_the_smallest_control():

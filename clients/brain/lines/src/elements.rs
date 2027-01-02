@@ -201,6 +201,7 @@ pub fn parse_table(data: &Map<String, Value>) -> Result<ElementTable, &'static s
     };
     let mut out: Vec<(i64, Map<String, Value>)> = vec![];
     let mut seen: HashSet<i64> = HashSet::new();
+    let mut capped = false;
     for e in els {
         let e = e.as_object().ok_or("invalid element")?;
         let n = int(e.get("n"));
@@ -238,12 +239,12 @@ pub fn parse_table(data: &Map<String, Value>) -> Result<ElementTable, &'static s
         {
             el.insert("layer".into(), Value::String(layer.clone()));
         }
-        out.push((n, el));
         if out.len() >= MAX_ELEMENTS {
+            capped = true; // a further visible element was dropped at the cap
             break;
         }
+        out.push((n, el));
     }
-    let capped = out.len() >= MAX_ELEMENTS && els.len() > out.len();
     Ok(ElementTable {
         table,
         frame_seq: seq,
@@ -390,6 +391,19 @@ mod tests {
             let mut d = obj(ok.clone());
             d.insert(k.into(), v);
             assert_eq!(parse_table(&d), Err(why), "{k}");
+        }
+    }
+
+    #[test]
+    fn shared_fixture_marks_truncation_only_when_a_visible_element_is_dropped() {
+        let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/elements_cases.json");
+        let fixture: Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+        for case in fixture["cases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let t = parse_table(&obj(case["data"].clone())).unwrap();
+            assert_eq!(t.elements.len() as u64, case["expect_count"].as_u64().unwrap(), "{name}");
+            assert_eq!(t.truncated, case["expect_truncated"].as_bool().unwrap(), "{name}");
         }
     }
 
