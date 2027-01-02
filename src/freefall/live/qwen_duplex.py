@@ -1244,7 +1244,9 @@ class QwenDuplex:
                 or off_display
                 or a.s.frame_hold(frame) is not None
             )
-            if stale or epoch != self.wire_epoch or cancelled_since:
+            latest = a.s.ring.newest()
+            outdated = not latest or latest.meta.get("discarded") or a.s.frame_hold(latest) or frame.jpeg != latest.jpeg
+            if stale or epoch != self.wire_epoch or cancelled_since or outdated:
                 # A finalized utterance must still be able to stream without a prediction.
                 if c.preview is asyncio.current_task():
                     c.preview = None
@@ -1404,27 +1406,30 @@ class QwenDuplex:
         c = self.active
         if not c or not c.preview:
             return
+
+        def eligible(frame: Frame | None) -> bool:
+            if frame is None or frame.meta.get("discarded") or self.agent.s.frame_hold(frame) is not None:
+                return False
+            displays = getattr(self.agent.s, "displays", None)
+            return not (displays and frame.meta.get("meta_received") and frame.meta.get("display") not in displays)
+
         latest = self.agent.s.ring.newest()
         if (
             not context_changed
-            and latest
-            and c.frame is not None
-            and not c.frame.meta.get("discarded")
-            and not latest.meta.get("discarded")
-            and c.frame.jpeg == latest.jpeg
+            and eligible(c.frame)
+            and eligible(latest)
+            and (c.preview_submit_t is None or c.frame.jpeg == latest.jpeg)
         ):
             await asyncio.wait([c.preview])
             latest = self.agent.s.ring.newest()
-        if (
-            context_changed
-            or not latest
-            or latest.meta.get("discarded")
-            or c.frame is None
-            or c.frame.meta.get("discarded")
-            or self.agent.s.frame_hold(latest)
-            or c.frame.jpeg != latest.jpeg
-        ):
-            await self.retire("context_changed" if context_changed else "frame_changed")
+        invalid = context_changed or not eligible(latest) or not eligible(c.frame)
+        if invalid or c.frame.jpeg != latest.jpeg:
+            if invalid or c.preview_submit_t is not None:
+                await self.retire("context_changed" if context_changed else "frame_changed")
+                c.sent = 0
+            elif c.preview and c.preview.done() and not c.preview.cancelled():
+                # Observe a failed stale encoding, keeping the uncommitted prefix.
+                c.preview.exception()
             c.preview = None
             c.preview_t0 = None
             c.preview_session_t = None
@@ -1432,7 +1437,6 @@ class QwenDuplex:
             c.preview_first_tok_t = None
             c.preview_consumed = False
             c.released = ()
-            c.sent = 0
 
     async def run(self, c):
         a = self.agent
@@ -1494,7 +1498,9 @@ class QwenDuplex:
                     yield delta
             finally:
                 a.context.previewing = False
-                self.owner = None
+                # An encoder failure leaves a pending audio turn for run() to retire.
+                if c.preview_submit_t is not None:
+                    self.owner = None
             return
         if not (c and pcm and self.owner is c):
             self.wire_epoch += 1
