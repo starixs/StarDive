@@ -765,6 +765,11 @@ def parse_dsl_line(line: str) -> ActionCommand | None:
     if verb in ("note", "done", "answer"):
         if rest[:1].translate(_SMART) in "\"'" and _scan_quote_state(rest) is not None:
             return None
+        if verb == "done" and len(rest) >= 2:
+            # Normalize only the delimiters of a final answer, preserving quotes in the displayed text.
+            outer = (rest[0] + rest[-1]).translate(_SMART)
+            if _quoted(outer):
+                return ActionCommand(verb, {"text": _unquote(outer[0] + rest[1:-1] + outer[1])}, raw=raw)
         return ActionCommand(verb, {"text": _strip_quotes(rest)}, raw=raw)
 
     if verb == "ui":

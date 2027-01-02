@@ -238,3 +238,29 @@ def test_two_point_drag_steps_scale_with_distance():
     long_evs = plan_events(parse_line("drag 0 0 999 999", width=1000, height=1000), m, HeldState())
     assert sum(1 for e in long_evs if e.kind == "mouse_drag") == 32
     assert any(e.kind == "sleep" and e.ms == 8 for e in long_evs)
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        ('done "已完成“示例”检索"', "已完成“示例”检索"),
+        ("done “已完成“示例”检索”", "已完成“示例”检索"),
+        ("完成 ‘标题是“本周安排”’", "标题是“本周安排”"),
+        ('done "菜单中的‘说明’是蓝色。"', "菜单中的‘说明’是蓝色。"),
+        (r'done "It’s \"blue\".\n第二行"', 'It’s "blue".\n第二行'),
+        ("done 已完成“示例”检索", "已完成“示例”检索"),
+    ],
+)
+def test_done_preserves_punctuation_inside_the_answer(line, expected):
+    command = parse_dsl_line(line)
+    assert command is not None and command.args["text"] == expected
+    parser = DSLStreamParser()
+    events = [event for char in line for event in parser.feed(char)] + parser.finish()
+    assert [event.command for event in events if event.kind == "ready"] == [command]
+
+
+def test_done_still_rejects_a_partial_quoted_answer():
+    line = 'done "请查看“示例”'
+    assert parse_dsl_line(line) is None
+    parser = DSLStreamParser()
+    assert all(event.kind != "ready" for event in parser.feed(line) + parser.finish())
