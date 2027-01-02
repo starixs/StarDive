@@ -49,6 +49,83 @@ def test_polite_prefixes_keep_direct_commands(prefix, words, expected):
     assert resolve(Request.parse(polite), items).line() == expected
 
 
+@pytest.mark.parametrize(
+    "spoken,plain,expected",
+    [
+        ("请你，点击设置", "点击设置", "press #1"),
+        ("请你，点击设置显示", "点击设置显示", "press #5"),
+        ("麻烦你 点击帮助链接", "点击帮助链接", "press #2"),
+        ("请您点击设置", "点击设置", "press #1"),
+        ("请你帮我, 单击设置按钮。", "单击设置按钮。", "press #1"),
+        ("请您，打开帮助链接", "打开帮助链接", "press #2"),
+        ("请你，点击帮助与反馈", "点击帮助与反馈", "press #3"),
+        ("请你，点击设置，显示", "点击设置，显示", "press #4"),
+    ],
+)
+def test_click_after_polite_pause_keeps_the_target(spoken, plain, expected):
+    from freefall.server.controls import Request, resolve
+
+    items = table(
+        row(1, "设置"), row(2, "帮助", "AXLink"), row(3, "帮助与反馈"), row(4, "设置，显示"), row(5, "设置显示")
+    )
+    req = Request.parse(spoken)
+    assert req is not None and req == Request.parse(plain)
+    assert resolve(req, items).line() == expected
+
+
+def test_polite_pause_keeps_ambiguity_and_other_requests_out_of_direct_actions():
+    from freefall.server.controls import Request, resolve
+
+    items = table(row(1, "设置"), row(2, "设置"), row(3, "帮助", "AXLink"))
+    request = Request.parse("请你，点击设置")
+    assert request is not None
+    pending = resolve(request, items)
+    assert pending.line() is None and [c.n for c in pending.options] == [1, 2]
+    for text in ("请您点击设置及帮助链接", "请你，点击设置再打开帮助链接"):
+        request = Request.parse(text)
+        assert request is None or resolve(request, items).line() is None
+    for text in (
+        "请你，，点击设置",
+        "请你\n点击设置",
+        "请你，点击设\x85置",
+        "请你，点击设置吗？",
+        "麻烦你 不要点击设置",
+        "请你，click Help",
+        "请您在搜索框里输入苹果",
+    ):
+        assert Request.parse(text) is None
+
+
+@pytest.mark.parametrize(
+    "words",
+    [
+        "点击。",
+        "请你点击 。",
+        "请你，点击　。",
+        "请您，单击 。",
+        "麻烦你 点开。",
+        "请你，点一下！",
+        "点击右边的 按钮",
+        "请你，点击右边的 按钮",
+        "在 输入苹果",
+    ],
+)
+def test_missing_name_cannot_select_an_unrelated_control(words):
+    from freefall.server.controls import Request
+
+    # An empty untyped target would match every available control, including a sole button.
+    assert Request.parse(words) is None
+
+
+def test_explicit_field_and_one_character_names_still_work():
+    from freefall.server.controls import Request, resolve
+
+    items = table(row(1, "查找", "AXSearchField"), row(2, "击"), row(3, "开"))
+    for words, n in [("请你，点击 搜索框", 1), ("请你，点击击", 2), ("点击开", 3)]:
+        request = Request.parse(words)
+        assert request is not None and resolve(request, items).line() == f"press #{n}"
+
+
 @pytest.mark.parametrize("words", ["请你点击下载然后提交", "请你在输入框里输入你好并回车", "请你不要点击设置"])
 def test_polite_prefix_does_not_promote_complex_requests(words):
     from freefall.server.controls import Request

@@ -51,6 +51,11 @@ def norm(text):
     return "".join(unicodedata.normalize("NFKC", text).casefold().split())
 
 
+# Longest first: consuming 请 before 请你 would leave 你 attached to the verb.
+_POLITE_ZH = r"请你|请|帮我|麻烦你|你帮我"
+_POLITE_PREFIX = re.compile(rf"^(?:{_POLITE_ZH}|please\s+)*", re.I)
+
+
 @dataclass(frozen=True)
 class Request:
     target: str
@@ -60,9 +65,18 @@ class Request:
 
     @classmethod
     def parse(cls, words):
-        # Longest polite prefix first: "请" also matches the start of "请你",
-        # so listing it first left "你点击设置" behind and rejected the request.
-        words = re.sub(r"^(?:请你|请|帮我|麻烦你|你帮我|please\s+)*", "", words.strip(), flags=re.I)
+        original = words
+        words = _POLITE_PREFIX.sub("", words.strip())
+        # The legacy prefix may leave 您 or a pause. Only accept a Chinese click verb here.
+        if words and words[0] in "您,， \t\u3000":
+            line = original.strip(" \t\u3000")
+            if (prefix := re.match(rf"(?:请您|{_POLITE_ZH})+", line)) and line.splitlines() == [line]:
+                click = re.fullmatch(
+                    r"[ \t\u3000]*(?:[,，][ \t\u3000]*)?((?:点击|单击|点开|点一下|打开).+)",
+                    line[prefix.end() :],
+                )
+                if click:
+                    words = click[1]
         if re.search(
             r"[\r\n？?]|然后|接着|[,，；;]再|再点|并且|并发送|不要|不了|不用|别点|或者|还是|能否|是否|吗[。！]?$", words
         ):
@@ -73,8 +87,10 @@ class Request:
             if len(text) > 500 or re.search(r"并|提交|回车|再按|发送", text):
                 return None
         else:
+            # Allow an empty capture here so the regex cannot shorten 点击 to 点 and invent a target 击.
+            # Missing names are rejected below, after resolving explicit field roles.
             m = re.fullmatch(
-                r"(?:点击|点开|点一下|单击|点|click\s+|打开(?=.+(?:链接|按钮|选项卡|标签页|菜单)))(?:一下)?\s*(.{1,64})",
+                r"(?:点击|点开|点一下|单击|点|click\s+|打开(?=.+(?:链接|按钮|选项卡|标签页|菜单)))(?:一下)?\s*(.{0,64})",
                 words.rstrip("。！"),
                 re.I,
             )
@@ -101,9 +117,10 @@ class Request:
                 name = name[: -len(suffix)]
                 role = kind
                 break
-        if not name and role not in {"search", "field", "text_field"}:
+        target = norm(name)
+        if not target and role not in {"search", "field", "text_field"}:
             return None
-        return cls(norm(name), side[1] if side else "", text, role)
+        return cls(target, side[1] if side else "", text, role)
 
 
 @dataclass(frozen=True)
