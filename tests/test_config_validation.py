@@ -90,3 +90,26 @@ def test_valid_values_still_load(tmp_path):
         False,
         ["com.apple.Safari"],
     )
+
+
+@pytest.mark.parametrize("source", ["file", "environment", "override"])
+@pytest.mark.parametrize("value", [0, 0.6, 1, -0.01, 60])
+def test_risk_threshold_range(tmp_path, monkeypatch, source, value):
+    monkeypatch.delenv("FREEFALL_RISK_THRESHOLD", raising=False)
+    path = write(tmp_path, f"risk_threshold = {value}\n" if source == "file" else "")
+    if source == "environment":
+        monkeypatch.setenv("FREEFALL_RISK_THRESHOLD", str(value))
+    overrides = {"risk_threshold": value} if source == "override" else None
+    if 0 <= value <= 1:
+        assert load_config(path, overrides).risk_threshold == value
+    else:
+        with pytest.raises(ConfigError, match=r"risk_threshold.*0 and 1.*0\.6"):
+            load_config(path, overrides)
+
+
+def test_risk_threshold_checks_the_final_value(tmp_path, monkeypatch):
+    monkeypatch.delenv("FREEFALL_RISK_THRESHOLD", raising=False)
+    assert load_config(write(tmp_path, "")).risk_threshold == 0.6
+    path = write(tmp_path, "risk-threshold = 60\n")
+    monkeypatch.setenv("FREEFALL_RISK_THRESHOLD", "0.6")
+    assert load_config(path).risk_threshold == 0.6

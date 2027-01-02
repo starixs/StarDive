@@ -780,6 +780,11 @@ def load_config(
         )
     if cfg.frames_per_turn < 1:
         raise ConfigError("frames_per_turn must be at least 1 (check FREEFALL_FRAMES_PER_TURN or the config file)")
+    if not 0 <= cfg.risk_threshold <= 1:
+        raise ConfigError(
+            "risk_threshold must be between 0 and 1 inclusive (use 0.6 for 60%). "
+            "Check FREEFALL_RISK_THRESHOLD or the config file."
+        )
     early = str(cfg.stt_early or "auto").strip().lower()
     if early not in ("auto", "on", "off"):
         raise ConfigError(

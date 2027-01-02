@@ -361,8 +361,12 @@ def test_working_directory_config_cannot_reroute_keys_or_weaken_checks(monkeypat
     assert cfg.base_url("openai") == "https://api.openai.com/v1"
     assert cfg.base_url("ollama") == "http://localhost:9999/v1"  # the user config is trusted
     assert "ignoring decider, risk_threshold, confirmations, dexter_url, keys, base_urls" in capsys.readouterr().err
-    # An explicit --config path keeps full trust.
-    explicit = load_config(tmp_path / "stardive.toml")
+    # An explicit path is trusted, but the final threshold must still be valid.
+    path = tmp_path / "stardive.toml"
+    with pytest.raises(config.ConfigError, match="risk_threshold"):
+        load_config(path)
+    explicit = load_config(path, overrides={"risk_threshold": 1.0})
+    assert explicit.risk_threshold == 1.0
     assert explicit.decider == "fake" and explicit.confirmations is False
 
 
