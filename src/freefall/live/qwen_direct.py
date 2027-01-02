@@ -114,6 +114,7 @@ from freefall.stardive.dsl import (
     parse_dsl_preview,
     plain_reply,
     resolve_overlay_color,
+    strip_think_lines,
 )
 from ..stardive.fast_lane import match_fast_lane, plan_fast_lane
 from ..stardive.flywheel import FlywheelRecorder
@@ -316,6 +317,11 @@ _ROI_RETURN_PARENT_HINT = (
     "请核对刚才操作的结果并决定继续点击、用 inspect X Y W H / inspect X Y 继续向局部聚焦，"
     "或输出不带坐标的 inspect 返回上一层。]"
 )
+_ROI_RETURN_PARENT_NO_CHANGE_HINT = (
+    "[已返回上一层窗口/区域聚焦视图：上一步点击未见明显变化（目标输入框可能已聚焦，或被浮窗遮挡）。"
+    "切勿原地重复盲点：已聚焦输入框请直接 type 或 key enter，搜索/找人可改用快捷键（cmd+k/cmd+f 或 ctrl+k/ctrl+f）；"
+    "如需点击其他控件请按本图 0-1000 局部坐标精准操作，或输出不带坐标的 inspect 返回整屏。]"
+)
 _NO_VISUAL_CHANGE_HINT = (
     "上一步已派发，尚未观察到明显变化。若刚才点击后没有反应，优先输出 inspect 切换到全屏高清大图，"
     "核对目标位置和当前状态后再决定下一步，避免盲目重复点击。页面仍在加载可用 wait，无法判断时用 ask。"
@@ -447,8 +453,144 @@ def _is_roi_fullscreen_coord_echo(
     return local_dist >= 80.0
 
 
-_MAX_STICKY_ROI_STEPS = 24
+_MAX_STICKY_ROI_STEPS = 64
 _MAX_STICKY_ROI_NO_CHANGE_STREAK = 2
+_MAX_NON_RESPONSIVE_POINTS = 6
+_NON_RESPONSIVE_MERGE_NORM = 16
+_NON_RESPONSIVE_LOCAL_TILE_DIFF = 12
+
+
+@dataclass
+class _NonResponsivePoint:
+    """Viewport-agnostic record of a screen point that produced no effect (mouse zero-change or future AX disabled)."""
+
+    x_norm: int
+    y_norm: int
+    source: str = "no_visual_change"
+    hits: int = 1
+    anchor_luma: bytes | None = None
+
+
+def _project_point_to_viewport(
+    x_norm: int,
+    y_norm: int,
+    crop_region: tuple[float, float, float, float] | None,
+) -> tuple[int, int] | None:
+    """Project a global 0..1000 point into the active viewport's 0..1000 coordinate frame."""
+    if crop_region is None:
+        return (max(0, min(1000, int(x_norm))), max(0, min(1000, int(y_norm))))
+    cx, cy, cw, ch = crop_region
+    if cw <= 0 or ch <= 0:
+        return None
+    if not (cx - 4.0 <= x_norm <= cx + cw + 4.0 and cy - 4.0 <= y_norm <= cy + ch + 4.0):
+        return None
+    lx = max(0, min(1000, round((x_norm - cx) / cw * 1000.0)))
+    ly = max(0, min(1000, round((y_norm - cy) / ch * 1000.0)))
+    return (lx, ly)
+
+
+def _record_non_responsive_point(
+    points: list[_NonResponsivePoint],
+    x_norm: int,
+    y_norm: int,
+    *,
+    source: str = "no_visual_change",
+    anchor_luma: bytes | None = None,
+) -> _NonResponsivePoint:
+    """Record or increment a non-responsive screen point (shared interface for mouse & future AX)."""
+    for idx, existing in enumerate(points):
+        if (
+            abs(existing.x_norm - x_norm) <= _NON_RESPONSIVE_MERGE_NORM
+            and abs(existing.y_norm - y_norm) <= _NON_RESPONSIVE_MERGE_NORM
+        ):
+            existing.hits += 1
+            existing.x_norm = x_norm
+            existing.y_norm = y_norm
+            existing.source = source
+            if anchor_luma is not None:
+                existing.anchor_luma = anchor_luma
+            points.append(points.pop(idx))
+            return existing
+    entry = _NonResponsivePoint(
+        x_norm=int(x_norm),
+        y_norm=int(y_norm),
+        source=source,
+        hits=1,
+        anchor_luma=anchor_luma,
+    )
+    points.append(entry)
+    if len(points) > _MAX_NON_RESPONSIVE_POINTS:
+        del points[:-_MAX_NON_RESPONSIVE_POINTS]
+    return entry
+
+
+def _prune_changed_non_responsive_points(
+    points: list[_NonResponsivePoint],
+    after_luma: bytes | None,
+) -> None:
+    """Drop dead-click markers whose 3x3 local tile neighborhood visually changed."""
+    if not points or after_luma is None or len(after_luma) != 1024:
+        return
+    kept: list[_NonResponsivePoint] = []
+    for pt in points:
+        if pt.anchor_luma is None or len(pt.anchor_luma) != 1024:
+            kept.append(pt)
+            continue
+        col = max(0, min(31, int(pt.x_norm * 32 / 1000.0)))
+        row = max(0, min(31, int(pt.y_norm * 32 / 1000.0)))
+        mutated = False
+        for rr in range(max(0, row - 1), min(32, row + 2)):
+            base = rr * 32
+            for cc in range(max(0, col - 1), min(32, col + 2)):
+                idx = base + cc
+                if abs(after_luma[idx] - pt.anchor_luma[idx]) >= _NON_RESPONSIVE_LOCAL_TILE_DIFF:
+                    mutated = True
+                    break
+            if mutated:
+                break
+        if not mutated:
+            kept.append(pt)
+    points[:] = kept
+
+
+def _format_roi_no_change_hint(
+    points: list[_NonResponsivePoint],
+    crop_region: tuple[float, float, float, float] | None,
+    *,
+    base_hint: str,
+) -> str:
+    """Attach viewport-local coordinates of recent non-responsive clicks without ever leaking global coords."""
+    if not points or crop_region is None:
+        return base_hint
+    projected: list[tuple[int, int, int]] = []
+    for pt in reversed(points):
+        loc = _project_point_to_viewport(pt.x_norm, pt.y_norm, crop_region)
+        if loc is None:
+            continue
+        if any(abs(loc[0] - x) <= 10 and abs(loc[1] - y) <= 10 for x, y, _ in projected):
+            continue
+        projected.append((loc[0], loc[1], pt.hits))
+        if len(projected) >= 4:
+            break
+    if not projected:
+        return base_hint
+    lx, ly, hits = projected[0]
+    repeat_tag = f"（累计 {hits} 次）" if hits > 1 else ""
+    extra = ""
+    if len(projected) > 1:
+        others = "、".join(f"({x}, {y})" for x, y, _ in projected[1:])
+        extra = f"本图其余近期零变化落点：{others}。"
+    prefix = "已返回上一层窗口/区域聚焦视图" if base_hint.startswith("[已返回上一层") else "局部高清聚焦视图"
+    return (
+        f"[{prefix}：刚才点击本图 ({lx}, {ly}) 后画面零变化{repeat_tag}"
+        f"（该位置可能不可点击、已被占用/禁用、已聚焦或被浮窗遮挡）。"
+        f"切勿在 ({lx}, {ly}) 附近原地重复点；{extra}"
+        f"若目标就在本图内，请直接换选本图其他有效可点位置（已聚焦输入框直接 type 或 key enter，"
+        f"搜索/找人可用快捷键 cmd+k/cmd+f 或 ctrl+k/ctrl+f，看不清细节可用 inspect X Y W H）；"
+        f"仅当目标确实不在本图内时才用不带坐标的 inspect 返回上一层。]"
+    )
+
+
 _STICKY_ROI_LARGE_CHANGE_RATIO = 0.35
 _STICKY_ROI_VERBS = frozenset(
     {"click", "double_click", "right_click", "type", "key", "hold_key", "release_key", "wait", "scroll", "drag"}
@@ -5391,6 +5533,7 @@ class QwenDirectLiveAgent:
         self._roi_reobserved_target = None
         self._invalid_open_retries = 0
         self._empty_step_retries = 0
+        turn_empty_retries = 0
         self._cancel_idle_timer()
         turn_revoke_gen = self.context.revoke_generation
 
@@ -5521,6 +5664,8 @@ class QwenDirectLiveAgent:
         ui_error_retries = 0
         sticky_roi_steps = 0
         sticky_roi_no_change_streak = 0
+        non_responsive_points: list[_NonResponsivePoint] = []
+        last_step_dead_click = False
         prev_step_crop_active = False
         pre_click_roi_failed_seq: int | None = None
         needs_hires_done_verify = False
@@ -6839,7 +6984,10 @@ class QwenDirectLiveAgent:
                                     await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
                                 break
                         scaled = replace(scaled, crop_region=client_crop_region)
-                        step_requested_region = _freeze_crop_region(client_crop_region)
+                        if step_requested_region is None or any(
+                            abs(float(client_crop_region[i]) - float(step_requested_region[i])) > 2.0 for i in range(4)
+                        ):
+                            step_requested_region = _freeze_crop_region(client_crop_region)
                     else:
                         if step_roi_request is None and marker is None:
                             scaled = passthrough_jpeg(
@@ -6968,7 +7116,7 @@ class QwenDirectLiveAgent:
                         sticky_roi_no_change_streak = 0
                     elif step_roi_request is not None and not step_roi_request.sticky:
                         sticky_roi_steps = 0
-                        if step_inspect_src != "click_loop":
+                        if step_inspect_src != "click_loop" and not step_roi_request.returning_to_parent:
                             sticky_roi_no_change_streak = 0
                     if step_crop_active and input_hint == _NO_VISUAL_CHANGE_HINT:
                         input_hint = (
@@ -6982,21 +7130,37 @@ class QwenDirectLiveAgent:
                             _ROI_AUTO_FOCUS_HINT,
                             _ROI_LOCAL_NO_CHANGE_HINT,
                             _ROI_PRE_CLICK_CONFIRM_HINT,
+                            _ROI_RETURN_PARENT_NO_CHANGE_HINT,
                         )
-                        or input_hint.startswith("[局部高清聚焦视图：")
+                        or input_hint.startswith(("[局部高清聚焦视图：", "[已返回上一层"))
                         or (input_hint.startswith("[高清核验：") and "局部坐标" in input_hint)
                     ):
                         input_hint = (
                             ""
                             if (
                                 input_hint == _ROI_PRE_CLICK_CONFIRM_HINT
-                                or input_hint.startswith("[局部高清聚焦视图：")
+                                or input_hint.startswith(("[局部高清聚焦视图：", "[已返回上一层"))
                                 or (input_hint.startswith("[高清核验：") and "局部坐标" in input_hint)
                             )
                             else _NO_VISUAL_CHANGE_HINT
                         )
+                    if (
+                        step_crop_active
+                        and last_step_dead_click
+                        and non_responsive_points
+                        and input_hint
+                        in (
+                            _ROI_AUTO_FOCUS_HINT,
+                            _ROI_LOCAL_NO_CHANGE_HINT,
+                            _ROI_RETURN_PARENT_NO_CHANGE_HINT,
+                        )
+                    ):
+                        input_hint = _format_roi_no_change_hint(
+                            non_responsive_points, step_crop_region, base_hint=input_hint
+                        )
+                    last_step_dead_click = False
                     if step_crop_active:
-                        if input_hint.startswith(("[局部高清聚焦视图：", "[高清核验：")):
+                        if input_hint.startswith(("[局部高清聚焦视图：", "[高清核验：", "[已返回上一层")):
                             # Self-contained ROI hint replaces _ROI_CROP_HINT so ROI rules are never sent twice.
                             crop_hint = input_hint
                             input_hint = ""
@@ -7354,6 +7518,7 @@ class QwenDirectLiveAgent:
                     step_requested_region=step_requested_region,
                     step_crop_active=step_crop_active,
                     step_tier=step_tier,
+                    step_inspect_src=step_inspect_src,
                     step_pre_click_roi_failed_seq=pre_click_roi_failed_seq,
                     step_crop_src_dim=step_crop_src_dim,
                     step_remapped_lines=step_remapped_lines,
@@ -7394,7 +7559,7 @@ class QwenDirectLiveAgent:
                     nonlocal overlay_draw_canvas_guard_retries, own_floating_window_retries
                     nonlocal consecutive_stale_click_vetoes
                     nonlocal turn_recipient_typed, turn_recipient_selected
-                    nonlocal sticky_roi_no_change_streak
+                    nonlocal sticky_roi_no_change_streak, last_step_dead_click
                     nonlocal needs_hires_done_verify, done_hires_verify_used, last_mutating_point, last_roi_region
                     for ev in events:
                         if control != "continue" or self._cancel_event.is_set():
@@ -8423,6 +8588,14 @@ class QwenDirectLiveAgent:
                                 and self._can_native_roi()
                             ):
                                 click_pt = (int(cmd.args["x"]), int(cmd.args["y"]))
+                                _record_non_responsive_point(
+                                    non_responsive_points,
+                                    click_pt[0],
+                                    click_pt[1],
+                                    source="no_visual_change",
+                                    anchor_luma=frame_tile_grid_luma(raw_frame),
+                                )
+                                last_step_dead_click = True
                                 if not step_crop_active:
                                     next_tier = "inspect"
                                     next_inspect_src = "click_loop"
@@ -8435,29 +8608,53 @@ class QwenDirectLiveAgent:
                                         funnel_level=1,
                                     )
                                     input_hint = _ROI_AUTO_FOCUS_HINT
-                                elif (
-                                    step_crop_region is not None
-                                    and len(viewport_stack) < 2
-                                    and sticky_roi_no_change_streak < _MAX_STICKY_ROI_NO_CHANGE_STREAK
-                                ):
-                                    phys_w, phys_h = self._physical_surface_size(raw_frame)
-                                    drill_region = compute_funnel_drill_region_norm(
-                                        phys_w, phys_h, click_pt, step_crop_region
-                                    )
-                                    if drill_region[2] < math.floor(step_crop_region[2]) or drill_region[
-                                        3
-                                    ] < math.floor(step_crop_region[3]):
-                                        viewport_stack.append(_freeze_crop_region(step_crop_region))
-                                        next_tier = "inspect"
-                                        next_inspect_src = "click_loop"
-                                        roi_origin_global_point = None
-                                        roi_echo_retries = 0
-                                        sticky_roi_no_change_streak += 1
-                                        next_inspect_roi = _InspectROIRequest(
-                                            exact_region=drill_region,
-                                            funnel_level=max(2, len(viewport_stack)),
+                                else:
+                                    # Model-owned L1 viewport: on a 1st no-change click in L1, stay in crisp L1
+                                    # with exact local dead-click coordinates instead of hijacking into L2.
+                                    # Only assist with a one-shot L1->L2 drill when the model retries the exact
+                                    # same missed spot (`prior_zone.hits >= 1`) and context width/height stay healthy.
+                                    prior_zone = progress._find_zone(click_pt, (raw_frame.width, raw_frame.height))
+                                    same_spot_retry = prior_zone is not None and prior_zone.hits >= 1
+                                    if (
+                                        same_spot_retry
+                                        and step_crop_region is not None
+                                        and len(viewport_stack) < 2
+                                        and sticky_roi_no_change_streak <= 1
+                                    ):
+                                        phys_w, phys_h = self._physical_surface_size(raw_frame)
+                                        drill_region = compute_funnel_drill_region_norm(
+                                            phys_w, phys_h, click_pt, step_crop_region
                                         )
-                                        input_hint = _ROI_AUTO_FOCUS_HINT
+                                        preserves_context = (
+                                            drill_region[2] >= 200
+                                            and drill_region[3] >= 200
+                                            and (drill_region[2] / max(1.0, float(step_crop_region[2]))) >= 0.40
+                                            and (drill_region[3] / max(1.0, float(step_crop_region[3]))) >= 0.40
+                                        )
+                                        if preserves_context and (
+                                            drill_region[2] < math.floor(step_crop_region[2])
+                                            or drill_region[3] < math.floor(step_crop_region[3])
+                                        ):
+                                            parent_box = (
+                                                step_requested_region
+                                                if step_requested_region is not None
+                                                else _freeze_crop_region(step_crop_region)
+                                            )
+                                            viewport_stack.append(parent_box)
+                                            next_tier = "inspect"
+                                            next_inspect_src = "click_loop"
+                                            roi_origin_global_point = None
+                                            roi_echo_retries = 0
+                                            sticky_roi_no_change_streak += 1
+                                            next_inspect_roi = _InspectROIRequest(
+                                                exact_region=drill_region,
+                                                funnel_level=max(2, len(viewport_stack)),
+                                            )
+                                            input_hint = _ROI_LOCAL_NO_CHANGE_HINT
+                                        else:
+                                            input_hint = _ROI_LOCAL_NO_CHANGE_HINT
+                                    else:
+                                        input_hint = _ROI_LOCAL_NO_CHANGE_HINT
                         elif control == "observe" and rcpt == "target_not_frontmost":
                             input_hint = (
                                 "先前打开的目标应用当前已不在前台，未发送操作。"
@@ -8706,6 +8903,8 @@ class QwenDirectLiveAgent:
                                         funnel_level=max(1, len(viewport_stack)),
                                         returning_to_parent=True,
                                     )
+                                    if step_inspect_src == "click_loop" or sticky_roi_no_change_streak > 0:
+                                        input_hint = _ROI_RETURN_PARENT_NO_CHANGE_HINT
                                 else:
                                     last_roi_region = None
                                     next_inspect_roi = None
@@ -8738,21 +8937,26 @@ class QwenDirectLiveAgent:
                             self.flywheel.record_image("view", turn_rec.step_id, raw_frame.seq, scaled.jpeg)
                     self._trace("model_start", step=turn_rec.step_id, frame_seq=raw_frame.seq)
                     if self.replay:
-                        self.replay.detail(
-                            "context",
-                            mode=self.s.mode,
-                            tier=step_tier,
-                            width=scaled.width if scaled is not None else 0,
-                            height=scaled.height if scaled is not None else 0,
-                            source_width=raw_frame.width,
-                            source_height=raw_frame.height,
-                            display=raw_frame.meta.get("display"),
-                            cursor=cursor_norm,
-                            compactions=self.context.compactions,
-                            previous=last_receipt if not last_receipt.startswith("error:") else "error",
-                            prestreamed=step_prestreamed,
-                            has_voice=bool(step_pcm),
-                        )
+                        context_detail: dict[str, Any] = {
+                            "mode": self.s.mode,
+                            "tier": step_tier,
+                            "inspect_src": step_inspect_src,
+                            "width": scaled.width if scaled is not None else 0,
+                            "height": scaled.height if scaled is not None else 0,
+                            "source_width": raw_frame.width,
+                            "source_height": raw_frame.height,
+                            "display": raw_frame.meta.get("display"),
+                            "cursor": cursor_norm,
+                            "compactions": self.context.compactions,
+                            "previous": last_receipt if not last_receipt.startswith("error:") else "error",
+                            "prestreamed": step_prestreamed,
+                            "has_voice": bool(step_pcm),
+                        }
+                        if step_crop_region is not None:
+                            context_detail["crop_region"] = [round(float(v), 2) for v in step_crop_region]
+                        if isinstance(self.adapter, QwenRealtimeAdapter):
+                            context_detail["ws_history"] = self.adapter.ws_history_summary()
+                        self.replay.detail("context", **context_detail)
                     started = time.monotonic()
                     step_clock_marks["submit"] = started
                     turn_ws = (
@@ -9401,21 +9605,49 @@ class QwenDirectLiveAgent:
                 terminal = control in ("done", "asked", "cancelled", "failed", "blocked")
 
                 tel = self.adapter.last_telemetry
+                step_ws_rolled_back_ids: list[str] = []
+                is_pre_click_roi_intercept = (
+                    not tel.error
+                    and not tel.cancelled
+                    and control == "inspect"
+                    and next_inspect_src == "pre_click_roi"
+                    and bool(executed)
+                    and all(
+                        entry.endswith(
+                            (
+                                "click->scheduled_inspect",
+                                "double_click->scheduled_inspect",
+                                "right_click->scheduled_inspect",
+                            )
+                        )
+                        for entry in executed
+                    )
+                )
+                if is_pre_click_roi_intercept and isinstance(self.adapter, QwenRealtimeAdapter):
+                    with suppress(Exception):
+                        step_ws_rolled_back_ids = await self.adapter.discard_last_output()
                 if self.replay:
-                    self.replay.detail(
-                        "model_end",
-                        output="".join(raw_chunks),
-                        error=tel.error
+                    model_end_detail: dict[str, Any] = {
+                        "output": "".join(raw_chunks),
+                        "error": tel.error
                         if tel.error
                         in ("realtime_timeout", "response_cancelled", "response_incomplete", "response_failed")
                         else ("provider_error" if tel.error else ""),
-                        input_tokens=tel.input_tokens,
-                        output_tokens=tel.output_tokens,
-                        audio_tokens=tel.audio_tokens,
-                        image_tokens=tel.image_tokens,
-                        cached_tokens=tel.cached_tokens,
-                        cancelled=tel.cancelled,
-                    )
+                        "ttft_ms": round(tel.ttft_ms, 1),
+                        "decode_ms": round(tel.decode_ms, 1),
+                        "total_ms": round(tel.total_ms, 1),
+                        "input_tokens": tel.input_tokens,
+                        "output_tokens": tel.output_tokens,
+                        "audio_tokens": tel.audio_tokens,
+                        "image_tokens": tel.image_tokens,
+                        "cached_tokens": tel.cached_tokens,
+                        "cancelled": tel.cancelled,
+                    }
+                    if parser.thoughts:
+                        model_end_detail["thoughts"] = list(parser.thoughts)
+                    if step_ws_rolled_back_ids:
+                        model_end_detail["ws_rollback_ids"] = list(step_ws_rolled_back_ids)
+                    self.replay.detail("model_end", **model_end_detail)
                 if (
                     (step_pcm or (text_input and index == 0))
                     and control != "failed"
@@ -9529,6 +9761,7 @@ class QwenDirectLiveAgent:
                         else:
                             await self.adapter.retire_socket(preserve_goal=True)
                 raw_text = "".join(raw_chunks)
+                no_command_retry_kind = ""
                 if not executed and not tel.error and not tel.cancelled and not self._cancel_event.is_set():
                     reply = plain_reply(raw_text)
                     turn_acted = (
@@ -9555,28 +9788,90 @@ class QwenDirectLiveAgent:
                         control = "asked"
                         terminal = True
                     elif not terminal and (bool(text_input) or bool(voice_goal) or bool(local_transcript) or index > 0):
-                        if self._empty_step_retries < 1 and (
-                            self.max_steps <= 0
-                            or (
-                                action_steps + 1 < self.max_steps
-                                and index + 1 < self.max_steps + self.max_observe_steps
+                        if (
+                            self._empty_step_retries < 1
+                            and turn_empty_retries < 3
+                            and (
+                                self.max_steps <= 0
+                                or (
+                                    action_steps + 1 < self.max_steps
+                                    and index + 1 < self.max_steps + self.max_observe_steps
+                                )
                             )
                         ):
                             self._empty_step_retries += 1
+                            turn_empty_retries += 1
                             executed.append("no_command_retry")
-                            input_hint = (
-                                "上一轮未输出有效操作或总结，请结合最新画面直接输出单行操作指令，"
-                                "或用 ask / done 说明原因。"
-                            )
+                            raw_lower = raw_text.lower()
+                            if "<tool_call" in raw_lower or "<function" in raw_lower:
+                                no_command_retry_kind = "xml"
+                                input_hint = (
+                                    "上一轮输出了 XML 标签、未输出有效操作，系统不接受 XML！"
+                                    "本轮直接省略 think 和任何 XML 标签，单独输出一行原始纯文本命令"
+                                    "（如 click X Y、type 文字、key 快捷键、open 应用名、inspect、ask 或 done）。"
+                                )
+                            elif parser.thoughts:
+                                no_command_retry_kind = "think_only"
+                                input_hint = (
+                                    "上一轮仅输出了 think 思考行、未输出有效操作！"
+                                    "本轮直接省略 think，单独输出一行有效纯文本命令"
+                                    "（如 click X Y、type 文字、key 快捷键、open 应用名、inspect、ask 或 done），"
+                                    "严禁只输出 think 或 XML。"
+                                )
+                            else:
+                                no_command_retry_kind = "other"
+                                input_hint = (
+                                    "上一轮未输出有效操作或总结，请结合最新画面省略 think，直接输出单行纯文本命令，"
+                                    "或用 ask / done 说明原因。"
+                                )
+                            discard_fn = getattr(self.adapter, "discard_last_output", None)
+                            if callable(discard_fn):
+                                with suppress(Exception):
+                                    rb_ids = await discard_fn()
+                                    if rb_ids:
+                                        step_ws_rolled_back_ids.extend(rb_ids)
+                                        if self.replay:
+                                            self.replay.detail(
+                                                "ws_rollback",
+                                                reason=no_command_retry_kind,
+                                                ws_rollback_ids=list(rb_ids),
+                                            )
                             control = "observe"
                         else:
+                            discard_fn = getattr(self.adapter, "discard_last_output", None)
+                            if callable(discard_fn):
+                                with suppress(Exception):
+                                    rb_ids = await discard_fn()
+                                    if rb_ids:
+                                        step_ws_rolled_back_ids.extend(rb_ids)
+                                        if self.replay:
+                                            self.replay.detail(
+                                                "ws_rollback",
+                                                reason="no_command_fallback",
+                                                ws_rollback_ids=list(rb_ids),
+                                            )
                             await self._emit_reply(
                                 "未能识别有效操作，请查看当前画面或换种说法重试。", text_input=text_input
                             )
+                elif executed and not all(
+                    r == "no_command_retry" or r.endswith("->no_command_retry") for r in executed
+                ):
+                    self._empty_step_retries = 0
                 last_receipt = "; ".join(executed) or (f"error:{tel.error}" if tel.error else "no_command")
-                archived_reply = (
-                    "\n".join(step_remapped_lines) if (step_crop_active and step_remapped_lines) else raw_text
-                )
+                if is_pre_click_roi_intercept:
+                    archived_reply = "[pre_click_roi: 仅自动聚焦高清视图，未执行点击]"
+                elif no_command_retry_kind:
+                    archived_reply = f"[no_command_retry:{no_command_retry_kind}: 上一步未输出可执行命令，已撤回重试]"
+                else:
+                    clean_raw_reply = strip_think_lines(raw_text)
+                    if step_crop_active and step_remapped_lines:
+                        archived_reply = "\n".join(step_remapped_lines)
+                    elif clean_raw_reply:
+                        archived_reply = clean_raw_reply
+                    elif parser.thoughts:
+                        archived_reply = "[no_command: 仅输出内部思考，未执行操作]"
+                    else:
+                        archived_reply = raw_text
                 if check_voice and self._voice_question:
                     archived_reply = self._voice_question
                 self.context.queue_turn(turn_rec, archived_reply, last_receipt, generation=_turn_write_gen())
@@ -9621,8 +9916,12 @@ class QwenDirectLiveAgent:
                     step_trace_fields["downgraded"] = 1
                 if step_crop_active:
                     step_trace_fields["roi"] = 1
+                if parser.thoughts:
+                    step_trace_fields["think_n"] = len(parser.thoughts)
                 if tel.ttft_ms > 0:
                     step_trace_fields["ttft_ms"] = round(tel.ttft_ms)
+                if tel.decode_ms > 0:
+                    step_trace_fields["decode_ms"] = round(tel.decode_ms)
                 if tel.input_tokens > 0:
                     step_trace_fields["in_tok"] = tel.input_tokens
                 if tel.output_tokens > 0:
@@ -9650,7 +9949,7 @@ class QwenDirectLiveAgent:
                     or (
                         control == "observe"
                         and bool(executed)
-                        and all(r.endswith("->no_command_retry") for r in executed)
+                        and all(r == "no_command_retry" or r.endswith("->no_command_retry") for r in executed)
                     )
                     or (control == "observe" and bool(step_verbs) and all(v in _VFS_READ_VERBS for v in step_verbs))
                 )
@@ -9753,6 +10052,14 @@ class QwenDirectLiveAgent:
                         )
                     )
                 )
+                if (
+                    step_page_changed
+                    or (last_action is not None and last_action.verb == "open")
+                    or (after_frame is not None and self._has_large_screen_change(raw_frame, after_frame))
+                ):
+                    non_responsive_points.clear()
+                elif after_frame is not None and non_responsive_points:
+                    _prune_changed_non_responsive_points(non_responsive_points, frame_tile_grid_luma(after_frame))
                 if click_loop_pending_in_roi and not step_hard_reset:
                     # Keep funnel convergence monotonic inside native ROI (L1->L2 or stay in L2)
                     # instead of kicking back out to a blurry L0 fullscreen inspect.
@@ -9778,19 +10085,17 @@ class QwenDirectLiveAgent:
                         last_roi_region = None
                         last_mutating_point = None
                     elif (
-                        step_transient_retry
+                        no_command_retry_kind
                         and native_roi_frame is not None
                         and (step_crop_region is not None or step_requested_region is not None)
                         and self._can_native_roi()
-                        and last_action is not None
-                        and last_action.verb in _STICKY_ROI_VERBS
-                        and sticky_roi_steps < _MAX_STICKY_ROI_STEPS
-                        and sticky_roi_no_change_streak < _MAX_STICKY_ROI_NO_CHANGE_STREAK
                     ):
+                        # Keep the exact crisp ROI across a think-only / malformed no_command_retry
+                        # so the retried step does not get kicked back to blurry L0 fullscreen.
                         retry_reg = (
-                            _freeze_crop_region(step_crop_region)
-                            if step_crop_region is not None
-                            else step_requested_region
+                            step_requested_region
+                            if step_requested_region is not None
+                            else _freeze_crop_region(step_crop_region)
                         )
                         next_tier = "inspect"
                         next_inspect_src = "sticky_roi"
@@ -9798,9 +10103,32 @@ class QwenDirectLiveAgent:
                             exact_region=retry_reg,
                             sticky=True,
                             funnel_level=max(1, len(viewport_stack)),
+                            window_snap=step_l1_window_snapped,
+                        )
+                    elif (
+                        step_transient_retry
+                        and native_roi_frame is not None
+                        and (step_crop_region is not None or step_requested_region is not None)
+                        and self._can_native_roi()
+                        and last_action is not None
+                        and last_action.verb in _STICKY_ROI_VERBS
+                        and sticky_roi_steps < _MAX_STICKY_ROI_STEPS
+                        and sticky_roi_no_change_streak <= _MAX_STICKY_ROI_NO_CHANGE_STREAK
+                    ):
+                        retry_reg = (
+                            step_requested_region
+                            if step_requested_region is not None
+                            else _freeze_crop_region(step_crop_region)
+                        )
+                        next_tier = "inspect"
+                        next_inspect_src = "sticky_roi"
+                        next_inspect_roi = _InspectROIRequest(
+                            exact_region=retry_reg,
+                            sticky=True,
+                            funnel_level=max(1, len(viewport_stack)),
+                            window_snap=step_l1_window_snapped,
                         )
                         sticky_roi_steps += 1
-                        sticky_roi_no_change_streak += 1
                     elif has_saved_parent and not step_no_visual_change:
                         sticky_roi_steps = 0
                         sticky_roi_no_change_streak = 0
@@ -9841,7 +10169,11 @@ class QwenDirectLiveAgent:
                             )
                         else:
                             next_inspect_roi = _InspectROIRequest(
-                                exact_region=_freeze_crop_region(step_crop_region),
+                                exact_region=(
+                                    step_requested_region
+                                    if step_requested_region is not None
+                                    else _freeze_crop_region(step_crop_region)
+                                ),
                                 sticky=True,
                                 funnel_level=max(1, len(viewport_stack)),
                                 window_snap=step_l1_window_snapped,
@@ -9856,7 +10188,9 @@ class QwenDirectLiveAgent:
                         sticky_roi_no_change_streak = 0
                 elif next_inspect_roi is None or not next_inspect_roi.sticky:
                     sticky_roi_steps = 0
-                    if next_inspect_src != "click_loop":
+                    if next_inspect_src != "click_loop" and not (
+                        next_inspect_roi is not None and next_inspect_roi.returning_to_parent
+                    ):
                         sticky_roi_no_change_streak = 0
                     if not step_crop_active and next_tier != "inspect":
                         viewport_stack.clear()

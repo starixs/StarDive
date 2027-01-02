@@ -1281,3 +1281,269 @@ def test_case1_note_vfs_and_case3_page_change_clear_small_click_trail_and_locali
     )
     assert v_wait.progressed
     assert len(prog._small_click_trail) == 0 and prog.consecutive_localized_clicks == 0
+
+
+def test_2d_localized_progress_abstraction_across_10_diverse_scenarios():
+    """Verify the 2D (Spatial Click Novelty x Persistent State Expansion) abstraction across
+    10 diverse realistic PIL-rendered scenarios to guarantee zero overfitting:
+      - Genuine multi-point persistent progress (Gomoku 35 moves, 24 checkboxes, 25 canvas nodes,
+        20 chess piece moves) NEVER falsely triggers `localized_click_thrash`.
+      - Non-expanding / repetitive local thrashing (18-row transient highlight wandering,
+        fixed-display calculator hammering, same-button stepper bar growth, non-periodic 4-box
+        toggling, top-bar clock jitter + transient toast, occupied-stone zero-change clicks)
+        ALL continue to trigger Watchdog / halt cleanly.
+    """
+    from io import BytesIO
+
+    from PIL import Image, ImageDraw
+
+    from freefall.stardive.vision import TileDiffDetector
+
+    _det = TileDiffDetector()
+
+    def _encode_and_grids(im: Image.Image) -> tuple[bytes, bytes, bytes]:
+        buf = BytesIO()
+        im.save(buf, format="JPEG", quality=80)
+        jpeg = buf.getvalue()
+        return jpeg, _det._luma_grid(jpeg), _det._rgb_grid(jpeg)
+
+    def _step(
+        prog: TaskProgress,
+        prev: tuple[bytes, bytes, bytes],
+        nxt: tuple[bytes, bytes, bytes],
+        pt: tuple[int, int],
+        *,
+        page_key: tuple[str, str],
+        receipt: str = "click->dispatched_check_new_frame",
+        verified_pixel_change: bool = True,
+    ):
+        return prog.evaluate_step(
+            verbs=["click"],
+            receipts=[receipt],
+            before_jpeg=prev[0],
+            after_jpeg=nxt[0],
+            before_luma=prev[1],
+            after_luma=nxt[1],
+            before_rgb=prev[2],
+            after_rgb=nxt[2],
+            page_key=page_key,
+            verified_pixel_change=verified_pixel_change,
+            click_points=[pt],
+            click_frame_size=(1024, 640),
+        )
+
+    # --- 1. Gomoku 35-move match (sparse early + dense mid/late game) -> MUST progress 35/35! ---
+    board_img = Image.new("RGB", (1024, 640), (218, 178, 114))
+    draw = ImageDraw.Draw(board_img)
+    for g in range(15):
+        gx = 240 + g * 38
+        gy = 60 + g * 38
+        draw.line([(gx, 60), (gx, 60 + 14 * 38)], fill=(60, 45, 25), width=2)
+        draw.line([(240, gy), (240 + 14 * 38, gy)], fill=(60, 45, 25), width=2)
+    prog_go = TaskProgress(stall_limit=5.0)
+    prev = _encode_and_grids(board_img)
+    prog_go.seed_initial_state(prev[0], frame_luma=prev[1], frame_rgb=prev[2], page_key=("Gomoku", "Board"))
+    # Generate 35 spiral/grid pairs (black player stone + AI white counter-stone).
+    coords = [(r, c) for r in range(1, 14) for c in range(1, 14)]
+    for move in range(35):
+        r1, c1 = coords[move * 2]
+        r2, c2 = coords[move * 2 + 1]
+        x1, y1 = 240 + c1 * 38, 60 + r1 * 38
+        x2, y2 = 240 + c2 * 38, 60 + r2 * 38
+        draw.ellipse([x1 - 15, y1 - 15, x1 + 15, y1 + 15], fill=(18, 18, 22))
+        draw.ellipse([x2 - 15, y2 - 15, x2 + 15, y2 + 15], fill=(246, 246, 248), outline=(40, 40, 40))
+        nxt = _encode_and_grids(board_img)
+        pt_norm = (round(x1 * 1000 / 1024), round(y1 * 1000 / 640))
+        v = _step(prog_go, prev, nxt, pt_norm, page_key=("Gomoku", "Board"))
+        assert v.progressed and not v.should_halt, f"Gomoku move {move + 1} falsely stalled: {v}"
+        prev = nxt
+
+    # --- 2. 24-item multi-column checklist (small 14x14px checkboxes) -> MUST progress 24/24! ---
+    chk_img = Image.new("RGB", (1024, 640), (248, 250, 252))
+    draw = ImageDraw.Draw(chk_img)
+    boxes = [(120 + (i // 12) * 420, 70 + (i % 12) * 44) for i in range(24)]
+    for bx, by in boxes:
+        draw.rectangle([bx, by, bx + 16, by + 16], outline=(120, 130, 145), width=2)
+    prog_chk = TaskProgress(stall_limit=5.0)
+    prev = _encode_and_grids(chk_img)
+    prog_chk.seed_initial_state(prev[0], frame_luma=prev[1], frame_rgb=prev[2], page_key=("FormApp", "Checklist"))
+    for i, (bx, by) in enumerate(boxes):
+        draw.rectangle([bx + 1, by + 1, bx + 15, by + 15], fill=(29, 78, 216))
+        nxt = _encode_and_grids(chk_img)
+        pt_norm = (round((bx + 8) * 1000 / 1024), round((by + 8) * 1000 / 640))
+        v = _step(prog_chk, prev, nxt, pt_norm, page_key=("FormApp", "Checklist"))
+        assert v.progressed and not v.should_halt, f"Checklist item {i + 1} falsely stalled: {v}"
+        prev = nxt
+
+    # --- 3. Diagram canvas placing 25 distinct nodes -> MUST progress 25/25! ---
+    cvs_img = Image.new("RGB", (1024, 640), (255, 255, 255))
+    draw = ImageDraw.Draw(cvs_img)
+    prog_cvs = TaskProgress(stall_limit=5.0)
+    prev = _encode_and_grids(cvs_img)
+    prog_cvs.seed_initial_state(prev[0], frame_luma=prev[1], frame_rgb=prev[2], page_key=("Canvas", "Diagram"))
+    for i in range(25):
+        cx = 110 + (i % 5) * 190
+        cy = 90 + (i // 5) * 110
+        draw.rounded_rectangle(
+            [cx - 28, cy - 16, cx + 28, cy + 16], radius=6, fill=(56, 189, 248), outline=(14, 116, 144)
+        )
+        nxt = _encode_and_grids(cvs_img)
+        pt_norm = (round(cx * 1000 / 1024), round(cy * 1000 / 640))
+        v = _step(prog_cvs, prev, nxt, pt_norm, page_key=("Canvas", "Diagram"))
+        assert v.progressed and not v.should_halt, f"Canvas node {i + 1} falsely stalled: {v}"
+        prev = nxt
+
+    # --- 4. Chess/Checkers piece relocation (source clears, dest fills) -> MUST progress 20/20! ---
+    ch_img = Image.new("RGB", (1024, 640), (235, 236, 208))
+    draw = ImageDraw.Draw(ch_img)
+    # Initial pieces on rows 0..1 and 6..7 of an 8x8 board (cell 64px)
+    pieces = [(r, c) for r in (0, 1, 6, 7) for c in range(8)]
+    for r, c in pieces:
+        px, py = 256 + c * 64 + 32, 64 + r * 64 + 32
+        col = (30, 30, 35) if r < 2 else (190, 40, 40)
+        draw.ellipse([px - 20, py - 20, px + 20, py + 20], fill=col)
+    prog_ch = TaskProgress(stall_limit=5.0)
+    prev = _encode_and_grids(ch_img)
+    prog_ch.seed_initial_state(prev[0], frame_luma=prev[1], frame_rgb=prev[2], page_key=("Chess", "Match"))
+    for mv in range(20):
+        src_r, src_c = (1 if mv % 2 == 0 else 6), (mv // 2) % 8
+        dst_r, dst_c = (2 + (mv // 16) if mv % 2 == 0 else 5 - (mv // 16)), (mv // 2) % 8
+        if mv >= 16:
+            src_r = 2 if mv % 2 == 0 else 5
+            dst_r = 3 if mv % 2 == 0 else 4
+        sx, sy = 256 + src_c * 64 + 32, 64 + src_r * 64 + 32
+        dx, dy = 256 + dst_c * 64 + 32, 64 + dst_r * 64 + 32
+        draw.rectangle([sx - 24, sy - 24, sx + 24, sy + 24], fill=(235, 236, 208))
+        col = (30, 30, 35) if mv % 2 == 0 else (190, 40, 40)
+        draw.ellipse([dx - 20, dy - 20, dx + 20, dy + 20], fill=col)
+        nxt = _encode_and_grids(ch_img)
+        pt_norm = (round(dx * 1000 / 1024), round(dy * 1000 / 640))
+        v = _step(prog_ch, prev, nxt, pt_norm, page_key=("Chess", "Match"))
+        assert v.progressed and not v.should_halt, f"Chess move {mv + 1} falsely stalled: {v}"
+        prev = nxt
+
+    # --- 5. NEGATIVE: Transient list-highlight wandering (Row 1 -> Row 18, no persistent change!) -> MUST HALT! ---
+    list_base = Image.new("RGB", (1024, 640), (250, 250, 252))
+    prog_list = TaskProgress(stall_limit=5.0)
+    prev = _encode_and_grids(list_base)
+    prog_list.seed_initial_state(prev[0], frame_luma=prev[1], frame_rgb=prev[2], page_key=("ListApp", "Items"))
+    halted_list = None
+    for i in range(22):
+        im = list_base.copy()
+        ry = 70 + (i % 11) * 44
+        rx = 120 + (i // 11) * 420
+        ImageDraw.Draw(im).rectangle([rx, ry, rx + 220, ry + 26], fill=(59, 130, 246))
+        nxt = _encode_and_grids(im)
+        pt_norm = (round((rx + 80) * 1000 / 1024), round((ry + 13) * 1000 / 640))
+        v = _step(prog_list, prev, nxt, pt_norm, page_key=("ListApp", "Items"))
+        prev = nxt
+        if v.should_halt:
+            halted_list = v
+            break
+    assert halted_list is not None and halted_list.halt_reason == "localized_click_thrash", halted_list
+
+    # --- 6. NEGATIVE: Fixed-display calculator blind hammering (distinct keys, fixed display box) -> MUST HALT! ---
+    calc_base = Image.new("RGB", (1024, 640), (42, 44, 50))
+    prog_calc = TaskProgress(stall_limit=5.0)
+    prev = _encode_and_grids(calc_base)
+    prog_calc.seed_initial_state(prev[0], frame_luma=prev[1], frame_rgb=prev[2], page_key=("Calc", "Main"))
+    halted_calc = None
+    for i in range(24):
+        im = calc_base.copy()
+        # Display stays strictly inside the same compact 1-line region [400, 140, 520, 170]
+        ImageDraw.Draw(im).rectangle([400, 140, 520, 170], fill=(220, (140 + i * 19) % 255, (90 + i * 31) % 255))
+        nxt = _encode_and_grids(im)
+        kx = 380 + (i % 5) * 48
+        ky = 220 + ((i // 5) % 4) * 52
+        pt_norm = (round(kx * 1000 / 1024), round(ky * 1000 / 640))
+        v = _step(prog_calc, prev, nxt, pt_norm, page_key=("Calc", "Main"))
+        prev = nxt
+        if v.should_halt:
+            halted_calc = v
+            break
+    assert halted_calc is not None and halted_calc.should_halt, halted_calc
+
+    # --- 7. NEGATIVE: Same-button stepper hammering even while a bar visually expands -> MUST HALT! ---
+    bar_img = Image.new("RGB", (1024, 640), (36, 38, 44))
+    bar_draw = ImageDraw.Draw(bar_img)
+    prog_bar = TaskProgress(stall_limit=5.0)
+    prev = _encode_and_grids(bar_img)
+    prog_bar.seed_initial_state(prev[0], frame_luma=prev[1], frame_rgb=prev[2], page_key=("Stepper", "Main"))
+    halted_bar = None
+    for i in range(18):
+        bar_draw.rectangle([100 + i * 36, 200, 134 + i * 36, 232], fill=(34, 197, 94))
+        nxt = _encode_and_grids(bar_img)
+        v = _step(prog_bar, prev, nxt, (500, 500), page_key=("Stepper", "Main"))
+        prev = nxt
+        if v.should_halt:
+            halted_bar = v
+            break
+    assert halted_bar is not None and halted_bar.should_halt, halted_bar
+
+    # --- 8. NEGATIVE: Non-periodic 4-checkbox toggle thrashing -> MUST HALT! ---
+    tog_base = Image.new("RGB", (1024, 640), (245, 245, 248))
+    prog_tog = TaskProgress(stall_limit=5.0)
+    prev = _encode_and_grids(tog_base)
+    prog_tog.seed_initial_state(prev[0], frame_luma=prev[1], frame_rgb=prev[2], page_key=("Toggle", "Prefs"))
+    tog_pts = [(200, 200), (200, 280), (200, 360), (200, 440)]
+    order = [0, 1, 2, 3, 1, 0, 3, 2, 0, 2, 1, 3, 2, 0, 3, 1, 1, 2, 0, 3, 3, 1]
+    states = [False, False, False, False]
+    halted_tog = None
+    for idx in order:
+        states[idx] = not states[idx]
+        im = tog_base.copy()
+        dr = ImageDraw.Draw(im)
+        for j, on in enumerate(states):
+            if on:
+                tx, ty = tog_pts[j]
+                dr.rectangle([tx, ty, tx + 22, ty + 22], fill=(37, 99, 235))
+        nxt = _encode_and_grids(im)
+        tx, ty = tog_pts[idx]
+        v = _step(prog_tog, prev, nxt, (round(tx * 1000 / 1024), round(ty * 1000 / 640)), page_key=("Toggle", "Prefs"))
+        prev = nxt
+        if v.should_halt:
+            halted_tog = v
+            break
+    assert halted_tog is not None and halted_tog.should_halt, halted_tog
+
+    # --- 9. NEGATIVE: Top-bar clock jitter + transient toast wandering -> MUST HALT! ---
+    clk_base = Image.new("RGB", (1024, 640), (240, 242, 246))
+    prog_clk = TaskProgress(stall_limit=5.0)
+    prev = _encode_and_grids(clk_base)
+    prog_clk.seed_initial_state(prev[0], frame_luma=prev[1], frame_rgb=prev[2], page_key=("ClockApp", "Main"))
+    halted_clk = None
+    for i in range(22):
+        im = clk_base.copy()
+        dr = ImageDraw.Draw(im)
+        # Top-right menu bar clock ticks across top corner (row 0, cols 28..31 -> x in [896..1024], y in [0..20])
+        dr.rectangle([900, 0, 900 + min(120, (i + 1) * 6), 18], fill=(20, 20, 25))
+        # Fixed transient toast at bottom
+        dr.rectangle([420, 560, 520, 588], fill=(30, (60 + i * 23) % 255, 80))
+        nxt = _encode_and_grids(im)
+        pt_norm = (150 + (i % 7) * 110, 220 + (i // 7) * 120)
+        v = _step(prog_clk, prev, nxt, pt_norm, page_key=("ClockApp", "Main"))
+        prev = nxt
+        if v.should_halt:
+            halted_clk = v
+            break
+    assert halted_clk is not None and halted_clk.should_halt, halted_clk
+
+    # --- 10. NEGATIVE: Clicking occupied Gomoku stones (zero visual change) -> MUST HALT promptly! ---
+    prog_dead = TaskProgress(stall_limit=5.0)
+    prev = _encode_and_grids(board_img)
+    prog_dead.seed_initial_state(prev[0], frame_luma=prev[1], frame_rgb=prev[2], page_key=("Gomoku", "Board"))
+    halted_dead = None
+    for i in range(8):
+        v = _step(
+            prog_dead,
+            prev,
+            prev,
+            (300 + i * 60, 300 + (i % 3) * 60),
+            page_key=("Gomoku", "Board"),
+            receipt="click->dispatched_no_visual_change",
+            verified_pixel_change=False,
+        )
+        if v.should_halt:
+            halted_dead = v
+            break
+    assert halted_dead is not None and halted_dead.should_halt and halted_dead.halt_reason == "no_progress"
