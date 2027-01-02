@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import ssl as _ssl
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Literal
@@ -144,6 +144,15 @@ def _proxy_fingerprint() -> int:
 
 _closing: set[asyncio.Task[None]] = set()
 _READ_CANCELLED = "stardive.read_cancelled"
+# Another idle connection from the same pool can be stale too. A connect
+# failure or waiting for a pool slot says nothing about established connections.
+_BROKEN_CONNECTION = (
+    httpx.ReadTimeout,
+    httpx.WriteTimeout,
+    httpx.ReadError,
+    httpx.WriteError,
+    httpx.RemoteProtocolError,
+)
 
 
 def _retire(http: httpx.AsyncClient) -> None:
@@ -195,13 +204,23 @@ class _PooledClient:
         async with self._borrow():
             pass
 
+    async def _send(self, operation: Awaitable[httpx.Response]) -> httpx.Response:
+        owner = self._pool
+        try:
+            return await operation
+        except _BROKEN_CONNECTION:
+            # Do not retry here. The last borrower closes the old client.
+            if self._pool is owner:
+                self._pool = None
+            raise
+
     async def get(self, url: str, **kwargs: Any) -> httpx.Response:
         async with self._borrow() as c:
-            return await c.get(url, **kwargs)
+            return await self._send(c.get(url, **kwargs))
 
     async def post(self, url: str, **kwargs: Any) -> httpx.Response:
         async with self._borrow() as c:
-            return await c.post(url, **kwargs)
+            return await self._send(c.post(url, **kwargs))
 
     @asynccontextmanager
     async def stream(self, method: str, url: str, **kwargs: Any) -> AsyncIterator[httpx.Response]:
@@ -219,6 +238,13 @@ class _PooledClient:
                             self._pool = None
                         cancelled = exc
                         raise
+            except _BROKEN_CONNECTION as exc:
+                # An exception from a different request in the consumer's
+                # async-with body must not retire this stream's healthy client.
+                with suppress(RuntimeError):  # An unbound HTTPX error has no request.
+                    if owner is self._pool and (response is None or exc.request is response.request):
+                        self._pool = None
+                raise
             except asyncio.CancelledError as exc:
                 # An ordinary cancellation propagated after a successful close.
                 if response is None or exc is cancelled:

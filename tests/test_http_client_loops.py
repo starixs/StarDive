@@ -196,6 +196,110 @@ def test_cancelled_error_read_retires_only_its_own_pool(monkeypatch, rotate):
     asyncio.run(asyncio.wait_for(run(), 2))
 
 
+@pytest.mark.parametrize(
+    "method,failure,replace",
+    [
+        ("get", httpx.ReadTimeout, True),
+        ("post", httpx.WriteTimeout, True),
+        ("post", httpx.WriteError, True),
+        ("stream", httpx.ReadError, True),
+        ("stream", httpx.RemoteProtocolError, True),
+        ("get", httpx.ConnectTimeout, False),
+        ("post", httpx.PoolTimeout, False),
+        ("stream", httpx.ConnectError, False),
+    ],
+)
+def test_connection_failure_affects_the_next_call_without_resending(monkeypatch, method, failure, replace):
+    original = httpx.AsyncClient
+    attempts = []
+
+    def make(**kwargs):
+        def reply(request):
+            attempts.append(http)
+            if len(attempts) == 1:
+                raise failure("transport", request=request)
+            return httpx.Response(200)
+
+        http = original(transport=httpx.MockTransport(reply), **kwargs)
+        return http
+
+    monkeypatch.setattr(httpx, "AsyncClient", make)
+
+    async def run():
+        url = "http://127.0.0.1"
+        pooled = client(url)
+        try:
+            with pytest.raises(failure, match="transport"):
+                if method == "stream":
+                    async with pooled.stream("POST", url):
+                        pytest.fail("no headers were returned")
+                else:
+                    await getattr(pooled, method)(url)
+            assert len(attempts) == 1
+            assert (await pooled.get(url)).status_code == 200
+            assert len(attempts) == 2
+            assert (attempts[0] is not attempts[1]) is replace
+        finally:
+            await aclose_all()
+        assert all(http.is_closed for http in attempts)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("rotate_first", [False, True])
+def test_late_stream_error_spares_the_other_borrower_and_the_replacement(monkeypatch, rotate_first):
+    original = httpx.AsyncClient
+    clients = []
+
+    class Body(httpx.AsyncByteStream):
+        def __init__(self, broken):
+            self.broken = broken
+
+        async def __aiter__(self):
+            yield b"first"
+            if self.broken:
+                raise httpx.ReadError("disconnected")
+            yield b"second"
+
+    def make(**kwargs):
+        def reply(request):
+            return httpx.Response(200, stream=Body(request.url.path == "/broken"))
+
+        clients.append(original(transport=httpx.MockTransport(reply), **kwargs))
+        return clients[-1]
+
+    monkeypatch.setattr(httpx, "AsyncClient", make)
+
+    async def run():
+        url = "http://127.0.0.1"
+        pooled = client(url)
+        try:
+            async with pooled.stream("GET", url) as peer:
+                chunks = peer.aiter_bytes()
+                assert await anext(chunks) == b"first"
+                with pytest.raises(httpx.ReadError, match="disconnected"):
+                    async with pooled.stream("POST", url + "/broken") as broken:
+                        if rotate_first:
+                            await pooled.aclose()
+                            await pooled.get(url)
+                        await broken.aread()
+                assert (await pooled.get(url)).status_code == 200
+                assert len(clients) == 2
+                assert not clients[0].is_closed
+                assert [chunk async for chunk in chunks] == [b"second"]
+
+            with pytest.raises(httpx.ReadError, match="unrelated"):
+                async with pooled.stream("GET", url):
+                    raise httpx.ReadError("unrelated", request=httpx.Request("GET", url + "/other"))
+            await pooled.get(url)
+            assert len(clients) == 2
+        finally:
+            await aclose_all()
+        assert all(http.is_closed for http in clients)
+
+    asyncio.run(run())
+
+
 def test_pooled_client_is_not_reused_across_event_loops():
     with ThreadingHTTPServer(("127.0.0.1", 0), _Handler) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
