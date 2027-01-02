@@ -165,31 +165,62 @@ def test_good_hash_replaces_an_older_install(tmp_path, mac_release):
     assert (dest / "StarDive.app" / "Contents" / "Info.plist").exists()
 
 
+@pytest.fixture
+def mac_checksum_check(tmp_path, monkeypatch):
+    """A rejected download must never reach the image tool, even briefly."""
+    if sys.platform not in ("darwin", "linux"):
+        pytest.skip("needs a POSIX shell and an executable stub")
+    release = tmp_path / "release"
+    release.mkdir()
+    (release / DMG).write_bytes(b"unverified download\n")
+    tool = tmp_path / "hdiutil"
+    tool.write_text('#!/bin/sh\necho "$@" >> "$0.called"\nexit 1\n', encoding="utf-8")
+    tool.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    assert shutil.which("hdiutil") == str(tool)
+
+    def check(dest):
+        result = run(
+            tmp_path, release, dest, FREEFALL_OS="Darwin", FREEFALL_ARCH="arm64", FREEFALL_MACOS_VERSION="14.5"
+        )
+        assert not (tmp_path / "hdiutil.called").exists()
+        return result
+
+    return release, check
+
+
 @pytest.mark.parametrize("sums", ["bad", "missing", "malformed"])
-def test_bad_or_missing_hash_installs_nothing(tmp_path, mac_release, sums):
+def test_bad_or_missing_hash_installs_nothing(tmp_path, mac_checksum_check, sums):
+    mac_release, check = mac_checksum_check
     good = sha256(mac_release / DMG)
     if sums == "bad":
         write_sums(mac_release, {DMG: good[:-1] + ("0" if good[-1] != "0" else "1")})
+        reason = "checksum mismatch"
     elif sums == "missing":
         write_sums(mac_release, {"StarDive-other.dmg": good})
+        reason = "is not listed in SHA256SUMS"
     else:
         write_sums(mac_release, {DMG: good[:40]})
+        reason = "malformed line"
     dest = tmp_path / "Apps"
-    r = run(tmp_path, mac_release, dest)
+    r = check(dest)
     assert r.returncode != 0
+    assert reason in r.stderr
     assert "nothing was installed" in r.stderr
     assert not dest.exists() or not any(dest.iterdir())
     assert not mounted(tmp_path) and not leftovers(tmp_path)
 
 
-def test_bad_hash_keeps_the_existing_install(tmp_path, mac_release):
+def test_bad_hash_keeps_the_existing_install(tmp_path, mac_checksum_check):
+    mac_release, check = mac_checksum_check
     write_sums(mac_release, {DMG: "0" * 64})
     dest = tmp_path / "Apps"
     keep = dest / "StarDive.app" / "keep"
     keep.mkdir(parents=True)
-    r = run(tmp_path, mac_release, dest)
+    r = check(dest)
     assert r.returncode != 0 and "checksum mismatch" in r.stderr
     assert keep.exists() and sorted(p.name for p in dest.iterdir()) == ["StarDive.app"]
+    assert not leftovers(tmp_path)
 
 
 def test_missing_release_fails(tmp_path):
