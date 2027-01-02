@@ -2124,12 +2124,20 @@ SENSITIVE_FIELD = re.compile(rf"{_SENSITIVE_LATIN}|{_SENSITIVE_OTHER}|\b(pin|key
 _KNOWN_SCRIPTS = ("LATIN", "CYRILLIC", "ARABIC", "DEVANAGARI", "CJK", "HIRAGANA", "KATAKANA", "HANGUL")
 
 
+def has_sensitive_stem(text: str) -> bool:
+    """Whether any reading names a credential, payment, identity or recovery
+    field. Underscores read as spaces, as in `risky()`, so an accessibility id
+    such as `key_input` or `id_field` cannot hide a word behind a word
+    character that stops a word boundary from matching."""
+    return any(SENSITIVE_FIELD.search(r.replace("_", " ")) for r in readings(text))
+
+
 def fast_name_ok(text: str) -> bool:
     """True only for a field name the fast path understands and that names
     nothing sensitive. Fails closed: digits (OTP boxes such as "Digit 1"),
     fewer than two letters, letters from a script the lists do not cover,
     Latin mixed with Cyrillic or Greek (Сard with a Cyrillic С), a risk word
-    or a sensitive stem in any reading."""
+    or a sensitive stem in any reading (underscores count as spaces)."""
     n = normalize(text)
     letters = [ch for ch in n if ch.isalpha()]
     if len(letters) < 2 or any(unicodedata.category(ch) == "Nd" for ch in n):
@@ -2145,7 +2153,7 @@ def fast_name_ok(text: str) -> bool:
         return False
     if risky(text):
         return False
-    return not any(SENSITIVE_FIELD.search(r) for r in readings(text))
+    return not has_sensitive_stem(text)
 
 
 def plain_line(text: str) -> bool:

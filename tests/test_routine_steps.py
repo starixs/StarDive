@@ -114,6 +114,20 @@ def test_no_credentials_in_the_original_request(monkeypatch):
         assert rec.candidate("done") is None
 
 
+@pytest.mark.parametrize("text", ["search api_key in docs", "open id_field", "search my_id", "open sign_in_page"])
+def test_underscore_separated_credentials_in_the_request_are_never_saved(text):
+    rec = Recording(text, "FixtureApp")
+    rec.acknowledge(command("press #2", BUTTON))
+    assert rec.candidate("done") is None
+
+
+@pytest.mark.parametrize("text", ["search notes_field", "search first_name_field"])
+def test_underscore_separated_ordinary_request_is_saved(text):
+    rec = Recording(text, "FixtureApp")
+    rec.acknowledge(command("press #2", BUTTON))
+    assert rec.candidate("done") is not None
+
+
 @pytest.mark.parametrize(
     "change",
     [dict(action="open"), dict(word=True), dict(word=0), dict(word=9), dict(text="other"), dict(label="Password")],
