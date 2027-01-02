@@ -438,3 +438,21 @@ def test_period_3_and_click_wait_alternating_cycles_halt():
             halted_pw = (i + 1, v.halt_reason)
             break
     assert halted_pw == (10, "action_cycle_loop")
+
+
+def test_focus_mismatch_app_counts_as_replan_not_mutating_stall():
+    """focus_mismatch_app is a zero-delivery replan veto like focus_in_recipient_field."""
+    progress = TaskProgress(stall_limit=5.0)
+    frame = _jpeg(320, 200, (90, 90, 90))
+    verdict = progress.evaluate_step(
+        verbs=["press"],
+        receipts=["press->focus_mismatch_app"],
+        before_jpeg=frame,
+        after_jpeg=frame,
+    )
+    assert verdict.is_observe_only is True
+    assert verdict.progressed is False
+    assert verdict.stall_delta == 0.0
+    assert verdict.should_halt is False
+    assert progress.action_steps == 0
+    assert progress.consecutive_replans == 1

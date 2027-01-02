@@ -163,6 +163,25 @@ def test_format_and_sanitize_enforce_strict_allowlist():
         assert sanitize_agent_trace_line(bad) is None, bad
 
     assert normalize_receipt("wait->waited(312ms,changed)") == "waited"
+    assert normalize_receipt("press->focus_mismatch_app") == "focus_mismatch_app"
+    assert normalize_receipt("focus_mismatch_app") == "focus_mismatch_app"
+
+    focus_line = format_agent_trace(
+        ts="2026-12-25T06:35:13Z",
+        agent="stardive",
+        sid="a1b2c3d4",
+        turn=2,
+        step=6,
+        idx=0,
+        ev="step",
+        verbs=["press"],
+        ctrl="observe",
+        rcpt=["press->focus_mismatch_app"],
+        err="focus_mismatch_app",
+    )
+    assert "rcpt=focus_mismatch_app" in focus_line
+    assert "err=focus_mismatch_app" in focus_line
+    assert sanitize_agent_trace_line(focus_line) == focus_line
     assert normalize_receipt("click->skipped_roi_mutated(diff=18.4)") == "skipped_roi_mutated"
     assert normalize_receipt("load_history->recalled(7)") == "recalled"
     assert normalize_receipt("type->secret payload") == "other"
