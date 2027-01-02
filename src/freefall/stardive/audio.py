@@ -125,9 +125,13 @@ class SpectralSileroVAD:
         self.sample_rate = sample_rate
         self.chunk_ms = chunk_ms
         self.rms_threshold = rms_threshold
-        self.preroll: deque[bytes] = deque(maxlen=preroll_chunks)
+        # The onset packets are speech, even if no earlier audio was requested.
+        if preroll_chunks < 0:
+            raise ValueError("preroll_chunks must be non-negative")
+        self.preroll: deque[bytes] = deque(maxlen=max(1, preroll_chunks, onset_chunks))
         self.onset_chunks = onset_chunks
         self.silence_chunks = max(1, round(silence_ms / chunk_ms))
+        self._silence_limit = self.silence_chunks * (sample_rate * 2 * chunk_ms // 1000)
         self.max_speech_bytes = sample_rate * 2 * max_speech_ms // 1000 if max_speech_ms > 0 else 0
         self.backend = "spectral"
         self._ort_session = None
@@ -136,11 +140,10 @@ class SpectralSileroVAD:
 
         self._active = False
         self._voiced_run = 0
-        self._silence_run = 0
+        self._silence_bytes = 0
         self._noise_floor = rms_threshold * 0.45
         self._buf = bytearray()
-        self._elapsed_ms = 0.0
-        self._utt_start_ms = 0.0
+        self._elapsed_bytes = 0
 
     def _try_load_silero(self, onnx_path: str | Path | None) -> None:
         cand = Path(
@@ -176,6 +179,8 @@ class SpectralSileroVAD:
         return rms if 0.008 <= zcr <= 0.42 and band >= 0.25 else 0.0
 
     def feed(self, chunk: bytes) -> VADUtterance | None:
+        if not chunk:
+            return None
         return self._feed(chunk, self._speech_rms(chunk) > 0)
 
     def feed_with_gate(
@@ -183,12 +188,14 @@ class SpectralSileroVAD:
     ) -> tuple[bool, VADUtterance | None]:
         # One speech decision for interruption and recording. The adaptive
         # floor may not reject the same voice that interrupted the old turn.
+        if not chunk:
+            return False, None
         level = self._speech_rms(chunk, gate.rms_threshold)
         onset, _ = gate.feed_level(level, protected=protected)
         return onset, self._feed(chunk, level > 0)
 
     def _feed(self, chunk: bytes, voiced: bool) -> VADUtterance | None:
-        self._elapsed_ms += self.chunk_ms
+        self._elapsed_bytes += len(chunk)
 
         if not self._active:
             self.preroll.append(chunk)
@@ -196,9 +203,10 @@ class SpectralSileroVAD:
                 self._voiced_run += 1
                 if self._voiced_run >= self.onset_chunks:
                     self._active = True
-                    self._silence_run = 0
+                    self._silence_bytes = 0
                     self._buf = bytearray(b"".join(self.preroll))
-                    self._utt_start_ms = max(0.0, self._elapsed_ms - len(self.preroll) * self.chunk_ms)
+                    if self.max_speech_bytes and len(self._buf) >= self.max_speech_bytes:
+                        return self.flush()
             else:
                 self._voiced_run = 0
             return None
@@ -207,11 +215,11 @@ class SpectralSileroVAD:
         if self.max_speech_bytes and len(self._buf) >= self.max_speech_bytes:
             return self.flush()
         if voiced:
-            self._silence_run = 0
+            self._silence_bytes = 0
             return None
 
-        self._silence_run += 1
-        if self._silence_run >= self.silence_chunks:
+        self._silence_bytes += len(chunk)
+        if self._silence_bytes >= self._silence_limit:
             return self.flush()
         return None
 
@@ -222,8 +230,8 @@ class SpectralSileroVAD:
         pcm = bytes(self._buf)
         utt = VADUtterance(
             pcm=pcm,
-            start_ms=self._utt_start_ms,
-            end_ms=self._elapsed_ms,
+            start_ms=(self._elapsed_bytes - len(pcm)) / (self.sample_rate * 2) * 1000.0,
+            end_ms=self._elapsed_bytes / (self.sample_rate * 2) * 1000.0,
             duration_ms=len(pcm) / (self.sample_rate * 2) * 1000.0,
         )
         self.reset()
@@ -232,7 +240,7 @@ class SpectralSileroVAD:
     def reset(self) -> None:
         self._active = False
         self._voiced_run = 0
-        self._silence_run = 0
+        self._silence_bytes = 0
         self._buf = bytearray()
         self.preroll.clear()
 
@@ -262,22 +270,27 @@ class EnergyVAD:
         self.sample_rate = sample_rate
         self.chunk_ms = chunk_ms
         self.rms_threshold = rms_threshold
-        self.preroll: deque[bytes] = deque(maxlen=preroll_chunks)
+        # The onset packets are speech, even if no earlier audio was requested.
+        if preroll_chunks < 0:
+            raise ValueError("preroll_chunks must be non-negative")
+        self.preroll: deque[bytes] = deque(maxlen=max(1, preroll_chunks, onset_chunks))
         self.onset_chunks = onset_chunks
         self.silence_chunks = max(1, round(silence_ms / chunk_ms))
+        self._silence_limit = self.silence_chunks * (sample_rate * 2 * chunk_ms // 1000)
         self.max_speech_bytes = sample_rate * 2 * max_speech_ms // 1000 if max_speech_ms > 0 else 0
 
         self._active = False
         self._voiced_run = 0
-        self._silence_run = 0
+        self._silence_bytes = 0
         self._buf = bytearray()
-        self._elapsed_ms = 0.0
-        self._utt_start_ms = 0.0
+        self._elapsed_bytes = 0
 
     def feed(self, chunk: bytes) -> VADUtterance | None:
+        if not chunk:
+            return None
         rms = pcm_rms(chunk)
         voiced = rms >= self.rms_threshold
-        self._elapsed_ms += self.chunk_ms
+        self._elapsed_bytes += len(chunk)
 
         if not self._active:
             self.preroll.append(chunk)
@@ -285,9 +298,10 @@ class EnergyVAD:
                 self._voiced_run += 1
                 if self._voiced_run >= self.onset_chunks:
                     self._active = True
-                    self._silence_run = 0
+                    self._silence_bytes = 0
                     self._buf = bytearray(b"".join(self.preroll))
-                    self._utt_start_ms = max(0.0, self._elapsed_ms - len(self.preroll) * self.chunk_ms)
+                    if self.max_speech_bytes and len(self._buf) >= self.max_speech_bytes:
+                        return self.flush()
             else:
                 self._voiced_run = 0
             return None
@@ -296,11 +310,11 @@ class EnergyVAD:
         if self.max_speech_bytes and len(self._buf) >= self.max_speech_bytes:
             return self.flush()
         if voiced:
-            self._silence_run = 0
+            self._silence_bytes = 0
             return None
 
-        self._silence_run += 1
-        if self._silence_run >= self.silence_chunks:
+        self._silence_bytes += len(chunk)
+        if self._silence_bytes >= self._silence_limit:
             return self.flush()
         return None
 
@@ -311,8 +325,8 @@ class EnergyVAD:
         pcm = bytes(self._buf)
         utt = VADUtterance(
             pcm=pcm,
-            start_ms=self._utt_start_ms,
-            end_ms=self._elapsed_ms,
+            start_ms=(self._elapsed_bytes - len(pcm)) / (self.sample_rate * 2) * 1000.0,
+            end_ms=self._elapsed_bytes / (self.sample_rate * 2) * 1000.0,
             duration_ms=len(pcm) / (self.sample_rate * 2) * 1000.0,
         )
         self.reset()
@@ -321,7 +335,7 @@ class EnergyVAD:
     def reset(self) -> None:
         self._active = False
         self._voiced_run = 0
-        self._silence_run = 0
+        self._silence_bytes = 0
         self._buf = bytearray()
         self.preroll.clear()
 
