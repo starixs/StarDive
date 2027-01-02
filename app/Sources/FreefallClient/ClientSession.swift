@@ -185,7 +185,7 @@ public final class ClientSession {
     private var seedActions: Bool { seedLive && !(hostedVoice && activeTaskID != nil) }
     private var liveBlocked: Bool {
         seedReply == .takingOver || seedReply == .interrupted || pendingLiveStops.contains {
-            $0 == LiveProviders.seedRealtime || LiveProviders.isStarDive($0)
+            $0.provider == LiveProviders.seedRealtime || LiveProviders.isStarDive($0.provider)
         }
     }
     private var seedResponding: Bool {
@@ -291,7 +291,10 @@ public final class ClientSession {
     // The brain processes these controls in order. Each tracked Live
     // request ends with one off, even when startup itself was refused.
     private var requestedLiveProvider: String?
-    private var pendingLiveStops: [String] = []
+    private var pendingLiveStops: [(provider: String, includesPause: Bool)] = []
+    private func hasPendingLiveStop(_ provider: String) -> Bool {
+        pendingLiveStops.contains { $0.provider == provider }
+    }
     /// Provider of a live agent whose mic was paused (`live.stop keep_task=true`)
     /// while its already running task continues executing to completion.
     private var drainingLiveProvider: String?
@@ -304,6 +307,8 @@ public final class ClientSession {
     /// StarDive/Seed execution semantics (`LocalAXGuard`, `after_click`, ink).
     private var lastAudioPausedProvider: String?
     private var pendingAudioPauses: [String] = []
+    // The latest pause can belong to this stop even before a Working label arrives.
+    private var currentPausePending = false
     public var hasDrainingLive: Bool { drainingLiveProvider != nil }
     public var hasExplicitDrainingTask: Bool { drainingLiveProvider != nil && drainingExplicit }
 
@@ -658,6 +663,7 @@ public final class ClientSession {
         setDraining(provider: nil, explicit: false)
         lastAudioPausedProvider = nil
         pendingAudioPauses.removeAll()
+        currentPausePending = false
         if seedLive {
             live = nil
             awaitingManualInput = false
@@ -1468,6 +1474,8 @@ public final class ClientSession {
         // semantics during the resume RTT window.
         invalidateTalk()
         resumeInput()
+        // Even an untracked provider (e.g. Gemini) begins a distinct run.
+        currentPausePending = false
         lastAudioPausedProvider = nil
         if mayTalk, LiveProviders.isDoubao(provider) || LiveProviders.isSeedStream(provider) || LiveProviders.isStarDive(provider) {
             requestedLiveProvider = provider
@@ -1493,6 +1501,7 @@ public final class ClientSession {
                 setDraining(provider: taskActive ? provider : nil, explicit: false)
                 lastAudioPausedProvider = provider
                 pendingAudioPauses.append(provider)
+                currentPausePending = true
                 requestedLiveProvider = nil
             }
             if wasSpokenLive { stopSpeaking() }
@@ -1509,12 +1518,17 @@ public final class ClientSession {
             return
         }
         let wasStarDive = stardive || LiveProviders.isStarDive(requestedLiveProvider)
-        let stopProvider = requestedLiveProvider ?? live?.provider ?? drainingLiveProvider
         let wasSpokenLive = LiveProviders.isDoubao(effectiveLiveProvider) || seedLive || stardive
+        // A pause can already have retired the agent by the time a hard stop arrives.
+        // Without an intervening start both controls wait for one terminal off.
+        let stoppingPause = currentPausePending && requestedLiveProvider == nil && live == nil && !pendingAudioPauses.isEmpty
+        let stopProvider = stoppingPause ? pendingAudioPauses.removeLast()
+            : requestedLiveProvider ?? live?.provider ?? drainingLiveProvider
+        currentPausePending = false
         if !pendingAudioPauses.isEmpty {
             // Migrate unacknowledged audio-pause acks so late `on: false` frames
             // cannot kill a subsequent `startLive`.
-            pendingLiveStops.append(contentsOf: pendingAudioPauses)
+            pendingLiveStops.append(contentsOf: pendingAudioPauses.map { ($0, false) })
             pendingAudioPauses.removeAll()
         }
         if wasStarDive { halt(nack: nil) }
@@ -1523,7 +1537,7 @@ public final class ClientSession {
         // An in-flight command can still arrive after halt() cleared the queue.
         // Keep it blocked until this run's off acknowledgement.
         if let provider = stopProvider {
-            pendingLiveStops.append(provider)
+            pendingLiveStops.append((provider, stoppingPause))
             requestedLiveProvider = nil
         }
         if wasSpokenLive { stopSpeaking() }
@@ -2048,7 +2062,7 @@ public final class ClientSession {
                         setDraining(provider: nil, explicit: false)
                         lastAudioPausedProvider = nil
                         if finishedDraining == LiveProviders.qwenDirect
-                            && !pendingLiveStops.contains(LiveProviders.qwenDirect)
+                            && !hasPendingLiveStop(LiveProviders.qwenDirect)
                             && !pendingAudioPauses.contains(LiveProviders.qwenDirect)
                             && requestedLiveProvider != LiveProviders.qwenDirect {
                             events.stardiveStopped()
@@ -2197,12 +2211,14 @@ public final class ClientSession {
         case EventType.liveState:
             if let l = try? env.payload(LiveState.self) {
                 // A stopped run may still deliver its on/off pair after a restart.
-                if let provider = l.provider, let index = pendingLiveStops.firstIndex(of: provider) {
+                if let provider = l.provider, let index = pendingLiveStops.firstIndex(where: { $0.provider == provider }) {
                     if !l.on {
+                        // A running task acknowledged only the pause. The hard stop is still pending.
+                        if pendingLiveStops[index].includesPause && l.task_active == true { return }
                         pendingLiveStops.remove(at: index)
                         if l.task_active != true
                             && provider == LiveProviders.qwenDirect
-                            && !pendingLiveStops.contains(provider)
+                            && !hasPendingLiveStop(provider)
                             && !pendingAudioPauses.contains(provider)
                             && requestedLiveProvider != provider {
                             events.stardiveStopped()
@@ -2212,6 +2228,7 @@ public final class ClientSession {
                 }
                 if let provider = l.provider, let index = pendingAudioPauses.firstIndex(of: provider) {
                     if !l.on {
+                        if index == pendingAudioPauses.count - 1 { currentPausePending = false }
                         pendingAudioPauses.remove(at: index)
                         if l.task_active == true {
                             setDraining(provider: provider, explicit: true)
@@ -2219,7 +2236,7 @@ public final class ClientSession {
                             setDraining(provider: nil, explicit: false)
                             lastAudioPausedProvider = nil
                             if provider == LiveProviders.qwenDirect
-                                && !pendingLiveStops.contains(provider)
+                                && !hasPendingLiveStop(provider)
                                 && !pendingAudioPauses.contains(provider)
                                 && requestedLiveProvider != provider {
                                 events.stardiveStopped()
@@ -2258,7 +2275,7 @@ public final class ClientSession {
                         }
                         if requestedLiveProvider == nil,
                            draining == LiveProviders.qwenDirect,
-                           !pendingLiveStops.contains(draining),
+                           !hasPendingLiveStop(draining),
                            !pendingAudioPauses.contains(draining) {
                             events.stardiveStopped()
                         }
@@ -2300,7 +2317,7 @@ public final class ClientSession {
                 if !l.on { flushVoice() }
                 syncStarDiveSampling()
                 if !l.on, stoppedDraining == LiveProviders.qwenDirect,
-                   !pendingLiveStops.contains(LiveProviders.qwenDirect),
+                   !hasPendingLiveStop(LiveProviders.qwenDirect),
                    !pendingAudioPauses.contains(LiveProviders.qwenDirect),
                    requestedLiveProvider != LiveProviders.qwenDirect {
                     events.stardiveStopped()

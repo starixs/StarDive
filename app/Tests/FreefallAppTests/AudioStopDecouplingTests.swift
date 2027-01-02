@@ -178,6 +178,61 @@ struct AudioStopDecouplingTests {
         #expect(stopPayload?.keep_task == nil)
     }
 
+    private func pauseBeforeReply(_ provider: String, working: Bool) -> ClientSession {
+        var config = SessionConfig()
+        config.recordInputOnly = true
+        config.captureEnabled = false
+        config.inputTap = false
+        let client = ClientSession(config: config)
+        client.startLive(provider: provider)
+        client.handle(Envelope(type: EventType.liveState, ts: 1, data: ["on": true, "provider": .string(provider)]))
+        if working {
+            client.handle(Envelope(type: EventType.labelUpdated, ts: 2, data: ["label": "Working"]))
+        }
+        client.stopLive(keepTask: true)
+        #expect(client.hasDrainingLive == working)
+        return client
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func stoppingBeforePauseReplyWaitsForTheTerminalOff(_ working: Bool, _ taskStillRunning: Bool) {
+        let provider = LiveProviders.raixisStarDive
+        let client = pauseBeforeReply(provider, working: working)
+        defer { client.close() }
+        client.stopLive()
+        client.startLive(provider: provider)
+        if taskStillRunning {
+            client.handle(Envelope(type: EventType.liveState, ts: 3, data: [
+                "on": false, "audio_on": false, "task_active": true, "provider": .string(provider)
+            ]))
+            client.handle(Envelope(type: EventType.liveState, ts: 3.1, data: ["on": true, "provider": .string(provider)]))
+            #expect(client.live == nil)
+            client.handle(Envelope(type: EventType.liveState, ts: 4, data: [
+                "on": false, "audio_on": false, "task_active": false, "provider": .string(provider)
+            ]))
+        } else {
+            // The server finished before pause reached it. The subsequent stop has no agent to acknowledge.
+            client.handle(Envelope(type: EventType.liveState, ts: 3, data: ["on": false, "provider": .string(provider)]))
+        }
+        client.handle(Envelope(type: EventType.liveState, ts: 5, data: ["on": true, "provider": .string(provider)]))
+        #expect(client.live?.provider == provider)
+    }
+
+    @Test func interveningGeminiStartKeepsItsOwnStopReply() {
+        let provider = LiveProviders.appDefault
+        let client = pauseBeforeReply(provider, working: true)
+        defer { client.close() }
+        client.startLive(provider: provider)
+        client.stopLive()
+        client.startLive(provider: provider)
+        client.handle(Envelope(type: EventType.liveState, ts: 3, data: ["on": false, "provider": .string(provider)]))
+        client.handle(Envelope(type: EventType.liveState, ts: 4, data: ["on": true, "provider": .string(provider)]))
+        #expect(client.live == nil)
+        client.handle(Envelope(type: EventType.liveState, ts: 5, data: ["on": false, "provider": .string(provider)]))
+        client.handle(Envelope(type: EventType.liveState, ts: 6, data: ["on": true, "provider": .string(provider)]))
+        #expect(client.live?.provider == provider)
+    }
+
     @Test func hardStopsStillFireWhenTaskIsDrainingAfterPause() throws {
         let suite = "AudioStopDecouplingTests.drainingHardStop.\(UUID().uuidString)"
         let store = UserDefaults(suiteName: suite)!
