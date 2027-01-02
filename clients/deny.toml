@@ -10,14 +10,7 @@ version = 2
 yanked = "deny"
 unmaintained = "all"
 # Each ignore names one advisory and why; any other advisory fails the gate.
-ignore = [
-  # Linux uses the blocking API in zbus 5 for AT-SPI and desktop portals.
-  # zbus 6 folds these crates into zbus itself. Remove the three standalone
-  # maintenance notices when the Linux client migrates to zbus 6.
-  { id = "RUSTSEC-2026-0370", reason = "zvariant ships separately with zbus 5" },
-  { id = "RUSTSEC-2026-0371", reason = "zbus_names ships separately with zbus 5" },
-  { id = "RUSTSEC-2026-0372", reason = "zvariant_derive ships separately with zbus 5" },
-]
+ignore = []
 
 [licenses]
 version = 2
@@ -27,8 +20,6 @@ allow = [
   "Apache-2.0",
   "Unicode-3.0",
   "Unlicense",
-  # Independent JPEG Group License, permissive (FSF free); jpeg-encoder, Linux client.
-  "IJG",
 ]
 # r-efi is offered as MIT OR Apache-2.0 OR LGPL-2.1-or-later; we take MIT or Apache-2.0.
 

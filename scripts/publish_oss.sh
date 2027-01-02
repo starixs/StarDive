@@ -62,15 +62,6 @@ if [ -f "$DIST/StarDive-windows-x64.msi" ]; then
     --meta 'Content-Type:application/x-msi#Cache-Control:no-cache'
 fi
 
-if [ -f "$DIST/StarDive-linux-x86_64.AppImage" ]; then
-  run_oss cp -f "$DIST/StarDive-linux-x86_64.AppImage" "oss://$BUCKET/$PREFIX/$TAG/StarDive-linux-x86_64.AppImage" \
-    --acl public-read \
-    --meta 'Content-Type:application/octet-stream#Cache-Control:public, max-age=31536000, immutable'
-  run_oss cp -f "$DIST/StarDive-linux-x86_64.AppImage" "oss://$BUCKET/$PREFIX/StarDive-linux-x86_64.AppImage" \
-    --acl public-read \
-    --meta 'Content-Type:application/octet-stream#Cache-Control:no-cache'
-fi
-
 # 3. Checksums
 run_oss cp -f "$DIST/SHA256SUMS" "oss://$BUCKET/$PREFIX/SHA256SUMS" \
   --acl public-read \
@@ -106,10 +97,6 @@ echo "    $OSS_BASE/$TAG/StarDive-macOS.dmg"
 if [ -f "$DIST/StarDive-windows-x64.msi" ]; then
   echo "    $OSS_BASE/StarDive-windows-x64.msi"
   echo "    $OSS_BASE/$TAG/StarDive-windows-x64.msi"
-fi
-if [ -f "$DIST/StarDive-linux-x86_64.AppImage" ]; then
-  echo "    $OSS_BASE/StarDive-linux-x86_64.AppImage"
-  echo "    $OSS_BASE/$TAG/StarDive-linux-x86_64.AppImage"
 fi
 echo "    $OSS_BASE/stardive-update.json"
 echo "    $OSS_BASE/stardive-update.json.sig"
