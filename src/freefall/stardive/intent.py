@@ -120,6 +120,112 @@ _READONLY_INTENT = re.compile(
 )
 
 
+# The reviewed state or acceptance criteria can name several desktop actions.
+# A prohibition can be a complete clause or part of the review request.
+_REVIEW_REQUEST = re.compile(
+    r"(?:(?:[请請][你您]?|麻[烦煩][你您]?|[帮幫替]我|先)[，, ]*){0,3}"
+    r"(?P<only>[只仅僅](?:需要?)?)?(?:核[对對实實查]|[检檢]查|判[断斷]|查[看验驗]|[复覆]核|"
+    r"[确確][认認]|看(?:一?下|看)?|[读讀]出)|"
+    r"(?:please\s+)?(?:(?:just|only)\s+)?(?:check|verify|inspect|review|assess|look\s+at)\b|"
+    r"(?:is|are|was|were|has|have|did)\s+[^?？]*[?？]",
+    re.I,
+)
+_NO_EXECUTION = re.compile(
+    r"(?:[请請]?(?:只看(?:不操作|不[执執]行|[不别別][动動])|[只仅僅][读讀](?![出取]))|"
+    r"(?:[请請]?先?(?:[暂暫]不|不要?|[别別])|不用|不需要|[无無]需|[请請切]勿|禁止)再?"
+    r"(?:[进進]行|[执執]行|[参參][与與]|做|替我|[帮幫]我)?(?:任何)?(?:操作|[执執]行|[动動](?:作|手|(?P<mouse>鼠[标標]|滑鼠))?)|"
+    r"\b(?:read\s?-?\s?only|without\s+taking\s+any\s+action|(?:please\s+)?(?:don\s?['’]?\s?t|do\s+not)\s+"
+    r"(?:(?:act|operate|execute|touch|interact)(?:\s+anything)?|do\s+anything|"
+    r"(?:take|perform)\s+(?:any\s+)?actions?|make\s+(?:any\s+)?changes))\b)"
+    r"""(?P<end>[\s，,。.!！?？;；:："'”’」』]*)""",
+    re.I,
+)
+_REVIEW_FOLLOWUP = re.compile(
+    r"我?[只仅僅](?:需要?)?(?:知道|告[诉訴]我|回答)|"
+    r"(?:[验驗]收)?(?:目[标標]|要求|[标標][准準]|[条條]件)\s*[是为為：:]|"
+    r"(?:goal|target|requirements?|acceptance criteria)\s*(?:is\b|are\b|:)",
+    re.I,
+)
+_KEYBOARD_REQUEST = re.compile(r"(?:用|[通透][过過]|按)(?:[键鍵][盘盤]|快捷[键鍵]|[热熱][键鍵])")
+# Match the word that modifies the action, never the final character
+# alone. A noun immediately before 别执行 (这部分, 那个, 年级, 误差)
+# still needs the prohibition even when ASR omits a pause.
+_COMPOUND_END = re.compile(
+    r"(?:(?<!部)分|(?<![这這那哪每几幾两兩一二三四五六七八九十\d])[个個]|[识識特类類区區性]|"
+    r"(?:各|同|不同)[级級]|[无無有]差|"
+    # Require an ordering phrase before a qualified 级别. In e.g. 年级别执行
+    # the final two words can still mean “grade, do not execute”.
+    r"(?:按(?![钮鈕键鍵下])(?:照)?|依[据據]?|根[据據])"
+    r"(?:[\u4e00-\u9fff]{1,8}(?<![年班一二三四五六七八九十]))?[级級])"
+    r"[别別](?=[执執]行|操作|[动動]作)"
+)
+# A value must belong to an instruction in the same clause. A question
+# (是否输入) or an unmatched quote does not establish an operand.
+_QUOTED = r"""(?:“[^“”]*”|‘[^‘’]*’|「[^「」]*」|『[^『』]*』|"[^"]*"|'[^']*')"""
+_INPUT_VERB = r"(?:[输輸填写寫键鍵]入|粘[贴貼]|貼上)"
+_POSITION = r"(?:[上下左右][侧側方]|[上下]角|[顶頂底中]部|[里裡中内內])"
+_ACTION_VALUE = re.compile(
+    r"(?:^|[，,。.!！?？;；]|[请請]|[帮幫替]我|(?<!最)[后後]|再|[并並](?:且)?|\b(?:please|and|then)\s+)\s*"
+    r"(?:先|直接)?\s*"
+    rf"(?:[把将將]\s*(?P<operand>{_QUOTED})(?=\s*{_INPUT_VERB})|"
+    rf"(?:[在往]\w{{0,12}}(?:[框栏欄格区區][中里裡内內]?|{_POSITION})(?:直接|先)?)?"
+    rf"(?:{_INPUT_VERB}|(?:[把将將]\w{{1,12}})?改[成为為]|\b(?:type(?:\s+in)?|write|paste)\b)"
+    rf"\s*(?:[:：]\s*)?(?P<input>{_QUOTED})|"
+    r"(?:[点點](?:[击擊选選])?|[单單双雙][击擊]|[选選][择擇]|按下|\b(?:click(?:\s+on)?|select|press)\b(?:\s+the)?)"
+    rf"(?:一下)?\s*(?:(?:\w{{1,12}}的|\w{{0,8}}{_POSITION})\s*)?"
+    rf"(?P<label>{_QUOTED}|[暂暫]不(?:操作|[执執]行)))",
+    re.I,
+)
+_CLAUSE_BREAKS = tuple("，,。.!！?？;；")
+
+
+def readonly_instruction(text: str, *, compounds: bool = True) -> str:
+    """Mask only the literal span in the copy used by the prohibition checks."""
+
+    def mask(match: re.Match[str]) -> str:
+        value = match["operand"] or match["input"] or match["label"]
+        if _WAIT_FOR_USER.search(value):
+            return match[0]
+        # The operand ends the match even when the verb follows it (把“…”输入).
+        return match[0][: -len(value)] + "#" * len(value)
+
+    text = _ACTION_VALUE.sub(mask, text)
+    if compounds:
+        text = _COMPOUND_END.sub(lambda m: m[0][:-1] + "#", text)
+    return text
+
+
+def _is_no_action_review(text: str) -> bool:
+    for guard in _NO_EXECUTION.finditer(text):
+        # A separate global restriction still applies after an explicit input.
+        complete = guard.end() == len(text) or (not guard["mouse"] and bool(guard["end"].strip()))
+        if guard.start() == 0:
+            if complete:
+                return True
+            review = text[guard.end() :]
+        elif complete or _REVIEW_FOLLOWUP.match(text, guard.end()):
+            review = text[: guard.start()]
+            if not guard["mouse"] and review.rstrip().endswith(_CLAUSE_BREAKS):
+                return True
+        else:
+            # The restriction may name a specific object, e.g. 不要操作第一行.
+            continue
+        request = _REVIEW_REQUEST.match(review)
+        if not request:
+            continue
+        # A mouse restriction alone does not cancel a keyboard or view request.
+        # Fall through to the existing gates, even when the action is unfamiliar.
+        if guard["mouse"]:
+            if _WRITE_INTENT.search(review) or _KEYBOARD_REQUEST.search(review):
+                continue
+            if not request["only"] and (
+                _DESKTOP_VIEW_ACTION_INTENT.search(review) or _QUIT_WRITE_INTENT.search(review)
+            ):
+                continue
+        return True
+    return False
+
+
 def is_readonly_intent(text: str | None) -> bool:
     """Keep observation and requests awaiting user consent free of desktop input."""
     cleaned = clean_transcript(text or "")
@@ -127,6 +233,9 @@ def is_readonly_intent(text: str | None) -> bool:
         return False
     # A waived or already satisfied condition says nothing about other clauses.
     if any(not wait["skip"] for wait in _WAIT_FOR_USER.finditer(cleaned)):
+        return True
+    cleaned = readonly_instruction(cleaned)
+    if _is_no_action_review(cleaned):
         return True
     remaining, excluded = _NEGATED_OR_HOWTO.subn(" ", cleaned)
     if _WRITE_INTENT.search(remaining):

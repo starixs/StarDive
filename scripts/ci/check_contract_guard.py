@@ -69,16 +69,18 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
         "src/freefall/stardive/vision.py",
         "src/freefall/stardive/adapters/qwen_realtime.py",
         "src/freefall/stardive/dsl.py",
+        "src/freefall/stardive/fast_lane.py",
         "src/freefall/stardive/completion_evidence.py",
         "src/freefall/stardive/context.py",
         "src/freefall/stardive/agent_os/context_view.py",
         "src/freefall/stardive/agent_os/conversation.py",
         "src/freefall/stardive/agent_os/models.py",
         "src/freefall/stardive/agent_os/takeover_resume.py",
-        "src/freefall/stardive/intent.py",  # Shared read-only intent
+        "src/freefall/stardive/intent.py",  # R-G2-08 literal values and independent restrictions
         "src/freefall/stardive/engines/base.py",
-        "src/freefall/stardive/engines/codex.py",
         "src/freefall/stardive/engines/desktop_mcp.py",
+        "src/freefall/stardive/engines/codex.py",
+        "src/freefall/stardive/readonly_guard.py",  # R-G2-08 read-only status checks
         "src/freefall/raixis_auth.py",
         "src/freefall/agent_trace.py",
         "src/freefall/redact.py",

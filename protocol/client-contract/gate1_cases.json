@@ -515,6 +515,53 @@
       }
     },
     {
+      "id": "G2-08/readonly-review-then-new-request-retains-high-risk-gate",
+      "rule": "R-G2-08",
+      "cooldown_s": 0.0,
+      "steps": [
+        {
+          "op": "action",
+          "frame_ts": 1.0,
+          "epoch": 1,
+          "readonly_mode": true,
+          "is_mutating": true,
+          "high_risk_error": "local_ax_guard_confirm",
+          "expect": {
+            "verdict": "veto",
+            "gate": "gate2_readonly_or_target",
+            "error": "readonly_mode",
+            "detail": "readonly_mutating_action"
+          }
+        },
+        {
+          "op": "action",
+          "frame_ts": 2.0,
+          "epoch": 2,
+          "readonly_mode": false,
+          "is_mutating": true,
+          "high_risk_error": "local_ax_guard_confirm",
+          "expect": {
+            "verdict": "veto",
+            "gate": "gate4_high_risk_semantic",
+            "error": "local_ax_guard_confirm",
+            "detail": "high_risk_semantic_veto"
+          }
+        }
+      ],
+      "expect_stats": {
+        "total_actions_evaluated": 2,
+        "actions_allowed": 0,
+        "vetoed_gate1_temporal_epoch": 0,
+        "vetoed_gate2_readonly_or_target": 1,
+        "vetoed_gate3_surface_mutation": 0,
+        "vetoed_gate4_high_risk": 1,
+        "annotations_evaluated": 0,
+        "annotations_vetoed": 0,
+        "wait_credits_applied": 0,
+        "interrupts_recorded": 0
+      }
+    },
+    {
       "id": "G1-11/five-gate-sequential-short-circuit-priority",
       "rule": "R-G1-01",
       "cooldown_s": 0.0,

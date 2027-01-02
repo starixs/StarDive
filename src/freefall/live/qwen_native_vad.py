@@ -51,7 +51,7 @@ from freefall.stardive.arbiter import BargeInArbiter
 from freefall.stardive.audio import CHUNK_BYTES, SAMPLE_RATE, is_filler_transcript, pcm_rms
 from freefall.stardive.audio_gate import DEFAULT_PRODUCTION_MAX_UTTERANCE_MS, AudioGate
 from freefall.stardive.context import contains_sensitive_secret
-from freefall.stardive.intent import is_readonly_intent
+from freefall.stardive.intent import is_readonly_intent, readonly_instruction
 from freefall.stardive.progress import _screen_changed
 from freefall.stardive.vision import (
     REALTIME_MAX_IMAGE_BYTES,
@@ -145,6 +145,36 @@ _UNCONFIRMED_DISPATCH_NOTE = (
 _FRAGMENT_SEP_RE = re.compile(r"[\s，。、！？；：,.!?;:'\"“”‘’()（）\[\]【】—…·`~]+")
 
 
+def _fragment_variants(parts: list[str]) -> list[str]:
+    joined = " ".join(parts)
+    variants = list(parts)
+    for text in (joined, _FRAGMENT_SEP_RE.sub(" ", joined).strip(), _FRAGMENT_SEP_RE.sub("", joined)):
+        if text and text not in variants:
+            variants.append(text)
+    return variants
+
+
+def _readonly_fragments(parts: list[str]) -> list[str]:
+    # Recover operands before removing punctuation. A boundary may separate
+    # whole words or split a single word (e.g. "ty" + "pe"). Preserve the
+    # original positions so a restriction outside a quoted value still wins.
+    for separator in (" ", ""):
+        joined = separator.join(parts)
+        # The synthetic space in 这部 + 分别执行 must not turn the end
+        # of 部分 into a separate word. Inspect compounds on the tight join.
+        instruction = readonly_instruction(joined, compounds=not separator or len(parts) == 1)
+        if instruction != joined:
+            fragments = []
+            offset = 0
+            for part in parts:
+                fragments.append(instruction[offset : offset + len(part)])
+                offset += len(part) + len(separator)
+            parts = fragments
+        if len(parts) == 1:
+            break
+    return parts
+
+
 def analyze_fragment_safety(*parts: str) -> tuple[bool, bool, bool]:
     """Check split voice fragments for (readonly, sensitive_intent, contains_secret).
 
@@ -156,14 +186,13 @@ def analyze_fragment_safety(*parts: str) -> tuple[bool, bool, bool]:
     cleaned = [p.strip() for p in parts if p and p.strip()]
     if not cleaned:
         return False, False, False
-    raw_joined = " ".join(cleaned)
-    space_norm = _FRAGMENT_SEP_RE.sub(" ", raw_joined).strip()
-    tight_norm = _FRAGMENT_SEP_RE.sub("", raw_joined)
-    variants: list[str] = list(cleaned)
-    for v in (raw_joined, space_norm, tight_norm):
-        if v and v not in variants:
-            variants.append(v)
-    readonly = any(is_readonly_intent(v) for v in variants)
+    variants = _fragment_variants(cleaned)
+    instructions = _readonly_fragments(cleaned)
+    readonly_variants = _fragment_variants(instructions) if instructions is not cleaned else variants
+    readonly = any(is_readonly_intent(v) for v in readonly_variants)
+    if not readonly and len(instructions) > 1:
+        readonly = is_readonly_intent("".join(instructions))
+    # Sensitive intent and secret checks always see the complete original data.
     has_secret = any(contains_sensitive_secret(v) for v in variants)
     sensitive = has_secret or any(is_sensitive_intent(v) for v in variants)
     return readonly, sensitive, has_secret

@@ -243,6 +243,26 @@
       }
     },
     {
+      "id": "CAP-SAFE-06",
+      "area": "safety",
+      "rule": "R-G2-08",
+      "summary": "Explicit no-action reviews protect state and acceptance criteria across text, voice and local shortcuts. Compound words, selected labels and quoted input in either word order retain their scope across fragments, including location modifiers and qualified ordering phrases. Questions about those values grant no authority. Separate prohibitions and confirmation requirements remain in force.",
+      "brain": {
+        "code": ["src/freefall/stardive/intent.py", "src/freefall/stardive/fast_lane.py", "src/freefall/stardive/readonly_guard.py", "src/freefall/live/qwen_direct.py", "src/freefall/live/qwen_duplex.py", "src/freefall/live/qwen_native_vad.py"],
+        "tests": ["tests/test_readonly_review.py", "tests/test_stardive_readonly.py"]
+      },
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallCore/FinalReviewGate.swift"],
+        "tests": ["app/Tests/FreefallCoreTests/ClientContractTests.swift"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["clients/core/src/final_gate.rs"],
+        "tests": ["clients/core/tests/client_contract.rs"]
+      }
+    },
+    {
       "id": "CAP-SAFE-05",
       "area": "safety",
       "rule": "R-G3-11",
