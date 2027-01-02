@@ -101,17 +101,49 @@ def test_a_run_file_change_shows_on_the_page(report, tmp_path):
 
 @pytest.mark.parametrize(
     "field,value",
-    [("ok", 2), ("ok", 1), ("ok", 0), ("ok", 1.0), ("ok", None), ("run", True), ("run", 1.0), ("run", [1])],
+    [
+        ("ok", 2),
+        ("ok", 1),
+        ("ok", 0),
+        ("ok", 1.0),
+        ("ok", None),
+        ("run", True),
+        ("run", 1.0),
+        ("run", [1]),
+        ("price_known", "false"),
+        ("price_known", 1),
+        ("cost", False),
+        ("cost", -0.01),
+        ("cost", float("inf")),
+        ("cost", float("nan")),
+        ("cost", None),
+    ],
 )
-def test_model_picks_rejects_invalid_result_and_run_types(report, tmp_path, field, value):
+def test_model_picks_rejects_invalid_fixture_fields(report, tmp_path, field, value):
     rows = report.load("models/partial", report.RUNS)
-    row = next(r for r in rows if r["run"] == 1 and r["ok"])
+    row = next(r for r in rows if r["run"] == 1 and r["ok"] and r["price_known"])
     row[field] = value
     (tmp_path / "models").mkdir()
     (tmp_path / "models/partial.json").write_text(json.dumps(rows), encoding="utf-8")
 
     with pytest.raises(ValueError, match=rf"\b{field}\b"):
         report.model_picks(tmp_path)
+
+
+def test_free_and_unpriced_fixture_costs_stay_distinct(report, tmp_path):
+    rows = report.load("models/partial", report.RUNS)
+    (tmp_path / "models").mkdir()
+    path = tmp_path / "models/partial.json"
+    for r in rows:
+        r.update(price_known=True, cost=0)
+    path.write_text(json.dumps(rows), encoding="utf-8")
+    assert report.model_picks(tmp_path)["providers"]["openai"]["best_value"]["cost_usd_per_task"] == 0
+
+    next(r for r in rows if r["provider"].startswith("openai:")).update(price_known=False, cost=None)
+    path.write_text(json.dumps(rows), encoding="utf-8")
+    picks = report.model_picks(tmp_path)["providers"]["openai"]
+    assert picks["best_value"] is None
+    assert picks["best_overall"]["cost_usd_per_task"] is None
 
 
 def test_picks_match_fixture_and_provider_routes(report):

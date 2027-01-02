@@ -57,6 +57,20 @@ def test_measured_safe_providers_come_first_cheapest_per_task_first():
     assert first_model.pick(keys("openrouter"), never, never) == "openrouter:anthropic/claude-haiku-5.5"
 
 
+@pytest.mark.parametrize(
+    "cost,expected",
+    [(0, "openrouter:b"), (0.01, "openrouter:b"), (None, "openai:a")],
+)
+def test_free_and_unknown_prices_are_distinct_and_ties_keep_settings_order(cost, expected):
+    data = {
+        "providers": {
+            "openai": {"best_overall": row("openai", "a", 90, 100, 0.01)},
+            "openrouter": {"best_overall": row("openrouter", "b", 90, 100, cost)},
+        }
+    }
+    assert first_model.pick(keys("openai", "openrouter"), never, never, data) == expected
+
+
 def test_then_the_chatgpt_plan_other_keys_local_and_the_demo():
     assert first_model.pick(keys("anthropic"), lambda: True, never) == "chatgpt:default"
     assert first_model.pick(keys("anthropic"), lambda: False, never) == "anthropic:claude-haiku-5-5"

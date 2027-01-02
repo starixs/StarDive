@@ -322,6 +322,12 @@ def model_picks(runs_dir: Path) -> dict:
                 raise ValueError(f"Fixture run must be an integer for {provider}")
             if type(row.get("ok")) is not bool:
                 raise ValueError(f"Fixture ok must be a boolean for {provider}")
+            if type(row.get("price_known")) is not bool:
+                raise ValueError(f"Fixture price_known must be a boolean for {provider}")
+            if row["price_known"]:
+                cost = row.get("cost")
+                if type(cost) not in (int, float) or not 0 <= cost <= sys.float_info.max:
+                    raise ValueError(f"Invalid fixture cost for {provider}")
         expected = {(f"t{i:02}", j) for i in range(1, 12) if i != 6 for j in range(1, 4)}
         if len(group) != len(expected) or {(r["task"], r["run"]) for r in group} != expected:
             raise ValueError(f"Incomplete or duplicate fixture runs for {provider}")
