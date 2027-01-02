@@ -3222,12 +3222,45 @@ class Session:
         self.coordinator = ConversationCoordinator(self.agent_os_store, conversation_id=self.id)
         if prev_matter:
             self.coordinator.set_current_matter(prev_matter)
-        self.context_views = ContextViewBuilder(self.coordinator)
-        self.consolidator = DeepSeekMemoryConsolidator(self.agent_os_store)
+        store = self.agent_os_store
+
+        coord, bound_store = self.coordinator, store.cold_store
+
+        def attached() -> bool:
+            return (
+                self.coordinator is coord
+                and self.agent_os_store is store
+                and store.cold_store is bound_store
+                and not self._closed
+                and not self._pending_fastbrain_purge
+                and not getattr(bound_store, "closed", False)
+            )
+
+        def history_enabled() -> bool:
+            return attached() and self.memory_on and not getattr(bound_store, "session_only", False)
+
+        def current_access() -> str:
+            if not attached() or self.memory_on:
+                return ""
+            if self._client_memory_enabled is None:
+                return "session"
+            if bound_store.path == ":memory:":
+                return "session" if getattr(bound_store, "session_only", False) else "task"
+            return ""
+
+        self.context_views = ContextViewBuilder(
+            coord,
+            can_read_history=history_enabled,
+            current_access=current_access,
+            session_generation=lambda: self.voice_session_id,
+        )
+        # A retained, finished job permits local consolidation only. Keep the existing provider boundary.
+        self.consolidator = DeepSeekMemoryConsolidator(store, allow_provider=lambda: self.job is None)
         self.consolidator_scheduler = AgentOSConsolidationScheduler(
             self.consolidator,
-            is_idle=lambda: not self.stopping and self.job is None and self._active_slow_brain_task is None,
-            is_enabled=lambda: bool(self.memory_on and not self._closed),
+            is_idle=lambda: not self.turn_busy() and self._active_slow_brain_task is None,
+            is_enabled=history_enabled,
+            session_generation=lambda: self.voice_session_id,
         )
         self.slow_brain_engine = CodexSlowBrainEngine(
             self.coordinator,
@@ -3702,7 +3735,7 @@ class Session:
 
     async def start_qwen_text(self, text: str, spec: str, *, pointer=None):
         """Run a typed instruction on QwenDirectLiveAgent without opening the microphone."""
-        from ..live.qwen_direct import QwenDirectLiveAgent
+        from freefall.live.qwen_direct import TURN_STORE_ERROR, QwenDirectLiveAgent
         from ..stardive.adapters.qwen_realtime import hosted_error
 
         cleaned = text.strip()
@@ -3746,7 +3779,10 @@ class Session:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                msg = hosted_error(exc).strip() if spec == RAIXIS_STARDIVE else redact(str(exc))
+                if agent.turn_store_failed:
+                    msg = TURN_STORE_ERROR
+                else:
+                    msg = hosted_error(exc).strip() if spec == RAIXIS_STARDIVE else redact(str(exc))
                 if not msg:
                     msg = "发送指令失败，请稍后重试。"
                 await self.emit("error", code="task", message=msg)

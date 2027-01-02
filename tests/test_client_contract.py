@@ -1857,6 +1857,29 @@ def test_cap_vision_01_aligned_cruise_contract_and_tile_grid_fixture():
         assert token in doc, f"docs/design/client-contract.md missing {token}"
 
 
+def test_matter_context_settings_and_replay_states():
+    from freefall.live.qwen_direct import TURN_STORE_ERROR
+    from freefall.stardive.agent_os.models import EvidenceState
+
+    fixture = _load_json("matter_context_cases.json")
+    assert fixture["read_failure"] == {
+        "type": "error",
+        "data": {"code": "task", "category": "task", "terminal": True, "message": TURN_STORE_ERROR},
+    }
+    matrix = _load_json("parity_matrix.json")
+    cap = next(entry for entry in matrix["capabilities"] if entry["id"] == "CAP-MEMORY-01")
+    assert cap["rule"] == fixture["rule"] == "R-PROD-24"
+    assert cap["macos"]["status"] == cap["windows"]["status"] == "implemented"
+    assert [case["expected_history"] for case in fixture["settings"]] == [True, False]
+    for case in fixture["settings"]:
+        assert case["type"] == "memory.set" and case["data"] == {"text": "", "enabled": case["expected_history"]}
+    assert {item["state"] for item in fixture["receipts"]} == {"unknown", "denied", "dispatched"}
+    for receipt in fixture["receipts"]:
+        state = EvidenceState(receipt["state"])
+        assert state.label_zh() == receipt["label"]
+        assert not state.is_safe_to_retry()
+
+
 def test_cap_quit_01_self_quit_contract_and_parity():
     """CAP-QUIT-01 / R-QUIT-01: validate self_quit_cases.json, wire schema, owner gate, and dual-OS parity."""
     from freefall.server.app_quit import APP_QUIT_REASON_USER, CAP_APP_QUIT, can_quit_self

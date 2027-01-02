@@ -2393,6 +2393,30 @@ fn cap_vision_01_aligned_cruise_size_matches_shared_tile_grid_parity_fixture() {
 }
 
 #[test]
+fn matter_context_follows_the_explicit_memory_setting() {
+    use freefall_protocol::BrainEvent;
+
+    let file: Value = load_contract_json("matter_context_cases.json");
+    let BrainEvent::Error(error) = BrainEvent::parse(&file["read_failure"].to_string()).unwrap() else {
+        panic!("expected a terminal task error");
+    };
+    assert_eq!(error.code, "task");
+    assert_eq!(error.category.as_deref(), Some("task"));
+    assert_eq!(error.terminal, Some(true));
+    assert!(!error.message.is_empty());
+    let settings = file["settings"].as_array().unwrap();
+    assert_eq!(settings.len(), 2);
+    for (case, enabled) in settings.iter().zip([true, false]) {
+        assert_eq!(case["type"], ev::MEMORY_SET);
+        let data: brain::MemorySet = serde_json::from_value(case["data"].clone()).unwrap();
+        assert!(data.text.is_empty() && data.clear.is_none());
+        assert_eq!(data.enabled, Some(enabled));
+        assert_eq!(case["expected_history"], enabled);
+        assert_eq!(serde_json::to_value(data).unwrap(), case["data"]);
+    }
+}
+
+#[test]
 fn cap_quit_01_rust_client_matches_self_quit_cases() {
     use freefall_client_core::owner;
     use freefall_client_core::protocol::BrainEvent;

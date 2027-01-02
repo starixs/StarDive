@@ -7,12 +7,13 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import time
 import uuid
-from collections.abc import Sequence
-from contextlib import suppress
+from collections.abc import Callable, Sequence
+from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from freefall.stardive.agent_os.models import (
     ArtifactRecord,
@@ -42,6 +43,7 @@ _MD_KEYED_BULLET_RE = re.compile(
     r"(?:\s*\(条件[:：]\s*(?P<cond>[^)]+)\))?\s*[:：]\s*(?P<val>.+?)\s*$"
 )
 _MD_PLAIN_BULLET_RE = re.compile(r"^\s*[-*]\s+(?P<val>.+?)\s*$")
+_ACTIVE_TASK_STATUSES = ("running", "queued", "awaiting_approval", "pending_verification")
 
 
 def _slugify(name: str, fallback: str) -> str:
@@ -56,7 +58,17 @@ def _is_unsafe_memory_text(text: str) -> bool:
     return bool(_INJECTION_RE.search(raw) or contains_sensitive_secret(raw))
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
+class _RuleAccessRevoked(Exception):
+    """Abort the entire manual edit if the requesting view loses its grant."""
+
+
+def _check_rule_access(can_continue: Callable[[], bool] | None) -> None:
+    if can_continue is not None and not can_continue():
+        raise _RuleAccessRevoked
+
+
+def _atomic_write_text(path: Path, text: str, *, can_continue: Callable[[], bool] | None = None) -> None:
+    _check_rule_access(can_continue)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -65,6 +77,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
+        _check_rule_access(can_continue)
         os.replace(tmp, path)
     finally:
         if tmp.exists():
@@ -90,6 +103,9 @@ class AgentOSStore:
         markdown_dir: str | Path | None = None,
     ) -> None:
         self._owns_cold_store = cold_store is None
+        # Identify only writes made through this binding. Do not cache rule text or task contents.
+        self._rule_binding: str | None = None
+        self._task_binding: str | None = None
         self.cold_store = cold_store or ColdMemoryStore(
             db_path,
             encrypt=encrypt,
@@ -151,6 +167,8 @@ class AgentOSStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_os_events_matter_seq
                     ON os_events(matter_id, seq);
+                CREATE INDEX IF NOT EXISTS idx_os_action_evidence
+                    ON os_events(matter_id, seq) WHERE kind = 'action_evidence';
                 CREATE INDEX IF NOT EXISTS idx_os_events_conv_seq
                     ON os_events(conversation_id, seq);
                 CREATE TABLE IF NOT EXISTS os_tasks (
@@ -171,6 +189,19 @@ class AgentOSStore:
                     privacy_epoch INTEGER NOT NULL,
                     updated_at REAL NOT NULL
                 );
+                -- Only version identifiers live on the connection. The same
+                -- transaction publishes or rolls back the task and its binding.
+                CREATE TEMP TABLE IF NOT EXISTS os_active_task_versions (
+                    task_id TEXT PRIMARY KEY,
+                    binding TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    updated_at REAL NOT NULL,
+                    privacy_epoch INTEGER NOT NULL
+                );
+                CREATE TEMP TRIGGER IF NOT EXISTS os_drop_active_task AFTER DELETE ON main.os_tasks
+                BEGIN
+                    DELETE FROM os_active_task_versions WHERE task_id = OLD.task_id;
+                END;
                 CREATE TABLE IF NOT EXISTS os_artifacts (
                     artifact_id TEXT NOT NULL,
                     version INTEGER NOT NULL,
@@ -207,6 +238,20 @@ class AgentOSStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_os_rules_scope
                     ON os_memory_rules(scope_kind, scope_id, status);
+                CREATE TEMP TABLE IF NOT EXISTS os_active_rule_versions (
+                    rule_id TEXT PRIMARY KEY,
+                    binding TEXT NOT NULL,
+                    updated_at REAL NOT NULL,
+                    privacy_epoch INTEGER NOT NULL
+                );
+                CREATE TEMP TRIGGER IF NOT EXISTS os_replace_active_rule AFTER UPDATE ON main.os_memory_rules
+                BEGIN
+                    DELETE FROM os_active_rule_versions WHERE rule_id = OLD.rule_id;
+                END;
+                CREATE TEMP TRIGGER IF NOT EXISTS os_drop_active_rule AFTER DELETE ON main.os_memory_rules
+                BEGIN
+                    DELETE FROM os_active_rule_versions WHERE rule_id = OLD.rule_id;
+                END;
                 CREATE TABLE IF NOT EXISTS os_engine_runs (
                     run_id TEXT PRIMARY KEY,
                     task_id TEXT NOT NULL,
@@ -230,6 +275,38 @@ class AgentOSStore:
         with self._lock:
             row = self.db.execute("SELECT value FROM os_meta WHERE key = 'privacy_epoch'").fetchone()
             return int(row[0]) if row else 1
+
+    def context_epoch(self) -> int:
+        """No view or summary can use a store in the middle of a clear."""
+        with self._lock:
+            values = dict(
+                self.db.execute("SELECT key, value FROM os_meta WHERE key IN ('privacy_epoch', 'pending_purge_epoch')")
+            )
+            return int(values.get("privacy_epoch", 0)) if values.get("pending_purge_epoch") == "0" else 0
+
+    def file_task_epoch(self, matter_id: str | None) -> int:
+        """Validate the current file-task scope without loading historical text."""
+        with self._lock:
+            epoch = self.privacy_epoch()
+            if epoch <= 0 or epoch != self.context_epoch():
+                raise sqlite3.OperationalError("file task context unavailable")
+            if matter_id:
+                status = self.db.execute("SELECT status FROM os_matters WHERE matter_id = ?", (matter_id,)).fetchone()
+                # A first task may predate its matter row. A missing parent
+                # with surviving records cannot be treated as a new matter.
+                if status is None:
+                    orphaned = self.db.execute(
+                        """SELECT EXISTS(SELECT 1 FROM os_tasks WHERE matter_id = ?1)
+                               OR EXISTS(SELECT 1 FROM os_events WHERE matter_id = ?1)
+                               OR EXISTS(SELECT 1 FROM os_artifacts WHERE matter_id = ?1)
+                               OR EXISTS(SELECT 1 FROM os_engine_runs WHERE matter_id = ?1)""",
+                        (matter_id,),
+                    ).fetchone()
+                    if orphaned and orphaned[0]:
+                        raise sqlite3.OperationalError("file task context incomplete")
+                elif status[0] != "active":
+                    raise sqlite3.OperationalError("file task context inactive")
+            return epoch
 
     def _bump_privacy_epoch_locked(self) -> int:
         row = self.db.execute("SELECT value FROM os_meta WHERE key = 'privacy_epoch'").fetchone()
@@ -391,6 +468,7 @@ class AgentOSStore:
         *,
         covered_seq: int,
         expected_privacy_epoch: int,
+        expected_covered_seq: int | None = None,
     ) -> bool:
         """Update async matter summary only if privacy_epoch matches and covered_seq advances."""
         if _is_unsafe_memory_text(summary_md):
@@ -407,16 +485,20 @@ class AgentOSStore:
             if row is None:
                 return False
             cur_covered = int(row[0] or 0)
-            if covered_seq < cur_covered:
+            if covered_seq < cur_covered or (expected_covered_seq is not None and cur_covered != expected_covered_seq):
                 return False
-            self.db.execute(
+            updated = self.db.execute(
                 """
                 UPDATE os_matters
                 SET summary_md_enc = ?, summary_covered_seq = ?, updated_at = ?
-                WHERE matter_id = ?
+                WHERE matter_id = ? AND status = 'active' AND summary_covered_seq = ?
+                  AND (SELECT value FROM os_meta WHERE key = 'privacy_epoch') = ?
+                  AND (SELECT value FROM os_meta WHERE key = 'pending_purge_epoch') = '0'
                 """,
-                (self._seal(safe_summary), int(covered_seq), now, matter_id),
+                (self._seal(safe_summary), int(covered_seq), now, matter_id, cur_covered, str(expected_privacy_epoch)),
             )
+            if not updated.rowcount:
+                return False
         self.sync_matter_markdown(matter_id)
         return True
 
@@ -497,12 +579,16 @@ class AgentOSStore:
             return [self._sanitize_payload(v) for v in value]
         return value
 
-    def _row_to_event(self, row: tuple[Any, ...]) -> EventRecord:
+    def _row_to_event(self, row: tuple[Any, ...], *, strict: bool = True) -> EventRecord:
         try:
+            if not isinstance(row[7], str):
+                raise ValueError("invalid event storage")
             payload = json.loads(self._open(row[7]))
             if not isinstance(payload, dict):
-                payload = {}
-        except ValueError:
+                raise ValueError("invalid event payload")
+        except (ValueError, RecursionError):
+            if strict:
+                raise ValueError("unreadable event") from None
             payload = {}
         return EventRecord(
             seq=int(row[0]),
@@ -525,9 +611,14 @@ class AgentOSStore:
         after_seq: int = 0,
         kinds: Sequence[str] = (),
         limit: int = 200,
+        strict: bool = False,
+        through_seq: int | None = None,
     ) -> list[EventRecord]:
         clauses = ["seq > ?"]
         params: list[Any] = [int(after_seq)]
+        if through_seq is not None:
+            clauses.append("seq <= ?")
+            params.append(through_seq)
         if conversation_id is not None:
             clauses.append("conversation_id = ?")
             params.append(conversation_id)
@@ -546,7 +637,88 @@ class AgentOSStore:
         params.append(max(1, int(limit)))
         with self._lock:
             rows = self.db.execute(sql, tuple(params)).fetchall()
-            return [self._row_to_event(r) for r in rows]
+            return [self._row_to_event(r, strict=strict) for r in rows]
+
+    def list_recent_events(
+        self,
+        *,
+        matter_id: str | None,
+        through_seq: int,
+        kinds: Sequence[str],
+        limit: int,
+        conversation_id: str | None = None,
+        after_seq: int = 0,
+    ) -> list[EventRecord]:
+        """Return the scoped tail in chronological order. None means unbound, never all matters."""
+        if limit <= 0 or not kinds or (matter_id is None and not conversation_id):
+            return []
+        placeholders = ",".join("?" for _ in kinds)
+        sql = (
+            "SELECT seq, event_id, conversation_id, matter_id, task_id, kind, source, "
+            "payload_enc, privacy_epoch, created_at FROM os_events "
+            f"WHERE matter_id IS ? AND seq > ? AND seq <= ? AND kind IN ({placeholders})"
+        )
+        params: list[Any] = [matter_id, int(after_seq), int(through_seq), *kinds]
+        if conversation_id is not None:
+            sql += " AND conversation_id = ?"
+            params.append(conversation_id)
+        events: list[EventRecord] = []
+        with self._lock:
+            for row in self.db.execute(sql + " ORDER BY seq DESC", tuple(params)):
+                event = self._row_to_event(row)
+                if event.payload:  # A valid empty object consumes no slot in the live tail.
+                    events.append(event)
+                    if len(events) == limit:
+                        break
+        return events[::-1]
+
+    def latest_action_evidence(self, matter_id: str, through_seq: int) -> list[EventRecord]:
+        """Read the newest valid receipt per action independently of summary coverage.
+
+        Keys are inside the protected payload. Preserve unresolved outcomes ahead of
+        settled ones and never equate two actions merely because their labels match.
+        """
+        pending: list[EventRecord] = []
+        other: dict[tuple[bool, str], EventRecord] = {}
+        seen: set[str] = set()
+        with self._lock:
+            rows = self.db.execute(
+                """
+                SELECT seq, event_id, conversation_id, matter_id, task_id, kind, source,
+                       payload_enc, privacy_epoch, created_at FROM os_events
+                WHERE matter_id = ? AND kind = 'action_evidence' AND seq <= ? ORDER BY seq DESC
+                """,
+                (matter_id, through_seq),
+            )
+            for row in rows:
+                event = self._row_to_event(row)
+                payload = event.payload
+                try:
+                    state = EvidenceState(payload.get("evidence_state"))
+                except ValueError:
+                    continue
+                raw_key = payload.get("action_key")
+                keyed = isinstance(raw_key, str) and bool(raw_key.strip()) and raw_key != "[redacted_secret]"
+                key = (keyed, str(raw_key) if keyed else event.event_id)
+                if keyed and key[1] in seen:
+                    continue
+                # A later unstarted attempt cannot clear a previous effect or refusal.
+                # Only an actual outcome updates ConversationCoordinator's replay guard.
+                if state in (EvidenceState.PLANNED, EvidenceState.NOT_EXECUTED):
+                    if len(other) < 2:
+                        other.setdefault(key, event)
+                    continue
+                if keyed:
+                    seen.add(key[1])
+                other.pop(key, None)
+                if state == EvidenceState.VERIFIED:
+                    if len(other) < 2:
+                        other[key] = event
+                else:
+                    pending.append(event)
+                    if len(pending) == 6:
+                        break
+        return [*pending, *other.values()]
 
     def latest_seq(self, *, matter_id: str | None = None) -> int:
         with self._lock:
@@ -575,7 +747,7 @@ class AgentOSStore:
             if not self._epoch_valid_locked(expected_privacy_epoch):
                 return None
             existing = self.db.execute(
-                "SELECT revision FROM os_tasks WHERE task_id = ?",
+                "SELECT revision, matter_id, run_id FROM os_tasks WHERE task_id = ?",
                 (task.task_id,),
             ).fetchone()
             cur_rev = int(existing[0]) if existing else 0
@@ -629,7 +801,54 @@ class AgentOSStore:
                     now,
                 ),
             )
+            if task.status not in _ACTIVE_TASK_STATUSES or (existing and existing[1:] != (task.matter_id, task.run_id)):
+                # The same task may pass through approval and verification.
+                # A different run must not inherit its temporary constraints.
+                self.db.execute(
+                    "DELETE FROM temp.os_active_rule_versions WHERE rule_id IN "
+                    "(SELECT rule_id FROM os_memory_rules WHERE scope_kind = 'task' AND scope_id = ?)",
+                    (task.task_id,),
+                )
+            if task.status in _ACTIVE_TASK_STATUSES:
+                if self._task_binding is None:
+                    self._task_binding = uuid.uuid4().hex
+                self.db.execute(
+                    "INSERT OR REPLACE INTO temp.os_active_task_versions "
+                    "(task_id, binding, revision, updated_at, privacy_epoch) VALUES (?, ?, ?, ?, ?)",
+                    (task.task_id, self._task_binding, next_rev, now, epoch),
+                )
+            else:
+                self.db.execute("DELETE FROM temp.os_active_task_versions WHERE task_id = ?", (task.task_id,))
         return self.get_task(task.task_id)
+
+    def current_tasks(self, matter_id: str | None) -> list[TaskRecord]:
+        """Only decode active revisions published by this binding in this matter."""
+        with self._lock:
+            # No local task was issued. Even a separate read-only connection
+            # can establish this without looking for work in persisted history.
+            if self._task_binding is None:
+                return []
+            if self.db is not self.cold_store.db:
+                # A WAL reader cannot see the binding table. It can establish
+                # absence from status alone, never by reading the writer.
+                if self.db.execute(
+                    "SELECT 1 FROM os_tasks WHERE matter_id IS ? AND status IN (?, ?, ?, ?) LIMIT 1",
+                    (matter_id, *_ACTIVE_TASK_STATUSES),
+                ).fetchone():
+                    raise sqlite3.OperationalError("current task versions unavailable")
+                return []
+            rows = self.db.execute(
+                """
+                SELECT t.task_id, t.matter_id, t.goal_enc, t.status, t.evidence_state, t.run_id, t.revision,
+                       t.engine_kind, t.engine_thread_id, t.target_id, t.target_generation,
+                       t.milestone_enc, t.needs_input, t.question_enc, t.privacy_epoch, t.updated_at
+                FROM temp.os_active_task_versions AS v JOIN os_tasks AS t
+                  USING (task_id, revision, updated_at, privacy_epoch)
+                WHERE v.binding = ? AND t.matter_id IS ? ORDER BY t.updated_at DESC
+                """,
+                (self._task_binding, matter_id),
+            )
+            return [self._row_to_task(row) for row in rows if row[3] in _ACTIVE_TASK_STATUSES]
 
     def _row_to_task(self, row: tuple[Any, ...]) -> TaskRecord:
         try:
@@ -651,7 +870,7 @@ class AgentOSStore:
             milestone=self._open(row[11]),
             needs_input=bool(row[12]),
             question=self._open(row[13]),
-            privacy_epoch=int(row[14] or 1),
+            privacy_epoch=int(row[14] or 0),
             updated_at=float(row[15] or 0.0),
         )
 
@@ -886,6 +1105,28 @@ class AgentOSStore:
     # Structured memory rules
     # ------------------------------------------------------------------
 
+    @contextmanager
+    def _rule_transaction(self) -> Iterator[bool]:
+        """A Markdown edit publishes all changes together and renders only after commit."""
+        with self._lock:
+            if not self.db.in_transaction:
+                with self.db:
+                    self.db.execute("BEGIN")
+                    yield True
+                return
+            # A caller may already own a delivery transaction. Undo only this
+            # edit if a later line fails or authorization is withdrawn.
+            self.db.execute("SAVEPOINT os_rule_change")
+            try:
+                yield False
+            except BaseException:
+                if self.db.in_transaction:
+                    self.db.execute("ROLLBACK TO os_rule_change")
+                    self.db.execute("RELEASE os_rule_change")
+                raise
+            else:
+                self.db.execute("RELEASE os_rule_change")
+
     def upsert_rule(
         self,
         *,
@@ -901,6 +1142,7 @@ class AgentOSStore:
         supersedes_rule_id: str = "",
         expires_at: float | None = None,
         expected_privacy_epoch: int | None = None,
+        can_continue: Callable[[], bool] | None = None,
     ) -> MemoryRule | None:
         if _is_unsafe_memory_text(value) or _is_unsafe_memory_text(condition):
             return None
@@ -911,13 +1153,15 @@ class AgentOSStore:
         if not safe_val or not norm_key:
             return None
         now = time.time()
-        with self._lock, self.db:
+        with self._rule_transaction() as publish:
+            _check_rule_access(can_continue)
             if not self._epoch_valid_locked(expected_privacy_epoch):
                 return None
             epoch = self.privacy_epoch()
             # Automatically supersede active rules with identical (scope_kind, scope_id, rule_key, condition)
             effective_supersedes = supersedes_rule_id
             if status == RuleStatus.ACTIVE:
+                _check_rule_access(can_continue)
                 existing_rows = self.db.execute(
                     """
                     SELECT rule_id, condition_enc FROM os_memory_rules
@@ -929,12 +1173,15 @@ class AgentOSStore:
                 for old_rid, old_cond_enc in existing_rows:
                     old_cond = self._open(old_cond_enc).strip().lower()
                     if old_cond == safe_cond.strip().lower():
+                        _check_rule_access(can_continue)
                         self.db.execute(
-                            "UPDATE os_memory_rules SET status = 'superseded', updated_at = ? WHERE rule_id = ?",
+                            "UPDATE os_memory_rules SET status = 'superseded', "
+                            "updated_at = MAX(?, updated_at + 0.000001) WHERE rule_id = ?",
                             (now, old_rid),
                         )
                         if not effective_supersedes:
                             effective_supersedes = str(old_rid)
+            _check_rule_access(can_continue)
             self.db.execute(
                 """
                 INSERT INTO os_memory_rules (
@@ -954,7 +1201,8 @@ class AgentOSStore:
                     supersedes_rule_id = excluded.supersedes_rule_id,
                     expires_at = excluded.expires_at,
                     privacy_epoch = excluded.privacy_epoch,
-                    updated_at = excluded.updated_at
+                    -- A second connection can replace the same id in the same clock tick.
+                    updated_at = MAX(excluded.updated_at, os_memory_rules.updated_at + 0.000001)
                 """,
                 (
                     rid,
@@ -972,15 +1220,35 @@ class AgentOSStore:
                     now,
                 ),
             )
-        rec = self.get_rule(rid)
-        if scope_kind == RuleScope.MATTER and scope_id:
-            self.sync_matter_markdown(scope_id)
+            if status == RuleStatus.ACTIVE:
+                if self._rule_binding is None:
+                    self._rule_binding = uuid.uuid4().hex
+                self.db.execute(
+                    "INSERT OR REPLACE INTO temp.os_active_rule_versions (rule_id, binding, updated_at, privacy_epoch) "
+                    "SELECT rule_id, ?, updated_at, privacy_epoch FROM os_memory_rules WHERE rule_id = ?",
+                    (self._rule_binding, rid),
+                )
+            _check_rule_access(can_continue)
+            rec = self.get_rule(rid)
+            _check_rule_access(can_continue)
+        if publish and scope_kind == RuleScope.MATTER and scope_id:
+            self.sync_matter_markdown(scope_id, can_continue=can_continue)
         return rec
 
-    def revoke_rule(self, rule_id: str) -> bool:
+    def revoke_rule(
+        self,
+        rule_id: str,
+        *,
+        expected_privacy_epoch: int | None = None,
+        can_continue: Callable[[], bool] | None = None,
+    ) -> bool:
         now = time.time()
         matter_id: str | None = None
-        with self._lock, self.db:
+        with self._rule_transaction() as publish:
+            _check_rule_access(can_continue)
+            if not self._epoch_valid_locked(expected_privacy_epoch):
+                return False
+            _check_rule_access(can_continue)
             row = self.db.execute(
                 "SELECT scope_kind, scope_id FROM os_memory_rules WHERE rule_id = ?",
                 (rule_id,),
@@ -989,12 +1257,15 @@ class AgentOSStore:
                 return False
             if str(row[0]) == RuleScope.MATTER.value:
                 matter_id = str(row[1])
+            _check_rule_access(can_continue)
             self.db.execute(
-                "UPDATE os_memory_rules SET status = 'revoked', updated_at = ? WHERE rule_id = ?",
+                "UPDATE os_memory_rules SET status = 'revoked', updated_at = MAX(?, updated_at + 0.000001) "
+                "WHERE rule_id = ?",
                 (now, rule_id),
             )
-        if matter_id:
-            self.sync_matter_markdown(matter_id)
+            _check_rule_access(can_continue)
+        if publish and matter_id:
+            self.sync_matter_markdown(matter_id, can_continue=can_continue)
         return True
 
     def _row_to_rule(self, row: tuple[Any, ...]) -> MemoryRule:
@@ -1034,6 +1305,7 @@ class AgentOSStore:
         scope_id: str | None = None,
         active_only: bool = True,
         now: float | None = None,
+        current_only: bool = False,
     ) -> list[MemoryRule]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -1044,21 +1316,29 @@ class AgentOSStore:
             clauses.append("scope_id = ?")
             params.append(scope_id)
         if active_only:
-            clauses.append("status = 'active'")
-        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        sql = (
-            "SELECT rule_id, scope_kind, scope_id, rule_key, value_enc, condition_enc, "
-            "status, source_event_id, source_kind, supersedes_rule_id, "
-            "expires_at, privacy_epoch, updated_at "
-            f"FROM os_memory_rules {where} ORDER BY updated_at ASC"
-        )
-        cur_now = time.time() if now is None else now
+            clauses.extend(("status = 'active'", "(expires_at IS NULL OR expires_at > ?)"))
+            params.append(time.time() if now is None else now)
+        source = "os_memory_rules"
         with self._lock:
-            rows = self.db.execute(sql, tuple(params)).fetchall()
-            rules = [self._row_to_rule(r) for r in rows]
-        if active_only:
-            rules = [r for r in rules if r.expires_at is None or r.expires_at > cur_now]
-        return rules
+            if current_only:
+                if self._rule_binding is None:
+                    return []
+                if self.db is not self.cold_store.db:
+                    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+                    if self.db.execute(f"SELECT 1 FROM os_memory_rules {where} LIMIT 1", params).fetchone():
+                        raise sqlite3.OperationalError("current rule versions unavailable")
+                    return []
+                source += " JOIN temp.os_active_rule_versions USING (rule_id, updated_at, privacy_epoch)"
+                clauses.append("binding = ?")
+                params.append(self._rule_binding)
+            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            rows = self.db.execute(
+                "SELECT rule_id, scope_kind, scope_id, rule_key, value_enc, condition_enc, "
+                "status, source_event_id, source_kind, supersedes_rule_id, expires_at, privacy_epoch, updated_at "
+                f"FROM {source} {where} ORDER BY updated_at ASC",
+                params,
+            )
+            return [self._row_to_rule(row) for row in rows]
 
     # ------------------------------------------------------------------
     # Engine runs (StarDive-managed mirror of authorized Codex/ACP threads)
@@ -1124,7 +1404,7 @@ class AgentOSStore:
             status=str(row[5]),
             transcript=transcript,
             revoked=bool(row[7]),
-            privacy_epoch=int(row[8] or 1),
+            privacy_epoch=int(row[8] or 0),
             updated_at=float(row[9] or 0.0),
         )
 
@@ -1196,17 +1476,21 @@ class AgentOSStore:
         slug = _slugify(matter.title, matter.matter_id)
         return self.markdown_dir / "matters" / f"{slug}-{matter.matter_id}"
 
-    def sync_matter_markdown(self, matter_id: str) -> Path | None:
+    def sync_matter_markdown(self, matter_id: str, *, can_continue: Callable[[], bool] | None = None) -> Path | None:
         """Render readable/editable `background.md` and `rules.md` for a matter."""
         if self.markdown_dir is None:
             return None
+        _check_rule_access(can_continue)
         matter = self.get_matter(matter_id)
         if matter is None or matter.status != "active":
             return None
         mdir = self.matter_markdown_dir(matter)
         assert mdir is not None
+        _check_rule_access(can_continue)
         artifacts = self.list_artifacts(matter_id=matter_id, latest_only=False, limit=30)
+        _check_rule_access(can_continue)
         rules = self.list_rules(scope_kind=RuleScope.MATTER, scope_id=matter_id, active_only=True)
+        _check_rule_access(can_continue)
 
         bg_lines = [
             f"# 事项：{matter.title}",
@@ -1239,31 +1523,64 @@ class AgentOSStore:
             rule_lines.append(f"- `{rule.rule_id}` [{rule.rule_key}]{cond_part}: {rule.value}")
         rules_text = "\n".join(rule_lines).rstrip() + "\n"
 
-        _atomic_write_text(mdir / "background.md", bg_text)
-        _atomic_write_text(mdir / "rules.md", rules_text)
+        _atomic_write_text(mdir / "background.md", bg_text, can_continue=can_continue)
+        _atomic_write_text(mdir / "rules.md", rules_text, can_continue=can_continue)
         digest = hashlib.sha256(rules_text.encode("utf-8")).hexdigest()[:24]
         with self._lock, self.db:
+            _check_rule_access(can_continue)
             self.db.execute("UPDATE os_matters SET md_hash = ? WHERE matter_id = ?", (digest, matter_id))
         return mdir
 
-    def import_edited_matter_rules(self, matter_id: str) -> list[MemoryRule]:
-        """Re-read `rules.md` if the user manually edited it (hash changed) and apply user_edit updates."""
-        if self.markdown_dir is None:
+    def import_edited_matter_rules(
+        self, matter_id: str, *, can_continue: Callable[[], bool] | None = None
+    ) -> list[MemoryRule]:
+        """Read a user edit once. A lost grant must not publish even a partial edit."""
+        if self.markdown_dir is None or (can_continue is not None and not can_continue()):
+            return []
+        epoch = self.context_epoch()
+        if not epoch or (can_continue is not None and not can_continue()):
             return []
         matter = self.get_matter(matter_id)
-        if matter is None:
+        if matter is None or matter.status != "active":
             return []
         mdir = self.matter_markdown_dir(matter)
         if mdir is None:
             return []
         rules_file = mdir / "rules.md"
-        if not rules_file.exists():
-            return []
-        raw = rules_file.read_text(encoding="utf-8")
-        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
-        if digest == matter.md_hash:
+        try:
+            _check_rule_access(can_continue)
+            if not rules_file.exists():
+                return []
+            _check_rule_access(can_continue)
+            raw = rules_file.read_text(encoding="utf-8")
+            _check_rule_access(can_continue)
+            digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+            if digest == matter.md_hash:
+                return []
+
+            with self._rule_transaction() as publish:
+                _check_rule_access(can_continue)
+                if self.context_epoch() != epoch:
+                    return []
+                _check_rule_access(can_continue)
+                source = self.db.execute(
+                    "SELECT updated_at, md_hash FROM os_matters WHERE matter_id = ? AND status = 'active'",
+                    (matter_id,),
+                ).fetchone()
+                if source != (matter.updated_at, matter.md_hash):
+                    raise sqlite3.OperationalError("matter changed during rule import")
+                updated = self._apply_rule_edits(matter_id, raw, epoch, can_continue)
+                _check_rule_access(can_continue)
+            if publish:
+                _check_rule_access(can_continue)
+                self.sync_matter_markdown(matter_id, can_continue=can_continue)
+            return updated
+        except _RuleAccessRevoked:
             return []
 
+    def _apply_rule_edits(
+        self, matter_id: str, raw: str, epoch: int, can_continue: Callable[[], bool] | None
+    ) -> list[MemoryRule]:
         parsed_ids: set[str] = set()
         updated: list[MemoryRule] = []
         for line in raw.splitlines():
@@ -1291,7 +1608,15 @@ class AgentOSStore:
                     cond = ""
                     rid = f"R-md-{hashlib.sha256(f'{matter_id}:{val}'.encode('utf-8')).hexdigest()[:8]}"
             parsed_ids.add(rid)
-            existing = self.get_rule(rid)
+            _check_rule_access(can_continue)
+            owner = self.db.execute(
+                "SELECT scope_kind, scope_id FROM os_memory_rules WHERE rule_id = ?", (rid,)
+            ).fetchone()
+            _check_rule_access(can_continue)
+            if owner and owner != (RuleScope.MATTER.value, matter_id):
+                raise ValueError("rule belongs to a different scope")
+            existing = self.get_rule(rid) if owner else None
+            _check_rule_access(can_continue)
             if existing is None or existing.value != val or existing.condition != cond or existing.rule_key != key:
                 rec = self.upsert_rule(
                     rule_id=rid,
@@ -1302,14 +1627,17 @@ class AgentOSStore:
                     condition=cond,
                     status=RuleStatus.ACTIVE,
                     source_kind="user_edit",
+                    expected_privacy_epoch=epoch,
+                    can_continue=can_continue,
                 )
                 if rec is not None:
                     updated.append(rec)
 
+        _check_rule_access(can_continue)
         for existing in self.list_rules(scope_kind=RuleScope.MATTER, scope_id=matter_id, active_only=True):
             if existing.rule_id not in parsed_ids:
-                self.revoke_rule(existing.rule_id)
-        self.sync_matter_markdown(matter_id)
+                _check_rule_access(can_continue)
+                self.revoke_rule(existing.rule_id, expected_privacy_epoch=epoch, can_continue=can_continue)
         return updated
 
     # ------------------------------------------------------------------

@@ -70,10 +70,12 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
         "src/freefall/stardive/adapters/qwen_realtime.py",
         "src/freefall/stardive/dsl.py",
         "src/freefall/stardive/completion_evidence.py",
+        "src/freefall/stardive/agent_os/store.py",
         "src/freefall/stardive/context.py",
         "src/freefall/stardive/agent_os/context_view.py",
         "src/freefall/stardive/agent_os/conversation.py",
         "src/freefall/stardive/agent_os/models.py",
+        "src/freefall/stardive/agent_os/memory_scope.py",  # R-PROD-24 checks access between rule scopes
         "src/freefall/stardive/agent_os/takeover_resume.py",
         "src/freefall/stardive/intent.py",  # Shared read-only intent
         "src/freefall/stardive/engines/base.py",

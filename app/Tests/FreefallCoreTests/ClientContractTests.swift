@@ -897,6 +897,39 @@ struct ClientContractTests {
         #expect(file.live.data.text == file.text.data.message && file.live.data.kind == nil)
     }
 
+    @Test("Matter history follows the memory switch even when the settings text is empty")
+    func matterContextSettings() throws {
+        struct Fixture: Decodable {
+            struct Setting: Decodable {
+                struct Payload: Decodable {
+                    let text: String
+                    let enabled: Bool
+                    let clear: Bool?
+                }
+                let type: String
+                let data: Payload
+                let expected_history: Bool
+            }
+            struct Failure: Decodable {
+                let type: String
+                let data: ErrorEvent
+            }
+            let settings: [Setting]
+            let read_failure: Failure
+        }
+        let file = try Self.load("matter_context_cases.json", as: Fixture.self)
+        let failure = file.read_failure
+        #expect(failure.type == EventType.error)
+        #expect(failure.data.code == "task" && failure.data.category == "task")
+        #expect(failure.data.terminal == true && !failure.data.message.isEmpty)
+        #expect(file.settings.map { $0.expected_history } == [true, false])
+        for setting in file.settings {
+            #expect(setting.type == EventType.memorySet)
+            #expect(setting.data.text.isEmpty && setting.data.clear == nil)
+            #expect(setting.data.enabled == setting.expected_history)
+        }
+    }
+
     private struct TimedInputFile: Decodable {
         struct Case: Decodable {
             let id: String

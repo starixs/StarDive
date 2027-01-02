@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "rule": "R-PROD-24",
+  "settings": [
+    {"type": "memory.set", "data": {"text": "", "enabled": true}, "expected_history": true},
+    {"type": "memory.set", "data": {"text": "", "enabled": false}, "expected_history": false}
+  ],
+  "rule_edits": [
+    {"change": "unchanged", "reads": 1, "import": true},
+    {"change": "denied", "reads": 0, "import": false},
+    {"change": "revoked", "reads": 1, "import": false},
+    {"change": "matter", "reads": 1, "import": false},
+    {"change": "session", "reads": 1, "import": false}
+  ],
+  "read_failure": {
+    "type": "error",
+    "data": {"code": "task", "category": "task", "terminal": true, "message": "本地对话存储不可用，本次操作已停止。请检查存储空间和访问权限。"}
+  },
+  "receipts": [
+    {"key": "submit", "state": "unknown", "label": "结果不明禁止重放"},
+    {"key": "share", "state": "denied", "label": "已拒绝禁止绕过"},
+    {"key": "send", "state": "dispatched", "label": "已派发待核实"}
+  ]
+}

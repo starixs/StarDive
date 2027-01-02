@@ -654,6 +654,26 @@
       }
     },
     {
+      "id": "CAP-MEMORY-01",
+      "area": "safety",
+      "rule": "R-PROD-24",
+      "summary": "All three shared brain views honor the memory setting and conversation boundary. A matter summary preserves denied, dispatched and unknown outcomes. An authorized read failure or loss of access stops that turn before model or input dispatch. A failed edit preserves the previous task constraints.",
+      "brain": {
+        "code": ["src/freefall/server/session.py", "src/freefall/live/qwen_direct.py", "src/freefall/stardive/agent_os/context_view.py", "src/freefall/stardive/agent_os/memory_scope.py", "src/freefall/stardive/agent_os/store.py"],
+        "tests": ["tests/test_agent_os_current_context.py", "tests/test_agent_os_context_failures.py", "tests/test_agent_os_rule_transactions.py", "tests/test_client_contract.py"]
+      },
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallCore/Protocol.swift", "src/freefall/server/session.py"],
+        "tests": ["app/Tests/FreefallCoreTests/ClientContractTests.swift", "tests/test_agent_os_current_context.py"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["clients/protocol/src/brain.rs", "src/freefall/server/session.py"],
+        "tests": ["clients/core/tests/client_contract.rs", "tests/test_agent_os_current_context.py"]
+      }
+    },
+    {
       "id": "CAP-QUIT-01",
       "area": "ux",
       "rule": "R-QUIT-01",

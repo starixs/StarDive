@@ -1395,6 +1395,7 @@ class ColdMemoryStore:
         self.max_memory_blob_bytes = max_memory_blob_bytes
         self.max_memory_items = max_memory_items
         self._lock = threading.RLock()
+        self.closed = False
         self._read_uri = None if self.path == ":memory:" else Path(path).absolute().as_uri() + "?mode=ro"
         self._frame_refs: OrderedDict[tuple, str] | None = OrderedDict() if reuse_frames else None
         self._writes_since_gc = 0
@@ -1653,7 +1654,9 @@ class ColdMemoryStore:
 
     def close(self) -> None:
         with self._lock:
-            self.db.close()
+            if not self.closed:
+                self.db.close()
+                self.closed = True
 
     def purge(self, *, prefix: str = "", archive_ids: Sequence[int] = ()) -> None:
         """Delete tasks, VFS files, history items, and blobs for this session (or entire store if unprefixed)."""
