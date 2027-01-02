@@ -9,7 +9,8 @@ import httpx
 from ..types import Frame
 from ..providers._http import client
 from ..providers.openai_responses import image_part
-from .structured import answers, levels, validate
+from .base import MalformedDecision
+from .structured import answers, decision_json, levels, validate
 
 
 def question(q):
@@ -95,8 +96,11 @@ class OpenAIDecisions:
             if ticket is not None and self._pending is ticket:
                 self._pending = None
             owner = None  # A failed request can leave its traceback alive.
-        response.raise_for_status()
-        return answers(questions, response.json()["answers"], self.name, start)
+        reply = decision_json(response, "OpenAI Decisions")
+        try:
+            return answers(questions, reply["answers"], self.name, start)
+        except (KeyError, TypeError, ValueError, RecursionError):
+            raise MalformedDecision("OpenAI Decisions sent no usable answers") from None
 
 
 def create(model, config):

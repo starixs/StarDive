@@ -16,7 +16,8 @@ from uuid import uuid4
 import httpx
 
 from ..commands import GRID
-from .structured import answers, levels, validate
+from .base import MalformedDecision
+from .structured import answers, decision_json, levels, validate
 
 
 def systemone_questions(questions):
@@ -86,7 +87,10 @@ class JevDecider:
         start = perf_counter()
         evidence = {"text": text, "context": state or {}}
         reply = await self._request(systemone_questions(questions), evidence, images)
-        return systemone_answers(questions, reply, self.name, start)
+        try:
+            return systemone_answers(questions, reply, self.name, start)
+        except (ValueError, RecursionError):
+            raise MalformedDecision("System One sent no usable answers") from None
 
     async def locate(self, target, frame, *, hint: tuple[int, int] | None = None):
         """Jev boxes refer to the original shared JPEG."""
@@ -156,8 +160,7 @@ class JevDecider:
                 response = await client.post(f"{self.base_url}/{path}", json=body, headers=headers)
         else:
             response = await client.post(f"{self.base_url}/{path}", json=body, headers=headers)
-        response.raise_for_status()
-        return response.json()
+        return decision_json(response, "OpenRouter Decisions" if self.openrouter else "System One")
 
 
 class RaixisJevDecider(JevDecider):
@@ -225,8 +228,7 @@ class RaixisJevDecider(JevDecider):
                 response = await client.post(
                     url, json=body, headers={**base_headers, "Authorization": f"Bearer {token}"}
                 )
-        response.raise_for_status()
-        return response.json()
+        return decision_json(response, "Raixis Decisions")
 
 
 def create(model, config):

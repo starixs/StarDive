@@ -3,8 +3,22 @@
 import json
 from time import perf_counter
 
-from ..providers.base import Message, Provider
-from .base import Answer, Question
+from ..providers.base import Message, Provider, ProviderError, parse_retry_after
+from .base import Answer, MalformedDecision, Question
+
+
+def decision_json(response, backend: str):
+    """Separate unusable replies from outages without including the URL or body."""
+    status = response.status_code
+    if not 200 <= status < 300:
+        message = f"{backend} answered HTTP {status}"
+        if 400 <= status < 500 and status not in (408, 429):
+            raise MalformedDecision(message)
+        raise ProviderError(message, status=status, retry_after=parse_retry_after(response.headers.get("retry-after")))
+    try:
+        return response.json()
+    except (ValueError, RecursionError):
+        raise MalformedDecision(f"{backend} sent no usable answers") from None
 
 
 def validate(questions):
