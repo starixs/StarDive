@@ -5,6 +5,8 @@
  [string]$CaptionVersion=''
 )
 $ErrorActionPreference='Stop'
+& python -I -B -S (Join-Path $PSScriptRoot "../scripts/ci/benchmark_gate.py") smoke
+if ($LASTEXITCODE -ne 0) { throw 'The offline benchmark blocked EXE packaging.' }
 $options=@()
 if(!$CaptionStage -or !$CaptionOutput){throw 'Specify -CaptionStage and -CaptionOutput for the Tauri installer'}
 $stage=(Resolve-Path -LiteralPath $CaptionStage).Path

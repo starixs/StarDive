@@ -48,7 +48,7 @@ from ..config import (
     split_spec,
 )
 from ..providers.base import ProviderError
-from freefall.redact import MARK as REDACT_MARK, batch_redactor, error_text, redact_provider_text
+from freefall.redact import MARK as REDACT_MARK, batch_redactor, realtime_error_summary
 from ..stardive.adapters.base import ModelSessionAdapter
 from freefall.stardive.adapters.qwen_realtime import (
     HostedError,
@@ -1840,7 +1840,7 @@ class QwenDirectLiveAgent:
         policy = CompactionPolicy(max_hot_images=4, max_turns_before_compact=16)
         if hosted:
             if not session.voice_session_id:
-                raise ProviderError("缺少锐识语音会话，请重新启动监听。")
+                raise ProviderError("缺少锐识语音会话，请重新启动聆听。")
             self.adapter = QwenRealtimeAdapter(
                 "",
                 model=self.model,
@@ -2051,6 +2051,7 @@ class QwenDirectLiveAgent:
         self._paused_voice_ask_goal: str = ""
         self._voice_question = ""
         self._pending_confirm_state: _PendingConfirm | None = None
+        self._confirm_revision = 0
         self._in_flight_self_quit_confirm: _PendingConfirm | None = None
         self._active_self_quit_confirm_authority: _TurnAuthority | None = None
         self._roi_reobserved_target: tuple[int, int] | None = None
@@ -2622,6 +2623,10 @@ class QwenDirectLiveAgent:
     @_pending_confirm.setter
     def _pending_confirm(self, value: _PendingConfirm | None) -> None:
         prev = getattr(self, "_pending_confirm_state", None)
+        if value is not None and value is not prev and value is not getattr(self, "_in_flight_self_quit_confirm", None):
+            # Clocks can return the same value for both events. Replacing
+            # the question must invalidate an answer already in progress.
+            self._confirm_revision = getattr(self, "_confirm_revision", 0) + 1
         self._pending_confirm_state = value
         if _pending_confirm_verb(value) == "quit_self":
             if hasattr(self.s, "_pending_self_quit_at"):
@@ -2671,7 +2676,7 @@ class QwenDirectLiveAgent:
             return
         if hasattr(self.s, "_pending_self_quit_at"):
             self.s._pending_self_quit_at = float(created_at)
-        self._pending_confirm_state = _PendingConfirm(
+        self._pending_confirm = _PendingConfirm(
             token=_SELF_QUIT_CONFIRM_TOKEN,
             summary=_SELF_QUIT_CONFIRM_SUMMARY,
             cmd=ActionCommand("quit_self", {}, raw="quit_self"),
@@ -4868,7 +4873,9 @@ class QwenDirectLiveAgent:
         self._cancel_event.set()
         if self._active_turn is not None and not self._active_turn.done():
             self._active_turn.cancel()
-        self._queue.put_nowait(("text", (cleaned, cursor, authority, spoken_fallback, utterance_started_at)))
+        self._queue.put_nowait(
+            ("text", (cleaned, cursor, authority, spoken_fallback, utterance_started_at, self._confirm_revision))
+        )
         return True
 
     def _current_ax_focus(self) -> dict[str, Any] | None:
@@ -5197,6 +5204,7 @@ class QwenDirectLiveAgent:
                         text_input=True,
                         spoken_fallback=spoken_fallback,
                         utterance_started_at=utterance_started_at,
+                        confirm_revision=extras[2] if len(extras) > 2 else None,
                     )
                 )
                 self.turn = self._active_turn
@@ -5573,6 +5581,7 @@ class QwenDirectLiveAgent:
         skip_fast_lane: bool = False,
         utterance_started_at: float | None = None,
         native_vad_turn: NativeVoiceTurn | None = None,
+        confirm_revision: int | None = None,
         voiced_ms: int = 0,
     ) -> None:
         if stop and audio_pcm:
@@ -5624,11 +5633,13 @@ class QwenDirectLiveAgent:
             if pending_confirm_for_turn is not None
             else None
         )
-        if (
-            pending_confirm_for_turn is not None
-            and utterance_started_at is not None
-            and stale_confirm_cutoff is not None
-            and utterance_started_at < stale_confirm_cutoff
+        if pending_confirm_for_turn is not None and (
+            (confirm_revision is not None and confirm_revision != self._confirm_revision)
+            or (
+                utterance_started_at is not None
+                and stale_confirm_cutoff is not None
+                and utterance_started_at < stale_confirm_cutoff
+            )
         ):
             # Speech/text that began before the confirmation prompt settled can never approve or cancel it.
             if native_vad_turn is not None and self.native_vad is not None:
@@ -9673,7 +9684,7 @@ class QwenDirectLiveAgent:
                             turn_rec.step_id,
                             ws_retry_count,
                             type(exc).__name__,
-                            redact_provider_text(error_text(exc, limit=256))[:200],
+                            realtime_error_summary(exc),
                         )
                         _record_step_timing()
                         await self.adapter.retire_socket(preserve_goal=True)
@@ -9688,39 +9699,43 @@ class QwenDirectLiveAgent:
                         turn_rec.step_id,
                         transient_exc,
                         type(exc).__name__,
-                        redact_provider_text(error_text(exc, limit=256))[:200],
+                        realtime_error_summary(exc),
                     )
                     # A fault during dispatch does not imply that no input was posted.
                     outcome = "error"
                     turn_err = type(exc).__name__
                     self.stats["last_error"] = type(exc).__name__
-                    rcvd = getattr(exc, "rcvd", None)
-                    resp = getattr(exc, "response", None)
-                    ws_code = (
-                        getattr(rcvd, "code", None)
-                        or getattr(resp, "status_code", None)
-                        or getattr(exc, "status_code", None)
-                    )
-                    self._emit_diag_trace(
-                        turn=self.stats["turns"],
-                        step=turn_rec.step_id,
-                        idx=index,
-                        ev="step",
-                        **{"in": turn_in},
-                        mode=self.s.mode,
-                        tier=step_tier,
-                        inspect_src=step_inspect_src,
-                        hires=step_hires,
-                        src=step_src,
-                        sent=step_sent,
-                        tiles=step_tiles,
-                        verbs=step_verbs or ["none"],
-                        ctrl="failed",
-                        rcpt=executed or ["error"],
-                        dur_ms=round((time.monotonic() - step_t0) * 1000),
-                        err=type(exc).__name__,
-                        **({"code": int(ws_code)} if isinstance(ws_code, int) else {}),
-                    )
+                    # A failed final upload may already have been observed by
+                    # the pump before the pending speech reached commit().
+                    active_speech = getattr(self.duplex, "active", None)
+                    if getattr(active_speech, "reported_upload_error", None) != id(exc):
+                        rcvd = getattr(exc, "rcvd", None)
+                        resp = getattr(exc, "response", None)
+                        ws_code = (
+                            getattr(rcvd, "code", None)
+                            or getattr(resp, "status_code", None)
+                            or getattr(exc, "status_code", None)
+                        )
+                        self._emit_diag_trace(
+                            turn=self.stats["turns"],
+                            step=turn_rec.step_id,
+                            idx=index,
+                            ev="step",
+                            **{"in": turn_in},
+                            mode=self.s.mode,
+                            tier=step_tier,
+                            inspect_src=step_inspect_src,
+                            hires=step_hires,
+                            src=step_src,
+                            sent=step_sent,
+                            tiles=step_tiles,
+                            verbs=step_verbs or ["none"],
+                            ctrl="failed",
+                            rcpt=executed or ["error"],
+                            dur_ms=round((time.monotonic() - step_t0) * 1000),
+                            err=type(exc).__name__,
+                            **({"code": int(ws_code)} if isinstance(ws_code, int) else {}),
+                        )
                     if self.replay:
                         self.replay.detail("interruption", reason=type(exc).__name__)
                     hosted_fatal_status = fatal_hosted_status(exc) if self.spec == RAIXIS_STARDIVE else None

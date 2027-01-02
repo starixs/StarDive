@@ -31,7 +31,7 @@ from websockets.exceptions import ConnectionClosed
 
 from freefall.audio import local_speech
 from freefall.live.speaker_lock import SpeakerExecutionLock
-from freefall.redact import error_text, redact_provider_text
+from freefall.redact import realtime_error_summary
 from freefall.stardive.adapters.base import TurnTelemetry
 from freefall.stardive.adapters.qwen_realtime import (
     GatewayRefusal,
@@ -47,7 +47,7 @@ from freefall.stardive.adapters.qwen_realtime import (
 from freefall.server.action_approval import sensitive_intent as is_sensitive_intent
 from freefall.stardive.arbiter import BargeInArbiter
 from freefall.stardive.audio import CHUNK_BYTES, SAMPLE_RATE
-from freefall.stardive.audio_gate import DEFAULT_PRODUCTION_MAX_UTTERANCE_MS, AudioGate
+from freefall.stardive.audio_gate import DEFAULT_PRODUCTION_MAX_UTTERANCE_MS, AudioGate, PromptAtOnset
 from freefall.stardive.context import contains_sensitive_secret
 from freefall.stardive.eou import is_abort_phrase
 from freefall.stardive.intent import is_readonly_intent
@@ -172,14 +172,6 @@ def _consume_task_result(task: asyncio.Task[Any]) -> None:
     if not task.cancelled():
         with suppress(Exception):
             task.exception()
-
-
-def _safe_exc_summary(exc: BaseException) -> str:
-    """Summarize exceptions for logs without echoing raw WS close reason strings."""
-    if isinstance(exc, ConnectionClosed):
-        code = exc.rcvd.code if exc.rcvd else None
-        return f"ws_code={code}"
-    return redact_provider_text(error_text(exc, limit=256))[:200]
 
 
 def _is_retryable_warm_drop(exc: BaseException) -> bool:
@@ -320,6 +312,7 @@ class NativeVoiceTurn:
     idle_abort_event: asyncio.Event = field(default_factory=asyncio.Event)
     tx_task: asyncio.Task[None] | None = None
     session_task: asyncio.Task[None] | None = None
+    confirm_revision: int | None = None
 
     def authorized(self) -> bool:
         return self.permit is not None and self.permit.can_dispatch_action(*self.key)
@@ -473,6 +466,7 @@ class QwenNativeVadDuplex:
         self._last_blocked_reject: tuple[str, int, float] | None = None
         self._gate_lock = threading.Lock()
         self._gate_epoch = 0
+        self._onset_prompts = PromptAtOnset()
         self._gate_executor: ThreadPoolExecutor | None = None
         self._gate_in_flight = 0
         self._gate_max_in_flight = 16
@@ -571,7 +565,7 @@ class QwenNativeVadDuplex:
             self.connected,
             fatal,
             type(exc).__name__,
-            _safe_exc_summary(exc),
+            realtime_error_summary(exc),
         )
 
         async def stop() -> None:
@@ -613,7 +607,7 @@ class QwenNativeVadDuplex:
             "native_vad_audio_gate_error seq=%s exc_type=%s err=%s",
             seq,
             type(exc).__name__,
-            redact_provider_text(error_text(exc, limit=256))[:200],
+            realtime_error_summary(exc),
         )
         a.stats["last_error"] = type(exc).__name__
         self.reset_gate()
@@ -640,6 +634,7 @@ class QwenNativeVadDuplex:
         ts: float | None,
         *,
         metrics: dict[str, dict[str, Any]] | None = None,
+        confirm_revision: int | None = None,
     ) -> None:
         a = self.agent
         for event in events:
@@ -669,6 +664,7 @@ class QwenNativeVadDuplex:
                     last_audio_wall=time.monotonic(),
                     barge_in_threshold_ms=self.barge_in_min_voiced_ms,
                     onset_unconfirmed_dispatch_seq=int(getattr(a, "_unconfirmed_dispatch_seq", 0)),
+                    confirm_revision=confirm_revision,
                 )
                 pending_confirm = (
                     a._effective_pending_confirm() if hasattr(a, "_effective_pending_confirm") else a._pending_confirm
@@ -700,6 +696,7 @@ class QwenNativeVadDuplex:
 
     def feed(self, packet: bytes, seq: int | None, ts: float | None) -> None:
         epoch = self._gate_epoch
+        revision = self._onset_prompts.observe(epoch, getattr(self.agent, "_confirm_revision", 0))
         pending_bytes = self.events.qsize() * len(packet) if ts is not None else 0
         try:
             events, metrics = self._run_gate_packet(packet, ts, pending_bytes, epoch)
@@ -708,13 +705,14 @@ class QwenNativeVadDuplex:
             return
         if events is None:
             return
-        self._handle_gate_events(events, seq, ts, metrics=metrics)
+        self._handle_gate_events(events, seq, ts, metrics=metrics, confirm_revision=revision)
 
     async def feed_async(self, packet: bytes, seq: int | None, ts: float | None) -> None:
         """Run 50 Hz FireRedVAD onset inference off the event loop on one FIFO worker thread."""
         if self._closed or self._gate_in_flight >= self._gate_max_in_flight:
             return
         epoch = self._gate_epoch
+        revision = self._onset_prompts.observe(epoch, getattr(self.agent, "_confirm_revision", 0))
         pending_bytes = self.events.qsize() * len(packet) if ts is not None else 0
         if self._gate_executor is None:
             self._gate_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="qwen-native-vad-gate")
@@ -738,7 +736,7 @@ class QwenNativeVadDuplex:
             self._gate_in_flight = max(0, self._gate_in_flight - 1)
         if events is None or epoch != self._gate_epoch or self._closed:
             return
-        self._handle_gate_events(events, seq, ts, metrics=metrics)
+        self._handle_gate_events(events, seq, ts, metrics=metrics, confirm_revision=revision)
 
     def _can_upload_turn(self, c: NativeVoiceTurn, *, frame: Frame | None = None) -> bool:
         a = self.agent
@@ -1359,7 +1357,7 @@ class QwenNativeVadDuplex:
                             "native_vad_discarded_verification_failed key=%s exc_type=%s err=%s",
                             c.key,
                             type(exc).__name__,
-                            redact_provider_text(error_text(exc, limit=256))[:200],
+                            realtime_error_summary(exc),
                         )
         finally:
             queue.task_done()
@@ -1477,7 +1475,7 @@ class QwenNativeVadDuplex:
                                 "native_vad_verification_error key=%s exc_type=%s err=%s",
                                 candidate.key,
                                 type(exc).__name__,
-                                redact_provider_text(error_text(exc, limit=256))[:200],
+                                realtime_error_summary(exc),
                             )
                 elif (c := self.current) is not None:
                     if kind in ("close", "flush"):
@@ -1495,7 +1493,7 @@ class QwenNativeVadDuplex:
                     "native_vad_process_error kind=%s exc_type=%s err=%s",
                     kind,
                     type(exc).__name__,
-                    redact_provider_text(error_text(exc, limit=256))[:200],
+                    realtime_error_summary(exc),
                 )
                 self.agent.stats["last_error"] = type(exc).__name__
                 if self.current is not None:
@@ -1531,9 +1529,12 @@ class QwenNativeVadDuplex:
         self._release_barge_hold(c)
         if c.verification and not c.verification.done():
             c.verification.cancel()
-        with self._gate_lock:
-            if self.gate.utterance_id == int(c.key[1]):
-                self.gate.close_utterance()
+        # Do not turn the tail of a rejected reply into a fresh confirmation.
+        # Keep the local gate open until the natural boundary or an explicit flush.
+        if reason != "stale_confirm":
+            with self._gate_lock:
+                if self.gate.utterance_id == int(c.key[1]):
+                    self.gate.close_utterance()
         if c.session_task and not c.session_task.done():
             c.session_task.cancel()
             self._track_cleanup(c.session_task)
@@ -1811,6 +1812,14 @@ class QwenNativeVadDuplex:
             or (a._active_turn is not None and not a._active_turn.done())
         )
 
+    def _stale_confirmation(self, c: NativeVoiceTurn) -> bool:
+        pending = self.agent._pending_confirm
+        if pending is None:
+            return False
+        if c.confirm_revision is not None and c.confirm_revision != getattr(self.agent, "_confirm_revision", 0):
+            return True
+        return not c.audio_only_confirm and c.created_mono < pending.created_at
+
     async def _maybe_start_upload(
         self,
         c: NativeVoiceTurn,
@@ -1843,11 +1852,7 @@ class QwenNativeVadDuplex:
             return
         if not c.audio_only_confirm and a.s.frame_hold() is not None:
             return
-        if (
-            a._pending_confirm is not None
-            and not c.audio_only_confirm
-            and c.created_mono < a._pending_confirm.created_at
-        ):
+        if self._stale_confirmation(c):
             await self._discard(c, "stale_confirm")
             return
         actually_busy = self._is_agent_busy()
@@ -2090,7 +2095,7 @@ class QwenNativeVadDuplex:
                     attempt + 1,
                     delay_s,
                     type(exc).__name__,
-                    _safe_exc_summary(exc),
+                    realtime_error_summary(exc),
                 )
                 if getattr(adapter, "_ws", None) is not None and hasattr(adapter, "retire_socket"):
                     with suppress(Exception):
@@ -2197,15 +2202,10 @@ class QwenNativeVadDuplex:
 
             if c.cancel_event.is_set() or self._closed:
                 return
-            if (
-                a._pending_confirm is not None
-                and not c.audio_only_confirm
-                and c.created_mono < a._pending_confirm.created_at
-            ):
+            if self._stale_confirmation(c):
                 self._evaluate(c, "discarded", "stale_confirm")
                 c.cancel_event.set()
                 c.stop_tx()
-                self._close_local_gate_for(c)
                 if self.current is c:
                     self.current = None
                 return
@@ -2352,7 +2352,7 @@ class QwenNativeVadDuplex:
                     "native_vad_warm_prepare_retry key=%s exc_type=%s err=%s",
                     c.key,
                     type(exc).__name__,
-                    _safe_exc_summary(exc),
+                    realtime_error_summary(exc),
                 )
                 if (
                     c.session_ws is not None
@@ -2654,7 +2654,7 @@ class QwenNativeVadDuplex:
                 "native_vad_session_failed key=%s exc_type=%s err=%s",
                 c.key,
                 type(exc).__name__,
-                _safe_exc_summary(exc),
+                realtime_error_summary(exc),
             )
             if self.current is c:
                 self.current = None
@@ -2801,6 +2801,7 @@ class QwenNativeVadDuplex:
                 speech_cursor=c.sent_cursor,
                 prestreamed_audio=True,
                 utterance_started_at=c.created_mono,
+                confirm_revision=c.confirm_revision,
                 native_vad_turn=c,
             )
         finally:

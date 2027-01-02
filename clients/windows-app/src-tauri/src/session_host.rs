@@ -535,9 +535,9 @@ struct Run {
 
 fn format_cancel_notice(reason: &str) -> String {
     match reason {
-        "display_off" => "已停止：显示器已关闭，已自动暂停监听。".into(),
+        "display_off" => "已停止：显示器已关闭，已自动暂停聆听。".into(),
         "lock" | "screen_lock" | "session_disconnect" | "system_suspend" => {
-            "已停止：系统锁屏或休眠，已自动停止监听。".into()
+            "已停止：系统锁屏或休眠，已自动停止聆听。".into()
         }
         other => other.to_string(),
     }
@@ -8625,7 +8625,7 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
         assert!(is_auth_or_billing_error("HTTP 402"));
         assert!(is_auth_or_billing_error("ws close 4401"));
         assert!(is_auth_or_billing_error("gateway closed with code 4402"));
-        assert!(is_auth_or_billing_error("锐识积分不足，请充值后恢复监听。"));
+        assert!(is_auth_or_billing_error("锐识积分不足，请充值后恢复聆听。"));
         assert!(is_auth_or_billing_error("锐识登录已过期，请重新登录。"));
         assert!(!is_auth_or_billing_error("网络超时，请重试。"));
         assert!(!is_auth_or_billing_error("请查看 401室 与 402室 的积分明细"));
@@ -8673,7 +8673,7 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
             format_brain_error(Some("insufficient_credits"), "quota depleted", "raixis"),
             "quota depleted"
         );
-        let cjk_credit = "锐识积分不足，请充值后恢复监听。";
+        let cjk_credit = "锐识积分不足，请充值后恢复聆听。";
         assert_eq!(
             format_brain_error(Some("insufficient_credits"), cjk_credit, "raixis"),
             cjk_credit
@@ -9676,7 +9676,7 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
             "ws close 4402",
             "another_stardive",
             "close 1008: this brain serves only the app that started it",
-            "锐识积分不足，请充值后恢复监听",
+            "锐识积分不足，请充值后恢复聆听",
         ] {
             let res = should_reconnect_live_disconnect(0, false, false, false, false, fatal);
             assert!(res.is_none(), "expected non-retryable for {fatal}");
@@ -9910,12 +9910,12 @@ fn spoken_authority_is_final_exact_and_bound_to_fresh_microphone_audio() {
 fn format_cancel_notice_maps_all_session_lock_reasons() {
     assert_eq!(
         format_cancel_notice("display_off"),
-        "已停止：显示器已关闭，已自动暂停监听。"
+        "已停止：显示器已关闭，已自动暂停聆听。"
     );
     for reason in ["lock", "screen_lock", "session_disconnect", "system_suspend"] {
         assert_eq!(
             format_cancel_notice(reason),
-            "已停止：系统锁屏或休眠，已自动停止监听。",
+            "已停止：系统锁屏或休眠，已自动停止聆听。",
             "reason={reason}"
         );
     }

@@ -966,7 +966,7 @@ final class AppState: ObservableObject {
             guard self.testRun === run, run.wantsFirstStream, self.localStarDive, self.testScope != nil else { return }
             run.wantsFirstStream = false
             if self.setLive(true, silentWhenNoMicrophone: false) == .failed {
-                run.archive.event("issue", detail: "未能开始监听，本机仍在录制")
+                run.archive.event("issue", detail: "未能开始聆听，本机仍在录制")
             }
         }
     }
@@ -1005,7 +1005,7 @@ final class AppState: ObservableObject {
             guard disclosureAccepted, client.canRecordStarDive else {
                 endLive(notify: false)
                 replay = .unconfirmed
-                testIssue = tr("未能确认本机服务，已停止监听。本机录制继续。", "Could not verify the service. Listening stopped. Local recording continues.")
+                testIssue = tr("未能确认本机服务，已停止聆听。本机录制继续。", "Could not verify the service. Listening stopped. Local recording continues.")
                 return
             }
             replay = .requested
@@ -2396,7 +2396,7 @@ final class AppState: ObservableObject {
             let services = recipientNames
             let audio = voiceStaysLocal ? "语音留在本机，转写文字会随指令发送。"
                 : usesSeedRealtime ? "按住说话会发送录音。实时音视频单独授权。"
-                : usesDoubaoLive ? (usesRaixis ? "唤起小岛即开始倾听，停顿后按句发给星图锐识。" : "唤起小岛即开始倾听，停顿后按句发给火山方舟。")
+                : usesDoubaoLive ? (usesRaixis ? "唤起小岛即开始聆听，停顿后按句发给星图锐识。" : "唤起小岛即开始聆听，停顿后按句发给火山方舟。")
                 : "使用云端语音时也会发送录音。"
             return "StarDive 会把所选画面、控件文字和指令发给\(services)。\(audio)"
                 + (companion.memoryEnabled ? "已开启记忆，近期任务和偏好摘要也会随请求发送。" : "")
@@ -3152,7 +3152,7 @@ final class AppState: ObservableObject {
                 self.liveDetail = tr("千问实时语音", "Qwen Live")
             } else if matched && self.usesSeedRealtime {
                 self.liveDetail = self.hostedVoice
-                    ? tr("本地监听中，说话时自动连接锐识", "Listening locally. Speech connects to Raixis.")
+                    ? tr("本地聆听中，说话时自动连接锐识", "Listening locally. Speech connects to Raixis.")
                     : tr("豆包实时音视频传输中", "Streaming screen and audio to Doubao Voice")
             } else if l.on && LiveProviders.isDoubao(l.provider) {
                 self.liveDetail = self.usesRaixis

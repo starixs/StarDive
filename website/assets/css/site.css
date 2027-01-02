@@ -133,10 +133,26 @@ button {
   flex-shrink: 0;
 }
 
-.brand img {
-  width: 30px;
-  height: 30px;
-  border-radius: 8px;
+.brand img,
+.brand .sd-brand-mark {
+  width: 32px;
+  height: 32px;
+  display: block;
+  flex-shrink: 0;
+  object-fit: contain;
+  overflow: visible;
+}
+
+.site-footer .brand img,
+.site-footer .brand .sd-brand-mark {
+  width: 28px;
+  height: 28px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .brand .sd-brand-trace {
+    display: none !important;
+  }
 }
 
 .nav-links {
