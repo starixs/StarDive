@@ -23,6 +23,7 @@ struct AgentIsland: View {
         switch state.status {
         case .off: return ("Not connected", P.ink3)
         case .connecting: return ("Connecting", P.hold)
+        case .inputMonitoringUnavailable: return (ConnectionStatus.monitoringLabel, P.danger)
         case .unreachable: return ("Not reachable", P.danger)
         case .connected:
             if let warning = state.menuBarMicWarning { return (warning, P.danger) }

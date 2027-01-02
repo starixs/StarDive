@@ -7,7 +7,7 @@ import Testing
 /// After a lost connection the companion recovers by itself: it says so in a
 /// few words (40 characters at most), the card has the whole reason, it
 /// retries on its own and says when it is back or when it gave up. No socket
-/// opens here: sessions are never started and the brain never runs.
+/// opens here: the input tap is simulated and the brain never runs.
 @MainActor
 struct CompanionRecoveryTests {
     /// An app whose brain "fails to start" on every retry, with retries run
@@ -29,9 +29,11 @@ struct CompanionRecoveryTests {
         return (state, { starts }, { delays })
     }
 
-    /// A session that is wired like a real one (including overlay) but never started.
+    /// A wired session with no real capture, input or connection.
     func session(_ state: AppState) -> ClientSession {
-        let s = ClientSession(config: SessionConfig(), overlay: state.overlay)
+        var config = SessionConfig()
+        config.captureEnabled = false
+        let s = ClientSession(config: config, overlay: state.overlay, poster: RecordingPoster())
         state.session = s
         state.wire(s)
         return s
@@ -76,11 +78,54 @@ struct CompanionRecoveryTests {
         #expect(state.answerIsProblem && state.answer?.contains(tr("已重新连接到桌面服务", "connected to the brain again")) == true)
     }
 
+    @Test func driveTapRefusalShowsLocalPermissionHelpAndStopsRetries() {
+        for retry in [false, true] {
+            let (state, starts, _) = app()
+            var scheduled = 0
+            state.scheduleReconnect = { _, _ in scheduled += 1 }
+            if retry {
+                state.recover(after: "network")
+                #expect(state.reconnectAttempt == 1)
+            }
+            let s = session(state)
+            state.status = .connecting
+            s.start(installTap: { _ in false }, ready: { Issue.record("Opened without a takeover tap") })
+
+            #expect(scheduled == (retry ? 1 : 0))
+            #expect(starts() == 0 && state.reconnectAttempt == 0)
+            #expect(state.status == .inputMonitoringUnavailable)
+            #expect(state.session == nil && state.offersReconnect)
+            let label = tr("输入监控不可用", "Check Input Monitoring")
+            #expect(SettingsView(state: state).statusDot.text == label)
+            #expect(state.overlay.model.labelText == label)
+            #expect(state.answerIsProblem && state.problemPane == .privacy)
+            #expect(state.answer?.contains(tr("输入监控", "Input Monitoring")) == true)
+            #expect(state.answer?.contains(ControlPermission.displayName()) == true)
+
+            state.ensureBrain = { _, _ in }  // manual retry, without opening a socket
+            state.connect()
+            #expect(state.status == .connecting && state.problemPane == nil)
+            #expect(state.answerIsProblem == false)
+        }
+    }
+
+    @Test func retiredTapFailureCannotReplaceTheNewSession() {
+        let (state, _, _) = app()
+        let old = session(state)
+        let current = session(state)
+        state.status = .connected
+        old.start(installTap: { _ in false }, ready: { Issue.record("Opened without a takeover tap") })
+        #expect(state.status == .connected && state.session === current)
+        #expect(state.problemPane == nil)
+    }
+
     @Test func aSessionRefusedBeforeItOpenedDoesNotLoop() {
         let (state, starts, _) = app()
         let s = session(state)
         state.status = .connecting  // never connected
+        // Identical transport prose must not impersonate a local tap failure.
         s.events.disconnected("Drive requires Input Monitoring")
+        #expect(state.problemPane == nil)
         #expect(starts() == 0 && state.reconnectAttempt == 0)
         #expect(state.status == .unreachable("Drive requires Input Monitoring"))
     }

@@ -232,6 +232,8 @@ public final class ClientSession {
         return ClientState.Point(x: point.x.rounded(), y: point.y.rounded())
     }
     var tap: UserInputTap?
+    /// Local startup failure only. A transport error can carry the same text.
+    package private(set) var inputMonitoringStartFailed = false
     /// Terminal for this session. A fresh session must install its own input tap.
     public private(set) var inputMonitoringFailed = false
     private var _history: FrameHistory
@@ -556,6 +558,7 @@ public final class ClientSession {
         }
         // Connect only after the takeover tap is installed in real drive mode.
         // Recording-only modes (--self-test, firstLook) never inject real input.
+        inputMonitoringStartFailed = false
         let requiresDriveTap = config.mode == .drive && !config.recordInputOnly
         if config.inputTap || requiresDriveTap {
             let t = UserInputTap(clock: clock)
@@ -586,6 +589,7 @@ public final class ClientSession {
             }
             if !installTap(t) {
                 if requiresDriveTap {
+                    inputMonitoringStartFailed = true
                     events.disconnected("Drive requires Input Monitoring")
                     return
                 }
