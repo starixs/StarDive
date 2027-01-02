@@ -476,14 +476,20 @@ INTERACTIVE = (
 )
 
 
+_CJK_ONLY_RE = re.compile(r"[\u4e00-\u9fff]+")
+_WORD_RE = re.compile(r"[a-z0-9]+|[\u4e00-\u9fff]+")
+
+
 def _is_cjk(token: str) -> bool:
-    return bool(token) and all("\u4e00" <= ch <= "\u9fff" for ch in token)
+    return bool(token) and _CJK_ONLY_RE.fullmatch(token) is not None
 
 
 def words(text: str) -> list[str]:
     out = []
-    for w in re.findall(r"[a-z0-9]+|[\u4e00-\u9fff]+", text.lower()):
-        if _is_cjk(w):
+    for w in _WORD_RE.findall(text.lower()):
+        # The tokenizer alternates ASCII words and CJK runs, so the first code
+        # point decides which branch produced the token.
+        if w[0] >= "\u4e00":
             out.append(w)
         else:
             out.append(w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w)
@@ -579,11 +585,14 @@ def _center(c: dict) -> tuple[int, int]:
 
 
 def _visible_names(c: dict) -> frozenset[str]:
-    return frozenset(
-        name.strip().casefold()
-        for key in ("title", "label", "placeholder")
-        if isinstance(name := c.get(key), str) and name.strip()
-    )
+    names = set()
+    for key in ("title", "label", "placeholder"):
+        name = c.get(key)
+        if isinstance(name, str):
+            name = name.strip()
+            if name:
+                names.add(name.casefold())
+    return frozenset(names)
 
 
 def _normalized_labels(c: dict) -> tuple[str, ...]:
@@ -683,7 +692,10 @@ def _ax_key(c: dict) -> _AXKey:
 
 
 def candidate_text(c: dict) -> str:
-    return " ".join(str(c.get(k) or "") for k in ("title", "label", "placeholder", "id", "value"))
+    return (
+        f"{c.get('title') or ''} {c.get('label') or ''} {c.get('placeholder') or ''} "
+        f"{c.get('id') or ''} {c.get('value') or ''}"
+    )
 
 
 def _visible_name(c: dict) -> str:
@@ -694,27 +706,43 @@ def describe(c: dict) -> str:
     return f"{c.get('role', '')} '{_visible_name(c)}'".strip()
 
 
-def score_candidate(target_words: list[str], roles: set[str] | None, c: dict, *, labels_only: bool = False) -> float:
+def _prepare_target_words(target_words: list[str]) -> tuple[tuple[str, bool], ...]:
+    # The requested words are the same for every candidate in one lookup.
+    return tuple((w, _is_cjk(w)) for w in target_words)
+
+
+def _nonpositive_side(value: object) -> bool:
+    return _coordinate(value) and value <= 0
+
+
+def _score_candidate_prepared(
+    prepared: tuple[tuple[str, bool], ...], roles: set[str] | None, c: dict, *, labels_only: bool = False
+) -> float:
     cw = set(words(" ".join(_normalized_labels(c)) if labels_only else candidate_text(c)))
-    if not target_words:
+    if not prepared:
         s = 0.6 if roles else 0.0
     else:
         hit = 0.0
-        for w in target_words:
+        cjk_words: list[str] | None = None
+        latin_words: list[str] | None = None
+        for w, cjk in prepared:
             if w in cw:
                 hit += 1.0
-            elif _is_cjk(w):
-                if any(w in x for x in cw if _is_cjk(x)) or (
-                    len(w) >= 2 and any(x in w for x in cw if _is_cjk(x) and len(x) >= 2)
-                ):
+            elif cjk:
+                if cjk_words is None:
+                    cjk_words = [x for x in cw if _is_cjk(x)]
+                if any(w in x for x in cjk_words) or (len(w) >= 2 and any(x in w for x in cjk_words if len(x) >= 2)):
                     # Partial CJK match scores strictly below exact match even after role bonus (+0.3).
                     hit += 0.65
-            elif any(x.startswith(w) or w.startswith(x) for x in cw if len(x) > 2 and not _is_cjk(x)):
-                hit += 1.0
-        s = hit / len(target_words)
+            else:
+                if latin_words is None:
+                    latin_words = [x for x in cw if len(x) > 2 and not _is_cjk(x)]
+                if any(x.startswith(w) or w.startswith(x) for x in latin_words):
+                    hit += 1.0
+        s = hit / len(prepared)
     role = c.get("role", "")
     if roles:
-        if s > 0 or not target_words:
+        if s > 0 or not prepared:
             s = s + 0.3 if role in roles else s * 0.5
         else:
             s = 0.0
@@ -722,9 +750,13 @@ def score_candidate(target_words: list[str], roles: set[str] | None, c: dict, *,
         s *= 0.8
     elif role not in INTERACTIVE and not (labels_only and roles and role in roles):
         s *= 0.6
-    if any(_coordinate(side) and side <= 0 for side in (c.get("w"), c.get("h"))):
+    if _nonpositive_side(c.get("w")) or _nonpositive_side(c.get("h")):
         s = 0.0
     return min(s, 1.0)
+
+
+def score_candidate(target_words: list[str], roles: set[str] | None, c: dict, *, labels_only: bool = False) -> float:
+    return _score_candidate_prepared(_prepare_target_words(target_words), roles, c, labels_only=labels_only)
 
 
 def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tuple[dict, float] | None:
@@ -1008,7 +1040,8 @@ def _match_ax_once(
     labels_only = explicit_role or (
         ordinal is not None and not positional and any(_is_cjk(t) for t in toks) and bool(content)
     )
-    scored = [(score_candidate(content, roles, c, labels_only=labels_only), c) for c in candidates]
+    prepared = _prepare_target_words(content)
+    scored = [(_score_candidate_prepared(prepared, roles, c, labels_only=labels_only), c) for c in candidates]
     scored = [(s, c) for s, c in scored if s > 0]
     if not scored:
         return None
