@@ -1177,6 +1177,11 @@ class LiveAgent:
         return {"ok": not failed, "done": out}
 
     async def tool_check(self, question: str = "") -> dict:
+        # Freefall PR 3510 by x1247897956 (MIT), adapted to StarDive's verified frame path.
+        held = {"ok": False, "error": "held: wait for a fresh screen frame"}
+        latest = self.s.ring.newest()
+        if getattr(self.s, "frames_held", None) is not None or (latest is not None and self.frame_held(latest)):
+            return held
         if self.last_act_t is not None:
             # look at a frame taken after the last action
             await self.s.ring.wait_for(
@@ -1192,10 +1197,15 @@ class LiveAgent:
             frame = self.s.ring.newest()
         if frame is None or frame.meta.get("discarded"):
             return {"ok": False, "error": "no screen frame"}
+        # A hold can start while waiting for the next frame or its display metadata.
+        if self.frame_held(frame):
+            return held
         q = Question(name="check", kind="predicate", instructions=question or "Is the task done?")
         async with asyncio.timeout(8):
             answers = await self.decider.decide([q], images=[frame])
         self.metrics.decisions += 1
+        if self.frame_held(frame):
+            return held
         p = answers[0].probability if answers else None
         if p is None:
             return {"ok": False, "error": "no answer"}
