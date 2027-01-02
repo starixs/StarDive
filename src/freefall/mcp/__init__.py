@@ -367,10 +367,13 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         provider: str | None = None,
         decider: str | None = None,
     ) -> dict:
-        """Start a task in `mode` (`drive` or `background`), or in the app's current mode
+        """Start a nonblank task in `mode` (`drive` or `background`), or in the app's current mode
         (drive by default). Use an allowed model from freefall_status. Official builds use
         Raixis credits. Poll freefall_task_status with task_id."""
         await _check_raixis_login(provider, decider)
+        # A bridge call may start local capture even if the task is later rejected.
+        if not text.strip():
+            raise ValueError("empty task: give freefall_run_task nonblank text")
         return await bridge.call("run_task", text=text, mode=mode, provider=provider, decider=decider)
 
     @m.tool()
@@ -465,8 +468,15 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
 
     @m.tool()
     async def freefall_act(lines: list[str]) -> list[str]:
-        """Run validated command lines in order through safety in the current mode. Coordinates are JPEG pixels."""
+        """Run one nonblank command per list item in the current mode. Coordinates are JPEG pixels.
+        Each command remains subject to the usual safety checks."""
         await _check_raixis_login()
+        if not lines:
+            raise ValueError("freefall_act needs at least one command")
+        # Check the whole batch before forwarding it. Parsing still needs the session's frame.
+        for number, line in enumerate(lines, 1):
+            if not line.strip() or "\r" in line or "\n" in line:
+                raise ValueError(f"freefall_act line {number} must be one nonblank command without a line break")
         return await bridge.call("act", lines=lines)
 
     @m.tool()
@@ -485,6 +495,8 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
     async def freefall_decide(questions: list[Decision]) -> list[dict]:
         """Ask predicate, choice (options) or score (levels) questions about the screen without acting."""
         await _check_raixis_login()
+        if not questions:
+            return []
         return await bridge.call("decide", questions=[q.model_dump() for q in questions])
 
     @m.tool()
