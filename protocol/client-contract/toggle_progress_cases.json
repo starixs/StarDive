@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "description": "CAP-AX-INSPECT-01. A and B are alternating targets. Each step has independent feedback. Y is strong change, W is weak change, N is no visible effect. All cases use the same shared brain.",
+  "cases": [
+    {"id": "late-first", "points": "ABABABA", "feedback": "NYYYYYY", "advisor_steps": [], "halt": 0},
+    {"id": "weak-first", "points": "ABABABA", "feedback": "WYYYYYY", "advisor_steps": [], "halt": 0},
+    {"id": "forward", "points": "ABABAB", "feedback": "YNYNYN", "advisor_steps": [4], "halt": 6},
+    {"id": "empty-advice", "points": "ABABAB", "feedback": "YNYNYN", "empty_advice": true, "advisor_steps": [4], "halt": 6},
+    {"id": "general-budget", "points": "ABABCABABCABABCABABCABABAB", "feedback": "YNYNYYNYNYYNYNYYNYNYYNYNYN", "advisor_steps": [4, 9, 14, 19], "halt": 26},
+    {"id": "reverse", "points": "ABABAB", "feedback": "NYNYNY", "advisor_steps": [4], "halt": 5},
+    {"id": "recovery", "points": "ABABABA", "feedback": "YNYNYYY", "advisor_steps": [4], "halt": 0},
+    {"id": "same-app-prune", "points": "ABABCAB", "feedback": "YNYNYYY", "prune": 5, "advisor_steps": [4], "halt": 0},
+    {"id": "switch-app-prune", "points": "ABABCAB", "feedback": "YNYNYYY", "prune": 5, "switch_app": true, "advisor_steps": [4], "halt": 0},
+    {"id": "switch-during-inspect", "points": "ABABCAB", "feedback": "YNYNYYY", "prune": 4, "switch_app": "inspect", "advisor_steps": [], "halt": 0},
+    {"id": "switch-during-advice", "points": "ABABCAB", "feedback": "YNYNYYY", "prune": 4, "switch_app": "advisor", "advisor_steps": [4], "halt": 0},
+    {"id": "switch-during-rollover", "points": "ABABCAB", "feedback": "YNYNYYY", "prune": 4, "switch_app": "rollover", "advisor_steps": [4], "halt": 0},
+    {"id": "new-loop", "points": "ABABCABABAB", "feedback": "YNYNYYNYNYN", "advisor_steps": [4, 9], "halt": 11}
+  ]
+}

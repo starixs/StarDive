@@ -64,6 +64,7 @@ from freefall.stardive.adapters.qwen_realtime import (
     HostedError,
     QwenRealtimeAdapter,
     TextScopeExpired,
+    _ROI_SNAPSHOT_TUPLE_RE,
     direct_error,
     fatal_hosted_status,
     fatal_telemetry_status,
@@ -203,7 +204,7 @@ from freefall.stardive.web_search import (
     run_raixis_web_search,
     select_search_freshness,
 )
-from freefall.stardive.progress import TaskProgress, action_command_signature
+from freefall.stardive.progress import TOGGLE_LOOP_WATCHDOG, TaskProgress, action_command_signature
 from freefall.ui_surface import (
     CAP_UI_SURFACE,
     SurfaceValidationError,
@@ -7729,6 +7730,8 @@ class QwenDirectLiveAgent:
         advisor_last_frame_jpeg: bytes | None = None
         consecutive_no_visual_clicks = 0
         pending_advisor_reason = ""
+        toggle_advisor_requested = False
+        pending_toggle_hint = ""
         turn_recent_receipts: list[str] = []
         turn_recipient_typed = False
         turn_recipient_selected = False
@@ -8588,6 +8591,19 @@ class QwenDirectLiveAgent:
         ):
             sensitive_spend = True
         progress = TaskProgress(stall_limit=self.stall_limit)
+
+        def _sync_toggle_scope() -> bool:
+            nonlocal toggle_advisor_requested, pending_advisor_reason, pending_toggle_hint
+            active = progress.toggle_loop_detected
+            self.context.observe_toggle_app(progress.observe_toggle_page(self._current_page_key()))
+            if progress.toggle_loop_detected:
+                return False
+            toggle_advisor_requested = False
+            pending_toggle_hint = ""
+            if pending_advisor_reason == "toggle_loop":
+                pending_advisor_reason = ""
+            return active
+
         self._current_consecutive_waits = 0
         barrier = PostActionBarrier()
         initial_frame = self.s.ring.newest() or self._latest_frame
@@ -9881,6 +9897,11 @@ class QwenDirectLiveAgent:
                         "4) 全部附件核对完毕后将各张金额求和并与申报总额逐项比对，再在 done 中清晰列出每张金额、合计、差异与风险点；"
                         "5) 除非用户明确要求批准/同意/驳回，否则只核对汇报，严禁擅自点击「同意/批准/驳回/拒绝」等终审按钮。]"
                     )
+                # An inspect may have crossed a page boundary after the previous verdict.
+                toggle_page_changed = _sync_toggle_scope()
+                if toggle_page_changed:
+                    step_review = step_review.removesuffix(TOGGLE_LOOP_WATCHDOG).rstrip()
+                    prev_watchdog_triggered = False
                 step_effort = "none"
                 if (
                     step_native_turn is None
@@ -9950,7 +9971,11 @@ class QwenDirectLiveAgent:
                 ):
                     advisor_reason = pending_advisor_reason
                     pending_advisor_reason = ""
-                    if not advisor_reason and step_effort == "low":
+                    if (
+                        not advisor_reason
+                        and step_effort == "low"
+                        and not (toggle_advisor_requested or toggle_page_changed)
+                    ):
                         is_urgent_rescue = bool(
                             watchdog_for_step
                             or step_stall_streak >= 2
@@ -9991,6 +10016,8 @@ class QwenDirectLiveAgent:
                                     ),
                                 )
                             )
+                            if advisor_reason == "toggle_loop":
+                                toggle_advisor_requested = True
                             advice = await self._consult_visual_strategy_advisor(
                                 goal_text=step_goal_text,
                                 frame=advisor_frame,
@@ -10008,6 +10035,9 @@ class QwenDirectLiveAgent:
                                 advisor_last_frame_jpeg = raw_frame.jpeg
                             elif self._resolve_visual_advisor() is not None:
                                 advisor_last_ts = time.monotonic()
+                            if _sync_toggle_scope():
+                                advisor_note = ""
+                                step_review = step_review.removesuffix(TOGGLE_LOOP_WATCHDOG).rstrip()
                 effort_note = _XLOW_REASONING_HINT if (step_effort == "xlow" and not advisor_note) else ""
                 spend_hint_note = ""
                 if (
@@ -10077,6 +10107,15 @@ class QwenDirectLiveAgent:
                     if self.adapter.arch == "realtime_ws" and not in_place_ws:
                         await self.adapter.reset_session(self.context.system_prompt)
                         self.stats["ws_rollovers"] += 1
+                        # The unsent turn already includes its generated notes. A switch during
+                        # reconnect must invalidate those too, before the new socket sees them.
+                        if _sync_toggle_scope():
+                            if advisor_note:
+                                turn_rec.user_text = turn_rec.user_text.replace("\n" + advisor_note, "", 1)
+                            if step_review.endswith(TOGGLE_LOOP_WATCHDOG):
+                                turn_rec.user_text = turn_rec.user_text.replace("\n" + TOGGLE_LOOP_WATCHDOG, "", 1)
+                        if avoid_toggles_note and not self.context._avoid_toggles_summary:
+                            turn_rec.user_text = turn_rec.user_text.replace("\n" + avoid_toggles_note, "", 1)
                         rollover_snapshot = self.context._window_header
                     raw_toggle_sum = progress.avoid_toggles_summary() or getattr(
                         self.context, "_avoid_toggles_summary", ""
@@ -10086,6 +10125,10 @@ class QwenDirectLiveAgent:
                             f"{rollover_snapshot}\nAvoid toggles: {raw_toggle_sum}"
                             if rollover_snapshot
                             else f"Avoid toggles: {raw_toggle_sum}"
+                        )
+                    if step_crop_active and raw_toggle_sum and raw_toggle_sum in rollover_snapshot:
+                        rollover_snapshot = rollover_snapshot.replace(
+                            raw_toggle_sum, _ROI_SNAPSHOT_TUPLE_RE.sub("[整屏坐标已省略]", raw_toggle_sum)
                         )
 
                 # The realtime audio path sends only explicit text on the first step.
@@ -10123,6 +10166,11 @@ class QwenDirectLiveAgent:
                 if input_hint:
                     step_text = (step_text or turn_rec.user_text) + "\n" + input_hint
                     input_hint = ""
+                if pending_toggle_hint:
+                    if step_crop_active:
+                        pending_toggle_hint = _ROI_SNAPSHOT_TUPLE_RE.sub("[整屏坐标已省略]", pending_toggle_hint)
+                    step_text = (step_text or turn_rec.user_text) + "\n" + pending_toggle_hint
+                    pending_toggle_hint = ""
                 if (
                     index > 0
                     and not text_input
@@ -13534,6 +13582,7 @@ class QwenDirectLiveAgent:
                     is_pure_observe=is_pure_observe,
                 )
                 self._current_consecutive_waits = progress.consecutive_waits
+                _sync_toggle_scope()
                 prev_watchdog_triggered = bool(verdict.watchdog_hint)
                 if verdict.progressed and not verdict.is_observe_only:
                     step_stall_streak = 0
@@ -13570,8 +13619,8 @@ class QwenDirectLiveAgent:
                 if toggle_sum := progress.avoid_toggles_summary():
                     self.context.set_avoid_toggles_summary(toggle_sum)
                 if verdict.toggle_loop_detected:
-                    pending_advisor_reason = "toggle_loop"
-                    toggle_sum = progress.avoid_toggles_summary()
+                    if not toggle_advisor_requested:
+                        pending_advisor_reason = "toggle_loop"
                     toggle_hint = (
                         "[切换循环警告] 检测到反复点击同一组切换按钮且页面未向前推进："
                         "请先核对当前画面是否已处于该目标状态（如视图/开关已切换完成）；"
@@ -13580,12 +13629,12 @@ class QwenDirectLiveAgent:
                     if toggle_sum:
                         toggle_hint = f"{toggle_hint}\n{toggle_sum}"
                     if not verdict.watchdog_hint:
-                        input_hint = f"{input_hint}\n{toggle_hint}".strip() if input_hint else toggle_hint
+                        pending_toggle_hint = toggle_hint
                     elif toggle_sum and toggle_sum not in input_hint:
-                        input_hint = f"{input_hint}\n{toggle_sum}".strip() if input_hint else toggle_sum
+                        pending_toggle_hint = toggle_sum
                 elif verdict.watchdog_hint:
                     pending_advisor_reason = f"watchdog:{verdict.stall_reason or 'stall'}"
-                elif consecutive_no_visual_clicks >= 2:
+                elif consecutive_no_visual_clicks >= 2 and not toggle_advisor_requested:
                     pending_advisor_reason = "stuck_no_visual_change"
                 static_wait_stuck = bool(
                     step_crop_active

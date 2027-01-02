@@ -2802,6 +2802,7 @@ class ContextManager:
         self._live_notes = ""
         self._live_actions: deque[str] = deque(maxlen=16)
         self._avoid_toggles_summary: str = ""
+        self._toggle_app = ""
         self._dialogue_history: deque[DialogueExchange] = deque(maxlen=MAX_DIALOGUE_TURNS)
         self._dialogue_turn_seq = 0
         self._dialogue_rev = 0
@@ -3474,10 +3475,27 @@ class ContextManager:
         if persist:
             self._persist_checkpoint()
 
+    def observe_toggle_app(self, app: str) -> None:
+        """Retain a paused task's toggle hints only within the same known application."""
+        if not app or app == self._toggle_app:
+            return
+        if self._toggle_app:
+            self.set_avoid_toggles_summary("")
+        self._toggle_app = app
+
     def set_avoid_toggles_summary(self, summary: str) -> None:
         """Persist active exhausted toggle-button avoidance across WS pruning and compactions."""
         clean = redact_memory_text((summary or "").strip(), limit=300) if summary else ""
         if clean != self._avoid_toggles_summary:
+            # A scoped compaction can already contain the previous summary. Update that exact
+            # generated line before its coordinates drift or the next application takes focus.
+            if self._avoid_toggles_summary and self._window_header:
+                old_line = f"Avoid toggles: {self._avoid_toggles_summary}"
+                lines = self._window_header.splitlines()
+                if old_line in lines:
+                    index = lines.index(old_line)
+                    lines[index : index + 1] = [f"Avoid toggles: {clean}"] if clean else []
+                    self._window_header = "\n".join(lines)
             self._avoid_toggles_summary = clean
             self._durable_rev += 1
 

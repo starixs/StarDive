@@ -473,6 +473,12 @@ def validate_parity_matrix(repo_root: Path) -> list[str]:
         brain_entry = cap.get("brain")
         if isinstance(brain_entry, dict):
             _validate_relative_paths(brain_entry, f"{label}.brain", repo_root, resolved_root, errors)
+        if cap_id == "CAP-AX-INSPECT-01":
+            # Both clients share the brain's feedback policy. Keep its executable traces in the ledger.
+            cases = "protocol/client-contract/toggle_progress_cases.json"
+            tests = brain_entry.get("tests") if isinstance(brain_entry, dict) else None
+            if not isinstance(tests, list) or cases not in tests:
+                errors.append(f"{PARITY_MATRIX_REL}: {label}.brain.tests must include {cases}")
 
         for platform in ("macos", "windows"):
             entry = cap.get(platform)
