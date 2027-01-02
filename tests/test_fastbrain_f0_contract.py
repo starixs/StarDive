@@ -180,6 +180,17 @@ def test_fastbrain_zero_pixel_dimensions_sent_to_model(monkeypatch):
         s = holder[0] = Session(Config(provider="fake:scripted", decider="local", stt="none"), ws)
         s.mode = "drive"
         s.modes.add("drive")
+        # Advance on each synthetic frame. Real receipt times like 0.704s can look like pixel dimensions.
+        now = 0.0
+        receive = s.media
+
+        def deliver(packet):
+            nonlocal now
+            now += 0.125
+            return receive(packet)
+
+        monkeypatch.setattr(s.clock, "now", lambda: now)
+        monkeypatch.setattr(s, "media", deliver)
         s.displays = {1: {"id": 1, "width_pt": 1512, "height_pt": 982, "scale": 2, "origin": [0, 0]}}
         adapter = qwen_realtime.QwenRealtimeAdapter("offline-key", max_hot_ws_turns=2)
         agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, max_steps=6)
