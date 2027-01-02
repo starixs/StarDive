@@ -1,4 +1,4 @@
-# Freefall repository layout and the Windows and Linux clients
+# StarDive repository layout and the Windows Rust client
 
 Freefall has one brain and one client per OS. The brain (Python) plans. Each
 client captures the screen, reads accessibility, and acts. They speak one
@@ -15,12 +15,11 @@ tests/                     brain tests
 app/                       macOS client (Swift app, headless client, FixtureApp)
 clients/
   protocol/                Rust: the wire contract (events, envelope, payloads) for clients and the Rust brain
-  core/                    Rust: session, safety, privacy, fakes (Windows and Linux); re-exports protocol
+  core/                    Rust: session, safety, privacy, fakes (OS-neutral); re-exports protocol
   brain/pycompat/          Rust brain: how Python's str and re read text (generated tables, pattern translator)
   brain/gate/              Rust brain, phase 1: the safety gate's deny and key-combination rules
   brain/lines/             Rust brain, phase 2a: the command line grammar, key names and draw lines
   windows/                 Rust: Windows backends and the freefall-windows binary
-  linux/                   Rust: Linux backends and the freefall-linux binary
   scripts/fake_brain.py    the real brain with the scripted fake model, for client tests
   Cargo.toml, Cargo.lock   Rust workspace, every dependency pinned
 protocol/
@@ -40,15 +39,13 @@ The brain and the macOS client will later move to `brain/` and
 | Brain | `make venv` | `make test-brain` |
 | macOS client | `make app` | `make test-macos` |
 | Windows client | `make build-clients` | `make test-windows`; `make check-windows` type-checks the real backends from any OS |
-| Linux client | `make build-clients`, `make appimage-linux` (Linux) | `make test-linux`, `make check-linux` (type-check for Linux from any OS), `make e2e-linux` (Linux: Xvfb, at-spi2-core, GTK) |
 | All Rust clients | | `make test-clients` (adds end-to-end runs against the real brain with the fake model) |
 | Protocol | | `make test-protocol` (the spec against the brain, the Swift client and the Rust clients) |
 | Everything | | `make test-all` |
 
 Every client test runs on any OS. The OS seams (capture, accessibility,
 input, process identity) have fakes that never
-capture the real screen or touch the real pointer or keyboard. The Linux
-backends themselves are described in `clients/README.md`.
+capture the real screen or touch the real pointer or keyboard.
 
 ### Try a client offline
 
@@ -82,10 +79,10 @@ typing request with unknown focus. The headless client declines it, so
 Close the first terminal's standard input to stop the server (Ctrl+D on
 Unix, Ctrl+Z then Enter on Windows).
 
-## Why Rust for Windows and Linux
+## Why Rust for Windows
 
-- It supports monitor capture (Windows.Graphics.Capture, X11 or the
-  ScreenCast portal), accessibility and native input on both platforms.
+- It supports monitor capture (Windows.Graphics.Capture), accessibility and
+  native input cleanly.
 - Every dependency stays pinned exactly: `=x.y.z` in Cargo.toml, checksums in
   Cargo.lock, `--locked` everywhere.
 - All client logic is tested with fakes on any OS. Each OS ships one binary.
@@ -98,13 +95,12 @@ The brain stays Python and ships inside each installer.
 - Capture is limited to one screen. Other windows visible on that screen
   can appear in the captured image. Move sensitive content off it before
   sharing. See the [protocol](../protocol/README.md).
-- Both clients support foreground `drive`. [Windows](windows/README.md)
-  also supports `background` on real backends with an owner-verified brain.
-  [Linux](README.md) and `--fake` runs use `drive` only.
+- Clients support foreground `drive` and `background` on real backends with an
+  owner-verified brain; `--fake` runs use `drive` only.
 - Secure text fields and everything under them are never read or listed.
 - Esc twice stops everything. A client without UI denies every confirmation.
-- `session.create` names the client's `platform` (macos, windows, linux), so
-  the brain plans ctrl shortcuts on Windows and Linux.
+- `session.create` names the client's `platform` (macos, windows), so
+  the brain plans ctrl shortcuts on Windows and cmd shortcuts on macOS.
 - The brain listens on loopback only.
 
 ## Help wanted: first tasks
@@ -124,19 +120,6 @@ Windows, in order:
 5. Drive mode only: `keys::records` to SendInput, refused while the user holds
    a modifier; low-level hooks for Esc twice and user takeover.
 6. A Win32 fixture app with an end-to-end test, then an MSI with the brain.
-
-Linux, in order (all six are built; the end-to-end job is their first run on
-real Linux, see `clients/README.md`):
-
-1. X11: the window list (`_NET_WM_PID` plus the /proc start time) and
-   root-window capture cropped to the selected monitor.
-2. Accessibility over AT-SPI, then `atspi::to_ax`.
-3. XTest input scoped to the shared monitor.
-4. Wayland: the ScreenCast portal (single monitor source) with PipeWire,
-   and the RemoteDesktop portal for drive mode.
-5. Esc twice: XInput2 on X11, the GlobalShortcuts portal on Wayland.
-6. An end-to-end test with Xvfb, at-spi2-core and a GTK fixture app, then an
-   AppImage with the brain.
 
 ## Credit
 
