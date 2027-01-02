@@ -76,7 +76,7 @@ Built on the public history of Freefall and independently engineered as a cross-
 | **Foreground &amp; Background Control** | **Drive (default)** with instant mouse takeover + **native macOS AX &amp; Windows UIA Background** mode | Foreground-only cursor takeover | macOS AX (Windows preview) |
 | **Floating UX &amp; Interactive Widgets** | **Agent Island** + native **A2UI micro-widgets** (60fps timer, checklist, structured cards) | Overlay HUD | Menu bar popover |
 | **Local Low-Latency Perception** | **Swift Metal 32×32** (macOS) + **D3D11 30fps** (Windows) FastBrain + 1ms streaming DSL | Cloud-first | ScreenCaptureKit |
-| **Cross-Platform Native Apps** | **macOS 14+ (Swift 6)** + **Windows 10/11 (Rust + Tauri 2)** + Linux CLI | macOS only (closed beta) | macOS (Windows/Linux preview) |
+| **Cross-Platform Native Apps** | **macOS 14+ (Swift 6)** + **Windows 10/11 (Rust + Tauri 2)** | macOS only (closed beta) | macOS (Windows preview) |
 | **Models, Local ASR &amp; Languages** | **English &amp; Mandarin**; BYOK, **Ollama / vLLM**, Codex CLI, on-device **Qwen3-ASR / SenseVoice / Whisper** | Single-vendor cloud models only | Global APIs + Ollama |
 | **Coding Agent Integration (MCP)** | **11 stdio MCP tools** for Claude Code, Cursor &amp; Codex + client-enforced single-screen isolation | None | MCP tools |
 
@@ -188,7 +188,7 @@ StarDive supports two execution modes and defaults to **Foreground (Drive)** mod
 
 ## Architecture
 
-Designed around real-time streaming desktop interaction and evolved from **Freefall**’s public core, StarDive separates low-latency local perception, full-duplex voice arbitration, and client-side FinalReviewGate execution across macOS, Windows, and Linux:
+Designed around real-time streaming desktop interaction and evolved from **Freefall**’s public core, StarDive separates low-latency local perception, full-duplex voice arbitration, and client-side FinalReviewGate execution across macOS and Windows:
 
 <p align="center">
   <img src="assets/readme/architecture-en.png" width="100%" alt="StarDive System Architecture" />

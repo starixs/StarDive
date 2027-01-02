@@ -8,14 +8,13 @@
 # SHA256SUMS from the same source, copies StarDive.app to /Applications (or
 # ~/Applications when /Applications is not writable), and opens it with the
 # normal macOS launch checks.
-# Linux: puts the AppImage in ~/.local/bin/stardive after the same check.
 # Windows: prints links to the desktop download page and CLI installer.
 #
 # A checksum that is missing or does not match stops the script before
 # anything is mounted or installed. It never uses sudo.
 #
 # Optional settings (environment):
-#   FREEFALL_INSTALL_DIR   where StarDive.app (macOS) or stardive (Linux) goes
+#   FREEFALL_INSTALL_DIR   where StarDive.app (macOS) goes
 #   FREEFALL_NO_OPEN=1     do not open the app when done
 #   FREEFALL_RELEASE_URL   fetch release files from here instead (mirrors, tests)
 #   FREEFALL_MIRROR        auto (default: China OSS -> starixs.com -> GitHub), cn, or github
@@ -26,7 +25,6 @@ REPO='starixs/StarDive'
 OSS_BASE='https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive'
 SITE_BASE='https://www.starixs.com/downloads/stardive'
 DMG_NAME=StarDive-macOS.dmg
-APPIMAGE_NAME=StarDive-linux-x86_64.AppImage
 MSI_NAME=StarDive-windows-x64.msi
 SUMS_NAME=SHA256SUMS
 
@@ -233,26 +231,6 @@ install_macos() {
   fi
 }
 
-install_linux() {
-  arch=${FREEFALL_ARCH:-$(uname -m)}
-  case "$arch" in
-    x86_64 | amd64) ;;
-    *) fail "the Linux build is for x86_64; this machine is $arch" ;;
-  esac
-  DEST=${FREEFALL_INSTALL_DIR:-"$HOME/.local/bin"}
-
-  download_checked "$APPIMAGE_NAME"
-
-  mkdir -p "$DEST" || fail "cannot create $DEST"
-  chmod 755 "$TMP/$APPIMAGE_NAME"
-  mv "$TMP/$APPIMAGE_NAME" "$DEST/stardive" || fail "could not write $DEST/stardive"
-  say "Installed $DEST/stardive"
-  case ":$PATH:" in
-    *":$DEST:"*) say "Run: stardive" ;;
-    *) say "Run: $DEST/stardive (or add $DEST to your PATH)" ;;
-  esac
-}
-
 main() {
   trap cleanup EXIT
   trap 'exit 130' INT TERM
@@ -261,7 +239,6 @@ main() {
   os=${FREEFALL_OS:-$(uname -s)}
   case "$os" in
     Darwin | darwin) install_macos ;;
-    Linux | linux) install_linux ;;
     MINGW* | MSYS* | CYGWIN* | Windows* | windows)
       say "For the Windows desktop app with voice control (EXE), visit https://www.starixs.com/downloads/stardive/en"
       say "For the Windows command-line client (MSI), download and run"
