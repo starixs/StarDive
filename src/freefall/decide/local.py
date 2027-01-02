@@ -349,6 +349,26 @@ def _choice_name(option: str) -> str:
     return name if isinstance(name, str) else option
 
 
+def _choice_tokens_from_normalized(normalized: str) -> set[str]:
+    out: set[str] = set()
+    for run in _CHOICE_TOKEN.findall(normalized):
+        if len(run) > 1 and _CJK_CHARS.match(run[0]):
+            out.update(run[i : i + 2] for i in range(len(run) - 1))
+        else:
+            out.add(run)
+    return out
+
+
+def _whole_label_from_normalized(normalized_text: str, normalized_label: str) -> bool:
+    label = normalized_label.strip()
+    # A whole-label match must contain the literal label, so the substring
+    # test rejects most options without compiling or running a regex.
+    if not label or label not in normalized_text:
+        return False
+    boundary = rf"(?<!{_NON_CJK_WORD}){re.escape(label)}(?!{_NON_CJK_WORD})"
+    return re.search(boundary, normalized_text) is not None
+
+
 class LocalDecider:
     name = "local"
 
@@ -368,20 +388,24 @@ class LocalDecider:
                     a.probability = 0.5
             elif q.kind == "choice":
                 opts = q.options or []
-                words = _choice_tokens(text)
+                # Normalize the text once per question: every option is scored
+                # against the same normalized text and token set.
+                normalized_text = normalize(text)
+                words = _choice_tokens_from_normalized(normalized_text)
                 # Score only the visible name: the list number, the role and
                 # an element's current value are not the action the user named.
                 # A value such as "发送" inside a Save field must not make
                 # "点击发送" pick that field.
                 names = [_choice_name(o) for o in opts]
+                normalized_names = [normalize(name) for name in names]
                 scores = []
-                for name in names:
-                    overlap = len(words & _choice_tokens(name))
+                for normalized_name in normalized_names:
+                    overlap = len(words & _choice_tokens_from_normalized(normalized_name))
                     # A whole-label match outweighs any partial bigram overlap:
                     # with ["项目记录2", "项目2"] the text "项目2" must not tie.
                     # It also counts without a shared token: a single-character
                     # CJK label ("是", "否") has no bigram to appear in "点击是".
-                    bonus = len(words) if _whole_label(text, name) else 0
+                    bonus = len(words) if _whole_label_from_normalized(normalized_text, normalized_name) else 0
                     scores.append(overlap + bonus + 0.01)
                 top = max(scores, default=0.0)
                 # Equally strong candidates are ambiguous: ask instead of
