@@ -291,6 +291,7 @@ def test_all_contract_json_files_parse_and_have_valid_schemas():
         "keys_cases.json",
         "platform_params.json",
         "budget_params.json",
+        "readonly_view_cases.json",
         "realtime_connection_cases.json",
         "parity_matrix.json",
         "open_resolution.json",
@@ -1799,6 +1800,20 @@ def test_open_resolution_fixture_and_cap_open_and_prim04_contract_coverage():
     doc_text = (ROOT / DOC_REL).read_text(encoding="utf-8")
     for required_token in ("CAP-OPEN-01", "CAP-PRIM-04", "open_resolution.json", "MAPVK_VK_TO_VSC"):
         assert required_token in doc_text, f"{DOC_REL} missing required contract section/token {required_token!r}"
+
+
+def test_cap_vision_02_readonly_screen_notices():
+    fixture = _load_json("readonly_view_cases.json")
+    matrix = _load_json("parity_matrix.json")
+    cap = next(c for c in matrix["capabilities"] if c["id"] == "CAP-VISION-02")
+    assert cap["rule"] == fixture["rule"] == "R-VIEW-01"
+    requests = fixture["inspect_requests"]
+    assert requests["full"] == {"max_edge": 2048}
+    assert requests["legacy"] == {**requests["full"], "region": [250, 250, 500, 500]}
+    assert requests["crop"] == {**requests["legacy"], "inspect_id": 1}
+    assert all(cap[platform]["status"] == "implemented" for platform in ("macos", "windows"))
+    assert {c["expect"] for c in fixture["cases"]} == {"answer", *fixture["notices"]}
+    assert len({event["message"] for event in fixture["notices"].values()}) == 3
 
 
 def test_cap_vision_01_aligned_cruise_contract_and_tile_grid_fixture():

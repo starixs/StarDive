@@ -634,6 +634,26 @@
       }
     },
     {
+      "id": "CAP-VISION-02",
+      "area": "protocol",
+      "rule": "R-VIEW-01",
+      "summary": "Muted screen answers require continuous same-target evidence and a latest frame no older than 2.5 s. Native inspect keeps the same surface, verifies the requested crop separately and preserves continuous client sequence numbers. Retries stage one request without pinning its goal. Report a single terminal notice only before delivery.",
+      "brain": {
+        "code": ["src/freefall/live/qwen_readonly.py", "src/freefall/live/qwen_direct.py", "src/freefall/server/session.py", "src/freefall/stardive/context.py", "src/freefall/stardive/adapters/qwen_realtime.py"],
+        "tests": ["tests/test_qwen_readonly_view.py", "tests/test_client_contract.py"]
+      },
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallCore/Protocol.swift", "app/Sources/FreefallCore/CompanionNotice.swift"],
+        "tests": ["app/Tests/FreefallCoreTests/ClientContractTests.swift", "tests/test_qwen_readonly_view.py"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["clients/protocol/src/brain.rs", "clients/core/src/session.rs"],
+        "tests": ["clients/core/tests/client_contract.rs", "tests/test_qwen_readonly_view.py"]
+      }
+    },
+    {
       "id": "CAP-VISION-01",
       "area": "protocol",
       "rule": "R-TIME-11",

@@ -245,6 +245,7 @@ from ..types import Frame
 from ..audio.mic_calibration import AudioEvalLog
 from ..stardive.audio_gate import AudioGate
 from .qwen_duplex import QwenDuplex
+from freefall.live.qwen_readonly import ReadonlyView, ViewUnavailable, refers_to_current_screen
 from freefall.live.qwen_native_vad import NativeVoiceTurn, QwenNativeVadDuplex, analyze_fragment_safety
 from .speaker_lock import SpeakerExecutionLock
 from . import spoken_decision
@@ -1972,13 +1973,13 @@ class _LiveContext(ContextManager):
         )
         self._queue_checkpoint(generation=generation)
 
-    def queue_note(self, text: str, *, generation: int | None = None) -> None:
+    def queue_note(self, text: str, *, generation: int | None = None, step_id: int | None = None) -> None:
         if generation is not None and generation != self._rev:
             return
         safe = redact_memory_text(text, limit=400)
         if not safe:
             return
-        note = f"[step {self.step_count}] {safe}"
+        note = f"[step {self.step_count if step_id is None else step_id}] {safe}"
         self._notes_seq += 1
         self._note_log_tail.append((self._notes_seq, note))
         self._live_notes = compact_lines_budget(f"{self._live_notes}\n{note}", max_chars=1200, leading_newline=True)
@@ -2023,6 +2024,34 @@ class _LiveContext(ContextManager):
             generation=generation,
         )
         self._queue_checkpoint(generation=generation)
+
+    def stage_readonly_goal(self, text: str, steps: list[TurnRecord]) -> Callable[[bool], None]:
+        """An unverified screen question must not become a resumable goal on takeover."""
+        generation, start = self.generation, self.step_count
+        previous = self._primary_goal, self._scoped_goal, self._goal
+        self._primary_goal = self._scoped_goal = self._goal = None
+
+        def finish(accepted: bool) -> None:
+            if self.generation != generation:
+                return
+            # Every retry belongs to this request. No tentative step has been
+            # indexed, archived or compacted, so cleanup needs no store delete.
+            current = self._primary_goal is None and self.step_count == (steps[-1].step_id if steps else start)
+            if not (current and accepted):
+                staged = {id(record) for record in steps}
+                self._window_turns[:] = [turn for turn in self._window_turns if id(turn) not in staged]
+            if not current:
+                return  # A successor owns its own goal and any pending follow-up.
+            if accepted and text:
+                self.record_user_intent(text, source="text", step_id=start, persist=False)
+            else:
+                self._primary_goal, self._scoped_goal, self._goal = previous
+            if accepted and steps:
+                for record in steps:
+                    self.queue_turn(record, record.assistant_text, record.receipt, generation=generation)
+                self._maybe_compact()
+
+        return finish
 
     def clear_primary_goal(self, *, generation: int | None = None) -> None:
         if generation is not None and generation != self._rev:
@@ -2635,6 +2664,7 @@ class QwenDirectLiveAgent:
         self._speech_authority: _TurnAuthority | None = None
         self._speech_started_at: float | None = None
         self._latest_frame: Frame | None = None
+        self._readonly_view: ReadonlyView | None = None
         self._frame_arrived = asyncio.Event()
         self._closed = False
         self._audio_paused = False
@@ -5684,6 +5714,8 @@ class QwenDirectLiveAgent:
                 self.context.previewing = False
 
     def record_frame_meta(self, frame: Frame) -> None:
+        if self._readonly_view is not None:
+            self._readonly_view.observe(frame)
         if self._pending_roi_deferred.pop(frame.seq, None) is not None:
             self.record_frame(frame)
         disp = frame.meta.get("display")
@@ -8250,6 +8282,9 @@ class QwenDirectLiveAgent:
         hollow_unexecuted_done = False
         turn_replies: list[str] = []
         turn_action_summaries: list[str] = []
+        finish_question: Callable[[bool], None] | None = None
+        readonly_view: ReadonlyView | None = None
+        pending_views: list[TurnRecord] = []
 
         def owns_speech_label() -> bool:
             return (
@@ -8286,8 +8321,12 @@ class QwenDirectLiveAgent:
             if text:
                 if native_vad_turn is not None:
                     native_vad_turn.reply_emitted = True
+                if readonly_view is not None:
+                    readonly_view.check()
                 turn_replies.append(text)
                 await self._emit_reply(text, text_input=text_input)
+                if readonly_view is not None:
+                    readonly_view.delivered = True
 
         last_compactions = self.context.compactions
         last_ws_pruned = int(getattr(self.adapter, "_ws_pruned_items", 0) or 0)
@@ -8420,13 +8459,34 @@ class QwenDirectLiveAgent:
                 self._checkpoint_paused = False
                 self._takeover_paused = False
                 self._paused_voice_ask_goal = ""
-                if not sensitive_intent:
+                if (
+                    readonly_intent
+                    and text_input
+                    and not audio_pcm
+                    and not spoken_fallback
+                    and not interrupted
+                    and not prestreamed_audio
+                    and not pending_options
+                    and not had_pending_confirm
+                    and self is getattr(self.s, "_qwen_text_agent", None)
+                    and self.s.live is None
+                    and self.s.owner is True
+                    and getattr(type(self.adapter), "stream_turn", None) is QwenRealtimeAdapter.stream_turn
+                    and refers_to_current_screen(user_note)
+                ):
+                    finish_question = self.context.stage_readonly_goal(
+                        "" if sensitive_intent else voice_goal, pending_views
+                    )
+                elif not sensitive_intent:
                     self.context.queue_goal(voice_goal, "active", source="text", generation=_turn_write_gen())
             new_task = (had_failures and not self.context.failures) or (
                 bool(prev_goal_text) and self.context.active_primary_goal_text != prev_goal_text
             )
-            if voice_goal and isinstance(self.adapter, QwenRealtimeAdapter):
-                self.adapter._active_voice_goal = self.context.active_primary_goal_text or voice_goal
+            if isinstance(self.adapter, QwenRealtimeAdapter):
+                if finish_question is not None or sensitive_intent:
+                    self.adapter.retire_active_goal()
+                elif voice_goal:
+                    self.adapter._active_voice_goal = self.context.active_primary_goal_text or voice_goal
         elif audio_pcm:
             self._checkpoint_paused = False
             self._takeover_paused = False
@@ -8662,6 +8722,8 @@ class QwenDirectLiveAgent:
             )
 
         async def _reject_frame_held(*, clear_ink: bool) -> None:
+            if readonly_view is not None:
+                raise ViewUnavailable
             saved_ckpt = (
                 (action_steps > 0 or index > 0)
                 and self._has_resumable_goal()
@@ -9078,6 +9140,8 @@ class QwenDirectLiveAgent:
                         outcome = "asked"
                         early_confirm_done = True
 
+            if finish_question is not None and not early_confirm_done:
+                readonly_view = ReadonlyView(self, turn_authority)
             while not early_confirm_done:
                 if index > 0:
                     if self.max_turn_seconds > 0 and (time.monotonic() - turn_t0) >= self.max_turn_seconds:
@@ -9208,6 +9272,8 @@ class QwenDirectLiveAgent:
                         break
                     outcome = "error"
                     turn_err = reason
+                    if readonly_view is not None and reason in ("frame_held", "scope_changed"):
+                        raise ViewUnavailable
                     self._emit_diag_trace(
                         turn=self.stats["turns"],
                         step=self.context.step_count + 1,
@@ -9290,6 +9356,7 @@ class QwenDirectLiveAgent:
                     step_roi_request: _InspectROIRequest | None = None
                     step_requested_region = None
                     native_roi_frame = None
+                    hi_res = None
                     step_ax_task_crop: tuple[float, float, float, float] | None = None
                     step_ax_task_launched = False
                     if step_ax_task is not None:
@@ -9358,6 +9425,8 @@ class QwenDirectLiveAgent:
                                     )
                                 )
                                 step_ax_task_launched = True
+                            if readonly_view is not None:
+                                readonly_view.begin_inspect(req_region)
                             native_roi_frame, raw_frame = await self._request_roi_frame(
                                 raw_frame, req_region, authority=turn_authority
                             )
@@ -9398,6 +9467,8 @@ class QwenDirectLiveAgent:
                                     )
                                 )
                                 step_ax_task_launched = True
+                            if readonly_view is not None and "frame.inspect" in self.s.capabilities:
+                                readonly_view.begin_inspect()
                             hi_res = await self._request_inspect_frame(raw_frame, authority=turn_authority)
                             step_hires = self._last_hires_status
                             if self._cancel_event.is_set() or self._closed:
@@ -9472,6 +9543,15 @@ class QwenDirectLiveAgent:
                             await _reject_frame_held(clear_ink=index > 0)
                         break
                     max_bytes = REALTIME_MAX_IMAGE_BYTES if is_realtime_ws else None
+                    if readonly_view is not None:
+                        await readonly_view.select(
+                            raw_frame,
+                            budget=budget,
+                            can_refresh=index == 0 and next_tier == "cruise" and marker is None,
+                            roi=native_roi_frame,
+                            hires=hi_res,
+                        )
+                        self._readonly_view = readonly_view
                     if (
                         step_native_turn is not None
                         and step_native_turn.scaled_frame is not None
@@ -10035,6 +10115,8 @@ class QwenDirectLiveAgent:
                             else f"[已保留状态] {raw_toggle_sum}"
                         )
                 step_start_page_key = self._current_page_key()
+                if readonly_view is not None:
+                    readonly_view.check_authority()
                 turn_rec = self.context.start_turn(
                     user_text=pending_text,
                     frame=scaled,
@@ -10065,7 +10147,11 @@ class QwenDirectLiveAgent:
                     receipt=last_receipt,
                     recalled_frame=recalled_frame,
                     frame_tag="" if audio_only_confirm_step else barrier.step_tag(observed_frame),
+                    provisional=readonly_view is not None,
                 )
+                if readonly_view is not None:
+                    pending_views.append(turn_rec)
+                    readonly_view.record = turn_rec
                 step_recalled = recalled_frame
                 recalled_frame = None
 
@@ -10194,6 +10280,8 @@ class QwenDirectLiveAgent:
                 if isinstance(self.adapter, QwenRealtimeAdapter):
                     stream_kwargs["prestreamed_audio"] = step_prestreamed
                     stream_kwargs["recalled_frame"] = step_recalled
+                    if readonly_view is not None:
+                        stream_kwargs["readonly_view"] = readonly_view
 
                 # Drain the rest of the response even after a terminal line: the
                 # next utterance must never consume a previous response's deltas.
@@ -10205,8 +10293,11 @@ class QwenDirectLiveAgent:
                 # or question waits for the provider's completion status.
                 # Barge-in audio waits for completion status before dispatching
                 # so a server-cancelled response never executes a stray click.
+                # A screen-dependent note or other partial line cannot be committed
+                # until the provider has finished and the view is still current.
                 defer_barge_in = (
-                    (interrupted and bool(step_pcm))
+                    readonly_view is not None
+                    or (interrupted and bool(step_pcm))
                     or (step_native_turn is not None and not step_native_turn.transcript)
                     or (
                         audio_only_confirm_step
@@ -10253,6 +10344,8 @@ class QwenDirectLiveAgent:
                             else None
                         )
                         t_frame = prev_speech.frame if (use_preview and prev_speech.frame is not None) else step_frame
+                        if readonly_view is not None:
+                            t_frame = readonly_view.image
                         if audio_only_step and dispatch_clk.first_dispatch_t is None:
                             t_frame = None
                         stage_timing = compute_step_stage_timing(
@@ -10450,6 +10543,10 @@ class QwenDirectLiveAgent:
                                 )
                             control = "cancelled"
                             return
+                        if readonly_view is not None:
+                            readonly_view.check()
+                            if readonly_view.reprepared and ev.verb not in ("done", "ask", "answer"):
+                                raise ViewUnavailable
                         # response.done may revoke a queued action during the hold.
                         if self.adapter.last_telemetry.cancelled or self.adapter.last_telemetry.error:
                             return
@@ -12349,7 +12446,7 @@ class QwenDirectLiveAgent:
                                 replied_this_step = True
 
                 try:
-                    if self.flywheel is not None:
+                    if self.flywheel is not None and readonly_view is None:
                         if step_recalled is not None and isinstance(self.adapter, QwenRealtimeAdapter):
                             self.flywheel.record_recall(turn_rec.step_id, step_recalled.seq, step_recalled.jpeg)
                         if scaled is not None:
@@ -12442,6 +12539,9 @@ class QwenDirectLiveAgent:
                         step_frames.append(raw_frame)
                     if preview_frame is not None and not any(prev is preview_frame for prev in step_frames):
                         step_frames.append(preview_frame)
+                    # A guarded view registers its actual source at the wire boundary.
+                    if readonly_view is not None:
+                        step_frames = []
                     for sf in step_frames:
                         if not any(prev is sf for prev in turn_uploaded_frames):
                             turn_uploaded_frames.append(sf)
@@ -12521,6 +12621,8 @@ class QwenDirectLiveAgent:
                     try:
                         async with aclosing(stream):
                             async for delta in stream:
+                                if readonly_view is not None:
+                                    readonly_view.check()
                                 if step_native_turn is None and not self._cancel_event.is_set():
                                     cur_ws = getattr(self.adapter, "_ws", None)
                                     if cur_ws is not None:
@@ -12594,8 +12696,16 @@ class QwenDirectLiveAgent:
                         keep_record = step_native_turn is None and not self._cancel_event.is_set()
                         if keep_record and cur_ws is not None:
                             turn_ws = cur_ws
+                        if readonly_view is not None:
+                            self._end_frame_upload(readonly_view.track, record=keep_record)
+                            readonly_view.track = []
                         self._end_frame_upload(tracked_step_frames, record=keep_record)
                         self._last_step_upload_frames = ()
+                    if readonly_view is not None:
+                        readonly_view.check()
+                        raw_frame = readonly_view.source
+                        scaled = turn_rec.frame
+                        turn_uploaded_frames.append(readonly_view.image)
                     if self._cancel_event.is_set():
                         if _step_frame_discarded():
                             if self.duplex is not None:
@@ -12924,6 +13034,8 @@ class QwenDirectLiveAgent:
                         _record_step_timing()
                         break
                 except TextScopeExpired:
+                    if readonly_view is not None:
+                        raise ViewUnavailable from None
                     if self.context._window_turns and self.context._window_turns[-1] is turn_rec:
                         self.context._window_turns.pop()
                     reason = self._turn_block_reason(turn_authority) or "scope_changed"
@@ -12984,7 +13096,12 @@ class QwenDirectLiveAgent:
                             self.replay.parsed(event)
                     _record_step_timing()
                     raise
+                except ViewUnavailable:
+                    _record_step_timing()
+                    raise
                 except Exception as exc:
+                    if readonly_view is not None and isinstance(exc, PermissionError):
+                        readonly_view.check()
                     if _step_frame_discarded():
                         notify_held = _can_notify_frame_held()
                         if notify_held:
@@ -13039,6 +13156,7 @@ class QwenDirectLiveAgent:
                         self._hosted
                         and isinstance(self.adapter, QwenRealtimeAdapter)
                         and transient_exc
+                        and readonly_view is None
                         and not executed
                         and not step_pcm
                         and ws_retry_count < 2
@@ -13221,6 +13339,7 @@ class QwenDirectLiveAgent:
                         self._hosted
                         and isinstance(self.adapter, QwenRealtimeAdapter)
                         and transient_tel
+                        and readonly_view is None
                         and index > 0
                         and not executed
                         and not step_pcm
@@ -13392,6 +13511,8 @@ class QwenDirectLiveAgent:
                         control = "asked"
                         terminal = True
                     elif not terminal and (bool(text_input) or bool(voice_goal) or bool(local_transcript) or index > 0):
+                        if readonly_view is not None and readonly_view.reprepared:
+                            raise ViewUnavailable
                         if self._empty_step_retries < 1 and (
                             self.max_steps <= 0
                             or (
@@ -13416,7 +13537,12 @@ class QwenDirectLiveAgent:
                 )
                 if check_voice and self._voice_question:
                     archived_reply = self._voice_question
-                self.context.queue_turn(turn_rec, archived_reply, last_receipt, generation=_turn_write_gen())
+                if readonly_view is not None:
+                    readonly_view.check()
+                    turn_rec.assistant_text = archived_reply
+                    turn_rec.receipt = last_receipt
+                else:
+                    self.context.queue_turn(turn_rec, archived_reply, last_receipt, generation=_turn_write_gen())
                 if self.flywheel is not None:
                     self.flywheel.record_event(
                         "dsl",
@@ -13882,7 +14008,79 @@ class QwenDirectLiveAgent:
                 )
                 await self._emit_reply(msg, text_input=text_input, kind="question", options=["继续"])
 
+        except ViewUnavailable:
+            outcome = "error"
+            turn_err = self._turn_block_reason(turn_authority) or "stale_view"
+            if readonly_view is not None:
+                await readonly_view.retire()
+                if self._active_turn is not readonly_view.turn or self.s._qwen_text_agent is not self:
+                    # Another text request owns the channel. Match cancellation
+                    # during transport setup and never report against its view.
+                    outcome = "cancelled"
+                    raise asyncio.CancelledError from None
+                if not self.s.owner or self.s.voice_session_id != readonly_view.session_id:
+                    turn_err = "scope_changed"
+                if len(pending_views) > index:
+                    self._emit_diag_trace(
+                        turn=self.stats["turns"],
+                        step=pending_views[index].step_id,
+                        idx=index,
+                        ev="step",
+                        **{"in": turn_in},
+                        mode=self.s.mode,
+                        tier=step_tier,
+                        inspect_src=step_inspect_src,
+                        hires=step_hires,
+                        src=step_src,
+                        sent=step_sent,
+                        tiles=step_tiles,
+                        verbs=step_verbs or ["none"],
+                        ctrl="cancelled",
+                        rcpt=[turn_err],
+                        err=turn_err,
+                        dur_ms=round((time.monotonic() - step_t0) * 1000),
+                    )
+                    _record_step_timing()
+                else:
+                    # An invalid inspection can stop before a provisional
+                    # history record or a provider request even exists.
+                    self._emit_diag_trace(
+                        turn=self.stats["turns"],
+                        step=self.context.step_count + 1,
+                        idx=index,
+                        ev="step",
+                        **{"in": turn_in},
+                        mode=self.s.mode,
+                        tier=next_tier,
+                        inspect_src=next_inspect_src,
+                        verbs=["none"],
+                        ctrl="cancelled",
+                        rcpt=[turn_err],
+                        err=turn_err,
+                    )
+                if readonly_view.owns_request() and _can_notify_frame_held() and not readonly_view.delivered:
+                    self.stats["last_error"] = turn_err
+                    message = {
+                        "frame_held": "屏幕共享已暂停，恢复后请再试一次。",
+                        "scope_changed": "共享范围或权限已变化，请确认当前画面后再试一次。",
+                    }.get(turn_err, "画面已变化，无法核实当前内容。请确认共享画面后重新提问。")
+                    await self._emit_action_failure(message, text_input=True)
         finally:
+            current_question = readonly_view is None or readonly_view.owns_request()
+            if readonly_view is not None and self._readonly_view is readonly_view:
+                self._readonly_view = None
+            if finish_question is not None:
+                accepted = current_question and outcome in ("done", "asked") and not self._cancel_event.is_set()
+                finish_question(accepted)
+                if not accepted:
+                    voice_goal = ""
+                elif readonly_view is not None:
+                    for step_id, note in readonly_view.notes:
+                        self.context.queue_note(note, generation=_turn_write_gen(), step_id=step_id)
+                    if self.flywheel is not None:
+                        for record in pending_views:
+                            if record.frame is not None:
+                                self.flywheel.record_image("view", record.step_id, record.frame.seq, record.frame.jpeg)
             if step_ax_task is not None:
                 if not step_ax_task.done():
                     step_ax_task.cancel()
@@ -13905,7 +14103,10 @@ class QwenDirectLiveAgent:
             )
             revoked_mid_turn = self._memory_revoked or self.context.revoke_generation != turn_revoke_gen
             preserve_takeover_goal = bool(
-                is_input_takeover and not revoked_mid_turn and (bool(voice_goal) or self._has_resumable_goal())
+                is_input_takeover
+                and finish_question is None
+                and not revoked_mid_turn
+                and (bool(voice_goal) or self._has_resumable_goal())
             )
             if self._cancel_event.is_set() and (
                 self._last_barge_was_stop or self._interrupt_reason in ("memory_revoked", "cancel_tools")
@@ -13939,7 +14140,7 @@ class QwenDirectLiveAgent:
                         self.adapter._pinned_voice_transcript = safe_paused_tx
             if self_quit_emitted or sensitive_intent:
                 voice_goal = ""
-                if sensitive_intent and isinstance(self.adapter, QwenRealtimeAdapter):
+                if current_question and sensitive_intent and isinstance(self.adapter, QwenRealtimeAdapter):
                     self.adapter._active_voice_goal = ""
                     self.adapter._pinned_voice_transcript = ""
             if voice_goal and not revoked_mid_turn and not self_quit_emitted and not sensitive_intent:
@@ -13968,10 +14169,10 @@ class QwenDirectLiveAgent:
                     and not self._takeover_paused
                     and not self._pending_ask_options
                 )
-                if retire_goal:
+                if current_question and retire_goal:
                     self._paused_voice_ask_goal = ""
                     self.adapter.retire_active_goal()
-                elif not self.context.active_primary_goal_text:
+                elif current_question and not self.context.active_primary_goal_text:
                     if (
                         revoked_mid_turn
                         or sensitive_intent
@@ -14290,7 +14491,12 @@ class QwenDirectLiveAgent:
                                         await draining
                                 if getattr(self.duplex, "draining", None) is draining:
                                     self.duplex.draining = None
-                if self._cancel_event.is_set() and isinstance(self.adapter, QwenRealtimeAdapter):
+                if readonly_view is not None and readonly_view.socket_replaced():
+                    # A successor may attach while the client accepts an error.
+                    # Release this task's claim before run_text_once disconnects.
+                    if self._active_turn is readonly_view.turn:
+                        self._active_turn = None
+                elif self._cancel_event.is_set() and isinstance(self.adapter, QwenRealtimeAdapter):
                     cur_ws_end = getattr(self.adapter, "_ws", None)
                     cur_hs_end = getattr(self.adapter, "_handshake_ws", None)
                     ws_foreign = cur_ws_end is not None and (
@@ -15237,7 +15443,12 @@ class QwenDirectLiveAgent:
         if cmd.verb == "note":
             note_text = str(cmd.args.get("text", ""))
             novel = progress.record_note_output(note_text) if progress is not None else True
-            self.context.queue_note(note_text, generation=generation)
+            view = self._readonly_view
+            if readonly and view is not None and view.turn is asyncio.current_task():
+                view.check()
+                view.notes.append((self.context.step_count, note_text))
+            else:
+                self.context.queue_note(note_text, generation=generation)
             return ("note_in_session" if novel else "note_duplicate"), "continue"
 
         if cmd.verb in _VFS_VERBS:

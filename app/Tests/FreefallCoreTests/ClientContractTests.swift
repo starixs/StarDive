@@ -671,6 +671,27 @@ struct ClientContractTests {
 
     // MARK: - Tests
 
+    @Test("Muted screen questions distinguish holds, scope changes and stale answers")
+    func readonlyViewNotices() throws {
+        struct Fixture: Decodable {
+            let notices: [String: ErrorEvent]
+            let inspect_requests: [String: FrameRequest]
+        }
+        let file = try Self.load("readonly_view_cases.json", as: Fixture.self)
+        let region = [250, 250, 500, 500]
+        #expect(file.inspect_requests["full"] == FrameRequest(max_edge: 2048))
+        #expect(file.inspect_requests["crop"] == FrameRequest(max_edge: 2048, region: region, inspectID: 1))
+        #expect(file.inspect_requests["legacy"] == FrameRequest(max_edge: 2048, region: region))
+        #expect(Set(file.notices.keys) == Set(["frame_held", "scope_changed", "stale_view"]))
+        #expect(Set(file.notices.values.map { $0.message }).count == 3)
+        for event in file.notices.values {
+            #expect(event.code == "task" && event.category == "task" && event.terminal == true)
+            let decision = CompanionNotice.classify(event, taskActive: true)
+            #expect(decision.showNow && !decision.shouldBuffer)
+            #expect(decision.notice.full == event.message)
+        }
+    }
+
     @Test("Swift FreefallCore matches gate1_cases, arbiter_cases, keys_cases, plan_cases, and pending_swift.json")
     func swiftMatchesSharedClientContractFixtures() throws {
         let pendingFile: PendingFile = try Self.load("pending_swift.json")

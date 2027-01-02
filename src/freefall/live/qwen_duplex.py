@@ -1581,6 +1581,7 @@ class QwenDuplex:
                     user_text=kwargs["user_text"]
                     or ("" if pcm else a.context.latest_turn_text() or "Inspect the latest screen and act."),
                     on_delta=deliver,
+                    **({"readonly_view": kwargs["readonly_view"]} if "readonly_view" in kwargs else {}),
                 )
             finally:
                 still_owner_epoch = epoch == self.wire_epoch and not getattr(a, "_closed", False)

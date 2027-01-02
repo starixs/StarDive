@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass, field
-from typing import Awaitable, Callable
+from typing import Awaitable, Callable, TypedDict
 
+from freefall.live.qwen_readonly import ReadonlyView
 from freefall.providers._http import WS_CLOSE_TIMEOUT_S, ws_close_bounded
 from freefall.redact import error_text, redact_provider_text
 from freefall.stardive.adapters.base import TurnTelemetry
@@ -19,12 +20,17 @@ _log = logging.getLogger(__name__)
 MAX_TURN_QUEUE_ITEMS = 32_768  # >10 min of 20ms packets; last slot reserved for _Commit
 
 
+class _ViewArgs(TypedDict, total=False):
+    readonly_view: ReadonlyView
+
+
 @dataclass
 class _Commit:
     audio_pcm: bytes | None
     frame: ScaledFrame | None
     user_text: str
     on_delta: Callable[[str], Awaitable[None] | None] | None
+    readonly_view: ReadonlyView | None = None
 
 
 @dataclass
@@ -446,6 +452,7 @@ class LazyTransport:
         frame: ScaledFrame | None = None,
         user_text: str = "",
         on_delta: Callable[[str], Awaitable[None] | None] | None = None,
+        readonly_view: ReadonlyView | None = None,
     ) -> TurnTelemetry:
         await self._wait_clear_done(epoch)
         key = (epoch, utterance_id)
@@ -471,7 +478,7 @@ class LazyTransport:
                     raise ValueError("expected a text turn")
                 t.text_ready.set()
             t.committing = True
-            t.queue.put_nowait(_Commit(audio_pcm, frame, user_text, on_delta))
+            t.queue.put_nowait(_Commit(audio_pcm, frame, user_text, on_delta, readonly_view))
         try:
             result = await t.task
             if t.failure:
@@ -494,12 +501,14 @@ class LazyTransport:
         audio_pcm = request.audio_pcm
         if audio_pcm is not None and len(audio_pcm) % 2:
             raise ValueError("invalid audio length")
+        view_args: _ViewArgs = {"readonly_view": request.readonly_view} if request.readonly_view is not None else {}
         async for delta in self._adapter.stream_turn(
             context=self._context,
             frame=request.frame,
             user_text=request.user_text,
             audio_pcm=audio_pcm,
             required_prefix_bytes=t.size,
+            **view_args,
         ):
             self._check(t)
             if request.on_delta:

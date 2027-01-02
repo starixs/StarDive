@@ -3624,6 +3624,7 @@ class ContextManager:
         receipt: str = "",
         recalled_frame: ScaledFrame | None = None,
         frame_tag: str = "",
+        provisional: bool = False,
     ) -> TurnRecord:
         if receipt and self._window_turns and not self._window_turns[-1].receipt:
             self._window_turns[-1].receipt = receipt
@@ -3656,9 +3657,13 @@ class ContextManager:
             recalled_frame=recalled_frame,
         )
         self._last_prepared_est = None
-        self._record_goal(self._step_counter, user_text=user_text, audio_wav=audio_wav)
+        # A provisional screen question may still be invalidated during a
+        # retry. Its owner will publish the goal and compact on acceptance.
+        if not provisional:
+            self._record_goal(self._step_counter, user_text=user_text, audio_wav=audio_wav)
         self._window_turns.append(rec)
-        self._maybe_compact()
+        if not provisional:
+            self._maybe_compact()
         return rec
 
     def _record_step_summary(self, turn: TurnRecord, *, scrub: Callable[[str], str] = _redact_secrets) -> None:

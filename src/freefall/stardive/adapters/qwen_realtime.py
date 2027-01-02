@@ -33,6 +33,7 @@ from websockets.frames import Close
 from freefall import raixis_auth
 from freefall.agent_trace import emit_agent_trace
 from freefall.config import ws_proxy
+from freefall.live.qwen_readonly import ReadonlyView, ViewUnavailable
 from freefall.live.seed_realtime import _Connect as ws_connect
 from freefall.providers._http import (
     WS_CLOSE_TIMEOUT_S,
@@ -2207,6 +2208,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         prestreamed_audio: bool = False,
         recalled_frame: ScaledFrame | None = None,
         required_prefix_bytes: int | None = None,
+        readonly_view: ReadonlyView | None = None,
     ) -> AsyncIterator[str]:
         if required_prefix_bytes is not None:
             if self._ws is None or len(self._prestreamed) != required_prefix_bytes:
@@ -2257,7 +2259,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         recoverable_drop = False
         try:
             async for delta in self._stream(
-                ws, context, frame, user_text, audio_pcm, cancel_event, prestreamed_audio, recalled_frame
+                ws, context, frame, user_text, audio_pcm, cancel_event, prestreamed_audio, recalled_frame, readonly_view
             ):
                 yield delta
             completed = not (self.last_telemetry.cancelled or self.last_telemetry.error)
@@ -2270,6 +2272,13 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             self._recovery_allowed = False
             if self._ws is ws:
                 await self.close(abort=True)
+            raise
+        except ViewUnavailable:
+            # A successor can take ownership between image and text sends.
+            # Detach this view's socket before generic failure cleanup can
+            # erase the successor's goal.
+            if readonly_view is not None:
+                await readonly_view.retire()
             raise
         except Exception as exc:
             recoverable_drop = cancel_event is None or not cancel_event.is_set()
@@ -2294,9 +2303,15 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         cancel_event: asyncio.Event | None,
         prestreamed_audio: bool,
         recalled_frame: ScaledFrame | None,
+        readonly_view: ReadonlyView | None = None,
     ) -> AsyncIterator[str]:
         if recalled_frame is None:
             recalled_frame = context.latest_recalled_frame()
+        if readonly_view is not None:
+            readonly_view.socket = ws
+            if audio_pcm or self._prestreamed or recalled_frame is not None:
+                raise ViewUnavailable
+            readonly_view.check_authority()
         initial_user_text = (user_text or "").strip()
 
         # VAD owns the complete utterance. A delayed append or a cancelled
@@ -2409,6 +2424,10 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 for turn in self._ws_turn_items:
                     if turn.is_voice_source and turn.audio_item_id:
                         turn.preserve_audio_order = True
+        elif readonly_view is not None or getattr(context, "_turn_sensitive", False):
+            # A new screen question or sensitive text must never be promoted
+            # into a standalone goal item, even on a hot or recovered socket.
+            self.retire_active_goal()
         elif reopened and not self._active_voice_goal and (hydrated_recover or same_context):
             recovered_goal = getattr(context, "active_primary_goal_text", "")
             if recovered_goal:
@@ -2735,6 +2754,8 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             await self._ws_send(ws, json.dumps({"type": "response.create"}))
         else:
             if replay_pinned_pcm:
+                if readonly_view is not None:
+                    raise ViewUnavailable
                 first_slice = replay_pinned_pcm[:CHUNK_BYTES]
                 await self._ws_send(
                     ws,
@@ -2777,10 +2798,14 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     ),
                 )
                 self._sent_any_audio = True
+                if readonly_view is not None:
+                    frame, user_text = await readonly_view.prepare(user_text)
                 if recalled_frame is not None:
                     await _send_image(recalled_frame)
                 if frame is not None:
                     await _send_image(frame)
+                if readonly_view is not None:
+                    readonly_view.check()
                 turn_text = user_text or context.latest_turn_text() or "Inspect the latest screen and act."
             await self._ws_send(
                 ws,
@@ -2796,7 +2821,11 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 ),
             )
             t0 = time.monotonic()
+            if readonly_view is not None:
+                readonly_view.check()
             await self._ws_send(ws, json.dumps({"type": "input_audio_buffer.commit"}))
+            if readonly_view is not None:
+                readonly_view.check()
             await self._ws_send(ws, json.dumps({"type": "response.create"}))
 
         first_tok_at: float | None = None

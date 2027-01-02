@@ -2319,6 +2319,42 @@ fn unverified_file_notice_decodes_for_typed_and_voice_replies() {
 }
 
 #[test]
+fn cap_vision_02_muted_screen_question_notices() {
+    use freefall_protocol::BrainEvent;
+
+    let fixture: Value = load_contract_json("readonly_view_cases.json");
+    for mode in ["full", "crop", "legacy"] {
+        let data = &fixture["inspect_requests"][mode];
+        let envelope = json!({ "type": "frame.request", "data": data }).to_string();
+        let BrainEvent::FrameRequest(request) = BrainEvent::parse(&envelope).unwrap() else {
+            panic!("{mode}: expected a frame request");
+        };
+        assert_eq!(request.max_edge, 2048);
+        assert_eq!(
+            request.region,
+            (mode != "full").then_some([250, 250, 500, 500])
+        );
+        assert_eq!(
+            request.inspect_id.map(|v| v.get()),
+            (mode == "crop").then_some(1)
+        );
+    }
+    let mut messages = std::collections::BTreeSet::new();
+    for reason in ["frame_held", "scope_changed", "stale_view"] {
+        let notice = &fixture["notices"][reason];
+        let envelope = json!({ "type": "error", "data": notice }).to_string();
+        let BrainEvent::Error(event) = BrainEvent::parse(&envelope).unwrap() else {
+            panic!("{reason}: expected a terminal task notice");
+        };
+        assert_eq!(event.code, "task");
+        assert_eq!(event.category.as_deref(), Some("task"));
+        assert_eq!(event.terminal, Some(true));
+        assert_eq!(event.message, notice["message"].as_str().unwrap());
+        assert!(messages.insert(event.message));
+    }
+}
+
+#[test]
 fn cap_vision_01_aligned_cruise_size_matches_shared_tile_grid_parity_fixture() {
     use freefall_client_core::tile_diff::{aligned_cruise_size, matches_capture_sizes};
 

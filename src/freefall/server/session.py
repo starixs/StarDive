@@ -1503,6 +1503,9 @@ class Session:
             and cap <= ts
         ):
             f.meta["captured"] = float(cap)
+        # The JPEG's default display cannot stand in for an omitted mapping.
+        if "display" not in d:
+            f.meta["missing_display"] = True
         f.meta["meta_received"] = True
 
     def _finish_fullscreen_meta(self, f: Frame, d: dict) -> None:
@@ -2075,6 +2078,9 @@ class Session:
                     raise ValueError("invalid frame metadata")
                 pending_meta = getattr(self, "_pending_meta_frames", None)
                 staged = pending_meta.pop(d["seq"], None) if pending_meta is not None else None
+                view = getattr(self._qwen_text_agent, "_readonly_view", None)
+                if view is not None and "frame.inspect.region" in self.capabilities:
+                    view.observe_meta(d["seq"], staged=staged is not None)
                 if "display" in d and (type(d["display"]) is not int or not 0 <= d["display"] <= 0xFFFFFFFF):
                     self._discard_frame_seq(d["seq"], staged)
                     raise ValueError("invalid frame metadata")
@@ -2126,6 +2132,8 @@ class Session:
                             roi_frame.meta["captured"] = float(cap)
                         if inspect_id is not None:
                             roi_frame.meta["inspect_id"] = inspect_id
+                        if "display" not in d:
+                            roi_frame.meta["missing_display"] = True
                         roi_frame.meta["crop_region"] = crop_region
                         roi_frame.meta["meta_received"] = True
                         if (roi_ring := getattr(self, "roi_ring", None)) is not None:
@@ -2360,6 +2368,9 @@ class Session:
                 else:
                     self.state.pop("pointer", None)
                     self.pointer_trail.clear_current(ts=self.state_t)
+                view = getattr(self._qwen_text_agent, "_readonly_view", None)
+                if view is not None:
+                    view.observe_target()
             case "computer.command.results":
                 from .dispatch import CommandReceipt
 
