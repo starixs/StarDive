@@ -57,6 +57,9 @@ def runtime(monkeypatch):
     monkeypatch.setitem(sys.modules, "mlx.core", mlx_core)
     monkeypatch.setitem(sys.modules, "mlx_qwen3_asr", mlx_qwen)
     monkeypatch.setitem(sys.modules, "mlx_qwen3_asr.load_models", mlx_qwen_load)
+    monkeypatch.setattr(
+        local_speech, "_selected_files", lambda spec: local_speech._InstalledFiles(local_speech.model_dir(spec), ())
+    )
     monkeypatch.setattr(local_speech, "_model", None)
     monkeypatch.setattr(local_speech, "problem", lambda _: None)
     yield created, mlx_calls

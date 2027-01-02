@@ -27,6 +27,7 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import stat
 import sys
 import tempfile
 import threading
@@ -293,22 +294,43 @@ def runtime_available(spec: str | None = None) -> bool:
         return _runtime_imports(backend)
 
 
-def _folder_complete(folder: Path | None, model: LocalModel) -> bool:
+# Adapted from codingfeng-fufu, Freefall PR 3475 (314f4c0e5676, MIT).
+@dataclass(frozen=True)
+class _InstalledFiles:
+    folder: Path
+    stamps: tuple[tuple[str, int, int, int, int], ...]
+
+
+def _folder_files(folder: Path | None, model: LocalModel) -> _InstalledFiles | None:
+    """A single stat per required file. Installation already verifies the full weights."""
     if folder is None:
-        return False
-    return all(
-        (folder / n).is_file() and (folder / n).stat().st_size == size for n, (_, size, _) in model.files.items()
-    )
+        return None
+    stamps = []
+    for name, (_, size, _) in model.files.items():
+        try:
+            info = (folder / name).stat()
+        except OSError:
+            return None
+        if not stat.S_ISREG(info.st_mode) or info.st_size != size:
+            return None
+        stamps.append((name, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns))
+    return _InstalledFiles(folder, tuple(stamps))
+
+
+def _selected_files(spec: str) -> _InstalledFiles | None:
+    # A complete user override takes priority even when the bundled copy is still valid.
+    model = MODELS[spec]
+    return _folder_files(model_dir(spec), model) or _folder_files(bundled_model_dir(spec), model)
 
 
 def user_installed(spec: str) -> bool:
     """Sizes only: the hashes were checked when the files were written."""
-    return _folder_complete(model_dir(spec), MODELS[spec])
+    return _folder_files(model_dir(spec), MODELS[spec]) is not None
 
 
 def is_bundled(spec: str) -> bool:
     """Whether a verified copy of `spec` ships inside the app bundle."""
-    return _folder_complete(bundled_model_dir(spec), MODELS[spec])
+    return _folder_files(bundled_model_dir(spec), MODELS[spec]) is not None
 
 
 def installed(spec: str) -> bool:
@@ -318,12 +340,8 @@ def installed(spec: str) -> bool:
 
 def resolved_model_dir(spec: str) -> Path:
     """Directory to load `spec` from: user copy first, then bundled copy."""
-    if user_installed(spec):
-        return model_dir(spec)
-    bundled = bundled_model_dir(spec)
-    if bundled is not None and _folder_complete(bundled, MODELS[spec]):
-        return bundled
-    return model_dir(spec)
+    files = _selected_files(spec)
+    return files.folder if files else model_dir(spec)
 
 
 def problem(spec: str) -> str | None:
@@ -565,12 +583,18 @@ class _MlxQwen3Asr:
         self._ex.shutdown(wait=False)
 
 
+_MODEL_CHANGED = "Speech model changed. Try again."
+
+
 class Model:
     def __init__(self, spec: str):
         import numpy as np
 
         m = MODELS[spec]
-        folder = resolved_model_dir(spec)
+        self._files = _selected_files(spec)
+        if self._files is None:
+            raise LocalSpeechError(_MODEL_CHANGED)
+        folder = self._files.folder
         self.np, self.spec = np, spec
         if m.backend == "sherpa-sensevoice":
             self._engine = _SherpaSenseVoice(folder, m.languages)
@@ -578,6 +602,9 @@ class Model:
             self._engine = _MlxQwen3Asr(folder)
         else:
             raise LocalSpeechError(f"Unsupported local speech backend: {m.backend}")
+
+    def current(self) -> bool:
+        return self._files == _selected_files(self.spec)
 
     def transcribe(self, pcm: bytes, rate: int, language_hint: str = "") -> str:
         np = self.np
@@ -597,17 +624,58 @@ _model: Model | None = None
 _lock = threading.Lock()  # one load, and one utterance at a time
 
 
-def _run(spec: str, pcm: bytes | None, rate: int = RATE, language_hint: str = "") -> str:
+def _drop_changed_model(spec: str) -> bool:
     global _model
+    if _model is None or _model.spec != spec or _model.current():
+        return False
+    old, _model = _model, None
+    old.close()
+    return True
+
+
+def _run(
+    spec: str,
+    pcm: bytes | None,
+    rate: int = RATE,
+    language_hint: str = "",
+    *,
+    cancelled: threading.Event | None = None,
+) -> str:
+    global _model
+
+    def stopped() -> bool:
+        return cancelled is not None and cancelled.is_set()
+
     with _lock:
+        # Cancelling the await cannot interrupt a worker waiting for the lock
+        # or a native call already in progress. Check before starting new work.
+        if stopped():
+            return ""
+        _drop_changed_model(spec)
+        if stopped():
+            return ""
         if _model is None or _model.spec != spec:
             if why := problem(spec):
                 raise LocalSpeechError(why)
+            if stopped():
+                return ""
             if _model is not None:
                 _model.close()
-            _model = None  # free the other one first
+                _model = None  # free the other one first
+                if stopped():
+                    return ""
             _model = Model(spec)
-        return _model.transcribe(pcm, rate, language_hint) if pcm is not None else ""
+            if _drop_changed_model(spec):
+                raise LocalSpeechError(_MODEL_CHANGED)
+            if stopped():
+                return ""  # Keep the loaded model for the next request.
+        if pcm is None:
+            return ""
+        text = _model.transcribe(pcm, rate, language_hint)
+        # Another process can replace the files while this one holds the model lock.
+        if _drop_changed_model(spec):
+            raise LocalSpeechError(_MODEL_CHANGED)
+        return text
 
 
 def preload(spec: str, *, report: Callable[[str], None] | None = None) -> None:
@@ -635,6 +703,11 @@ class LocalTranscription:
 
     async def transcribe(self, pcm: bytes, rate: int) -> str:
         t0 = time.perf_counter()
-        text = await asyncio.to_thread(_run, self.name, pcm, rate, self.language_hint)
+        cancelled = threading.Event()
+        try:
+            text = await asyncio.to_thread(_run, self.name, pcm, rate, self.language_hint, cancelled=cancelled)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
         self.last_ms = (time.perf_counter() - t0) * 1000
         return text
