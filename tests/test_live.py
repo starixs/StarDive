@@ -770,6 +770,54 @@ def test_draw_tool_draws_at_found_targets_and_never_acts():
     assert not acted
 
 
+def test_draw_reports_a_held_screen_to_the_model():
+    async def check(s, _):
+        s.note_frames_held("paused")
+        agent = LiveAgent(s, FakeLiveBackend(), None, None)
+        await agent._tool(LiveEvent("tool_call", name="draw", call_id="held", args={"lines": ['answer "Ready"']}))
+        assert agent.backend.results == [("draw", {"ok": False, "done": [s.held_message()]})]
+        assert not s.acted
+
+    run_with_session(check)
+
+
+@pytest.mark.parametrize(
+    ("receipts", "ok"),
+    [
+        ([], False),
+        (['answer "No error found" (ok)'], True),
+        (['answer "See docs " (ok)'], True),
+        (['card 12 10 " See docs" (ok)'], True),
+        (['answer 1 2 " Title " (ok)'], True),
+        (['answer "Ready" (ok, simulated)'], True),
+        (["answer problem (error: incomplete (ok)"], False),
+        (['answer "Ready" (error: incomplete (ok, simulated)'], False),
+        (["clear extra (ok)"], False),
+        (["denied: button (ok)"], False),
+        (['answer "Ready" (error: incomplete (ok)'], False),
+        (['answer "Ready" (okay)'], False),
+        (['answer "Ready" (pointer done, 1 steps)'], False),
+        (['answer "Ready" (ok) (ok)'], False),
+        (['label 1 2 "access denied" (ok)', 'answer "not drawn" (ok)'], True),
+        (['answer "Ready" (ok)', 'answer "Next" (error: draw_paused)'], False),
+        (['answer "Ready" (not drawn: limit)'], False),
+        (['answer "Ready" (denied: button "Details (ok)" (not confirmed))'], False),
+    ],
+)
+def test_draw_reports_only_receipt_outcomes_and_does_not_redraw(receipts, ok):
+    async def check(s, _):
+        agent = LiveAgent(s, FakeLiveBackend(), None, None)
+        s.live_act = AsyncMock(return_value=receipts)
+        lines = ['answer "Ready"'] * max(1, len(receipts))
+        event = LiveEvent("tool_call", name="draw", call_id="draw-1", args={"lines": lines})
+        await agent._tool(event)
+        await agent._on_event(event)
+        s.live_act.assert_awaited_once()
+        assert agent.backend.results == [("draw", {"ok": ok, "done": receipts})] * 2
+
+    run_with_session(check)
+
+
 def test_frame_pacing_fast_when_speaking_slow_when_idle():
     async def check(s, _):
         await s.live_start()

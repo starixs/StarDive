@@ -333,6 +333,26 @@ def act_failed(status: str) -> bool:
     return outcome.startswith(_ACT_FAIL)
 
 
+def _draw_receipt_ok(status: str) -> bool:
+    # The renderer can mention "(ok)" in an error, just as a caption can
+    # contain "denied". Require a complete draw line before the final outcome.
+    if not isinstance(status, str):
+        return False
+    text = status.strip()
+    outcome = _trailing_group(text)
+    if outcome not in ("ok", "ok, simulated"):
+        return False
+    line = text.removesuffix(f" ({outcome})")
+    if line == text or line.partition(" ")[0] not in draw.DRAW_VERBS:
+        return False
+    cmd = parse_line(line)
+    if not isinstance(cmd, Command) or cmd.verb not in draw.DRAW_VERBS:
+        return False
+    # The tool quotes plain answers. Do not let the free-text shorthand
+    # swallow a truncated error. Reformatting can change Markdown link text.
+    return cmd.verb != "answer" or "x" in cmd.args or line.startswith('answer "')
+
+
 class LiveAgent:
     def __init__(
         self,
@@ -945,6 +965,11 @@ class LiveAgent:
         if not self.closed:
             self._awaiting_model = True
         try:
+            # Seed has already used the internal result for queue handling.
+            # Report the actual receipts to the model, never words in a caption.
+            if ev.name == "draw" and isinstance(result.get("done"), list) and "error" not in result:
+                receipts = result["done"]
+                result = {**result, "ok": bool(receipts) and all(_draw_receipt_ok(line) for line in receipts)}
             await self.backend.send_tool_result(ev.call_id, ev.name, result)
         except Exception as exc:
             self.metrics.errors.append(f"tool reply: {exc}"[:200])
