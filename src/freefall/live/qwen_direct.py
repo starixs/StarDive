@@ -154,6 +154,7 @@ from ..stardive.memory_policy import (
 from freefall.stardive.agent_os.memory_scope import extract_ephemeral_session_constraint
 from freefall.stardive.agent_os.models import evidence_from_receipt
 from freefall.stardive.eou import is_abort_phrase
+from freefall.stardive.no_change import NoChangeRecovery
 from freefall.stardive.focus_policy import (
     classify_ax_focus,
     describe_crop_region_zh,
@@ -822,6 +823,7 @@ def _strip_fullscreen_review_lines(review: str) -> str:
 
 
 _CLIPBOARD_COPIED_HINT = "区域截图已复制到剪贴板。可直接继续下一步（如切换应用并粘贴），如任务已完成请直接输出 done。"
+_NO_CHANGE_NOTICE = "操作已派发，但未能核实是否生效。"
 _ARROW_KEY_NAMES = frozenset({"left", "right", "up", "down", "arrowleft", "arrowright", "arrowup", "arrowdown"})
 
 
@@ -7700,14 +7702,11 @@ class QwenDirectLiveAgent:
         pre_click_done_retries = 0
         pre_click_type_retries = 0
         pre_draw_inspect_retries = 0
-        no_change_done_retries = 0
+        no_change = NoChangeRecovery()
         roi_mutated_done_retries = 0
         hollow_done_retries = 0
         incomplete_multi_step_retries = 0
         turn_dispatched_clicks = 0
-        turn_no_change_actions = 0
-        turn_any_visual_change = False
-        prev_step_was_roi_no_change_click = False
         recipient_type_guard_retries = 0
         subject_type_guard_retries = 0
         short_draft_retries = 0
@@ -8633,21 +8632,47 @@ class QwenDirectLiveAgent:
                 and is_codex_slow_brain_intent(request)
             )
 
+        def review_no_change(text: str, *, can_observe: bool) -> str | None:
+            if readonly_intent or self.bypass_gate or self.s.mode != "drive":
+                return None
+            return no_change.review(text, can_observe=can_observe)
+
+        def request_no_change_observation() -> None:
+            nonlocal roi_origin_global_point, roi_origin_global_points
+            nonlocal last_roi_region, last_mutating_point, sticky_roi_steps, sticky_roi_no_change_streak
+            nonlocal next_tier, next_inspect_src, next_inspect_roi, input_hint
+            viewport_stack.clear()
+            roi_origin_global_point = None
+            roi_origin_global_points = ()
+            last_roi_region = last_mutating_point = None
+            sticky_roi_steps = sticky_roi_no_change_streak = 0
+            next_inspect_roi = None
+            if "frame.inspect" in self.s.capabilities:
+                next_tier, next_inspect_src = "inspect", "other"
+            input_hint = (
+                "[提醒：操作已派发，但返回 dispatched_no_visual_change。严禁声称已完成。"
+                "请核对当前整屏画面和目标控件，不要重复点击。若无法核实，请在 done 中如实说明原因。]"
+            )
+
+        async def report_unverified(message: str) -> None:
+            if native_vad_turn is not None:
+                native_vad_turn.reply_emitted = True
+            if text_input and self is getattr(self.s, "_qwen_text_agent", None):
+                await self._emit_action_failure(message, text_input=True)
+            else:
+                # Live also accepts typed requests. Final answers count as
+                # successes and terminal errors can hide the next Live reply.
+                await self.s.emit("live.transcript", role="agent", text=message, final=False)
+
         async def report_hollow_reply(violation: str | None) -> None:
             nonlocal hollow_unexecuted_done, zero_action_plain_reply
             hollow_unexecuted_done = True
             zero_action_plain_reply = True
+            if violation == "deliverable":
+                await report_unverified("未能确认文件已生成。")
+                return
             if native_vad_turn is not None:
                 native_vad_turn.reply_emitted = True
-            if violation == "deliverable":
-                message = "未能确认文件已生成。"
-                if text_input and self is getattr(self.s, "_qwen_text_agent", None):
-                    await self._emit_action_failure(message, text_input=True)
-                else:
-                    # Live also accepts typed requests. A final answer counts as
-                    # success and a terminal error can hide the next Live reply.
-                    await self.s.emit("live.transcript", role="agent", text=message, final=False)
-                return
             await self._emit_reply(
                 "本轮未实际执行任何桌面操作，屏幕未发生变化。请确认当前页面或换种说法重试。",
                 text_input=text_input,
@@ -9628,6 +9653,12 @@ class QwenDirectLiveAgent:
                     )
                     if step_crop_region is not None:
                         last_roi_region = step_requested_region or _freeze_crop_region(step_crop_region)
+                    if no_change.pending and prev_step_crop_active and not step_crop_active:
+                        last_roi_region = last_mutating_point = None
+                        # Automatic recovery from a failed crop already supplied
+                        # the full view. Never request it twice for the same input.
+                        if step_inspect_src == "other" and step_hires == "ok":
+                            no_change.observation_used = True
                     if scaled.tier == "inspect" or step_crop_active:
                         needs_hires_done_verify = False
                     step_crop_src_dim = (
@@ -10358,7 +10389,6 @@ class QwenDirectLiveAgent:
                     native_turn_no_frame=native_turn_no_frame,
                     synthetic_confirm_frame=synthetic_confirm_frame,
                     step_has_verify_budget=step_has_verify_budget,
-                    step_prev_roi_no_change_click=prev_step_was_roi_no_change_click,
                     _is_realtime_ws=is_realtime_ws,
                     ink_foreground=ink_foreground,
                 ):
@@ -10386,9 +10416,9 @@ class QwenDirectLiveAgent:
                     nonlocal restore_self_quit_confirm, self_quit_explicitly_resolved
                     nonlocal roi_origin_global_point, roi_origin_global_points, roi_echo_retries, pre_click_done_retries, ui_error_retries
                     nonlocal pre_click_type_retries, pre_draw_inspect_retries, subject_type_guard_retries, short_draft_retries
-                    nonlocal no_change_done_retries, recipient_type_guard_retries, ai_meta_type_guard_retries
+                    nonlocal recipient_type_guard_retries, ai_meta_type_guard_retries
                     nonlocal roi_mutated_done_retries, hollow_done_retries, user_echo_type_guard_retries
-                    nonlocal incomplete_multi_step_retries, turn_dispatched_clicks, turn_no_change_actions, turn_any_visual_change
+                    nonlocal incomplete_multi_step_retries, turn_dispatched_clicks
                     nonlocal hollow_unexecuted_done, zero_action_plain_reply, turn_dispatched_action
                     nonlocal last_dispatched_action_mono
                     nonlocal calc_func_type_guard_retries
@@ -11545,56 +11575,18 @@ class QwenDirectLiveAgent:
                                 rcpt, control = f"draft_too_short({short_actual}/{explicit_char_target})", "observe"
                             elif (
                                 cmd.verb in ("done", "answer")
-                                and no_change_done_retries < 1
-                                and not readonly_intent
-                                and self.s.mode == "drive"
-                                and not self.bypass_gate
-                                and step_has_verify_budget
                                 and (
-                                    (step_crop_active and step_prev_roi_no_change_click)
-                                    or (
-                                        turn_no_change_actions >= 2
-                                        and not turn_any_visual_change
-                                        and looks_like_hollow_action_done(str(cmd.args.get("text", "")))
+                                    completion_review := review_no_change(
+                                        str(cmd.args.get("text", "")), can_observe=step_has_verify_budget
                                     )
                                 )
-                                and not any(
-                                    k in str(cmd.args.get("text", ""))
-                                    for k in (
-                                        "不存在",
-                                        "找不到",
-                                        "未找到",
-                                        "没有",
-                                        "取消",
-                                        "无法",
-                                        "不能",
-                                        "失败",
-                                        "未生效",
-                                        "没变化",
-                                        "已在",
-                                        "已经",
-                                        "已核对",
-                                        "已确认",
-                                    )
-                                )
+                                == "observe"
                             ):
-                                no_change_done_retries += 1
-                                roi_origin_global_point = None
-                                roi_echo_retries = 0
-                                viewport_stack.clear()
-                                if "frame.inspect" in self.s.capabilities:
-                                    next_tier = "inspect"
-                                    next_inspect_src = "other"
-                                    next_inspect_roi = None
-                                input_hint = (
-                                    "[提醒：本轮操作均返回 dispatched_no_visual_change（页面实际没有任何可见变化），目标可能未命中或未生效！"
-                                    "严禁声称已完成、已点击、已切换或已显示！已恢复整屏视图，请核对最新画面：若目标尚未生效，请重新精准定位或改用快捷键"
-                                    "（新建可用 key cmd+n / ctrl+n，搜索可用 key cmd+k / ctrl+k），勿直接 done；"
-                                    "若确实无法继续或页面无响应，请在 done 中如实告知用户页面未变化。]"
-                                )
+                                request_no_change_observation()
                                 rcpt, control = "no_change_done_retry", "observe"
                             elif (
                                 cmd.verb in ("done", "answer")
+                                and completion_review != "blocker"
                                 and needs_hires_done_verify
                                 and not done_hires_verify_used
                                 and self.stats["hires_miss"] == hires_miss_at_turn_start
@@ -11651,6 +11643,14 @@ class QwenDirectLiveAgent:
                                         "若与目标完全一致，请按画面实际显示值输出 done；若发现遗漏或错误，请继续修正操作。]"
                                     )
                                 rcpt, control = "done_needs_hires_verify", "inspect"
+                            elif cmd.verb in ("done", "answer") and completion_review is not None:
+                                await report_unverified(
+                                    str(cmd.args["text"]) if completion_review == "blocker" else _NO_CHANGE_NOTICE
+                                )
+                                replied_this_step = True
+                                executed.append(f"{cmd.verb}->effect_unknown")
+                                control = "incomplete"
+                                return
                             else:
                                 if defer_label:
                                     expected_revision = self.s.ink_revision + 1
@@ -11817,7 +11817,6 @@ class QwenDirectLiveAgent:
                                 '或改用 type 直接输入符号/文字（如 type "+"）。'
                             )
                         elif control == "observe" and rcpt == "dispatched_no_visual_change":
-                            turn_no_change_actions += 1
                             input_hint = (
                                 _CHECK_TYPING
                                 if cmd.verb == "type"
@@ -12039,23 +12038,14 @@ class QwenDirectLiveAgent:
                                     "目标应用已打开并在前台，不要重复 open；若窗口内容仍在加载请输出 wait 500。"
                                 )
                         elif cmd.verb == "type" and rcpt == "field_value_verified":
-                            turn_any_visual_change = True
                             unverified_typing = False
                             pending_drive_visual_type_seq = None
                         elif cmd.verb == "type" and rcpt == "dispatched_check_new_frame":
-                            turn_any_visual_change = True
                             input_hint = _CHECK_TYPING
                             if self.s.mode == "drive":
                                 pending_drive_visual_type_seq = raw_frame.seq
                             else:
                                 unverified_typing = True
-                        elif rcpt in (
-                            "dispatched_check_new_frame",
-                            "clipboard_copied",
-                            "already_open_foreground",
-                            "ok",
-                        ) or rcpt.startswith("combo_dispatched("):
-                            turn_any_visual_change = True
                         if control == "observe" and rcpt == "stale_context":
                             if self._held_keys:
                                 await self._release_held_keys()
@@ -12163,8 +12153,6 @@ class QwenDirectLiveAgent:
                                 needs_hires_done_verify = True
                                 done_hires_verify_used = False
                                 pre_click_done_retries = 0
-                                if action_pixel_changed or rcpt == "field_value_verified":
-                                    no_change_done_retries = 0
                                 post_focus = classify_ax_focus(self._current_ax_focus())
                                 if post_focus.is_recipient:
                                     if cmd.verb == "type":
@@ -12254,6 +12242,8 @@ class QwenDirectLiveAgent:
                                 hits=hit_count,
                                 generation=_turn_write_gen(),
                             )
+                        if not readonly_intent and not self.bypass_gate and self.s.mode == "drive":
+                            no_change.record(cmd.verb, rcpt, cropped=step_crop_active, pixel_changed=step_pixel_changed)
                         if control == "blocked":
                             # Keep the visual annotations and any explicit observation step.
                             blocked_by = "readonly"
@@ -13330,7 +13320,20 @@ class QwenDirectLiveAgent:
                             action_steps + 1 < self.max_steps
                             and index + 1 < self.max_steps + self.max_observe_steps
                         )
-                        if plain_violation is not None and hollow_done_retries < 1 and plain_has_verify_budget:
+                        no_change_review = review_no_change(
+                            reply, can_observe=step_has_verify_budget and plain_has_verify_budget
+                        )
+                        if no_change_review == "observe":
+                            request_no_change_observation()
+                            executed.append("answer->no_change_done_retry")
+                            control = "observe"
+                            terminal = False
+                        elif no_change_review is not None:
+                            await report_unverified(reply if no_change_review == "blocker" else _NO_CHANGE_NOTICE)
+                            executed.append("answer->effect_unknown")
+                            control = "incomplete"
+                            terminal = True
+                        elif plain_violation is not None and hollow_done_retries < 1 and plain_has_verify_budget:
                             hollow_done_retries += 1
                             if (
                                 step_native_turn is not None
@@ -13616,20 +13619,6 @@ class QwenDirectLiveAgent:
                         "请避免继续空等，结合全局画面推进下一步操作。"
                     )
                     input_hint = f"{input_hint}\n{wait_rescue_hint}".strip() if input_hint else wait_rescue_hint
-                prev_step_was_roi_no_change_click = bool(
-                    step_crop_active
-                    and step_no_visual_change
-                    and any(
-                        entry.endswith(
-                            (
-                                "click->dispatched_no_visual_change",
-                                "double_click->dispatched_no_visual_change",
-                                "right_click->dispatched_no_visual_change",
-                            )
-                        )
-                        for entry in executed
-                    )
-                )
                 after_page_key = self._current_page_key()
                 step_page_changed = bool(
                     after_page_key != step_start_page_key

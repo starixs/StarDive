@@ -286,6 +286,7 @@ def test_all_contract_json_files_parse_and_have_valid_schemas():
         "error_codes.json",
         "error_feedback_cases.json",
         "file_fallback_cases.json",
+        "no_change_completion_cases.json",
         "gate1_cases.json",
         "arbiter_cases.json",
         "keys_cases.json",
@@ -2518,6 +2519,9 @@ def test_cap_ax_inspect_01_and_raixis_qwen4_dual_client_parity():
     assert "clients/windows/src/win/ax.rs" in cap["windows"]["code"]
     assert "clients/windows/src/uia.rs" in cap["windows"]["code"]
     assert "src/freefall/stardive/ax_inspect.py" in cap["brain"]["code"]
+    assert "src/freefall/stardive/no_change.py" in cap["brain"]["code"]
+    assert "tests/test_qwen_no_change_recovery.py" in cap["brain"]["tests"]
+    assert _load_json("no_change_completion_cases.json")["rule"] == cap["rule"]
     assert "src/freefall/live/qwen_direct.py" in cap["brain"]["code"]
     assert "raixis:qwen4-35b-a3b" in cap["summary"]
     assert "advisor_provider" in cap["summary"]
@@ -2537,7 +2541,7 @@ def test_cap_ax_inspect_01_and_raixis_qwen4_dual_client_parity():
     ):
         assert token in doc, f"{DOC_REL} missing {token!r}"
 
-    # 6. scripts/ci/check_contract_guard.py protects all 4 AX inspect surfaces in CONTRACTED_EXACT
+    # 6. scripts/ci/check_contract_guard.py protects the inspect and recovery surfaces.
     guard_path = ROOT / "scripts/ci/check_contract_guard.py"
     spec = importlib.util.spec_from_file_location("check_contract_guard_ax_inspect", guard_path)
     assert spec is not None and spec.loader is not None
@@ -2545,6 +2549,7 @@ def test_cap_ax_inspect_01_and_raixis_qwen4_dual_client_parity():
     spec.loader.exec_module(guard)
     for rel in (
         "src/freefall/stardive/ax_inspect.py",
+        "src/freefall/stardive/no_change.py",
         "app/Sources/FreefallClient/LiveSupport.swift",
         "clients/windows/src/win/ax.rs",
         "clients/windows/src/uia.rs",

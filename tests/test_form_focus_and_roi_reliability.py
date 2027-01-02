@@ -347,12 +347,15 @@ def test_turn7_recipient_body_guard_blocks_typing_behind_contact_and_exits_roi()
 
 
 def test_turn5_no_visual_change_blocks_premature_done_and_exits_roi():
+    from test_qwen_live_text_input import _jpeg
+
     class _NoChangeWS:
         def __init__(self, holder: list[Session | None]) -> None:
             self.holder = holder
             self.dispatched: list[str] = []
-            self.base_img = _solid_frame((25, 35, 45))
-            self.changed_img = _solid_frame((120, 140, 160))
+            self.color = (25, 35, 45)
+            self.base_img = _jpeg(1024, 640, self.color)
+            self.says: list[str] = []
 
         async def send(self, raw: str) -> None:
             msg = json.loads(raw)
@@ -360,11 +363,13 @@ def test_turn5_no_visual_change_blocks_premature_done_and_exits_roi():
             assert s is not None
             loop = asyncio.get_running_loop()
             mtype = msg.get("type")
-            if mtype == "frame.request":
+            if mtype == "say":
+                self.says.append(msg["data"]["text"])
+            elif mtype == "frame.request":
                 req = dict(msg.get("data") or {})
                 reg = req.get("region")
                 size = (992, 640) if reg else (1376, 896)
-                img = _solid_frame((25, 35, 45), size=size)
+                img = _jpeg(*size, self.color)
                 nseq = max(s.ring.seq, s.roi_ring.seq) + 1
                 ts = s.clock.now() + 0.01
                 meta: dict = {
@@ -391,11 +396,9 @@ def test_turn5_no_visual_change_blocks_premature_done_and_exits_roi():
                 for item in msg["data"]["cmds"]:
                     line = item["line"]
                     self.dispatched.append(line)
-                    ack = {
-                        "type": "computer.command.results",
-                        "data": {"results": [{"cmd_id": item["cmd_id"], "ok": True, "via": "cg"}]},
-                    }
-                    loop.call_soon(lambda a=ack: asyncio.create_task(s.receive(json.dumps(a))))
+                    # Deliver the acknowledgement before the post-action frame.
+                    result = {"cmd_id": item["cmd_id"], "ok": True, "observed": {"via": "hid-events", "posted": "1"}}
+                    await s.receive(json.dumps({"type": "computer.command.results", "data": {"results": [result]}}))
                     nseq = max(s.ring.seq, s.roi_ring.seq) + 1
                     ts = s.clock.now() + 0.02
                     if line.startswith("click "):
@@ -413,7 +416,8 @@ def test_turn5_no_visual_change_blocks_premature_done_and_exits_roi():
                         }
                     else:
                         # Shortcut `key cmd+n` succeeds with clear visual change
-                        payload = self.changed_img
+                        self.color = (120, 140, 160)
+                        payload = _jpeg(1024, 640, self.color)
                         meta = {
                             "seq": nseq,
                             "width": 1024,
@@ -457,7 +461,8 @@ def test_turn5_no_visual_change_blocks_premature_done_and_exits_roi():
                 "click 300 220\n",  # step 1 (roi=1) -> dispatched_no_visual_change
                 "done 已新建邮件\n",  # step 2 (roi=1) -> MUST BE INTERCEPTED (no_change_done_retry) & exit ROI!
                 "key cmd+n\n",  # step 3 (full-screen inspect) -> creates compose window cleanly
-                "done 已新建邮件窗口\n",  # step 4 -> succeeds!
+                "done 已新建邮件窗口\n",  # step 4 -> full-screen high-res verification
+                "done 已新建邮件窗口\n",  # step 5 -> the changed frame is still visible
             ]
         )
         agent = QwenDirectLiveAgent(s, adapter=adapter, db_path=":memory:", enable_roi_guard=False, heartbeat_s=0.1)
@@ -476,13 +481,21 @@ def test_turn5_no_visual_change_blocks_premature_done_and_exits_roi():
             )
         )
         await agent._run_utterance(None, "新建一封邮件", text_input=True)
+        assert agent.context.primary_goal.status == "done"
         await agent.close()
         return ws, adapter
 
     ws, adapter = asyncio.run(run())
-    assert any("dispatched_no_visual_change（画面未发生可见变化）" in t for t in adapter.texts)
+    assert len(adapter.texts) == 6
+    assert "click->dispatched_no_visual_change" in adapter.texts[2]
+    assert "done->no_change_done_retry" in adapter.texts[3]
     assert adapter.crop_regions[3] is None, f"expected full-screen recovery on step 3, got {adapter.crop_regions}"
+    assert "key->dispatched_check_new_frame" in adapter.texts[4]
+    assert "done->done_needs_hires_verify" in adapter.texts[5]
+    assert adapter.crop_regions[5] is None
+    assert len(ws.dispatched) == 2 and ws.dispatched[0] == "click 154 70"
     assert any("cmd+n" in cmd or "command+n" in cmd or "meta+n" in cmd for cmd in ws.dispatched), ws.dispatched
+    assert ws.says == ["已新建邮件窗口"]
 
 
 # ---------------------------------------------------------------------------

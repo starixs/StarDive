@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "rule": "R-AX-INSPECT-01",
+  "goal": "切换到列表视图",
+  "crop_click": ["click 150 110", "click 300 220"],
+  "full_clicks": ["click 150 110", "click 650 610"],
+  "claims": [
+    ["done 已切换到列表视图", "done 已切换到列表视图"],
+    ["wait 100", "done 已经切换到列表视图", "answer 已确认切换到列表视图"],
+    ["inspect", "inspect", "answer 已确认切换到列表视图", "done 完成"],
+    ["I have already switched to list view.", "done ok"],
+    ["done 已切换到列表视图", "done 已经完成"],
+    ["done 已切换到列表视图", "answer 已确认并已切换到列表视图"],
+    ["done 已切换到列表视图", "wait 100", "inspect", "已经切换到列表视图。"]
+  ],
+  "blocker": "没有看到列表，无法确认视图是否切换。",
+  "notice": "操作已派发，但未能核实是否生效。",
+  "status": "incomplete",
+  "extra_observations": 1
+}
