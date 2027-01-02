@@ -281,6 +281,31 @@ def test_direct_delivers_text_only_answers_once_without_replaying_input():
     asyncio.run(run())
 
 
+def test_typed_option_must_not_match_inside_another_word():
+    async def run():
+        holder = [None]
+        ws = _FakeWS(holder)
+        session = holder[0] = Session(Config(stt="none"), ws)
+        adapter = _StubAdapter(["ask Include dates? | Yes | No", "ask Pin notes? | Yes | No", "done ok"])
+        agent = session.live = QwenDirectLiveAgent(session, adapter=adapter)
+        await agent.start()
+        try:
+            session.media(HEADER.pack(1, 0.1, 1) + _jpeg(640, 400))
+            await agent._run_utterance(None, "Summarize my trip", text_input=True)
+            assert agent._pending_ask_options == ["Yes", "No"]
+            await agent._run_utterance(None, "Show notes", text_input=True)
+            assert adapter.turn_texts[-1] == "Show notes"
+            assert agent.context.active_primary_goal_text == "Show notes"
+            await agent._run_utterance(None, "No, thanks", text_input=True)
+            assert "[用户已选择目标: No, thanks]" in adapter.turn_texts[-1]
+            assert "Show notes" in adapter.turn_texts[-1]
+            assert not any(m.get("type") == "computer.commands" for m in ws.messages)
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
 def test_direct_text_goal_follows_task_outcome():
     async def run():
         for reply, outcome in [("done invoice", "done"), ("ask which?", "asked"), ("inspect", "max_steps")]:

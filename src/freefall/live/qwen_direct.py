@@ -1646,6 +1646,9 @@ def _matches_pending_option(text: str, options: list[str]) -> bool:
         if low == opt_low:
             return True
         if len(cleaned) <= 24 and opt_low in low:
+            # An option like "No" inside "Show notes" must not resume the previous task.
+            if opt_low.isascii() and opt_low.isalnum() and opt_low not in re.findall(r"[a-z0-9_]+", low):
+                continue
             return True
     ordinal_map = {
         "1": 1,
