@@ -212,7 +212,8 @@ impl HighPassFilter {
 pub struct LinearResampler {
     src_rate: u32,
     dst_rate: u32,
-    phase: f64,
+    // Source position relative to the next block, in units of 1/dst_rate samples.
+    phase: u64,
     prev: f32,
     has_prev: bool,
     lp_state: f32,
@@ -234,7 +235,7 @@ impl LinearResampler {
         Self {
             src_rate: src,
             dst_rate: dst,
-            phase: 0.0,
+            phase: 0,
             prev: 0.0,
             has_prev: false,
             lp_state: 0.0,
@@ -260,9 +261,10 @@ impl LinearResampler {
             self.has_prev = true;
             return;
         }
-        let step = self.src_rate as f64 / self.dst_rate as f64;
-        let expected = ((input.len() as f64) / step).ceil() as usize + 2;
-        out.reserve(expected);
+        let step = u64::from(self.src_rate);
+        let scale = u64::from(self.dst_rate);
+        let end = input.len() as u64 * scale;
+        out.reserve(end.div_ceil(step) as usize);
 
         // Apply gentle low-pass when downsampling, then interpolate across [prev, input[0..n]].
         let mut filtered: Vec<f32> = Vec::with_capacity(input.len());
@@ -277,10 +279,11 @@ impl LinearResampler {
 
         let mut prev = if self.has_prev { self.prev } else { filtered[0] };
         let mut pos = self.phase;
-        let len_f = filtered.len() as f64;
-        while pos < len_f {
-            let i = pos.floor() as usize;
-            let frac = (pos - i as f64) as f32;
+        // Accumulating a fractional step can round a boundary just below
+        // the end of the buffer and emit one extra sample at 44.1 kHz.
+        while pos < end {
+            let i = (pos / scale) as usize;
+            let frac = ((pos % scale) as f64 / scale as f64) as f32;
             let s0 = if i == 0 { prev } else { filtered[i - 1] };
             let s1 = filtered[i];
             out.push(s0 + (s1 - s0) * frac);
@@ -289,7 +292,7 @@ impl LinearResampler {
         prev = *filtered.last().unwrap_or(&prev);
         self.prev = prev;
         self.has_prev = true;
-        self.phase = pos - len_f;
+        self.phase = pos - end;
     }
 }
 
@@ -862,6 +865,25 @@ mod tests {
         hp.process_in_place(&mut tone);
         let tail_rms = (tone[2400..].iter().map(|v| v * v).sum::<f32>() / 2400.0).sqrt();
         assert!(tail_rms > 0.33, "expected 1 kHz speech preserved, got rms={tail_rms}");
+    }
+
+    #[test]
+    fn resampling_is_independent_of_buffer_boundaries() {
+        for (src, dst) in [(44_100, 24_000), (24_000, 44_100), (16_000, 24_000), (48_000, 24_000)] {
+            let input: Vec<f32> = (0..src).map(|i| (i as f32 * 0.03).sin()).collect();
+            let mut whole = Vec::new();
+            LinearResampler::new(src, dst).process(&input, &mut whole);
+            assert_eq!(whole.len(), dst as usize, "{src} -> {dst} in one second");
+            for size in [1, 127, 441, 480, 1024] {
+                let mut rs = LinearResampler::new(src, dst);
+                let mut split = Vec::new();
+                for chunk in input.chunks(size) {
+                    rs.process(chunk, &mut split);
+                }
+                assert_eq!(split.len(), whole.len(), "{src} -> {dst}, chunks of {size}");
+                assert!(split == whole, "sample mismatch for {src} -> {dst}, chunks of {size}");
+            }
+        }
     }
 
     #[test]
