@@ -139,6 +139,28 @@ def test_cancel_during_open_leaves_cleanup_with_the_worker(bench, monkeypatch, f
     assert not unhandled
 
 
+@pytest.mark.parametrize("stage", ["fixture_up", "client_up"])
+@pytest.mark.parametrize("error", [RuntimeError, asyncio.CancelledError])
+def test_startup_failure_leaves_next_run_factories_intact(bench, monkeypatch, stage, error):
+    import freefall.server.session as session_mod
+
+    decider, provider = Mock(), Mock()
+    monkeypatch.setattr(session_mod, "get_decider", decider)
+    monkeypatch.setattr(session_mod, "get_provider", provider)
+    monkeypatch.setattr(bench, "fixture_up", AsyncMock(side_effect=error if stage == "fixture_up" else None))
+    monkeypatch.setattr(bench, "client_up", AsyncMock(side_effect=error))
+    with pytest.raises(error):
+        asyncio.run(
+            bench.run_one("live", 1, b"", 24000, (0, 0), live_provider="fake", planner="fake:fixture", timeout_s=1)
+        )
+
+    # The next session in this process must get its own provider and unwrapped decider.
+    assert session_mod.get_decider is decider
+    assert session_mod.get_provider is provider
+    assert session_mod.get_decider("fake", bench.cfg) is decider.return_value
+    assert session_mod.get_provider("fake", bench.cfg) is provider.return_value
+
+
 @pytest.mark.parametrize("error", [None, RuntimeError])
 def test_run_closes_the_transferred_log_off_the_loop(bench, monkeypatch, error):
     log = Mock()

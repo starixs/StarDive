@@ -396,13 +396,6 @@ class Bench:
 
         r = RunResult(mode, i, client)
         counter = {"calls": 0, "images": 0}
-        orig = session_mod.get_decider
-        session_mod.get_decider = lambda spec, cfg: CountingDecider(orig(spec, cfg), counter)
-        orig_provider = session_mod.get_provider
-        if planner.startswith("fake:fixture"):
-            from .providers.fake import FakeProvider
-
-            session_mod.get_provider = lambda spec, cfg: FakeProvider("fixture", script=self.planner_scripts)
         self.cfg.provider = planner
         await self.fixture_up()
         tag = mode if client == "headless" else f"{mode}-{client}"
@@ -410,7 +403,15 @@ class Bench:
         tele = None
         guard = None
         watchdog = None
+        # Both startup awaits can fail or be cancelled before the client is ours.
+        orig = session_mod.get_decider
+        orig_provider = session_mod.get_provider
         try:
+            session_mod.get_decider = lambda spec, cfg: CountingDecider(orig(spec, cfg), counter)
+            if planner.startswith("fake:fixture"):
+                from .providers.fake import FakeProvider
+
+                session_mod.get_provider = lambda spec, cfg: FakeProvider("fixture", script=self.planner_scripts)
             guard = await assert_private(s)
             watchdog = asyncio.create_task(guard_watchdog(s, guard))
             (self.out_dir / f"frame-{tag}-{i}.jpg").write_bytes(s.ring.newest().jpeg)  # what the model will see
@@ -527,12 +528,13 @@ class Bench:
             r.guard_tripped = str(exc)
             r.notes.append(f"GuardTripped: {exc}")
         finally:
+            # Restore the process-wide factories before cleanup can suspend.
+            session_mod.get_decider = orig
+            session_mod.get_provider = orig_provider
             try:
                 if watchdog is not None:
                     watchdog.cancel()
                     await asyncio.gather(watchdog, return_exceptions=True)
-                session_mod.get_decider = orig
-                session_mod.get_provider = orig_provider
                 if s.live is not None:
                     await s.live_stop()
                 if guard is not None:
