@@ -41,14 +41,14 @@ class SurfaceComparison:
 
 # The text-only API also accepts a complete two-field description. Do not
 # search arbitrary task prompts, command results or accessibility text.
-_SURFACE = r"panel|window|page|tab|view|app|application|面板|窗口|页面|标签页|视图|应用"
+_SURFACE = r"panel|window|page|tab|view|app|application|面板|窗口|視窗|页面|頁面|标签页|標籤頁|分頁|视图|檢視|应用|應用"
 _FIELD = re.compile(
-    rf"(?P<role>expected|target|requested|planned|visible|active|current|observed|actual|期望|目标|计划|当前|可见|实际)"
+    rf"(?P<role>expected|target|requested|planned|visible|active|current|observed|actual|期望|目标|目標|计划|計劃|計畫|当前|當前|可见|可見|实际|實際)"
     rf"\s*(?P<kind>{_SURFACE})\s*(?:[:：]|\bis\b|是)\s*(?P<name>.+)",
     re.IGNORECASE,
 )
 _PLAN = re.compile(r"plan\s+is\s+for\s+(.+)", re.IGNORECASE)
-_CURRENT = {"visible", "active", "current", "observed", "actual", "当前", "可见", "实际"}
+_CURRENT = {"visible", "active", "current", "observed", "actual", "当前", "可见", "实际", "當前", "可見", "實際"}
 
 
 def describe_surfaces(text: str) -> SurfaceComparison | None:
@@ -66,7 +66,7 @@ def describe_surfaces(text: str) -> SurfaceComparison | None:
         if role in _CURRENT or target["kind"].casefold() != now["kind"].casefold():
             return None
         return SurfaceComparison(
-            "needs_replan" if role in {"planned", "计划"} else "step_done", target["name"], now["name"]
+            "needs_replan" if role in {"planned", "计划", "計劃", "計畫"} else "step_done", target["name"], now["name"]
         )
     plan = _PLAN.fullmatch(parts[0].strip())
     if plan:
@@ -89,14 +89,14 @@ def surface_probability(question: str, text: str, *, has_frames: bool, state: di
 def single_app_request(task: str, application: str) -> bool:
     """An app launch must be the entire request, not a prefix of a larger job."""
     intent = re.fullmatch(
-        r"(?:(?:please\s+)?(?:open|launch|switch\s+to)\s+|(?:请|帮我|请帮我)?(?:打开|启动|切换到)\s*)(.+?)",
+        r"(?:(?:please\s+)?(?:open|launch|switch\s+to)\s+|(?:请|請|帮我|幫我|请帮我|請幫我)?(?:打开|打開|开启|開啟|启动|啟動|切换到|切換到|切换至|切換至)\s*)(.+?)",
         task.strip().removesuffix(".").removesuffix("。"),
         re.IGNORECASE,
     )
     if intent is None:
         return False
     target = intent[1].strip()
-    if (target[:1], target[-1:]) in {('"', '"'), ("'", "'"), ("“", "”")}:
+    if (target[:1], target[-1:]) in {('"', '"'), ("'", "'"), ("“", "”"), ("「", "」")}:
         target = target[1:-1]
     name = _name(target)
     return name is not None and name == _name(application)
