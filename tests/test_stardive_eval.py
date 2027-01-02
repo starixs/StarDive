@@ -654,10 +654,12 @@ def test_cdp_cancel_during_socket_close_releases_process(monkeypatch, tmp_path):
     monkeypatch.setattr(chrome, "_free_port", lambda: 1234)
     env = chrome.ChromeCDPEnv(tmp_path / "fixture.html")
     proc = env._proc = Mock()
-    env._ws = AsyncMock()
-    env._ws.close.side_effect = asyncio.CancelledError
+    ws = env._ws = AsyncMock()
+    ws.transport = Mock()
+    ws.close.side_effect = asyncio.CancelledError
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(env.close())
+    ws.transport.abort.assert_called_once()
     proc.terminate.assert_called_once()
     proc.wait.assert_called_once()
     assert not Path(env._user_data_dir).exists()

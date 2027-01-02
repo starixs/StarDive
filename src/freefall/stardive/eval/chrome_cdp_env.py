@@ -19,6 +19,7 @@ from typing import Any, Sequence
 import httpx
 from websockets.asyncio.client import ClientConnection, connect as ws_connect
 
+from ...providers._http import WS_CLOSE_TIMEOUT_S, WS_SEND_TIMEOUT_S, ws_close_bounded, ws_send_bounded
 from ..dsl import ActionCommand, StreamActionEvent
 from ..runtime import DesktopEnvironment, ExecReceipt
 from ..vision import CRUISE_TOKEN_BUDGET, INSPECT_TOKEN_BUDGET, ScaledFrame, scale_frame
@@ -52,6 +53,7 @@ class ChromeCDPEnv(DesktopEnvironment):
         self._proc: subprocess.Popen[bytes] | None = None
         self._ws: ClientConnection | None = None
         self._cdp_lock = asyncio.Lock()
+        self._close_lock = asyncio.Lock()
         self._msg_id = 0
         self.seq = 0
         self.cursor: tuple[int, int] = (500, 500)
@@ -111,13 +113,23 @@ class ChromeCDPEnv(DesktopEnvironment):
         await self.refresh_control_boxes()
 
     async def close(self) -> None:
+        async with self._close_lock:
+            try:
+                if self._ws is not None:
+                    await ws_close_bounded(self._ws, timeout_s=WS_CLOSE_TIMEOUT_S)
+            finally:
+                self._ws = None
+                # Keep ownership of the process while a worker waits for exit,
+                # even if the caller cancels in the middle of the wait.
+                cleanup = asyncio.create_task(asyncio.to_thread(self._reap_browser))
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    await cleanup
+                    raise
+
+    def _reap_browser(self) -> None:
         try:
-            if self._ws is not None:
-                await self._ws.close()
-        except Exception:
-            pass
-        finally:
-            self._ws = None
             if self._proc is not None:
                 self._proc.terminate()
                 try:
@@ -126,6 +138,7 @@ class ChromeCDPEnv(DesktopEnvironment):
                     self._proc.kill()
                     self._proc.wait()
                 self._proc = None
+        finally:
             shutil.rmtree(self._user_data_dir, ignore_errors=True)
 
     async def _cdp(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -133,8 +146,9 @@ class ChromeCDPEnv(DesktopEnvironment):
             assert self._ws is not None
             self._msg_id += 1
             mid = self._msg_id
-            await self._ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
+            request = json.dumps({"id": mid, "method": method, "params": params or {}})
             async with asyncio.timeout(10):
+                await ws_send_bounded(self._ws, request, timeout_s=WS_SEND_TIMEOUT_S)
                 while True:
                     raw = await self._ws.recv()
                     ev = json.loads(raw)
