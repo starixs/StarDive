@@ -1,7 +1,9 @@
 """One-shot CLI requests share a database, not a task's notes."""
 
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from threading import Event
 
 import pytest
 
@@ -106,6 +108,44 @@ def test_newly_active_task_gets_its_own_note(monkeypatch, tmp_path):
     with closing(TaskStore(tmp_path / "tasks.sqlite")) as store:
         assert store.active().title == "follow up"
         assert store.notes(1) == [] and store.notes(2) == ["review later"]
+
+
+def test_default_add_waits_for_another_connection_to_commit(tmp_path):
+    path = tmp_path / "tasks.sqlite"
+    committing = Event()
+    competing = Event()
+    overlapped = []
+
+    # Keep the first row uncommitted until the other connection begins to write.
+    # Check synchronization outside the trace callbacks, which suppress exceptions.
+    def pause_commit(sql):
+        if sql == "COMMIT":
+            committing.set()
+            overlapped.append(competing.wait(5))
+
+    def add_first():
+        with closing(TaskStore(path, session="first")) as writer:
+            writer.db.set_trace_callback(pause_commit)
+            return writer.add("first job")
+
+    def note_transaction(sql):
+        if sql.startswith("BEGIN"):
+            competing.set()
+
+    with closing(TaskStore(path, session="next")) as other, ThreadPoolExecutor(max_workers=1) as worker:
+        other.db.set_trace_callback(note_transaction)
+        pending = worker.submit(add_first)
+        try:
+            assert committing.wait(5)
+            second = other.add("next job")
+        finally:
+            competing.set()
+        first = pending.result(timeout=5)
+        assert overlapped == [True]
+        assert other.list() == [first, second]
+        assert (first.status, second.status) == ("active", "queued")
+        history = other.db.execute("SELECT task_id, session, kind FROM history ORDER BY id")
+        assert history.fetchall() == [(first.id, "first", "task_add"), (second.id, "next", "task_add")]
 
 
 def test_task_changes_and_standalone_log_each_commit_once(tmp_path):

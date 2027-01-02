@@ -137,6 +137,9 @@ class TaskStore:
         new_id = self.next_id() if self.next_id else None  # None: AUTOINCREMENT
         status = "queued"
         with self.db:
+            # Lock the file before checking for a free slot. Explicit activation already writes first.
+            if self._db_path is not None and not activate and not self.db.in_transaction:
+                self.db.execute("BEGIN IMMEDIATE")
             if activate or self.active() is None:
                 self._deactivate()
                 status = "active"
