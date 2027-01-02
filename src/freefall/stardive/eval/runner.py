@@ -7,7 +7,6 @@ import json
 import os
 import statistics
 import sys
-import wave
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +18,7 @@ from ..adapters import (
     QwenOmniHttpAdapter,
     QwenRealtimeAdapter,
 )
-from ..audio import SAMPLE_RATE, EnergyVAD, QwenRealtimeASR, synthesize_mandarin_pcm
+from ..audio import EnergyVAD, QwenRealtimeASR, read_pcm16_wav, synthesize_mandarin_pcm
 from ..context import CompactionPolicy, ContextManager
 from ..runtime import StarDiveRuntime
 from ..vision import ClickCalibration
@@ -178,18 +177,9 @@ def load_case_wavs(cases: list[E2ECase], directory: Path, *, cached: bool = Fals
             name = f"zh_{key}"
         path = directory / f"{name}.wav"
         try:
-            if path.is_symlink() or not path.is_file():
-                raise ValueError
-            with wave.open(str(path), "rb") as wav:
-                frames = wav.getnframes()
-                if not frames or (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) != (SAMPLE_RATE, 1, 2):
-                    raise ValueError
-                pcm = wav.readframes(frames)
-                if len(pcm) != frames * 2 or wav.readframes(1):
-                    raise ValueError
-                clips[case.case_id] = pcm
-        except (OSError, EOFError, wave.Error, ValueError) as exc:
-            raise ValueError(f"{case.case_id}: expected complete 16 kHz mono PCM16 file {path.name}") from exc
+            clips[case.case_id] = read_pcm16_wav(path)
+        except ValueError as exc:
+            raise ValueError(f"{case.case_id}: {exc}") from exc
     return clips
 
 

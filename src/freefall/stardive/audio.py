@@ -67,6 +67,23 @@ def pcm16_to_wav(pcm: bytes, *, sample_rate: int = SAMPLE_RATE, channels: int = 
     return header + pcm
 
 
+def read_pcm16_wav(path: Path) -> bytes:
+    """Read exactly one nonempty clip in the benchmark's PCM format."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            raise ValueError
+        with wave.open(str(path), "rb") as wav:
+            frames = wav.getnframes()
+            if not frames or (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) != (SAMPLE_RATE, 1, 2):
+                raise ValueError
+            pcm = wav.readframes(frames)
+            if len(pcm) != frames * 2 or wav.readframes(1):
+                raise ValueError
+            return pcm
+    except (OSError, EOFError, wave.Error, ValueError) as exc:
+        raise ValueError(f"expected complete 16 kHz mono PCM16 file {path.name}") from exc
+
+
 def pcm_rms(chunk: bytes) -> float:
     if len(chunk) < 2:
         return 0.0
@@ -562,8 +579,7 @@ def synthesize_mandarin_pcm(
                     except OSError:
                         pass
 
-    with wave.open(str(wav_path), "rb") as wf:
-        pcm = wf.readframes(wf.getnframes())
+    pcm = read_pcm16_wav(wav_path)
 
     if pad_silence_ms > 0:
         silence = b"\x00" * (SAMPLE_RATE * 2 * pad_silence_ms // 1000)
