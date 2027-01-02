@@ -250,6 +250,8 @@ def test_command_receipt_precedes_the_waiter_resuming(mac, monkeypatch):
     assert step.sent, step.error
     assert step.client_at == 1.5
     assert step.acknowledged_at == 0.01 < mac.ring.newest().t
+    assert mac.acted[0][0] == step.acknowledged_at
+    assert mac.action_times[0]["acked_t"] == step.acknowledged_at
 
 
 def test_activation_waits_for_late_capture_time(mac):

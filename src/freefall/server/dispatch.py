@@ -1572,14 +1572,16 @@ class WireSink(Executor):
             step.error = ""
         if cmd.verb in MUTATING:
             acked = s.clock.now()
-            s.acted.append((acked, cmd.verb, cmd.raw))
+            # Use receipt arrival for both benchmark histories even if the dispatcher resumed later.
+            ack_mark = reply.received_at if isinstance(reply, CommandReceipt) else acked
+            s.acted.append((ack_mark, cmd.verb, cmd.raw))
             s.action_times.append(
                 dict(
                     line=cmd.raw,
                     frame_t=frame.t,
                     decided_t=decided,
                     posted_t=client_to_session(reply.get("at"), s.ring.newest()),
-                    acked_t=acked,
+                    acked_t=ack_mark,
                 )
             )
         if cmd.verb == "copy" and not self.clipboard_said and step is None:
