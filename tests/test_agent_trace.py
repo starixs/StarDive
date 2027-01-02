@@ -392,6 +392,140 @@ def test_windows_diagnostic_report_includes_sanitized_service_traces(monkeypatch
     assert "leaked" not in report
 
 
+def test_long_trace_lists_keep_the_report_and_never_split_a_token():
+    verbs = ["double_click"] * 6 + ["right_click"]
+    line = format_agent_trace(
+        agent="stardive",
+        ev="turn_end",
+        verbs=verbs,
+        steps=len(verbs),
+        outcome="failed",
+        err="timeout",
+    )
+    assert len(line) <= MAX_LINE_LEN
+    assert "verbs=" + ",".join(verbs[1:]) + " err=timeout outcome=failed steps=7" in line
+    assert sanitize_agent_trace_line(line) == line
+    assert filter_diagnostic_log_lines(line) == ([line], 0)
+
+    # A list that fits exactly must not be shortened. Untrusted overlong values are still rejected.
+    exact = ["double_click"] * 5 + ["draw_circle", "ask"]
+    assert len(",".join(exact)) == 80
+    boundary = format_agent_trace(agent="stardive", ev="step", verbs=exact)
+    assert boundary.endswith("verbs=" + ",".join(exact))
+    assert sanitize_agent_trace_line(boundary) == boundary
+    assert sanitize_agent_trace_line(boundary.removesuffix("ask") + "done") is None
+
+    step = format_agent_trace(
+        agent="stardive",
+        ev="step",
+        src=(3840, 2160),
+        sent=(1280, 720),
+        rcpt=["dispatched_no_visual_change"] * 3,
+        ctrl="observe",
+    )
+    assert "src=3840x2160 sent=1280x720" in step
+    assert "rcpt=dispatched_no_visual_change,dispatched_no_visual_change" in step
+    assert sanitize_agent_trace_line(step) == step
+
+
+def test_failed_annotation_trace_keeps_the_last_result_and_earlier_refusals():
+    for blocked in (0, 3, 5, 6, 7):
+        verbs = ["draw_arrow"] * 8 + ["draw_box"]
+        receipts = ["draw_arrow->ok"] * 8 + ["draw_box->draw_failed"]
+        verbs[blocked] = "click"
+        receipts[blocked] = "click->blocked_readonly"
+        line = format_agent_trace(agent="stardive", ev="step", ctrl="failed", verbs=verbs, rcpt=receipts)
+        assert "click" in line and "draw_box ctrl=failed" in line
+        assert "blocked_readonly" in line and line.endswith(",draw_failed")
+        assert filter_diagnostic_log_lines(line) == ([line], 0)
+
+    summary = format_agent_trace(
+        agent="stardive", ev="turn_end", outcome="failed", verbs=["draw_arrow"] * 8 + ["draw_box"]
+    )
+    assert "draw_box outcome=failed" in summary
+    assert sanitize_agent_trace_line(summary) == summary
+
+    normal = format_agent_trace(agent="stardive", ev="step", ctrl="done", rcpt=["ok"] * 6 + ["done"])
+    assert normal.endswith("rcpt=ok,ok,ok,ok,ok,ok")
+    # Both the item and the byte budget apply.
+    long = format_agent_trace(
+        agent="stardive", ev="step", ctrl="failed", rcpt=["blocked_readonly"] * 6 + ["draw_failed"]
+    )
+    assert "blocked_readonly" in long and long.endswith(",draw_failed")
+    assert sanitize_agent_trace_line(long) == long
+
+
+def test_failed_annotation_trace_respects_the_remaining_line_budget():
+    fields = dict(
+        ts="2026-12-29T00:00:00Z",
+        agent="stardive",
+        sid="00001111",
+        turn=101,
+        step=101,
+        idx=12,
+        ev="step",
+        mode="background",
+        tier="inspect",
+        inspect_src="scroll_loop",
+        hires="same_res",
+        src="3840x2160",
+        sent="1472x832",
+        tiles=1196,
+        roi=1,
+        downgraded=1,
+        wire_b=185000,
+        verbs=["double_click"] * 4 + ["draw_arrow"] * 4 + ["draw_box"],
+        ctrl="failed",
+        rcpt=["blocked_readonly"] * 4 + ["ok"] * 4 + ["draw_failed"],
+    )
+    line = format_agent_trace(**fields, **{"in": "voice"})
+    assert len(line) <= MAX_LINE_LEN
+    assert "draw_box ctrl=failed" in line and "blocked_readonly" in line and line.endswith(",draw_failed")
+    assert filter_diagnostic_log_lines(line) == ([line], 0)
+
+    # The failure list must not displace an error that used to fit.
+    rich = format_agent_trace(**fields, **{"in": "voice"}, err="response_incomplete", ttft_ms=37, dur_ms=42)
+    assert len(rich) <= MAX_LINE_LEN
+    assert "draw_failed err=response_incomplete" in rich and "blocked_readonly" in rich
+    assert "ttft_ms=37" in rich and "dur_ms=42" in rich
+    assert filter_diagnostic_log_lines(rich) == ([rich], 0)
+
+
+def test_mixed_draw_failure_keeps_the_provider_error_with_one_shot_lists():
+    verbs = ["double_click", "right_click", "draw_box", "draw_circle", "draw_arrow", "draw_label", "draw_line", "note"]
+    receipts = ["blocked_readonly"] * 2 + ["ok"] * 5 + ["note_in_session", "draw_failed"]
+    line = format_agent_trace(
+        ts="2026-12-29T00:00:00Z",
+        agent="stardive",
+        sid="00001111",
+        turn=25,
+        step=125,
+        idx=1,
+        ev="step",
+        mode="background",
+        tier="inspect",
+        inspect_src="model",
+        hires="no_cap",
+        src="2048x1152",
+        sent="800x448",
+        tiles=350,
+        roi=1,
+        downgraded=1,
+        wire_b=242486,
+        verbs=iter([*verbs, "draw_ink"]),
+        ctrl="failed",
+        rcpt=iter(receipts),
+        err="response_incomplete",
+        ttft_ms=147,
+        dur_ms=118,
+        **{"in": "text"},
+    )
+    assert "draw_ink ctrl=failed" in line
+    assert "blocked_readonly" in line and "note_saved,draw_failed err=response_incomplete" in line
+    assert len(line) <= MAX_LINE_LEN
+    assert filter_diagnostic_log_lines(line) == ([line], 0)
+
+
 def test_filter_diagnostic_log_lines_keeps_valid_traces_and_drops_tampered():
     valid = format_agent_trace(
         ts="2026-12-25T06:45:00Z",

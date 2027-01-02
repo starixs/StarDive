@@ -2554,7 +2554,7 @@ def test_sanitize_snapshot_for_roi_scrubs_codex_current_task_header():
     assert _snapshot_memory_key(raw_snap).startswith("actions:")
 
 
-def test_roi_context_hygiene_no_duplicate_hints_no_after_click_compact_cursor_and_echo_guard(monkeypatch):
+def test_roi_context_hygiene_no_duplicate_hints_no_after_click_compact_cursor_and_echo_guard(monkeypatch, capsys):
     """#1/#2/#3:
     - ROI pre-click entry emits ONE concise hint (no 539-char duplicate _ROI_CROP_HINT + _ROI_PRE_CLICK_CONFIRM_HINT).
     - Ordinary click does not inject '工号是 A12' boilerplate.
@@ -2701,6 +2701,15 @@ def test_roi_context_hygiene_no_duplicate_hints_no_after_click_compact_cursor_an
         return ws, adapter
 
     ws, adapter = asyncio.run(run())
+    steps = [
+        line.split()
+        for line in capsys.readouterr().err.splitlines()
+        if line.startswith("agent.trace ") and " ev=step " in line
+    ]
+    echo = next(fields for fields in steps if "idx=1" in fields)
+    assert {"tier=inspect", "roi=1", "verbs=click", "rcpt=rejected", "ctrl=inspect"} <= set(echo)
+    assert any(field.startswith("src=") for field in echo)
+    assert any(field.startswith("sent=") for field in echo)
     assert "cursor=(250,500)" in adapter.texts[0]
     # #2 dedup: ROI prompt has only ONE [局部高清聚焦视图...] header and stays compact (< 260 chars total):
     assert adapter.texts[1].count("局部高清聚焦视图") == 1

@@ -59,7 +59,7 @@ async def exercise(monkeypatch, replies, *, limit=16, outcome="success", utteran
 
 
 @pytest.mark.parametrize("reply", ["done ok", "ok", "done"])
-def test_typing_receipt_is_not_field_readback(monkeypatch, reply):
+def test_typing_receipt_is_not_field_readback(monkeypatch, reply, capsys):
     replies = ["type 7", "inspect", reply, "done 下一句"]
     client, requests = asyncio.run(exercise(monkeypatch, replies, utterances=2))
     assert client.commands == ['type "7"']
@@ -69,9 +69,18 @@ def test_typing_receipt_is_not_field_readback(monkeypatch, reply):
     assert "不要重复输入" in requests[1]
     assert client.answers == (["下一句"] if reply == "done" else ["ok", "下一句"])
 
+    def turn_ends():
+        lines = capsys.readouterr().err.splitlines()
+        return [line for line in lines if line.startswith("agent.trace ") and "ev=turn_end" in line]
+
+    assert "outcome=done" in turn_ends()[0]
+
     # Without any post-typing visual change, the unverified warning still fires.
     frozen_client, frozen_requests = asyncio.run(exercise(monkeypatch, replies, outcome="frozen", utterances=2))
     assert "prev_receipt: type->dispatched_no_visual_change" in frozen_requests[1]
+    frozen_ends = turn_ends()
+    assert "outcome=unverified" in frozen_ends[0]
+    assert "outcome=done" in frozen_ends[1]
     assert frozen_client.answers == [
         "未能核实文字是否写入目标输入框。" + ("" if reply == "done" else "\n模型回复「ok」"),
         "下一句",

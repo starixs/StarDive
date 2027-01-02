@@ -9613,6 +9613,13 @@ class QwenDirectLiveAgent:
                     "rcpt": executed or ([f"error:{tel.error}"] if tel.error else ["no_command"]),
                     "dur_ms": round((step_end_t - step_t0) * 1000),
                 }
+                # An echoed full-screen point was rejected before action bookkeeping.
+                # Keep it out of progress evaluation but include it in the diagnostic.
+                if executed and executed[-1].endswith("->roi_coord_frame_mismatch"):
+                    verb = executed[-1].partition("->")[0]
+                    step_trace_fields["verbs"] = [*step_verbs, verb]
+                    step_trace_fields["rcpt"] = [*executed[:-1], "rejected"]
+                    turn_verbs.append(verb)
                 if scaled is not None and scaled.jpeg_quality > 0:
                     step_trace_fields["jpeg_q"] = scaled.jpeg_quality
                 if scaled is not None and scaled.subsampling >= 0:
@@ -10165,7 +10172,7 @@ class QwenDirectLiveAgent:
                 "in": turn_in,
                 "mode": self.s.mode,
                 "steps": turn_steps,
-                "outcome": status,
+                "outcome": "unverified" if status == "unknown" else status,
                 "cruise": turn_cruise,
                 "inspect": turn_inspect,
                 "model_inspect": turn_model_inspect,
