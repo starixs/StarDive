@@ -908,6 +908,21 @@ struct ClientContractTests {
         let cases: [Case]
     }
 
+    @Test("R-TIME-12: keep only content-free Live step causes in local diagnostic reports")
+    func liveStepCauses() throws {
+        struct Cases: Decodable {
+            let rule: String
+            let accepted: [String]
+            let rejected: [String]
+        }
+        let cases: Cases = try Self.load("live_step_cause_cases.json")
+        #expect(cases.rule == "R-TIME-12")
+        let lines = (cases.accepted + cases.rejected).joined(separator: "\n")
+        let safe = DiagnosticReport.safeLines(lines, secrets: [], home: "")
+        #expect(safe.lines == cases.accepted)
+        #expect(safe.left == cases.rejected.count)
+    }
+
     @Test("Swift CommandParser matches all shared timed_input_cases.json fixtures")
     func swiftTimedInputCasesMatchSharedContract() throws {
         let file = try Self.load("timed_input_cases.json", as: TimedInputFile.self)

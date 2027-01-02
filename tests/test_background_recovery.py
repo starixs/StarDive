@@ -84,7 +84,8 @@ def test_no_target_app_in_background_is_feedback_and_the_planner_recovers(monkey
     assert "press cmd+l did not run (no_target_app)" in feedback and 'open "App name"' in feedback
 
 
-def test_drive_open_not_found_gives_the_planner_another_try(monkeypatch):
+@pytest.mark.parametrize("metadata", ["paired", "missing"])
+def test_drive_open_not_found_gives_the_planner_another_try(monkeypatch, metadata):
     # Reported: "打开计算器，计算15*18" in Drive mode died on the first lookup
     # miss (open_not_found) because Drive mode had no pre-input recovery.
     as_brain_host(monkeypatch, "windows")
@@ -106,13 +107,20 @@ def test_drive_open_not_found_gives_the_planner_another_try(monkeypatch):
                 ws, "computer.command.results", results=[dict(cmd_id=second["cmd_id"], ok=True, observed=observed)]
             )
             await ws.send(frame(seq=18, color="blue"))
+            if metadata == "paired":
+                await send(ws, "media.frame.meta", seq=18, display=7)
             query = await until(ws, "ax.query", open_cmd_id=second["cmd_id"])
             await send(ws, "ax.result", query_id=query["query_id"], open_state="foreground")
-            last = (await until(ws, "computer.commands"))["cmds"][0]
-            assert last["line"] == 'done "已打开计算器"'
-            await ack(ws, last)
-            await until(ws, "task.updated", state="done")
-            assert not s.stopped
+            if metadata == "paired":
+                last = (await until(ws, "computer.commands"))["cmds"][0]
+                assert last["line"] == 'done "已打开计算器"'
+                await ack(ws, last)
+                await until(ws, "task.updated", state="done")
+                assert not s.stopped
+            else:
+                await until(ws, "error", code="unverified")
+                await until(ws, "task.updated", state="stopped")
+                assert len(seen) == 2
 
     asyncio.run(run())
     assert 'open "Exact display name"' in "\n".join(seen[0])

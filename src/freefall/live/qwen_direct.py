@@ -30,7 +30,7 @@ from typing import Any, Literal
 
 from .. import raixis_auth
 from ..act.keys import ALIASES as _KEY_ALIASES, KEY_CODES as _KEY_CODES, MODIFIERS, normalize_key
-from ..agent_trace import emit_agent_trace, format_dim
+from freefall.agent_trace import emit_agent_trace, format_dim, next_step_cause
 from ..audio import local_speech
 from ..audio.utterance import clean_transcript, is_stop
 from ..capture.ring import shows_after
@@ -8226,6 +8226,7 @@ class QwenDirectLiveAgent:
         if readonly_intent:
             pending_text = f"{_READONLY_HINT}\n{pending_text}".rstrip()
         last_receipt = ""
+        step_cause = "initial"
         blocked_by: str | None = None
         input_hint = ""
         unverified_typing = False
@@ -8965,6 +8966,7 @@ class QwenDirectLiveAgent:
                                     action_steps += 1
                                     turn_verbs.append(approved_item.cmd.verb)
                                     last_receipt = f"{approved_item.cmd.verb}->{rcpt}"
+                                    step_cause = next_step_cause(ctrl, [last_receipt])
                                     self.context.remember_action(approved_item.cmd.raw, rcpt)
                                     pending_pcm = None
                                     pending_prestreamed = False
@@ -10227,6 +10229,7 @@ class QwenDirectLiveAgent:
                     *,
                     step_id: int = turn_rec.step_id,
                     idx: int = index,
+                    cause: str = step_cause,
                     step_frame=raw_frame,
                     audio_only_step: bool = audio_only_confirm_step,
                     t0: float = step_t0,
@@ -10268,14 +10271,23 @@ class QwenDirectLiveAgent:
                         )
                         timing_fields = stage_timing.to_trace_fields()
                         if timing_fields:
+                            # A consumed preview can predate this step's scheduling decision.
+                            trigger = "unknown" if use_preview or marks["submit"] is None else cause
                             self.stats["stage_timings"].append(
-                                {"turn": self.stats["turns"], "step": step_id, "idx": idx, **timing_fields}
+                                {
+                                    "turn": self.stats["turns"],
+                                    "step": step_id,
+                                    "idx": idx,
+                                    "step_cause": trigger,
+                                    **timing_fields,
+                                }
                             )
                             self._emit_diag_trace(
                                 turn=self.stats["turns"],
                                 step=step_id,
                                 idx=idx,
                                 ev="timing",
+                                step_cause=trigger,
                                 **{"in": turn_in},
                                 mode=self.s.mode,
                                 **timing_fields,
@@ -13062,6 +13074,7 @@ class QwenDirectLiveAgent:
                         if not await self._sleep_cancelable(backoff_s):
                             break
                         next_tier, next_inspect_src, next_inspect_roi = "cruise", "none", None
+                        step_cause = "transport_retry"
                         continue
                     _log.warning(
                         "qwen_direct_turn_error turn=%s step=%s transient=%s exc_type=%s err=%s",
@@ -13244,6 +13257,7 @@ class QwenDirectLiveAgent:
                         if not await self._sleep_cancelable(backoff_s):
                             break
                         next_tier, next_inspect_src, next_inspect_roi = "cruise", "none", None
+                        step_cause = "transport_retry"
                         continue
                     _log.warning(
                         "qwen_direct_telemetry_error turn=%s step=%s tel_error=%s cancelled=%s",
@@ -13858,6 +13872,7 @@ class QwenDirectLiveAgent:
                             self.adapter._pinned_voice_transcript = anchored_goal
                             if self.adapter.max_hot_ws_turns:
                                 self.adapter._active_voice_goal = anchored_goal
+                step_cause = next_step_cause(control, executed)
                 index += 1
 
             if pause_reason and not self._cancel_event.is_set() and not self._closed:

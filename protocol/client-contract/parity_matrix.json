@@ -265,6 +265,26 @@
       }
     },
     {
+      "id": "CAP-DIAG-01",
+      "area": "protocol",
+      "rule": "R-TIME-12",
+      "summary": "Optional local step_cause on Live timing records uses a closed vocabulary. Unknown or mixed transitions remain unknown. Labels never authorize actions, declare completion or estimate avoidable work. During early verification both clients share one bounded planner policy. Each opened plan consumes an opportunity even if discarded. Recheck target, focus, authority and frame continuity on every line through the last asynchronous check before sending. A partial batch never authorizes replay.",
+      "brain": {
+        "code": ["src/freefall/agent_trace.py", "src/freefall/live/qwen_direct.py", "src/freefall/brain/loop.py", "src/freefall/server/dispatch.py", "src/freefall/server/session.py"],
+        "tests": ["tests/test_frame_stage_timing.py", "tests/test_agent_trace.py", "tests/test_fastbrain_longhorizon_convergence.py", "tests/test_early_planning.py", "tests/test_early_done_reply.py", "tests/test_background_recovery.py", "tests/test_background_prompt_receipt.py", "tests/test_post_input_frames.py", "tests/test_client_contract.py"]
+      },
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallCore/DiagnosticReport.swift"],
+        "tests": ["app/Tests/FreefallCoreTests/ClientContractTests.swift"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["clients/windows-app/bridge.py", "src/freefall/agent_trace.py"],
+        "tests": ["tests/test_agent_trace.py", "clients/core/tests/client_contract.rs"]
+      }
+    },
+    {
       "id": "CAP-SEC-01",
       "area": "security",
       "rule": "R-HOLD-08",

@@ -4,6 +4,8 @@ import asyncio
 import json
 from types import SimpleNamespace
 
+import pytest
+
 from brain_host import as_brain_host
 from freefall.config import Config
 from freefall.providers.fake import FakeProvider
@@ -11,11 +13,11 @@ from freefall.server.session import HEADER, Session
 from test_server import ack, frame, send
 
 
-def test_background_receipt_does_not_override_no_change_feedback(monkeypatch):
+def _background_click(monkeypatch, metadata):
     as_brain_host(monkeypatch, "macos")
     click = "click 10 10"
     first = frame()
-    turns = []
+    turns, posted = [], []
 
     class Planner(FakeProvider):
         async def stream(self, messages, *, images, **kwargs):
@@ -28,11 +30,15 @@ def test_background_receipt_does_not_override_no_change_feedback(monkeypatch):
             if event["type"] != "computer.commands":
                 return
             (cmd,) = event["data"]["cmds"]
+            posted.append(cmd["line"])
             await ack(client, cmd)
             if cmd["line"] == click:
                 # ack posts at 1.0. Deliver the same pixels captured later, before the planner resumes.
                 session.media(HEADER.pack(1, 1.2, 18) + first[HEADER.size :])
-                await send(client, "media.frame.meta", seq=18, captured=1.1)
+                if metadata == "paired":
+                    await send(client, "media.frame.meta", seq=18, display=session.display, captured=1.1)
+                elif metadata == "missing_display":
+                    await send(client, "media.frame.meta", seq=18, captured=1.1)
 
         cfg = Config(provider="fake", decider="fake", app_notes=False, app_response_timeout_s=0, max_turns=2)
         session = Session(cfg, ws=SimpleNamespace(send=reply))
@@ -40,11 +46,24 @@ def test_background_receipt_does_not_override_no_change_feedback(monkeypatch):
         try:
             await session.create(dict(mode="background", modes=["background"], platform="macos"))
             session.media(first)
-            await session.brain(planning=True, model=Planner()).run("Check the panel")
+            await send(client, "media.frame.meta", seq=17, display=session.display, captured=0.4)
+            return await session.brain(planning=True, model=Planner()).run("Check the panel")
         finally:
             await session.close()
 
-    asyncio.run(run())
+    return asyncio.run(run()), turns, posted, click
+
+
+@pytest.mark.parametrize("metadata", ["missing_display", "missing_meta"])
+def test_background_click_receipt_cannot_substitute_for_the_new_frame_mapping(monkeypatch, metadata):
+    result, turns, posted, click = _background_click(monkeypatch, metadata)
+    assert result.status == "unverified" and result.verified_p is None
+    assert len(turns) == 1 and posted == [click]
+
+
+def test_background_receipt_does_not_override_no_change_feedback(monkeypatch):
+    result, turns, posted, click = _background_click(monkeypatch, "paired")
+    assert result.status == "done" and posted == [click, 'done "checked"']
     (before, _), (after, context) = turns
     assert (before.seq, after.seq) == (17, 18)
     assert after.jpeg == before.jpeg

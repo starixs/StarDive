@@ -840,6 +840,13 @@ async def _prepare_raixis_planner(cfg):
         pass
 
 
+def _planner_target(state: dict) -> tuple:
+    """Compare target facts only. Pointer movement or a newer receipt alone does not change focus."""
+    focus = state.get("ax_focus")
+    identity = tuple(focus.get(k) for k in ("role", "title", "context")) if isinstance(focus, dict) else None
+    return state.get("frontmost_app"), state.get("frontmost_bundle"), identity
+
+
 class Session:
     def __init__(self, cfg, ws=None, task_ids=None):
         self.ws = ws
@@ -1023,6 +1030,7 @@ class Session:
         self.elements = ElementStore()  # accessibility element tables (ax.elements)
         self._first_table_wait_used = False
         self._observe_epoch = 0
+        self.planner_target_epoch = 0  # even a switch away and back invalidates a pending plan
         self._observe_after = -1
         # Acting modes: earlier tasks and how they ended, oldest first, so
         # "make it bigger" or "go back to the game" means something. Part of
@@ -1503,6 +1511,9 @@ class Session:
             and cap <= ts
         ):
             f.meta["captured"] = float(cap)
+        # The JPEG's default display cannot stand in for an omitted mapping.
+        if "display" not in d:
+            f.meta["missing_display"] = True
         f.meta["meta_received"] = True
 
     def _finish_fullscreen_meta(self, f: Frame, d: dict) -> None:
@@ -2316,6 +2327,7 @@ class Session:
                 # client cannot tell): never keep an older focus.
                 # Checked first: a malformed hold rejects the whole report,
                 # never half of it.
+                previous_target = _planner_target(self.state)
                 self.note_frames_held(d.get("frames_held"))
                 self.state.pop("ax_focus", None)
                 # Omitting frontmost_app or frontmost_bundle (e.g. focus moved to an
@@ -2327,6 +2339,8 @@ class Session:
                 self.state.update(d)
                 self.state_t = time.monotonic()
                 self.state_seq += 1
+                if _planner_target(self.state) != previous_target:
+                    self.planner_target_epoch += 1
                 run = self._yielded_resume_ctx
                 if run is not None and run.target != ResumeTarget.from_state(self.state):
                     # A temporary switch away and back still breaks the original binding.

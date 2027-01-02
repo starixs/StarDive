@@ -85,6 +85,21 @@ HIRES_STATUSES = frozenset({"none", "ok", "same_res", "timeout", "no_cap", "bloc
 CONTROLS = frozenset(
     {"continue", "observe", "inspect", "recall", "done", "asked", "failed", "blocked", "cancelled", "other"}
 )
+# A continuation describes the previous control decision, never the new
+# response or whether the call could have been avoided.
+_CONTINUATIONS = {
+    ("observe", "dispatched"): "post_input",
+    ("observe", "dispatched_no_visual_change"): "no_visual_change",
+    ("observe", "verified"): "verified_input",
+    ("inspect", "done_needs_hires_verify"): "verify_done",
+    ("observe", "no_change_done_retry"): "verify_done",
+    ("observe", "hollow_done_retry"): "verify_done",
+    ("inspect", "scheduled_inspect"): "inspect",
+    ("recall", "recalled"): "recall",
+    ("observe", "waited"): "wait",
+    ("observe", "no_command_retry"): "empty_retry",
+}
+STEP_CAUSES = frozenset({"initial", "transport_retry", "unknown", *_CONTINUATIONS.values()})
 EFFECTS = frozenset({"observed", "unknown", "not_checked"})
 OUTCOMES = frozenset(
     {
@@ -310,6 +325,7 @@ _KEY_ORDER: tuple[str, ...] = (
     "idle_ff",
     "ws_roll",
     "compactions",
+    "step_cause",
     "fseq",
     "cap_send_ms",
     "frame_age_ms",
@@ -390,6 +406,7 @@ _ENUM_KEYS: dict[str, frozenset[str]] = {
     "tier": TIERS,
     "inspect_src": INSPECT_SOURCES,
     "cancel_why": CANCEL_REASONS,
+    "step_cause": STEP_CAUSES,
     "hires": HIRES_STATUSES,
     "ctrl": CONTROLS,
     "effect": EFFECTS,
@@ -506,6 +523,13 @@ def normalize_receipt(raw: object) -> str:
         return "combo_rejected"
     s = _RECEIPT_ALIASES.get(s, s)
     return s if s in RECEIPTS else "other"
+
+
+def next_step_cause(control: str, receipts: Sequence[str]) -> str:
+    """Classify a single unambiguous Live transition. Never return any part of a receipt."""
+    if len(receipts) != 1:
+        return "unknown"
+    return _CONTINUATIONS.get((control, normalize_receipt(receipts[0])), "unknown")
 
 
 def normalize_error(raw: object) -> str:

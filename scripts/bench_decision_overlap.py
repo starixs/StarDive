@@ -194,29 +194,55 @@ async def trial(case: str, prefill_ms: int, delay_ms: int) -> dict:
     if run.cancelled():
         if not requested_cancel:
             raise asyncio.CancelledError
+        result = None
         status, outcome, turn = "cancelled", "cancelled", "cancelled"
     else:
         result = run.result()
         status = result.status
         outcome = "completed" if status == "done" and menu.state == spec.goal else "incorrect"
         turn = "used" if result.turns == 2 else "discarded"
-    if planner.start is None or judge.start is None or judge.end is None:
-        raise RuntimeError("expected both the second planner call and an early check")
-    prefill_end = planner.token or planner.end or end
-    overlap = min(prefill_end, judge.end) - max(planner.start, judge.start)
+    if judge.start is None or judge.end is None:
+        raise RuntimeError("expected an early check with both timestamps")
+    threshold = brain.cfg.early_done_threshold
+    if planner.start is None:
+        # A lost start timestamp must never look like a skipped request.
+        if (
+            planner.started.is_set()
+            or len(planner.calls) != 1
+            or planner.token is not None
+            or planner.end is not None
+            or planner.exhausted
+        ):
+            raise RuntimeError("missing start time for the second planner call")
+        if spec.turn2 != "discarded" or result is None or result.turns != 1 or status != "done":
+            raise RuntimeError("expected a second planner call")
+        if not (
+            threshold is not None
+            and judge.answer is not None
+            and judge.answer >= threshold
+            and result.verified_p == judge.answer
+        ):
+            raise RuntimeError("expected a successful early check before skipping the second planner call")
+        planner_start_ms = first_token_ms = None
+        overlap = 0
+    else:
+        planner_start_ms = (planner.start - start) / 1e6
+        first_token_ms = None if planner.token is None else (planner.token - planner.start) / 1e6
+        prefill_end = planner.token or planner.end or end
+        overlap = min(prefill_end, judge.end) - max(planner.start, judge.start)
     return dict(
         status=status,
         outcome=outcome,
         goal=spec.goal,
         early_probability=judge.answer,
-        early_threshold=brain.cfg.early_done_threshold,
+        early_threshold=threshold,
         app_state=menu.state,
         clicks=menu.clicks,
         turn2=turn,
         stream_exhausted=planner.exhausted,
-        planner_start_ms=(planner.start - start) / 1e6,
+        planner_start_ms=planner_start_ms,
         check_start_ms=(judge.start - start) / 1e6,
-        first_token_ms=None if planner.token is None else (planner.token - planner.start) / 1e6,
+        first_token_ms=first_token_ms,
         elapsed_ms=(end - start) / 1e6,
         check_ms=(judge.end - judge.start) / 1e6,
         prefill_overlap_ms=max(0, overlap) / 1e6,

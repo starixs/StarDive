@@ -306,6 +306,9 @@ def test_qwen_direct_emits_exact_timing_without_leaking_dispatch_to_next_step(ca
 
     records = list(agent.stats["stage_timings"])
     assert len(records) == 2
+    assert [row["step_cause"] for row in records] == ["initial", "post_input"]
+    assert "step_cause=initial" in timing_lines[0]
+    assert "step_cause=post_input" in timing_lines[1]
     assert records[0]["turn"] == 1
     assert records[0]["step"] == 1
     assert records[0]["idx"] == 0
@@ -325,6 +328,26 @@ def test_qwen_direct_emits_exact_timing_without_leaking_dispatch_to_next_step(ca
     for key in ("disp_ack_ms", "send_inj_ms", "cap_inj_ms"):
         assert key not in records[1]
         assert f"{key}=" not in timing_lines[1]
+
+
+def test_live_step_cause_uses_only_unambiguous_control_and_receipts():
+    from freefall.agent_trace import next_step_cause
+
+    assert next_step_cause("observe", ["click->dispatched_check_new_frame"]) == "post_input"
+    assert next_step_cause("observe", ["click->dispatched_no_visual_change"]) == "no_visual_change"
+    assert next_step_cause("observe", ["type->field_value_verified"]) == "verified_input"
+    assert next_step_cause("inspect", ["done->done_needs_hires_verify"]) == "verify_done"
+    assert next_step_cause("observe", ["done->no_change_done_retry"]) == "verify_done"
+    assert next_step_cause("observe", ["answer->hollow_done_retry"]) == "verify_done"
+    assert next_step_cause("inspect", ["inspect->scheduled_inspect"]) == "inspect"
+    assert next_step_cause("observe", ["wait->waited(100ms,paced)"]) == "wait"
+    assert next_step_cause("recall", ["load_history->recalled(7)"]) == "recall"
+    assert next_step_cause("observe", ["no_command_retry"]) == "empty_retry"
+    assert next_step_cause("observe", []) == "unknown"
+    assert next_step_cause("observe", ["type->private_label"]) == "unknown"
+    assert next_step_cause("observe", ["type->field_value_verified", "wait->waited(1ms)"]) == "unknown"
+    assert next_step_cause("continue", ["type->field_value_verified"]) == "unknown"
+    assert next_step_cause("observe", ["type->effect_unknown"]) == "unknown"
 
 
 def test_qwen_direct_handles_huge_float64_client_ts_without_overflow():
@@ -410,6 +433,7 @@ def test_qwen_direct_records_timing_on_error_without_stale_telemetry_and_omits_f
     agent = asyncio.run(_run())
     records = list(agent.stats["stage_timings"])
     assert len(records) == 3
+    assert [r["step_cause"] for r in records] == ["initial"] * 3
     assert records[0]["ttft_ms"] == 88
     # Step 2 failed before new telemetry: must still emit timing, and must NOT inherit step 1's ttft_ms.
     assert records[1]["turn"] == 2
@@ -526,6 +550,7 @@ def test_duplex_preview_anchors_preview_frame_and_preserves_model_latency():
     records = list(agent.stats["stage_timings"])
     assert len(records) == 1
     assert records[0]["fseq"] == 1
+    assert records[0]["step_cause"] == "unknown"
     assert records[0]["submit_tok_ms"] >= 40
     assert records[0]["ttft_ms"] == 62
     assert "tok_ready_ms" not in records[0]

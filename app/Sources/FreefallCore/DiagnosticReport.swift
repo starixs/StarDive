@@ -582,6 +582,8 @@ public enum DiagnosticReport {
         "cancel_why": ["voice_barge_in", "user_takeover", "superseded", "cancel_tools", "frame_held", "other"],
         "hires": ["none", "ok", "same_res", "timeout", "no_cap", "blocked", "cancelled", "other"],
         "ctrl": ["continue", "observe", "inspect", "recall", "done", "asked", "failed", "blocked", "cancelled", "other"],
+        "step_cause": ["initial", "post_input", "no_visual_change", "verified_input", "verify_done", "inspect",
+                       "recall", "wait", "empty_retry", "transport_retry", "unknown"],
         "effect": ["observed", "unknown", "not_checked"],
         "outcome": ["done", "asked", "failed", "cancelled", "blocked", "max_steps", "max_turns",
                     "error", "incomplete", "stopped", "stuck", "timeout", "unverified", "ok", "other"],

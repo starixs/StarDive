@@ -534,6 +534,8 @@ def test_mid_task_transient_ws_retry_and_checkpoint_fallback_vs_permanent_44xx(m
         try:
             await agent._run_utterance(None, "整理季度报告", text_input=True)
             assert agent.stats["transient_retries"] == 2
+            causes = [row["step_cause"] for row in agent.stats["stage_timings"]]
+            assert causes == ["initial", "post_input", "transport_retry", "transport_retry"]
             assert agent._checkpoint_paused is False
             assert client.says[-1]["text"] == "两次瞬断后无缝完成"
         finally:

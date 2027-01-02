@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "rule": "R-TIME-12",
+  "accepted": [
+    "agent.trace agent=stardive ev=timing dur_ms=7",
+    "agent.trace agent=stardive ev=timing step_cause=initial",
+    "agent.trace agent=stardive ev=timing step_cause=post_input",
+    "agent.trace agent=stardive ev=timing step_cause=no_visual_change",
+    "agent.trace agent=stardive ev=timing step_cause=verified_input",
+    "agent.trace agent=stardive ev=timing step_cause=verify_done",
+    "agent.trace agent=stardive ev=timing step_cause=inspect",
+    "agent.trace agent=stardive ev=timing step_cause=recall",
+    "agent.trace agent=stardive ev=timing step_cause=wait",
+    "agent.trace agent=stardive ev=timing step_cause=empty_retry",
+    "agent.trace agent=stardive ev=timing step_cause=transport_retry",
+    "agent.trace agent=stardive ev=timing step_cause=unknown"
+  ],
+  "rejected": [
+    "agent.trace agent=stardive ev=timing step_cause=private_label",
+    "agent.trace agent=stardive ev=timing step_cause=replan",
+    "agent.trace agent=planner ev=step request_ms=20",
+    "agent.trace agent=planner ev=turn_end planner_requests=3",
+    "agent.trace agent=stardive ev=timing step_cause=10,20",
+    "agent.trace agent=stardive ev=timing step_cause=inspect step_cause=wait",
+    "agent.trace agent=stardive ev=timing step_cause=wait args=private_label",
+    "agent.trace agent=stardive ev=timing step_cause=post_input/extra",
+    "agent.trace agent=stardive ev=timing step_cause="
+  ]
+}

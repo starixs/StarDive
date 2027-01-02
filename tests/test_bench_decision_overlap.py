@@ -61,6 +61,8 @@ def test_changed_frame_follows_the_post_even_if_the_clock_does_not_tick(bench, m
 def test_trial_scores_the_goal_independently_of_the_done_status(bench, case):
     row = asyncio.run(bench.trial(case, prefill_ms=3, delay_ms=2))
     assert (row["status"], row["outcome"], row["app_state"], row["clicks"], row["turn2"]) == CASES[case]
+    if case in ("continue", "cancel"):
+        assert row["planner_start_ms"] is not None
     assert 0 <= row["prefill_overlap_ms"] <= row["check_ms"] <= row["elapsed_ms"]
     if row["first_token_ms"] is not None:
         assert row["prefill_overlap_ms"] <= row["first_token_ms"] <= row["elapsed_ms"]
@@ -68,7 +70,66 @@ def test_trial_scores_the_goal_independently_of_the_done_status(bench, case):
         assert not row["stream_exhausted"] and row["turn2"] != "used"
 
 
-def test_timed_out_early_check_has_no_probability_even_when_the_final_check_succeeds(bench, monkeypatch):
+@pytest.mark.parametrize("case", ["early_finish", "false_early_finish"])
+def test_verified_before_the_second_request_has_no_planner_times(bench, monkeypatch, case):
+    planner = bench.Planner(0)
+    monkeypatch.setattr(bench, "Planner", lambda _: planner)
+    row = asyncio.run(bench.trial(case, prefill_ms=0, delay_ms=0))
+    assert len(planner.calls) == 1 and not planner.started.is_set()
+    assert row["turn2"] == "discarded" and row["outcome"] == CASES[case][1]
+    assert row["planner_start_ms"] is None and row["first_token_ms"] is None
+    assert row["prefill_overlap_ms"] == 0 and row["stream_exhausted"] is False
+    assert bench.CASES[case].matches(row)
+
+
+@pytest.mark.parametrize("lose_start", [False, True])
+def test_late_verdict_requires_a_start_time_for_the_discarded_stream(bench, monkeypatch, lose_start):
+    planner = bench.Planner(0)
+    monkeypatch.setattr(bench, "Planner", lambda _: planner)
+    decide = bench.FakeDecider.decide
+
+    async def after_start(self, questions, **kwargs):
+        if [q.name for q in questions] == ["step_done"]:
+            await planner.started.wait()
+            if lose_start:
+                planner.start = None
+        return await decide(self, questions, **kwargs)
+
+    monkeypatch.setattr(bench.FakeDecider, "decide", after_start)
+    if lose_start:
+        with pytest.raises(RuntimeError, match="second planner"):
+            asyncio.run(bench.trial("early_finish", prefill_ms=0, delay_ms=0))
+        return
+    row = asyncio.run(bench.trial("early_finish", prefill_ms=0, delay_ms=0))
+    assert len(planner.calls) == 2 and row["turn2"] == "discarded" and row["clicks"] == 1
+    assert row["planner_start_ms"] is not None and row["first_token_ms"] is not None
+    assert row["stream_exhausted"] and bench.CASES["early_finish"].matches(row)
+
+
+@pytest.mark.parametrize("missing", ["start", "end", "answer"])
+def test_an_unstarted_request_requires_a_recorded_early_verdict(bench, monkeypatch, missing):
+    decide = bench.Judge.decide
+
+    async def lose_measurement(self, questions, **kwargs):
+        answers = await decide(self, questions, **kwargs)
+        if [q.name for q in questions] == ["step_done"]:
+            setattr(self, missing, None)
+        return answers
+
+    monkeypatch.setattr(bench.Judge, "decide", lose_measurement)
+    with pytest.raises(RuntimeError, match="early check"):
+        asyncio.run(bench.trial("early_finish", prefill_ms=0, delay_ms=0))
+
+
+def test_a_required_second_request_cannot_be_skipped(bench, monkeypatch):
+    judge = bench.Judge(0.95, 0)
+    monkeypatch.setattr(bench, "Judge", lambda *_: judge)
+    with pytest.raises(RuntimeError, match="second planner"):
+        asyncio.run(bench.trial("continue", prefill_ms=0, delay_ms=0))
+
+
+@pytest.mark.parametrize("error", [TimeoutError, ValueError])
+def test_failed_early_check_has_no_probability_even_when_the_final_check_succeeds(bench, monkeypatch, error):
     decide = bench.FakeDecider.decide
     checks = 0
 
@@ -77,13 +138,30 @@ def test_timed_out_early_check_has_no_probability_even_when_the_final_check_succ
         if [q.name for q in questions] == ["step_done"]:
             checks += 1
             if checks == 1:
-                raise TimeoutError
+                raise error
         return await decide(self, questions, **kwargs)
 
     monkeypatch.setattr(bench.FakeDecider, "decide", fail_once)
     row = asyncio.run(bench.trial("continue", prefill_ms=0, delay_ms=0))
     assert checks >= 2 and row["outcome"] == "completed" and row["app_state"] == "archived"
     assert row["early_probability"] is None
+    assert row["planner_start_ms"] is not None and row["turn2"] == "used"
+    assert not bench.CASES["continue"].matches(row)
+
+
+def test_cancellation_before_the_first_token_preserves_the_request_start(bench, monkeypatch):
+    stream = bench.FakeProvider.stream
+
+    async def hold_second_reply(self, *args, **kwargs):
+        async for chunk in stream(self, *args, **kwargs):
+            if len(self.calls) == 2:
+                await asyncio.Event().wait()
+            yield chunk
+
+    monkeypatch.setattr(bench.FakeProvider, "stream", hold_second_reply)
+    row = asyncio.run(bench.trial("cancel", prefill_ms=0, delay_ms=0))
+    assert row["planner_start_ms"] is not None and row["first_token_ms"] is None
+    assert row["stream_exhausted"] is False and bench.CASES["cancel"].matches(row)
 
 
 def test_external_cancellation_reaches_the_caller_and_drains_both_operations(bench, monkeypatch):

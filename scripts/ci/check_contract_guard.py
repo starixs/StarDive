@@ -46,6 +46,7 @@ PARITY_MATRIX_REL = "protocol/client-contract/parity_matrix.json"
 CONTRACTED_EXACT: frozenset[str] = frozenset(
     {
         "protocol/freefall-protocol.v1.json",
+        "src/freefall/brain/loop.py",  # R-TIME-12: planner request budget and post-input evidence
         "src/freefall/commands.py",
         "src/freefall/modes.py",  # CAP-INPUT-02: foreground-only timed key guidance
         "src/freefall/open_links.py",

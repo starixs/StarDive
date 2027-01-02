@@ -1998,6 +1998,23 @@ class SessionBrain(Brain):
             # the next await so the app and MCP see the same outcome.
             self.executor.s.asked.discard(cmd.args["id"])
 
+    def _planning_scope(self):
+        if not isinstance(self.executor, WireSink):
+            return super()._planning_scope()
+        s = self.executor.s
+        # An input can retire the gate's focus hint without any new client
+        # report. Actual app and field transitions advance the session epoch.
+        return (
+            s.planner_target_epoch,
+            s.current,
+            s.mode,
+            s.owner,
+            s.stopping,
+            s._closed,
+            s._observe_epoch,
+            tuple(s.displays),
+        )
+
     def frontmost_app(self):
         """The client's last report (client.state); None in Private mode when
         another app is in front, or before the first report."""

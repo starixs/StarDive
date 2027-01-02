@@ -1,9 +1,9 @@
 # How much does an early completion check add to a task?
 
-After an action, Freefall can ask whether the task is complete while the
-planner starts another turn. That turn can prepare a reply, but its commands
-wait for the answer. If the task is already complete, the brain discards the
-turn. In that case even a fully overlapping check can delay completion.
+After an action, StarDive checks whether the task is complete. If the check
+passes before the next planner request starts, the brain skips that request.
+Otherwise the planner can prepare a reply while the check runs. Its commands
+wait for the answer. The brain can still discard the turn at that point.
 
 Run the fixture from the repository root with the development environment
 active. It is independent of the decision-quality benchmark in #873.
@@ -32,9 +32,8 @@ Both delay options take integer milliseconds from 1 through 5000.
 
 The menu changes state only on a recorded pointer release inside the
 corresponding control. Its state determines correctness independently of
-the reported status. A discarded turn may have finished streaming. The
-JSON distinguishes a first token that never arrived (`first_token_ms` is
-null), a stream that ran to exhaustion, and a turn whose action ran.
+the reported status. A discarded turn may never have started or may even
+have finished streaming.
 
 ## Reading the output
 
@@ -51,6 +50,11 @@ null), a stream that ran to exhaustion, and a turn whose action ran.
 - JSON includes all trials in execution order. Start times are relative to
   the run start. First-token time is relative to the second planner call.
   An interrupted check records the time until cancellation and no probability.
+- When the early check passes before the second request starts, `turn2` stays
+  `discarded`. Both `planner_start_ms` and `first_token_ms` are null,
+  `prefill_overlap_ms` is zero and `stream_exhausted` is false. A request
+  interrupted before its first token retains its numeric `planner_start_ms`.
+  A missing check or a missing start time for a real call is an error.
 - Exit 0 means all controls behaved as specified, including the intentional
   wrong verdict. Exit 1 means an unexpected outcome or execution failure.
   Invalid arguments exit 2. No pass condition depends on a wall-clock speedup.

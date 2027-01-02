@@ -11,6 +11,7 @@ from freefall.app_notes import MAX_APPS, MAX_CHARS, MAX_LINES, AppNotes, AppNote
 from freefall.brain.prompt import build_context
 from freefall.cli import main
 from freefall.config import Config
+from freefall.decide.fake import FakeDecider
 from freefall.server.session import Session
 from freefall.types import Frame
 
@@ -166,10 +167,13 @@ def test_the_model_sees_an_apps_notes_only_while_that_app_is_in_front(store):
     store.add("Mail", MAIL_NOTE)
     store.add("Slack", "Reply in the thread")
     fronts = ["Mail", "Notes"]
-    brain, provider, _, _ = make(["click 5 5\n", 'done "ok"\n'])
+    # The first click alone cannot finish the task. The explicit done can.
+    judge = FakeDecider({"risk": 0, "step_done": 0.6})
+    brain, provider, _, _ = make(["click 5 5\n", 'done "ok"\n'], decider=judge)
     brain.app_notes = store
     brain.frontmost_app = lambda: fronts.pop(0) if len(fronts) > 1 else fronts[0]
-    assert asyncio.run(brain.run("reply to Anna")).status == "done"
+    result = asyncio.run(brain.run("reply to Anna"))
+    assert result.status == "done" and result.turns == 2
     first, second = (c["messages"][1].content for c in provider.calls)
     assert MAIL_NOTE in first and "Reply in the thread" not in first
     assert MAIL_NOTE not in second and "notes for" not in second  # the user switched to Notes
