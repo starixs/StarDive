@@ -155,7 +155,7 @@ window.STARDIVE_I18N = {
       },
       {
         q: "Which operating systems are supported?",
-        a: "macOS 14+ on Apple Silicon and Windows 10/11 x64 (WebView2) ship with full native desktop apps; Linux is available via CLI preview. Intel Mac support is scheduled for January 2027."
+        a: "macOS 14+ on Apple Silicon and Windows 10/11 x64 (WebView2) ship with full native desktop apps. Intel Mac support is scheduled for January 2027."
       }
     ],
 
@@ -354,7 +354,7 @@ window.STARDIVE_I18N = {
     osEcoDesc: "Zero vendor lock-in across cloud providers, local inference engines, offline speech models, and MCP clients.",
 
     osArchTitle: "System Architecture",
-    osArchDesc: "The native client handles low-latency screen perception, full-duplex voice arbitration, and a 5-point FinalReviewGate, dispatching verified actions to native macOS, Windows, and Linux executors.",
+    osArchDesc: "The native client handles low-latency screen perception, full-duplex voice arbitration, and a 5-point FinalReviewGate, dispatching verified actions to native macOS and Windows executors.",
 
     osGuideTitle: "Install & Developer Guides",
     osGuideDesc: "Cross-platform installation paths and quick technical references.",
@@ -582,7 +582,7 @@ window.STARDIVE_I18N = {
       },
       {
         q: "目前支持哪些电脑系统？",
-        a: "原生桌面端已支持 macOS 14+（Apple 芯片）与 Windows 10/11 x64（需 WebView2），Linux 提供 CLI 预览版；Intel Mac 适配计划于 2027 年 1 月上线。"
+        a: "原生桌面端已支持 macOS 14+（Apple 芯片）与 Windows 10/11 x64（需 WebView2）；Intel Mac 适配计划于 2027 年 1 月上线。"
       }
     ],
 
@@ -781,7 +781,7 @@ window.STARDIVE_I18N = {
     osEcoDesc: "全面开放国产与国际大模型、本地推理引擎、离线语音转写以及外部 MCP 工具接入。",
 
     osArchTitle: "系统架构",
-    osArchDesc: "客户端负责低延迟屏幕感知、全双工语音仲裁和五项最终检查（FinalReviewGate），具体操作由 macOS、Windows 和 Linux 各自的原生模块执行。",
+    osArchDesc: "客户端负责低延迟屏幕感知、全双工语音仲裁和五项最终检查（FinalReviewGate），具体操作由 macOS 和 Windows 各自的原生模块执行。",
 
     osGuideTitle: "下载、安装与进阶指南",
     osGuideDesc: "跨平台支持总览与常用开发者命令行参考。",
