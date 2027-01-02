@@ -10,6 +10,7 @@ import ast
 import re
 import unicodedata
 import time
+from collections.abc import Callable
 from typing import Sequence
 
 from ..types import Frame
@@ -128,6 +129,291 @@ RISKY_I18N_PLAIN = re.compile(
     "보내|전송|삭제|구매|결제|게시|송금|제출|로그인|비밀번호|암호(?!화)|구독 취소|구독취소|수신 거부|수신거부|"
     "주문하|주문 확정|지우기|제거|탈퇴|보냈|보낼|삭제하|구입|송신"  # ko
 )
+
+# RISKY_I18N and RISKY_I18N_PLAIN are two long alternations (about 200 branches
+# each). Python's `re` tries the branches one after another at every position,
+# so scanning a text that matches nothing costs about 0.5 ms per pattern: on
+# the 1.5 KB safety context of a risk question `risky` spent 0.94 ms there
+# alone. Most safety text is plain ASCII, and for ASCII text the Unicode
+# branches of those lists can be answered without that scan:
+#   - a branch with no token that can match an ASCII character never matches;
+#   - a branch with a mandatory non-ASCII character (before any group,
+#     alternation or quantifier that could drop it) never matches either;
+#   - a word-bounded ASCII word (`\b` on both sides, letters only) matches
+#     exactly when one `\w+` run of the text equals it, so the words become a
+#     set the text's runs are looked up in;
+#   - the few remaining ASCII branches keep a small regex of their own.
+# The branches are read from the compiled patterns, so editing the word lists
+# keeps this in step; a shape the projection does not recognise (an escape
+# that could spell ASCII, a negated class next to a non-ASCII character, a
+# pattern that is not a plain alternation) turns it off for that pattern and
+# the full regex answers as before.
+_ASCII_WORD = re.compile(r"[A-Za-z]+")
+_ASCII_META = re.compile(r"[.^$*+?()\[\]{}|\\]")
+_WORD_RUN = re.compile(r"[a-z0-9_]+")
+_WORD_RUN_CS = re.compile(r"[A-Za-z0-9_]+")
+# Non-ASCII characters that `re.IGNORECASE` folds to an ASCII letter (Kelvin
+# sign, long s): they can match ASCII text, so they count as ASCII-capable.
+_FOLDS_TO_ASCII = {"\u212a", "\u017f"}
+
+
+def _branches(pattern: str) -> list[str] | None:
+    """The top-level `|` branches of a regex source, or None when the source
+    is not a plain alternation that can be split without guessing."""
+    branches: list[str] = []
+    depth = 0
+    in_class = False
+    i = start = 0
+    while i < len(pattern):
+        ch = pattern[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if in_class:
+            if ch == "]":
+                in_class = False
+        elif ch == "[":
+            in_class = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                return None
+        elif ch == "|" and depth == 0:
+            branches.append(pattern[start:i])
+            start = i + 1
+        i += 1
+    if depth or in_class:
+        return None
+    branches.append(pattern[start:])
+    return branches
+
+
+def _class_end(branch: str, start: int) -> int | None:
+    """Index just past the `[...]` class that opens at `start`, or None."""
+    i = start + 1
+    n = len(branch)
+    if i < n and branch[i] == "^":
+        i += 1
+    if i < n and branch[i] == "]":
+        i += 1
+    while i < n:
+        if branch[i] == "\\":
+            i += 2
+            continue
+        if branch[i] == "]":
+            return i + 1
+        i += 1
+    return None
+
+
+def _class_matches_ascii(body: str) -> bool:
+    """True when the inside of a `[...]` class holds a character or class
+    escape that can match an ASCII character."""
+    i = 0
+    n = len(body)
+    while i < n:
+        ch = body[i]
+        if ch == "\\":
+            if i + 1 >= n:
+                return True
+            nxt = body[i + 1]
+            if nxt in "dDsSwWuUxXpPNn" or ord(nxt) < 128 or nxt in _FOLDS_TO_ASCII:
+                return True
+            i += 2
+            continue
+        if ord(ch) < 128 or ch in _FOLDS_TO_ASCII:
+            return True
+        i += 1
+    return False
+
+
+def _group_end(branch: str, start: int) -> int | None:
+    """Index just past the `(...)` group that opens at `start`, or None."""
+    i = start + 1
+    n = len(branch)
+    depth = 1
+    while i < n:
+        ch = branch[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "[":
+            end = _class_end(branch, i)
+            if end is None:
+                return None
+            i = end
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return None
+
+
+def _consumes_ascii(branch: str) -> bool:
+    """True when `branch` has a token that can match an ASCII character."""
+    i = 0
+    n = len(branch)
+    while i < n:
+        ch = branch[i]
+        if ch == "\\":
+            if i + 1 >= n:
+                return True
+            nxt = branch[i + 1]
+            if nxt in "dDsSwWuUxXpPNn":
+                return True  # classes and escapes that can spell ASCII
+            if nxt in "bB":
+                i += 2
+                continue
+            if ord(nxt) < 128 or nxt in _FOLDS_TO_ASCII:
+                return True
+            i += 2
+            continue
+        if ch == "[":
+            end = _class_end(branch, i)
+            if end is None:
+                return True
+            body = branch[i + 1 : end - 1]
+            if body.startswith("^") or _class_matches_ascii(body):
+                return True  # a negated class can match ASCII
+            i = end
+            continue
+        if ch == "(" and branch[i : i + 2] == "(?":
+            i += 2  # group syntax (?:, (?!, (?=, (?<... is not a literal
+            if i < n and branch[i] in ":!=<>":
+                i += 1
+            continue
+        if ch in _FOLDS_TO_ASCII or (ord(ch) < 128 and ch not in "()|?*+{}"):
+            return True
+        i += 1
+    return False
+
+
+def _requires_non_ascii(branch: str) -> bool:
+    """True when a branch holds a mandatory non-ASCII character, before any
+    group, alternation or quantifier that could drop it: it never matches
+    ASCII text."""
+    i = 0
+    n = len(branch)
+    while i < n:
+        ch = branch[i]
+        if ch == "\\":
+            if i + 1 >= n:
+                return False
+            nxt = branch[i + 1]
+            if nxt in "dDsSwWuUxXpPNn":
+                return False
+            if nxt in "bB":
+                i += 2
+                continue
+            if ord(nxt) >= 128 and nxt not in _FOLDS_TO_ASCII:
+                return i + 2 >= n or branch[i + 2] not in "?*{"
+            i += 2
+            continue
+        if ch == "[":
+            end = _class_end(branch, i)
+            if end is None:
+                return False
+            body = branch[i + 1 : end - 1]
+            if not body.startswith("^") and not _class_matches_ascii(body):
+                return end >= n or branch[end] not in "?*{"
+            i = end
+            continue
+        if ch == "(":
+            end = _group_end(branch, i)
+            if end is None:
+                return False
+            i = end  # a group may hold ASCII alternatives; keep looking outside it
+            continue
+        if ch == "|":
+            return False
+        if ord(ch) >= 128:
+            if ch in _FOLDS_TO_ASCII:
+                return False
+            return i + 1 >= n or branch[i + 1] not in "?*{"
+        i += 1
+    return False
+
+
+def _ascii_word_bound(pattern: re.Pattern[str]) -> Callable[[str], bool] | None:
+    """ASCII matcher for `\\b(a|b|...)\\b`, or None when it cannot be built."""
+    source = pattern.pattern
+    if not (source.startswith(r"\b(") and source.endswith(r")\b")):
+        return None
+    branches = _branches(source[3:-3])
+    if branches is None:
+        return None
+    ignore_case = bool(pattern.flags & re.I)
+    words: set[str] = set()
+    rest: list[str] = []
+    for branch in branches:
+        if not _consumes_ascii(branch) or _requires_non_ascii(branch):
+            continue
+        if _ASCII_WORD.fullmatch(branch):
+            words.add(branch.lower() if ignore_case else branch)
+        else:
+            rest.append(branch)
+    residual = re.compile(r"\b(?:" + "|".join(rest) + r")\b", pattern.flags) if rest else None
+
+    def match(text: str) -> bool:
+        if residual is not None and residual.search(text):
+            return True
+        runs = _WORD_RUN.findall(text.lower()) if ignore_case else _WORD_RUN_CS.findall(text)
+        return any(run in words for run in runs)
+
+    return match
+
+
+def _ascii_plain(pattern: re.Pattern[str]) -> Callable[[str], bool] | None:
+    """ASCII matcher for an alternation without word boundaries, or None."""
+    branches = _branches(pattern.pattern)
+    if branches is None:
+        return None
+    ignore_case = bool(pattern.flags & re.I)
+    literals: list[str] = []
+    rest: list[str] = []
+    for branch in branches:
+        if not _consumes_ascii(branch) or _requires_non_ascii(branch):
+            continue
+        if _ASCII_META.search(branch):
+            rest.append(branch)
+        else:
+            literals.append(branch.lower() if ignore_case else branch)
+    residual = re.compile("|".join(rest), pattern.flags) if rest else None
+
+    def match(text: str) -> bool:
+        haystack = text.lower() if ignore_case else text
+        if any(literal in haystack for literal in literals):
+            return True
+        return residual is not None and residual.search(text) is not None
+
+    return match
+
+
+_MATCH_I18N_ASCII = _ascii_word_bound(RISKY_I18N)
+_MATCH_PLAIN_ASCII = _ascii_plain(RISKY_I18N_PLAIN)
+
+
+def _match_ascii(text: str) -> bool:
+    """`_match` for ASCII-only `text`: the same answer, without scanning the
+    Unicode branches of the i18n lists."""
+    if RISKY.search(text):
+        return True
+    if _MATCH_I18N_ASCII is None:
+        if RISKY_I18N.search(text):
+            return True
+    elif _MATCH_I18N_ASCII(text):
+        return True
+    if _MATCH_PLAIN_ASCII is None:
+        return RISKY_I18N_PLAIN.search(text) is not None
+    return _MATCH_PLAIN_ASCII(text)
+
+
 _IMPERATIVE_WORDS = (
     "abre|abrir|busca|buscar|haz clic|pulsa|escribe|muestra|cierra|encuentra|por favor|"  # es
     "ouvre|ouvrir|cherche|écris|montre|va sur|ferme|trouve|s'il te plaît|s'il vous plaît|"  # fr
@@ -208,14 +494,21 @@ def normalize(text: str) -> str:
     Ｓｅｎｄ, math 𝐒𝐞𝐧𝐝 and ligatures become Send; decomposed accents are
     composed), case folded (Paßwort becomes passwort) and invisible
     characters dropped."""
+    if text.isascii():
+        return text.lower()  # ASCII casefold is lower; NFKC and the invisible filter leave ASCII alone
     return _INVISIBLE.sub("", unicodedata.normalize("NFKC", text)).casefold()
 
 
 def strip_marks(text: str) -> str:
     """The text without combining marks: "submi̇t" (casefolded Turkish İ,
     i plus a combining dot) reads as submit."""
+    if text.isascii():
+        return text  # ASCII has no combining mark and NFD/NFC leave it as it is
     decomposed = unicodedata.normalize("NFD", text)
-    return unicodedata.normalize("NFC", "".join(c for c in decomposed if unicodedata.category(c) != "Mn"))
+    marks = {ord(ch): None for ch in set(decomposed) if unicodedata.category(ch) == "Mn"}
+    if not marks:
+        return unicodedata.normalize("NFC", decomposed)
+    return unicodedata.normalize("NFC", decomposed.translate(marks))
 
 
 # Accented words that say something safe but read as a risk word once their
@@ -233,6 +526,8 @@ def readings(text: str) -> list[str]:
 
 
 def _match(text: str) -> bool:
+    if text.isascii():
+        return _match_ascii(text)
     return bool(RISKY.search(text) or RISKY_I18N.search(text) or RISKY_I18N_PLAIN.search(text))
 
 
@@ -247,8 +542,9 @@ def risky(text: str) -> bool:
     boundary never found the word in an accessibility id such as
     `send_button`, the only name an unlabelled icon button has."""
     n = normalize(text).replace("_", " ")
+    stripped = n if n.isascii() else strip_marks(_MARKED_SAFE.sub(" ", n))
     seen: set[str] = set()
-    for t in (n, strip_marks(_MARKED_SAFE.sub(" ", n))):
+    for t in (n, stripped):
         # For plain ASCII and most other text both readings are the same
         # string and the lookalike table changes nothing. Matching them again
         # cannot change the answer; it only repeats the same regex scans.
@@ -256,7 +552,7 @@ def risky(text: str) -> bool:
             seen.add(t)
             if _match(t):
                 return True
-        translated = t.translate(_LOOKALIKES)
+        translated = t if t.isascii() else t.translate(_LOOKALIKES)
         if translated not in seen:
             seen.add(translated)
             if _match(translated):
