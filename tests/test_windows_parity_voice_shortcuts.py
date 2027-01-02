@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -191,14 +192,16 @@ def test_sqlite_context_windows_acl_sddl_restricts_to_owner_and_system(tmp_path)
             assert store._wal_hardened is True
             for target in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
                 assert target.exists(), f"missing SQLite file {target}"
-                out = subprocess.check_output(
-                    ["icacls", str(target)],
-                    text=True,
-                    stderr=subprocess.STDOUT,
-                )
-                lower = out.lower()
-                assert "everyone" not in lower
-                assert "builtin\\users" not in lower
+                # Read the saved DACL, independent of the console code page and localized account names.
+                acl = tmp_path / f"{target.name}.acl"
+                try:
+                    subprocess.run(["icacls", str(target), "/save", str(acl), "/q"], check=True, capture_output=True)
+                    _, dacl = acl.read_text(encoding="utf-16-le").splitlines()
+                finally:
+                    acl.unlink(missing_ok=True)
+                assert dacl.startswith("D:P")
+                grants = re.findall(r"\([^)]+\)", dacl)
+                assert sorted(grants) == sorted([f"(A;;FA;;;{user_sid})", "(A;;FA;;;SY)"])
     finally:
         store.close()
 
