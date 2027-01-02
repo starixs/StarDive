@@ -207,11 +207,17 @@ def _valid_cached_model(row: Any) -> bool:
 def _read_cache(path: Path) -> tuple[float, list[Model]] | None:
     try:
         data = json.loads(path.read_text())
+        stamp = data["fetched_at"]
+        fetched_at = float(stamp)
+        if isinstance(stamp, bool) or fetched_at < 0:
+            return None
+        # Even a stale fallback must have a date that Catalog.date can display.
+        datetime.fromtimestamp(fetched_at, timezone.utc)
         if not isinstance(data["models"], list) or not all(_valid_cached_model(row) for row in data["models"]):
             return None
         models = [Model(**{k: m[k] for k in ("id", "name", "vision", "tools", "context")}) for m in data["models"]]
-        return float(data["fetched_at"]), models
-    except (OSError, ValueError, KeyError, TypeError):
+        return fetched_at, models
+    except (OSError, OverflowError, ValueError, KeyError, TypeError):
         return None
 
 

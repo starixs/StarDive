@@ -11,11 +11,11 @@ from freefall.config import Config
 MODEL = {"id": "saved", "name": "Saved", "vision": True, "tools": True, "context": 4096}
 
 
-def saved(tmp_path, rows):
+def saved(tmp_path, rows, *, fetched_at=100):
     cfg = Config(data_dir=str(tmp_path))
     path = catalog.cache_path(cfg, "openrouter")
     path.parent.mkdir(parents=True)
-    path.write_text(json.dumps({"fetched_at": 100, "models": rows}), encoding="utf-8")
+    path.write_text(json.dumps({"fetched_at": fetched_at, "models": rows}), encoding="utf-8")
     return cfg
 
 
@@ -61,3 +61,23 @@ def test_valid_empty_catalog_is_still_a_cache_hit(tmp_path):
     offline = httpx.MockTransport(lambda _: pytest.fail("unexpected refresh"))
     hit = catalog.load("openrouter", cfg, now=lambda: 101, transport=offline)
     assert hit.source == "cache" and hit.models == []
+
+
+@pytest.mark.parametrize("stamp", [True, -1, "NaN", "Infinity", 1e20, pytest.param(10**400, id="huge-int")])
+def test_invalid_date_is_not_an_offline_fallback(tmp_path, stamp):
+    cfg = saved(tmp_path, [MODEL], fetched_at=stamp)
+    offline = httpx.MockTransport(lambda _: httpx.Response(503))
+    with pytest.raises(catalog.CatalogError, match="no cached copy"):
+        catalog.load("openrouter", cfg, now=lambda: 101, transport=offline)
+
+
+def test_invalid_date_can_be_repaired_and_used_offline(tmp_path):
+    cfg = saved(tmp_path, [MODEL], fetched_at=10**400)
+    online = httpx.MockTransport(lambda _: httpx.Response(200, json={"data": [{"id": "fresh"}]}))
+    fresh = catalog.load("openrouter", cfg, now=lambda: 101.5, transport=online)
+    assert fresh.source == "network"
+    offline = httpx.MockTransport(lambda _: httpx.Response(503))
+    stale = catalog.load("openrouter", cfg, refresh=True, transport=offline)
+    assert stale.source.startswith("stale cache") and stale.fetched_at == 101.5
+    assert [m.id for m in stale.models] == ["fresh"]
+    assert catalog.to_json(stale, stale.models)["fetched_at"] == "1970-01-01 00:01 UTC"
