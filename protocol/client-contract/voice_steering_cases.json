@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "description": "R-SESS-13. After a spoken interruption or answer, the original goal survives unless the user gives a new task or correction. A step reference or matched choice grants no approval.",
+  "goal": "打开表格整理行程",
+  "cases": [
+    {"id": "position", "speech": "点右侧那个"},
+    {"id": "relative", "speech": "请点击左下角那个。"},
+    {"id": "english", "speech": "Click the lower one."},
+    {"id": "choice", "speech": "蓝色分组", "options": ["灰色分组", "蓝色分组"]},
+    {"id": "ordinal", "speech": "第二个", "options": ["上午场", "下午场"]},
+    {"id": "label-like-rule", "speech": "只选下午场", "options": ["所有场次", "只选下午场"]},
+    {"id": "mixed", "speech": "点下面那个，只选上午出发", "requirement": "只选上午出发"},
+    {"id": "prohibition", "speech": "禁止按提示", "requirement": "禁止按提示"},
+    {"id": "negative-reference", "readonly": true, "speech": "不要点右边那个", "requirement": "不要点右边那个"},
+    {"id": "unbound-label", "speech": "只选下午场", "requirement": "只选下午场"},
+    {"id": "uncertain", "speech": "保留这个字段", "requirement": "保留这个字段"},
+    {"id": "correction", "speech": "改成打开日历看安排", "replacement": true}
+  ]
+}

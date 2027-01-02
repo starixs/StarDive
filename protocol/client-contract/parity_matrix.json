@@ -38,7 +38,11 @@
       "id": "CAP-PROTO-03",
       "area": "protocol",
       "rule": "R-SESS-13",
-      "summary": "Unified persistent WebSocket session across text and Live voice, with seed.direct gated by provider!=raixis || qwen_realtime and explicit platform-scoped seed.jev opt-in (macOS/experimental test gateway or saved Jev key only; Windows keeps advertise_jev=false by default and never advertises seed.jev unsolicited).",
+      "summary": "Unified persistent WebSocket session across text and Live voice, with seed.direct gated by provider!=raixis || qwen_realtime and explicit platform-scoped seed.jev opt-in (macOS/experimental test gateway or saved Jev key only; Windows keeps advertise_jev=false by default and never advertises seed.jev unsolicited). Spoken step directions and matched choices apply to the current turn only. Explicit constraints survive reconnects and choices grant no approval.",
+      "brain": {
+        "code": ["src/freefall/live/qwen_direct.py", "src/freefall/live/qwen_duplex.py", "src/freefall/stardive/context.py", "src/freefall/stardive/arbiter.py", "src/freefall/stardive/agent_os/memory_scope.py"],
+        "tests": ["tests/test_voice_steering.py", "tests/test_voice_asr_internal_anchor.py", "tests/test_realtime_ws_clean_reset.py"]
+      },
       "macos": {
         "status": "implemented",
         "code": ["app/Sources/FreefallApp/AppState.swift", "app/Sources/FreefallClient/ClientSession.swift"],

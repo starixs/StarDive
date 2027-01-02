@@ -184,6 +184,13 @@ _STEERING_EN_DEICTIC = re.compile(
     r"(?: one| button| item| link| tab| row)?(?:\s+(?:a bit|slightly|more|again))?[.,!\s]*$",
     re.I,
 )
+# Substring matches are useful for routing an interruption, but deciding what to
+# forget requires the entire utterance to refer to the current screen.
+_STEP_REFERENCE_ZH = re.compile(
+    r"(?:请)?(?:再)?(?:点击?|单击|双击|选择?|按下?)(?:一下)?"
+    r"(?:(?:[上下左右][面边侧]|[左右][上下]角?|中间|旁边)(?:的)?(?:[这那]个)?|[这那](?:个|里|儿))"
+    r"(?:按钮|选项|链接|一项)?(?:吧)?[。！!.,，\s]*"
+)
 _NEW_TASK_VERBS_ZH = re.compile(r"(?:帮我(?:打开|导出|整理|发送|查询|搜索|创建|写|总结)|导出.+报|发(?:邮件|消息|周报))")
 
 
@@ -342,6 +349,19 @@ def _infer_scope_prefix(key: str) -> str:
 
 def _is_hidden_vfs_rel(rel: str) -> bool:
     return rel == CHECKPOINT_VFS_PATH or any(part.startswith(".") for part in rel.split("/"))
+
+
+def is_spoken_step_reference(text: str) -> bool:
+    """Recognize only a self-contained direction for this screen, never an arbitrary short correction."""
+    return bool(
+        (len(text) <= 24 and _STEP_REFERENCE_ZH.fullmatch(text))
+        or (
+            len(text) <= 48
+            and text.casefold().startswith(("click ", "pick ", "select ", "scroll ", "move "))
+            and not re.search(r"\b(?:no|not)\b", text, re.I)
+            and _STEERING_EN_DEICTIC.fullmatch(text)
+        )
+    )
 
 
 def classify_utterance(text: str, *, has_active_goal: bool) -> Literal["new_goal", "steering", "correction"]:

@@ -119,6 +119,7 @@ from freefall.stardive.context import (
     compact_lines_budget,
     contains_sensitive_secret,
     is_checkpoint_resume_phrase,
+    is_spoken_step_reference,
     redact_memory_text,
     sanitize_action_for_memory,
     sanitize_compacted_summary,
@@ -702,6 +703,19 @@ def _pre_draw_inspect_plan(
             return _InspectROIRequest(exact_region=(rx, ry, rw, rh), funnel_level=1), None
         return None, None
     return None, None
+
+
+def _voice_steering_requirement(text: str) -> str:
+    """Drop a step reference only when every other clause is accounted for."""
+    if is_spoken_step_reference(text):
+        return ""
+    constraint = extract_ephemeral_session_constraint(text)
+    if constraint:
+        clauses = [part.strip() for part in re.split(r"[，,。；;！!？?\n]+", text) if part.strip()]
+        remaining = [part for part in clauses if not is_spoken_step_reference(part)]
+        if "；".join(dict.fromkeys(remaining)) == constraint:
+            return constraint
+    return text
 
 
 def _sanitize_internal_voice_goal(raw: str) -> str:
@@ -2938,11 +2952,11 @@ class QwenDirectLiveAgent:
         return True
 
     def _merge_voice_steering_goal(self, steer_text: str, *, sensitive_intent: bool = False) -> None:
-        """Sync pure-voice barge-in/steering note into `context._steering_notes` and `_active_voice_goal`."""
+        """Carry a safe, continuing requirement across steps and reconnects."""
         cleaned = (steer_text or "").strip()
         if not cleaned or sensitive_intent or contains_sensitive_secret(cleaned) or is_sensitive_intent(cleaned):
             return
-        safe_steer = _sanitize_internal_voice_goal(cleaned)
+        safe_steer = _sanitize_internal_voice_goal(_voice_steering_requirement(cleaned))
         if not safe_steer:
             return
         notes = self.context._steering_notes
@@ -4020,8 +4034,6 @@ class QwenDirectLiveAgent:
 
     def _ingest_agent_os_turn(self, text: str, *, source: str, modality: str) -> None:
         cleaned = (text or "").strip()
-        if not cleaned:
-            return
         turn_idx = int(self.stats.get("turns", 0))
         marker = (turn_idx, cleaned)
         if self._last_ingested_agent_os_turn == marker:
@@ -4030,6 +4042,9 @@ class QwenDirectLiveAgent:
         cancel_resume = getattr(self.s, "cancel_yield_resume", None)
         if callable(cancel_resume):
             cancel_resume()
+        if not cleaned:
+            # A turn-only cue still supersedes a pending takeover timer.
+            return
         self._sync_agent_os_store()
         coord = getattr(self.s, "coordinator", None)
         if coord is None:
@@ -7548,6 +7563,21 @@ class QwenDirectLiveAgent:
         native_vad_turn: NativeVoiceTurn | None = None,
         voiced_ms: int = 0,
     ) -> None:
+        # The question is consumed before native command dispatch. Only the
+        # options bound to this reply can identify a label in a late transcript.
+        voice_options = (
+            tuple(self._pending_ask_options)
+            if not text_input and not self._pending_confirm and self._pending_ask_options and self._has_resumable_goal()
+            else ()
+        )
+
+        def voice_memory_text(text: str) -> str:
+            if voice_options and matches_option(text, voice_options):
+                return ""
+            if interrupted or self.context.steering:
+                return _voice_steering_requirement(text)
+            return text
+
         if stop and audio_pcm:
             self._voice_question = ""
             self._pending_silent_resume = False
@@ -7887,7 +7917,7 @@ class QwenDirectLiveAgent:
             if frag_prefix:
                 self._record_session_constraint(frag_prefix)
             if voice_live_text:
-                self._record_session_constraint(voice_live_text)
+                self._record_session_constraint(voice_memory_text(voice_live_text))
             frag_ro, frag_sens, turn_has_secret, frag_sens_kind = _classify_spend_or_delete_kind(
                 frag_prefix, voice_live_text
             )
@@ -8114,7 +8144,7 @@ class QwenDirectLiveAgent:
         # so stop phrases and ambient fillers never pollute Agent OS memory.
         turn_query_for_os = (user_note if text_input else (voice_text or local_transcript or "")).strip()
         if turn_query_for_os and not text_input and not sensitive_intent and not contains_sensitive_secret(turn_query_for_os):
-            self._ingest_agent_os_turn(turn_query_for_os, source="voice", modality="voice")
+            self._ingest_agent_os_turn(voice_memory_text(turn_query_for_os), source="voice", modality="voice")
         coord_for_fb = getattr(self.s, "coordinator", None)
         views_for_fb = getattr(self.s, "context_views", None)
         if coord_for_fb is not None and views_for_fb is not None and turn_query_for_os:
@@ -8305,6 +8335,19 @@ class QwenDirectLiveAgent:
         resuming_pure_voice_goal = False
         is_pure_voice_barge = False
         had_pending_confirm = pending_confirm_for_turn is not None
+        applied_steering = ""
+
+        def remember_voice_steering(text: str) -> None:
+            nonlocal applied_steering
+            if not text or text == applied_steering or sensitive_intent or had_pending_confirm:
+                return
+            if is_pure_voice_barge and not resuming_pure_voice_goal:
+                return  # A replacement task gets its own goal at the end of step zero.
+            if interrupted or self.context.steering:
+                applied_steering = text
+                if not voice_options or not matches_option(text, voice_options):
+                    self._merge_voice_steering_goal(text)
+
         if (
             not text_input
             and isinstance(self.adapter, QwenRealtimeAdapter)
@@ -8513,15 +8556,14 @@ class QwenDirectLiveAgent:
                 barge_kind = classify_utterance(voice_text, has_active_goal=True) if voice_text else "steering"
                 if barge_kind == "steering":
                     resuming_pure_voice_goal = True
-                    if voice_live_text:
-                        self._merge_voice_steering_goal(voice_live_text, sensitive_intent=sensitive_intent)
+                    remember_voice_steering(voice_text)
                 else:
                     self._retire_abandoned_paused_voice_goal()
                     can_anchor_voice_goal = bool(
                         not text_input and not reference and not sensitive_intent and pending_confirm_for_turn is None
                     )
             elif getattr(self.context, "steering", False) and voice_live_text and not sensitive_intent:
-                self._merge_voice_steering_goal(voice_live_text, sensitive_intent=sensitive_intent)
+                remember_voice_steering(voice_text)
             elif not getattr(self.context, "steering", False) and not matched_voice_option:
                 if not (check_voice and voice_clarification(voice_text, weak_audio=weak_audio)):
                     self.context.clear_primary_goal(generation=_turn_write_gen())
@@ -10711,7 +10753,7 @@ class QwenDirectLiveAgent:
                                 and pending_confirm_for_turn is None
                             ):
                                 self._handle_unrelated_task_switch_if_needed(live_native_tx)
-                            self._record_session_constraint(live_native_tx)
+                            self._record_session_constraint(voice_memory_text(live_native_tx))
                             live_ro, live_sens, live_sec, live_sens_kind = _classify_spend_or_delete_kind(
                                 live_frag, live_native_tx
                             )
@@ -10735,8 +10777,7 @@ class QwenDirectLiveAgent:
                                 live_sens_kind = "spend"
                             if live_sens_kind is not None:
                                 self._mark_recent_sensitive(live_sens_kind)
-                            if (interrupted or getattr(self.context, "steering", False)) and not sensitive_intent:
-                                self._merge_voice_steering_goal(live_native_tx, sensitive_intent=sensitive_intent)
+                            remember_voice_steering(live_native_final_tx)
                         if cmd.verb == "confirm_allow":
                             if audio_only_confirm_step and pending_confirm_for_turn is not None:
                                 if (
@@ -12738,7 +12779,7 @@ class QwenDirectLiveAgent:
                                     and pending_confirm_for_turn is None
                                 ):
                                     self._handle_unrelated_task_switch_if_needed(native_tx)
-                                self._record_session_constraint(native_tx)
+                                self._record_session_constraint(voice_memory_text(native_tx))
                                 post_ro, post_sens, post_sec, post_sens_kind = _classify_spend_or_delete_kind(
                                     post_frag, native_tx
                                 )
@@ -12760,9 +12801,10 @@ class QwenDirectLiveAgent:
                                         self.adapter._pinned_voice_transcript = ""
                                         self.adapter._active_voice_goal = ""
                                 if not sensitive_intent:
-                                    self._ingest_agent_os_turn(native_tx, source="voice", modality="voice")
-                                    if interrupted or getattr(self.context, "steering", False):
-                                        self._merge_voice_steering_goal(native_tx, sensitive_intent=sensitive_intent)
+                                    self._ingest_agent_os_turn(
+                                        voice_memory_text(native_tx), source="voice", modality="voice"
+                                    )
+                                    remember_voice_steering(native_tx)
                                 native_slow_readonly = bool(
                                     readonly_intent
                                     or getattr(step_native_turn, "inherited_readonly", False)
@@ -14050,11 +14092,12 @@ class QwenDirectLiveAgent:
                 )
                 _, rec_sens, rec_sec = analyze_fragment_safety(rec_frag, recorded_user)
                 rec_is_secret = bool(rec_sens or rec_sec)
-                if not rec_is_secret:
+                retained_user = recorded_user if text_input else voice_memory_text(recorded_user)
+                if not rec_is_secret and (retained_user or not recorded_user):
                     combined_reply = "\n".join(turn_replies)
                     turn_gen = _turn_write_gen()
                     self.context.queue_dialogue_turn(
-                        user_text=recorded_user,
+                        user_text=retained_user,
                         assistant_text=combined_reply,
                         actions=turn_action_summaries,
                         source="text" if text_input else "voice",
@@ -14063,7 +14106,7 @@ class QwenDirectLiveAgent:
                     state_end = getattr(self.s, "state", None)
                     fg_end = str(state_end.get("frontmost_app") or "") if isinstance(state_end, dict) else ""
                     self.context.queue_ltm_local_update(
-                        user_text=recorded_user,
+                        user_text=retained_user,
                         assistant_text=combined_reply,
                         actions=turn_action_summaries,
                         frontmost_app=fg_end,
@@ -14071,7 +14114,7 @@ class QwenDirectLiveAgent:
                         generation=turn_gen,
                     )
                     self._schedule_ltm_distillation(
-                        user_text=recorded_user,
+                        user_text=retained_user,
                         assistant_text=combined_reply,
                         actions=list(turn_action_summaries),
                         frontmost_app=fg_end,

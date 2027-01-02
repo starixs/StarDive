@@ -18,6 +18,7 @@ Run the three contract test suites directly from the repo root:
 | --- | --- | --- |
 | `parity_matrix.json` | **Bidirectional macOS ↔ Windows capability & security ledger (Scheme A)** — prevents either platform from silently drifting away from the other | Python (live), Swift (schema), Rust (schema) |
 | `realtime_connection_cases.json` | Local connection timing records and rejected fields (`CAP-DIAG-02` / `R-TIME-13`) | Python and Windows bridge, Swift diagnostics, Rust wire exclusion |
+| `voice_steering_cases.json` | Spoken directions, matched options, retained constraints and task corrections (`CAP-PROTO-03` / `R-SESS-13`) | Shared Python Live brain with simulated macOS and Windows clients |
 | `budget_params.json` | Canonical per-task token budget defaults, presets (`0 / 1M / 2M / 5M`), soft-checkpoint defaults (`0`), and untrusted CWD keys | Python (live), Swift (schema), Rust (schema) |
 | `platform_params.json` | Shared invariant constants & sanctioned OS adaptations — 100% live-asserted against production code | Python (live), Swift (live), Rust (live) |
 | `error_codes.json` | Canonical wire error code catalog (aligned 1:1 with `seed_trace.ERRORS` and `protocol/freefall-protocol.v1.json`), `CommandResult` schema cases, `WireSink` zero-delivery cases, and end-to-end client receipt probes | Python, Swift (`FreefallClientTests`), Rust |

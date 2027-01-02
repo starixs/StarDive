@@ -74,6 +74,8 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
         "src/freefall/stardive/agent_os/context_view.py",
         "src/freefall/stardive/agent_os/conversation.py",
         "src/freefall/stardive/agent_os/models.py",
+        "src/freefall/stardive/arbiter.py",  # R-SESS-13 spoken option matching
+        "src/freefall/stardive/agent_os/memory_scope.py",  # R-SESS-13 spoken constraints across reconnects
         "src/freefall/stardive/agent_os/takeover_resume.py",
         "src/freefall/stardive/intent.py",  # Shared read-only intent
         "src/freefall/stardive/engines/base.py",

@@ -1492,7 +1492,7 @@ class QwenDuplex:
                     c.transcript or ""
                 )
                 if not is_paused_resume:
-                    a.context.record_user_intent(c.transcript, source="voice", force_steering=True, persist=False)
+                    # Retention belongs to _run_utterance after safety and option checks.
                     note = f"[语音纠正 frame_ts={self.frame_ts()}] {c.transcript}。核对最新画面，不重放已派发操作。"
             pcm = bytes(c.eou.pcm_buf)
             await a._run_utterance(
