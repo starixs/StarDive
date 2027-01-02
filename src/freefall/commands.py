@@ -216,6 +216,36 @@ class Rejected:
 
 Parsed = Union[Command, Rejected]
 
+
+def wire_line(cmd: "Command") -> str:
+    """The line sent to the desktop client for `cmd`.
+
+    Desktop parsers (Rust `clients/core/src/lines.rs`, Swift
+    `FreefallCore/Commands.swift`) read press chords as `key+key+key`.
+    The brain also accepts whitespace-separated chords; serialize them
+    with `+` so the client presses every key the brain planned. A single
+    comma key is spelled `press comma` because the Swift client splits
+    `press` arguments on commas and rejects a bare `,`. A raw line that
+    already spells one canonical chord with a desktop-recognized verb
+    (`press`, `key`, `hotkey`, `keypress`) is kept as written, so the
+    client still reports the model's own line. `cmd.raw` keeps the model's
+    text for display, logs and feedback.
+    """
+    keys = cmd.args.get("keys") if cmd.verb == "press" else None
+    if not keys or list(keys) == ["+"]:
+        return cmd.raw
+    if list(keys) == [","]:
+        return "press comma"
+    raw_parts = cmd.raw.strip().split()
+    if (
+        len(raw_parts) == 2
+        and raw_parts[0].lower() in ("press", "key", "hotkey", "keypress")
+        and raw_parts[1].lower() == "+".join(keys)
+    ):
+        return cmd.raw
+    return "press " + "+".join(keys)
+
+
 _PREFIX = re.compile(r"^\s*(?:[-*•>]+\s*|\d+[.)]\s+|`+)?")
 _NUM = r"-?\d+(?:\.\d+)?"
 _SMART = str.maketrans({"“": '"', "”": '"', "„": '"', "‘": "'", "’": "'"})
@@ -586,7 +616,29 @@ def parse_line(
     if verb == "press":
         if not tokens:
             return bad("press needs KEY[+KEY]")
-        combo = parse_combo(rest.replace(" ", "")) if "+" in rest else parse_combo(tokens[0])
+        # "+" joins keys, and whitespace around "+" is not a separator
+        # ("cmd + +" is cmd and "+"). Other whitespace separates key groups
+        # only when every earlier group names modifiers ("ctrl shift+t" ->
+        # "ctrl+shift+t", "cmd shift 4" -> "cmd+shift+4"), matching
+        # instant.match and the DSL parser. Without that rule "press cmd
+        # shift 4" silently pressed only "cmd".
+        if "+" in rest:
+            chord = " ".join(re.sub(r"\s*\+\s*", "+", rest).split())
+            groups = chord.split()
+            if len(groups) > 1 and all(
+                all(normalize_key(part) in MODIFIERS for part in g.split("+")) for g in groups[:-1]
+            ):
+                combo = parse_combo("+".join(groups)) if len(groups) <= 5 else None
+            elif len(groups) == 1:
+                combo = parse_combo(chord)
+            else:
+                combo = parse_combo(rest.replace(" ", ""))  # a key or note after the chord
+        else:
+            groups = rest.split()
+            if len(groups) > 1 and all(normalize_key(g) in MODIFIERS for g in groups[:-1]):
+                combo = parse_combo("+".join(groups)) if len(groups) <= 5 else None
+            else:
+                combo = parse_combo(tokens[0])  # old: "press enter (...)" and other notes
         if combo is None:
             return bad(f"unknown key in {rest!r}")
         return Command("press", {"keys": combo}, raw, index)

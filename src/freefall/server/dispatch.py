@@ -42,6 +42,7 @@ from ..commands import (
     element_dialog,
     parse_line,
     quote,
+    wire_line,
 )
 from ..elements import MAX_TEXT, ElementTable, _clean_text
 from ..live.agent import windows_app_name, windows_desktop_open
@@ -1163,7 +1164,7 @@ class WireSink(Executor):
             await s.emit("ink.draw", shape="rect", params=cmd.args, color="#4285ff", ttl_ms=1200)
         item = dict(
             cmd_id=s.cmd_id,
-            line=cmd.raw,
+            line=wire_line(cmd),
             seq=frame.seq,
             frame_seq=frame.seq,
             mode=s.mode,

@@ -164,6 +164,7 @@ pub(crate) struct Res {
     pub element: PyRe,
     pub point: PyRe,
     pub sep: PyRe,
+    pub plus: PyRe,
     pub click_count: PyRe,
     pub task_id: PyRe,
     pub fence_tag: PyRe,
@@ -186,6 +187,7 @@ pub(crate) fn res() -> &'static Res {
             element: PyRe::new(r"#(\d{1,6})\b(.*)$", dotall),
             point: PyRe::new(&format!(r"({NUM})[\s,]+({NUM})(.*)$"), dotall),
             sep: PyRe::plain(r"[\s,]+"),
+            plus: PyRe::plain(r"\s*\+\s*"),
             click_count: PyRe::plain(r"x[1-3]"),
             task_id: PyRe::plain(r"[0-9]{1,18}"),
             fence_tag: PyRe::plain(r"[A-Za-z0-9_-]+"),
@@ -201,6 +203,25 @@ pub fn quote(text: &str) -> String {
         .replace('\n', "\\n")
         .replace('\t', "\\t");
     format!("\"{s}\"")
+}
+
+/// Every whitespace group before the last names modifiers only ("ctrl" in
+/// "ctrl shift+t"); the last group holds the key (or keys) being pressed.
+fn modifier_prefix(groups: &[&str], windows_keys: bool) -> bool {
+    if groups.len() <= 1 {
+        return false;
+    }
+    for group in &groups[..groups.len() - 1] {
+        for part in group.split('+') {
+            let Some(key) = normalize_key(part, windows_keys) else {
+                return false;
+            };
+            if !is_modifier(&key) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn quoted(s: &str) -> bool {
@@ -725,9 +746,30 @@ pub fn parse_line(
                 return bad("press needs KEY[+KEY]".into());
             }
             let combo = if rest.contains('+') {
-                parse_combo(&rest.replace(' ', ""), windows_keys)
+                let chord = text::squash(&r.plus.sub(&rest, 0, |_| "+".to_string()));
+                let groups = text::split(&chord);
+                if modifier_prefix(&groups, windows_keys) {
+                    if groups.len() <= 5 {
+                        parse_combo(&groups.join("+"), windows_keys)
+                    } else {
+                        None
+                    }
+                } else if groups.len() == 1 {
+                    parse_combo(&chord, windows_keys)
+                } else {
+                    parse_combo(&rest.replace(' ', ""), windows_keys)
+                }
             } else {
-                parse_combo(tokens[0], windows_keys)
+                let groups = text::split(&rest);
+                if modifier_prefix(&groups, windows_keys) {
+                    if groups.len() <= 5 {
+                        parse_combo(&groups.join("+"), windows_keys)
+                    } else {
+                        None
+                    }
+                } else {
+                    parse_combo(tokens[0], windows_keys)
+                }
             };
             match combo {
                 Some(keys) => cmd("press", args! {"keys" => keys}),
