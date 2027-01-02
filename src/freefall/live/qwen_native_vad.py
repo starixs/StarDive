@@ -1652,6 +1652,16 @@ class QwenNativeVadDuplex:
                 extra_parts.append(a._voice_question)
             a.context.begin_voice(continuing=continuing)
             state_dict = getattr(a.s, "state", None)
+            if not c.audio_only_confirm and a.s.mode in ("drive", "background"):
+                from freefall.stardive.focus_policy import format_frontmost_app_note
+
+                frontmost_note = format_frontmost_app_note(
+                    state_dict,
+                    mode=a.s.mode,
+                    background_target=getattr(a.s, "background_target", None),
+                )
+                if frontmost_note:
+                    extra_parts.append(frontmost_note)
             fg_app = str(state_dict.get("frontmost_app") or "") if isinstance(state_dict, dict) else ""
             if hasattr(a.context, "set_recall_hint"):
                 recall_query = a.context.active_primary_goal_text if continuing else c.preempted_fragment
