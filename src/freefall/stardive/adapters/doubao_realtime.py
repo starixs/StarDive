@@ -56,6 +56,26 @@ _ACT_TOOL = {
 }
 
 
+async def _recv_or_stop(ws: ClientConnection, stop: asyncio.Event | None) -> str | bytes | None:
+    """A silent socket must not hold up barge-in until the model deadline."""
+    if stop is None:
+        return await ws.recv()
+    if stop.is_set():
+        return None
+    read = asyncio.create_task(ws.recv())
+    stopped = asyncio.create_task(stop.wait())
+    try:
+        done, _ = await asyncio.wait((read, stopped), return_when=asyncio.FIRST_COMPLETED)
+        if stopped in done or stop.is_set():
+            return None
+        return read.result()
+    finally:
+        for task in (read, stopped):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(read, stopped, return_exceptions=True)
+
+
 class DoubaoSeedRealtimeAdapter(ModelSessionAdapter):
     arch = "realtime_ws"
 
@@ -160,6 +180,8 @@ class DoubaoSeedRealtimeAdapter(ModelSessionAdapter):
                 json.dumps({"type": "input_audio_buffer.append", "audio": b64}),
                 timeout_s=WS_SEND_TIMEOUT_S,
             )
+            if cancel_event is not None and cancel_event.is_set():
+                return True
             if frame is not None and not sent_mid_frame and off >= len(pcm) // 2:
                 await ws_send_bounded(
                     self._ws,
@@ -180,10 +202,6 @@ class DoubaoSeedRealtimeAdapter(ModelSessionAdapter):
         audio_wav: bytes | None = None,
         cancel_event: asyncio.Event | None = None,
     ) -> AsyncIterator[str]:
-        if self._ws is None:
-            await self.open(context.system_prompt)
-        assert self._ws is not None
-
         has_audio = bool(audio_pcm)
         tel = TurnTelemetry(
             model=self.model,
@@ -191,6 +209,13 @@ class DoubaoSeedRealtimeAdapter(ModelSessionAdapter):
             audio_mode="pcm_stream" if has_audio else ("tool_continuation" if self._pending_call_id else "tts_uplink"),
         )
         self.last_telemetry = tel
+        if cancel_event is not None and cancel_event.is_set():
+            tel.cancelled = True
+            await self.close(abort=True)
+            return
+        if self._ws is None:
+            await self.open(context.system_prompt)
+        assert self._ws is not None
 
         ws = self._ws
         complete = False
@@ -212,6 +237,9 @@ class DoubaoSeedRealtimeAdapter(ModelSessionAdapter):
         tel: TurnTelemetry,
     ) -> AsyncIterator[str]:
         assert self._ws is not None
+        if cancel_event is not None and cancel_event.is_set():
+            tel.cancelled = True
+            return
         recalled = context.latest_recalled_frame()
         if recalled is not None:
             # Keep the live screen last, both for tool receipts and audio turns.
@@ -220,6 +248,9 @@ class DoubaoSeedRealtimeAdapter(ModelSessionAdapter):
                 json.dumps({"type": "input_image_buffer.append", "image": recalled.b64()}),
                 timeout_s=WS_SEND_TIMEOUT_S,
             )
+        if cancel_event is not None and cancel_event.is_set():
+            tel.cancelled = True
+            return
         if self._pending_call_id and not audio_pcm:
             # Multi-step continuation via tool result + fresh frame.
             cid = self._pending_call_id
@@ -230,6 +261,9 @@ class DoubaoSeedRealtimeAdapter(ModelSessionAdapter):
                     json.dumps({"type": "input_image_buffer.append", "image": frame.b64()}),
                     timeout_s=WS_SEND_TIMEOUT_S,
                 )
+            if cancel_event is not None and cancel_event.is_set():
+                tel.cancelled = True
+                return
             receipt_text = user_text or context.latest_turn_text() or "Action executed; inspect the updated screen."
             await ws_send_bounded(
                 self._ws,
@@ -271,7 +305,18 @@ class DoubaoSeedRealtimeAdapter(ModelSessionAdapter):
         remaining = self.timeout_s - (time.monotonic() - t0)
 
         while True:
-            if cancel_event is not None and cancel_event.is_set():
+            try:
+                if remaining <= 0:
+                    raise TimeoutError
+                started = time.monotonic()
+                async with asyncio.timeout(remaining):
+                    raw = await _recv_or_stop(self._ws, cancel_event)
+                remaining -= time.monotonic() - started
+            except TimeoutError:
+                tel.error = "doubao_realtime_timeout"
+                break
+
+            if raw is None or (cancel_event is not None and cancel_event.is_set()):
                 tel.cancelled = True
                 try:
                     await ws_send_bounded(
@@ -281,17 +326,6 @@ class DoubaoSeedRealtimeAdapter(ModelSessionAdapter):
                     )
                 except Exception:
                     pass
-                break
-
-            try:
-                if remaining <= 0:
-                    raise TimeoutError
-                started = time.monotonic()
-                async with asyncio.timeout(remaining):
-                    raw = await self._ws.recv()
-                remaining -= time.monotonic() - started
-            except TimeoutError:
-                tel.error = "doubao_realtime_timeout"
                 break
 
             ev = json.loads(raw)
@@ -307,6 +341,8 @@ class DoubaoSeedRealtimeAdapter(ModelSessionAdapter):
             elif et == "response.function_call_arguments.done":
                 items = ev.get("items") or []
                 for item in items:
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
                     cid = item.get("call_id") or item.get("id")
                     if cid:
                         self._pending_call_id = str(cid)

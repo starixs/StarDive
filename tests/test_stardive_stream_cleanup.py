@@ -85,6 +85,61 @@ def test_next_turn_uses_fresh_socket(monkeypatch, cancel):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("when", ["before", "blocked", "with_event", "between_items"])
+def test_doubao_stop_wins_against_late_output(monkeypatch, when):
+    async def run():
+        stop = asyncio.Event()
+
+        class StoppingSocket(Socket):
+            async def recv(self):
+                raw = await super().recv()
+                if when == "with_event" and json.loads(raw)["type"] == "response.function_call_arguments.done":
+                    stop.set()
+                return raw
+
+        event = tool("done first")
+        event["items"].extend(tool("done late")["items"])
+        first = StoppingSocket(None if when == "blocked" else event, DONE)
+        adapter = connect_to(monkeypatch, first, Socket(tool("done fresh"), DONE))
+        context = ContextManager()
+        seen = []
+
+        async def turn():
+            async for delta in adapter.stream_turn(
+                context=context, frame=None, user_text="", audio_pcm=PCM, cancel_event=stop
+            ):
+                seen.append(delta)
+                if when == "between_items":
+                    stop.set()
+
+        try:
+            if when == "before":
+                stop.set()
+            async with asyncio.timeout(2):
+                task = asyncio.create_task(turn())
+                if when == "blocked":
+                    await first.reading.wait()
+                    stop.set()
+                await task
+            assert seen == (["done first\n"] if when == "between_items" else [])
+            assert adapter.last_telemetry.cancelled
+            assert not adapter.last_telemetry.error
+            assert adapter._ws is None
+            if when == "before":
+                assert first.sent == []
+            else:
+                assert first.closed
+                assert [e["type"] for e in first.sent].count("response.cancel") == 1
+                assert [
+                    s async for s in adapter.stream_turn(context=context, frame=None, user_text="", audio_pcm=PCM)
+                ] == ["done fresh\n"]
+        finally:
+            await adapter.close()
+            context.store.close()
+
+    asyncio.run(run())
+
+
 def test_tool_tail_does_not_end_continuation(monkeypatch):
     async def run():
         socket = Socket(tool("click 9 9"), DONE, tool("done fresh"), DONE)
