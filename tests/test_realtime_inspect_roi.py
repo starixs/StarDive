@@ -2990,6 +2990,59 @@ def test_small_window_6tile_progress_does_not_false_trigger_watchdog_oscillation
     asyncio.run(agent.close())
 
 
+@pytest.mark.parametrize(
+    "capabilities, verb, expected",
+    [
+        ([], "inspect", []),
+        (["frame.inspect.region"], "inspect", []),
+        (["frame.inspect.region"], "click", []),
+        (["frame.inspect"], "inspect", [{"max_edge": 2048}]),
+        (["frame.inspect", "frame.inspect.region"], "inspect", [{"max_edge": 2048, "region": [250, 250, 500, 500]}]),
+    ],
+)
+def test_focused_inspect_uses_negotiated_capabilities(monkeypatch, capabilities, verb, expected):
+    async def run():
+        ws = AsyncMock(request=None)
+        s = Session(Config(stt="none", provider="fake:scripted"), ws)
+        display = {"id": 1, "width_pt": 1280, "height_pt": 800, "scale": 1, "origin": [0, 0]}
+        await s.create({"mode": "drive", "modes": ["drive"], "capabilities": capabilities, "displays": [display]})
+        adapter = _RecordingRealtimeAdapter(monkeypatch, [f"{verb} 500 500\n", "done ok\n"])
+        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, db_path=":memory:")
+        requests = []
+
+        async def frame(seq, region=None):
+            w, h = (640, 400) if seq == 1 or region else (1280, 800)
+            jpeg = _jpeg_bytes(Image.new("RGB", (w, h), "blue"))
+            await s.receive(HEADER.pack(1, float(seq), seq) + jpeg)
+            meta = {"seq": seq, "width": w, "height": h, "display": 1, "scale": 1}
+            if region:
+                meta["crop_region"] = region
+            await s.receive(
+                json.dumps({"type": "media.frame.meta", "id": f"m{seq}", "session": s.id, "ts": seq, "data": meta})
+            )
+
+        async def send(raw):
+            msg = json.loads(raw)
+            if msg["type"] == "frame.request":
+                requests.append(msg["data"])
+                if "frame.inspect" in capabilities:
+                    await frame(2, msg["data"].get("region"))
+
+        ws.send.side_effect = send
+        await agent.start()
+        try:
+            await frame(1)
+            await agent._run_utterance(None, "查看画面中心", text_input=True)
+            assert requests == expected
+            assert len(adapter.frames) == 2 and adapter.frames[-1].seq == (2 if expected else 1)
+            assert agent.stats["hires_ok"] == len(expected)
+            assert not any(json.loads(c.args[0])["type"] == "computer.commands" for c in ws.send.await_args_list)
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
 def test_p1_1_staged_roi_frames_never_pollute_ring_or_live_and_frame_guard_disables_roi():
     """PR #758 review P1-1:
     - When `frame.inspect.region` is negotiated, binary JPEGs are staged until `media.frame.meta` arrives,

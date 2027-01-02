@@ -10641,7 +10641,8 @@ class QwenDirectLiveAgent:
         authority: _TurnAuthority | None = None,
     ) -> tuple[Frame | None, Frame]:
         """Ask a `frame.inspect.region`-capable client for one native physical-pixel ROI frame."""
-        if not self._can_native_roi():
+        # Keep the local pre-click review even if the client cannot receive frame.request.
+        if not self._can_native_roi() or "frame.inspect" not in self.s.capabilities:
             self._last_hires_status = "no_cap"
             return None, prev_frame
         if self._cancel_event.is_set() or self._closed:
