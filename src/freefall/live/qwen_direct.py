@@ -5801,6 +5801,9 @@ class QwenDirectLiveAgent:
         input_hint = ""
         unverified_typing = False
         pending_drive_visual_type_seq: int | None = None
+        # A repaint after zero delivery permits replanning. A successful write of
+        # different text must not silently clear the refusal. Keep this turn-local.
+        refused_typing: set[str] = set()
         ws_retry_count = 0
         turn_ws = getattr(self.adapter, "_ws", None)
         dispatched_at_turn_start = self.stats["commands_dispatched"]
@@ -5809,11 +5812,14 @@ class QwenDirectLiveAgent:
         turn_replies: list[str] = []
         turn_action_summaries: list[str] = []
 
+        def typing_needs_verification() -> bool:
+            return bool(refused_typing) or unverified_typing or pending_drive_visual_type_seq is not None
+
         async def answer(text: str) -> None:
             # Keep the unverified-typing prefix whenever typing lacked both AX
             # readback and model observation of a changed post-typing frame in
             # drive mode (or lacked AX readback in background mode).
-            if unverified_typing or pending_drive_visual_type_seq is not None:
+            if typing_needs_verification():
                 text = "未能核实文字是否写入目标输入框。" + (f"\n模型回复「{text}」" if text else "")
             if text:
                 turn_replies.append(text)
@@ -8520,12 +8526,16 @@ class QwenDirectLiveAgent:
                                 input_hint = (
                                     "目标应用已打开并在前台，不要重复 open；若窗口内容仍在加载请输出 wait 500。"
                                 )
+                        elif cmd.verb == "type" and control == "observe" and rcpt in ("stale_target", "stale_context"):
+                            refused_typing.add(cmd.args["text"])
                         elif cmd.verb == "type" and rcpt == "field_value_verified":
+                            refused_typing.discard(cmd.args["text"])
                             unverified_typing = False
                             pending_drive_visual_type_seq = None
                         elif cmd.verb == "type" and rcpt == "dispatched_check_new_frame":
                             input_hint = _CHECK_TYPING
                             if self.s.mode == "drive":
+                                refused_typing.discard(cmd.args["text"])
                                 pending_drive_visual_type_seq = raw_frame.seq
                             else:
                                 unverified_typing = True
@@ -9640,8 +9650,7 @@ class QwenDirectLiveAgent:
                     if tel.error:
                         outcome = "cancelled" if tel.cancelled else "error"
                     elif terminal:
-                        typing_unverified = unverified_typing or pending_drive_visual_type_seq is not None
-                        outcome = "unknown" if control == "done" and typing_unverified else control
+                        outcome = "unknown" if control == "done" and typing_needs_verification() else control
                     break
 
                 # Evaluate genuine forward progress vs stall budget & cycle detection.
