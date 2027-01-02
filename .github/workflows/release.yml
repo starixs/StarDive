@@ -1,10 +1,10 @@
 # On a v* tag:
 #   - vX.Y.Z listed in tool.stardive.release.macos-only builds the DMG and its
 #     signed update manifest, leaving the Windows desktop channel and hotfixes alone.
-#   - vX.Y.Z   (full release): builds StarDive-macOS.dmg, StarDive-linux-x86_64.AppImage,
-#     StarDive-windows-x64.msi, StarDive-windows-x64.exe, and the signed pure-Python
-#     brain hotfix bundle; publishes verified installers & hotfix to Starixs OSS and
-#     creates a DRAFT GitHub release with SHA256SUMS, SBOM and build provenance.
+#   - vX.Y.Z   (full release): builds StarDive-macOS.dmg, StarDive-windows-x64.msi,
+#     StarDive-windows-x64.exe, and the signed pure-Python brain hotfix bundle;
+#     publishes verified installers & hotfix to Starixs OSS and creates a DRAFT
+#     GitHub release with SHA256SUMS, SBOM and build provenance.
 #   - vX.Y.Z.P (fast Python hotfix): skips native installers and publishes the ~1 MB
 #     Ed25519-signed pure-Python brain update (`stardive-hotfix.json` + `.sig` +
 #     `stardive-brain-X.Y.Z.P.tar.gz`) directly to Starixs OSS and a DRAFT GitHub release.
@@ -385,61 +385,6 @@ jobs:
           rm -f "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/notary.p8"
           if [ -f "$RUNNER_TEMP/signing.keychain-db" ]; then security delete-keychain "$RUNNER_TEMP/signing.keychain-db"; fi
 
-  appimage:
-    name: appimage
-    needs: version
-    if: needs.version.outputs.mode == 'full'
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Is the AppImage build in this tree?
-        id: has
-        run: |
-          if [ -x clients/linux/packaging/build-appimage.sh ]; then echo "appimage=true" >> "$GITHUB_OUTPUT"
-          else echo "appimage=false" >> "$GITHUB_OUTPUT"; echo "::notice::no AppImage build script: no AppImage in this release"; fi
-      - name: Cache Cargo registry and AppImage cache
-        if: steps.has.outputs.appimage == 'true'
-        # zizmor: ignore[cache-poisoning] -- cargo --locked verifies crate checksums and build-appimage.sh sha256sum-checks every file in .scratch/appimage/cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            .scratch/appimage/cache
-          key: release-appimage-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('clients/Cargo.lock', 'pyproject.toml') }}
-          restore-keys: |
-            release-appimage-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-
-      - name: System packages (PipeWire headers, clang)
-        if: steps.has.outputs.appimage == 'true'
-        run: |
-          # Nothing comes from the runner's preinstalled packages.microsoft.com
-          # source; drop it so an outage there cannot fail apt-get update.
-          { grep -rls 'packages\.microsoft\.com' /etc/apt/sources.list.d || true; } | xargs -r sudo rm -f
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libpipewire-0.3-dev clang file
-      - name: Rust toolchain (pinned)
-        if: steps.has.outputs.appimage == 'true'
-        run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
-          rustup default "$RUST_TOOLCHAIN"
-      - name: Build the AppImage
-        if: steps.has.outputs.appimage == 'true'
-        run: |
-          clients/linux/packaging/build-appimage.sh
-          mkdir -p out
-          cp .scratch/appimage/StarDive-x86_64.AppImage out/StarDive-linux-x86_64.AppImage
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
-        if: steps.has.outputs.appimage == 'true'
-        with:
-          name: release-appimage
-          path: out/StarDive-linux-x86_64.AppImage
-          if-no-files-found: error
-          retention-days: 7
-
   msi:
     name: msi
     needs: version
@@ -557,7 +502,7 @@ jobs:
 
   benchmark-acceptance:
     name: Check exact release payloads and dual-client acceptance
-    needs: [version, dmg, appimage, msi, windows-desktop, hotfix]
+    needs: [version, dmg, msi, windows-desktop, hotfix]
     if: >-
       ${{ !cancelled() && !failure() && needs.version.result == 'success' &&
           (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.allow_non_tag_oss == true)) }}
@@ -762,7 +707,7 @@ jobs:
 
   release:
     name: draft-release
-    needs: [version, dmg, appimage, msi, windows-desktop, hotfix, benchmark-acceptance, publish-hotfix, publish-oss]
+    needs: [version, dmg, msi, windows-desktop, hotfix, benchmark-acceptance, publish-hotfix, publish-oss]
     if: ${{ !cancelled() && !failure() && needs.benchmark-acceptance.result == 'success' && (needs.version.outputs.mode == 'full' || needs.version.outputs.mode == 'macos' || needs.hotfix.outputs.packaged == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20

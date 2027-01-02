@@ -29,7 +29,6 @@ MANIFEST = "stardive-update.json"
 NAMES = {
     "macos-arm64": "StarDive-macOS.dmg",
     "windows-x64": "StarDive-windows-x64.msi",
-    "linux-x86_64": "StarDive-linux-x86_64.AppImage",
 }
 
 
