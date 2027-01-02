@@ -870,15 +870,15 @@ def _spatial_point(
     if len(points) == 1:
         return next(iter(points.values()))[0], score
 
-    def edge_rank(point: tuple[int, int]) -> tuple[int, ...]:
+    def edge_rank(point: tuple[int, int]) -> int:
         x, y = point
         if direction == "top":
-            return (y,)
+            return y
         if direction == "bottom":
-            return (-y,)
+            return -y
         if direction == "left":
-            return (x,)
-        return (-x,)
+            return x
+        return -x
 
     def same_row(a: dict, b: dict) -> bool:
         # One pixel of vertical jitter must not split one visual row.
@@ -889,7 +889,8 @@ def _spatial_point(
 
     if direction not in {"top-left", "top-right", "bottom-left", "bottom-right"}:
         best = min(map(edge_rank, points))
-        winners = [point for point in points if edge_rank(point) == best]
+        # A one-pixel offset along the requested axis does not identify a unique edge.
+        winners = [point for point in points if edge_rank(point) <= best + 1]
         if len(winners) != 1:
             return Ambiguous(target)
         return points[winners[0]][0], score

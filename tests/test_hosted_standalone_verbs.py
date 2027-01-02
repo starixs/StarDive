@@ -117,3 +117,45 @@ def test_non_dian_action_verbs_open_a_standalone_request(text):
 def test_fragments_with_non_dian_verbs_stay_out_of_a_new_task(text):
     assert not standalone_request(text, scoped=False)
     assert not standalone_request(text, scoped=True)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "展开类别列表",
+        "收起类别列表",
+        "请展开「类别」面板",
+        "请收起“类别列表”",
+        "查看类别",
+        "圈出类别标题",
+        "选中类别标签",
+        "点击类别按钮",
+        "请帮我展开类别选项卡",
+    ],
+)
+def test_complete_category_control_request_keeps_its_noun(text):
+    assert standalone_request(text, scoped=True)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "类别里别点",
+        "分类别动",
+        "不要展开类别",
+        "类别不对",
+        "别展开类别列表",
+        "暂时别收起类别面板",
+        "展开分类别动",
+        "请展开类别列表，别点其他地方",
+        "取消展开类别",
+        "不对，收起类别列表",
+        "展开类别并收起分类列表",
+        "展开类别列表吗？",
+        "展开类别列表没反应",
+        "点击类别里的第二个",
+        "展开别的列表",
+    ],
+)
+def test_incomplete_negative_or_compound_category_request_stays_out(text):
+    assert not standalone_request(text, scoped=True)

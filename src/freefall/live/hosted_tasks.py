@@ -154,6 +154,14 @@ _FAILURE_REPORT = re.compile(
 )
 
 
+# Only a complete, single request for the category control can use 别
+# as part of its name. A second 别 or another action still needs clarification.
+_CATEGORY_CONTROL = re.compile(
+    r"(?:请(?:帮我)?|帮我)?(?:展开|收起|查看|圈出|选中|点击)"
+    r"(?:(?:类别|「类别」|“类别”)(?:列表|面板|标题|标签|按钮|选项卡)?|「类别列表」|“类别列表”)"
+)
+
+
 def standalone_request(text: str, *, scoped=False) -> bool:
     """Only reclassify an explicit, independent instruction, never an anaphoric fragment."""
     words = text.strip().rstrip("。.!！").strip()
@@ -165,8 +173,10 @@ def standalone_request(text: str, *, scoped=False) -> bool:
     if scoped:
         # An explicit location may precede the same standalone action. This
         # check never rewrites the transcript passed to the planner.
+        if "别" in words and not _CATEGORY_CONTROL.fullmatch(words):
+            return False
         if re.search(
-            r"不要|不用|别|不能|不想|禁止|取消|是否|能否|怎么|如何|为什么|可不可以|能不能|如果|假如|或者|[。！？；]",
+            r"不要|不用|不能|不想|禁止|取消|是否|能否|怎么|如何|为什么|可不可以|能不能|如果|假如|或者|[。！？；]",
             words,
         ):
             return False

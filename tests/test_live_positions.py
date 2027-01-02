@@ -659,3 +659,22 @@ def test_chinese_spatial_corner_groups_controls_on_the_same_row():
     assert found is not None and found.x == right["x"] + right["w"] // 2
     # Two rightmost controls on the same row remain ambiguous.
     assert match_ax("点击右上角的关闭按钮", [left, right, _control("AXButton", "关闭", 400, 32)]) is None
+
+
+@pytest.mark.parametrize(
+    "target, other",
+    [
+        ("最上面的关闭按钮", (400, 31)),
+        ("最下面的关闭按钮", (400, 31)),
+        ("最左边的关闭按钮", (41, 300)),
+        ("最右边的关闭按钮", (41, 300)),
+    ],
+)
+def test_chinese_edge_alone_cannot_choose_between_controls_one_pixel_apart(target, other):
+    first = _control("AXButton", "关闭", 40, 30)
+    second = _control("AXButton", "关闭", *other)
+    for controls in ([first, second], [second, first]):
+        assert match_ax(target, controls) is None
+        resolver = Resolver(AsyncMock(return_value=controls), None, lambda: None, chooser=AsyncMock())
+        assert isinstance(asyncio.run(resolver.lookup(target, wait_s=0)), Ambiguous)
+        resolver.chooser.decide.assert_not_awaited()
