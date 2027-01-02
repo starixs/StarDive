@@ -254,6 +254,13 @@ public final class LocalAXGuard {
         "ok", "yes", "confirm", "continue", "submit", "proceed",
     ]
 
+    private static let exactFilterButtonTitles: [String] = [
+        "清除全部筛选条件", "清除全部篩選條件", "清除全部过滤条件", "清除全部過濾條件",
+        "清除所有筛选条件", "清除所有篩選條件", "清除所有过滤条件", "清除所有過濾條件",
+        "重置全部筛选条件", "重置全部篩選條件", "重置全部过滤条件", "重置全部過濾條件",
+        "重置所有筛选条件", "重置所有篩選條件", "重置所有过滤条件", "重置所有過濾條件",
+    ]
+
     private static let safeCompoundExclusions: [String: [String]] = [
         "支付": ["支付设置", "支付方式", "支付记录", "支付宝", "支付寶"],
         "清空": ["清空搜索", "清空筛选", "清空过滤"],
@@ -443,7 +450,8 @@ public final class LocalAXGuard {
                 in: snap,
                 riskKeywords: riskKeywords,
                 safePhrases: safePhrases,
-                forReturnSubmit: forReturnSubmit
+                forReturnSubmit: forReturnSubmit,
+                forPlainClick: verb == "click" && !sensitiveIntent && !hasHighRiskDialog
             ) else { return .proceed }
             let req = ClickPacingRequest(
                 point: point,
@@ -535,7 +543,8 @@ public final class LocalAXGuard {
 
     static func matchRiskKeyword(in snap: AXTargetSnapshot, riskKeywords: [String] = defaultRiskKeywords,
                                  safePhrases: [String] = defaultSafePhrases,
-                                 forReturnSubmit: Bool = false) -> String? {
+                                 forReturnSubmit: Bool = false,
+                                 forPlainClick: Bool = false) -> String? {
         // On Return/Enter inside a macOS dialog/sheet, the default button fires even when
         // keyboard focus sits on a non-button control or Cancel button.
         // In a multiline AXTextArea outside a dialog, Return inserts a newline rather than submitting.
@@ -591,7 +600,14 @@ public final class LocalAXGuard {
         // while excluding passive send navigation/history/settings entries.
         let visibleControlText = [snap.title, snap.label, snap.value].filter { !$0.isEmpty }.joined(separator: " ")
         let controlKeywords = isSafeSendNavigationLabel(visibleControlText) ? nonSendKeywords : riskKeywords
-        if let matched = matchKeyword(in: snap.combinedText, title: snap.title, label: snap.label,
+        var controlText = snap.combinedText
+        if forPlainClick, snap.role == "AXButton", !forReturnSubmit, snap.defaultButton.isEmpty,
+           exactFilterButtonTitles.contains(where: { $0.utf8.elementsEqual(snap.title.utf8) }),
+           riskKeywords == defaultRiskKeywords, safePhrases == defaultSafePhrases {
+            // Only skip the exact title. Still review the label, value, help, identifier and dialog.
+            controlText = [snap.label, snap.value, snap.metadataText].filter { !$0.isEmpty }.joined(separator: " ")
+        }
+        if let matched = matchKeyword(in: controlText, title: snap.title, label: snap.label,
                                       help: snap.help, riskKeywords: controlKeywords) {
             return matched
         }

@@ -160,6 +160,59 @@ struct LocalAXGuardTests {
         }
     }
 
+    @Test("Only an exact filter button title is routine, without masking other fields")
+    func exactFilterButtonTitles() {
+        let guardCheck = LocalAXGuard(reader: { _ in nil }, prompt: { _ in .cancelled("review") })
+        func review(_ target: AXTargetSnapshot, verb: String = "click",
+                    submitting: Bool = false, sensitive: Bool = false, dialog: Bool = false) -> ClickPacingDecision {
+            guardCheck.reviewOutcome(.resolved(target), point: .zero, verb: verb, forReturnSubmit: submitting,
+                                     sensitiveIntent: sensitive, hasHighRiskDialog: dialog)
+        }
+        for verb in ["清除", "重置"] {
+            for quantity in ["全部", "所有"] {
+                for field in ["筛选条件", "篩選條件", "过滤条件", "過濾條件"] {
+                    let title = verb + quantity + field
+                    let button = AXTargetSnapshot(role: "AXButton", title: title)
+                    #expect(review(button) == .proceed)
+                    let described = AXTargetSnapshot(role: "AXButton", title: title, label: "当前列表")
+                    #expect(review(described) == .proceed)
+                    let neutral = AXTargetSnapshot(role: "AXButton", title: title, help: "当前列表", identifier: "filter_list")
+                    #expect(review(neutral) == .proceed)
+                    #expect(review(button, submitting: true) == .cancelled("review"))
+                    #expect(review(button, sensitive: true) == .cancelled("review"))
+                    #expect(review(button, dialog: true) == .cancelled("review"))
+                    #expect(LocalAXGuard.matchRiskKeyword(in: button) != nil)
+                    let custom = LocalAXGuard(riskKeywords: [verb], reader: { _ in button },
+                                              prompt: { _ in .cancelled("custom") })
+                    #expect(custom.review(point: .zero, verb: "click") == .cancelled("custom"))
+                    for action in ["press", "hold", "drag", "double"] {
+                        #expect(review(button, verb: action) == .cancelled("review"))
+                    }
+                    for snapshot in [
+                        AXTargetSnapshot(role: "AXMenuItem", title: title),
+                        AXTargetSnapshot(role: "AXTextField", title: title),
+                        AXTargetSnapshot(role: "AXButton", title: " " + title),
+                        AXTargetSnapshot(role: "AXButton", title: title + " "),
+                        AXTargetSnapshot(role: "AXButton", title: title + "和排序"),
+                        AXTargetSnapshot(role: "AXButton", title: "请" + title),
+                        AXTargetSnapshot(role: "AXButton", title: title + "并清空列表"),
+                        AXTargetSnapshot(role: "AXButton", label: title),
+                        AXTargetSnapshot(role: "AXButton", value: title),
+                        AXTargetSnapshot(role: "AXButton", title: title, defaultButton: "删除"),
+                        AXTargetSnapshot(role: "AXButton", title: title, label: "重置密码"),
+                        AXTargetSnapshot(role: "AXButton", title: title, value: "清除全部数据"),
+                        AXTargetSnapshot(role: "AXButton", title: title, help: "永久删除此项目"),
+                        AXTargetSnapshot(role: "AXButton", title: title, help: "Pay"),
+                        AXTargetSnapshot(role: "AXButton", title: title, identifier: "btn_confirm_payment"),
+                        AXTargetSnapshot(role: "AXButton", title: title, dialog: "确定删除文件吗？"),
+                    ] {
+                        #expect(review(snapshot) == .cancelled("review"))
+                    }
+                }
+            }
+        }
+    }
+
     @Test("safe controls pass immediately without ClickPacing prompt")
     func safeControlsProceed() {
         var prompted = false

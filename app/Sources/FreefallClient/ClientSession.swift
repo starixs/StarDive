@@ -3131,6 +3131,7 @@ public final class ClientSession {
         let isPointerReviewAction = LocalAXGuard.needsPointerReview(command)
         let isHoldMouse: Bool = { if case .holdMouse = command { return true } else { return false } }()
         let clickTargetCommand = acting && isPointerReviewAction
+        let singlePrimaryClick = if case .click(_, _, .left, 1) = command { true } else { false }
         let movesBeforePress = acting && ["click", "double", "drag"].contains(command.verb)
         let reviewClick = reviewAct && isPointerReviewAction
         let keyChordRisk: String? = {
@@ -3590,7 +3591,10 @@ public final class ClientSession {
                 requireConfirm(summary: summary, snapshot: target)
                 return
             } else if !wasApproved, (reviewClick || reviewFocusKey),
-                      let target, let keyword = LocalAXGuard.matchRiskKeyword(in: target, forReturnSubmit: isReturnSubmit) {
+                      let target, let keyword = LocalAXGuard.matchRiskKeyword(
+                          in: target, forReturnSubmit: isReturnSubmit,
+                          forPlainClick: reviewClick && singlePrimaryClick && backend.held.isEmpty && !failClosedOnAXFailure
+                      ) {
                 let summary = reviewClick
                     ? tr("要点击含「\(keyword)」的控件吗？", "Click the control containing “\(keyword)”?")
                     : (keyword == "发送"
