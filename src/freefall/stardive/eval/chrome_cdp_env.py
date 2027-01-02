@@ -207,11 +207,29 @@ class ChromeCDPEnv(DesktopEnvironment):
     def visible_control_boxes_norm(self) -> Sequence[tuple[int, int, int, int]]:
         return self._cached_boxes
 
+    def _viewport_point(self, x: int, y: int) -> tuple[int, int]:
+        # The DSL includes 1000. CSS viewport coordinates exclude width and height.
+        return (
+            max(0, min(self.width - 1, round(x * self.width / 1000.0))),
+            max(0, min(self.height - 1, round(y * self.height / 1000.0))),
+        )
+
     async def execute(self, cmd: ActionCommand, *, x_norm: int | None = None, y_norm: int | None = None) -> ExecReceipt:
+        if cmd.verb == "scroll":
+            sx = int(x_norm if x_norm is not None else cmd.args["x"])
+            sy = int(y_norm if y_norm is not None else cmd.args["y"])
+            px, py = self._viewport_point(sx, sy)
+            await self._cdp(
+                "Input.dispatchMouseEvent",
+                {"type": "mouseWheel", "x": px, "y": py, "deltaX": cmd.args["dx"], "deltaY": cmd.args["dy"]},
+            )
+            self.cursor = (sx, sy)
+            await self.refresh_control_boxes()
+            return ExecReceipt(ok=True, status="ok", detail=f"cdp_scroll({px},{py})")
+
         if cmd.verb in ("click", "double_click", "right_click", "move") and x_norm is not None and y_norm is not None:
             self.cursor = (x_norm, y_norm)
-            px = round(x_norm * self.width / 1000.0)
-            py = round(y_norm * self.height / 1000.0)
+            px, py = self._viewport_point(x_norm, y_norm)
             await self._cdp("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": px, "y": py})
             if cmd.verb != "move":
                 btn = "right" if cmd.verb == "right_click" else "left"
@@ -356,7 +374,10 @@ class ChromeCDPEnv(DesktopEnvironment):
             )
             return ExecReceipt(ok=True, status="ok", detail="cdp_overlay_cleared")
 
-        return ExecReceipt(ok=True, status="ok")
+        if cmd.verb == "wait":
+            # The runtime already waited for the requested duration or a change.
+            return ExecReceipt(ok=True, status="ok")
+        return ExecReceipt(ok=False, status="unsupported", detail=cmd.verb)
 
     async def read_overlays(self) -> list[dict[str, Any]]:
         js = """
