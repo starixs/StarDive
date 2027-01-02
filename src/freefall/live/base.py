@@ -121,6 +121,13 @@ def resample_pcm16(pcm: bytes, src: int, dst: int) -> bytes:
         return b""  # less than one whole sample: nothing to resample
     m = max(1, int(n * dst / src))
     out = array.array("h", bytes(2 * m))
+    if n == 480 and src == 24_000 and dst == 16_000:
+        # A 20 ms microphone packet samples positions 0, 1.5, 3, 4.5, ...
+        # Keep int()'s truncation toward zero for negative half-samples.
+        out[::2] = a[::3]
+        for i, j in zip(range(1, m, 2), range(1, n, 3), strict=True):
+            out[i] = int((a[j] + a[j + 1]) / 2)
+        return out.tobytes()
     ratio = src / dst
     for i in range(m):
         x = i * ratio
