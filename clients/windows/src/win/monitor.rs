@@ -844,22 +844,46 @@ pub struct Monitor {
 impl Monitor {
     /// Install both hooks. One monitor per process.
     pub fn start() -> Result<Monitor, String> {
-        Self::start_inner(false, None)
+        Self::start_inner(false, None, None)
     }
 
     pub fn start_for_run(background: bool, emergency: impl Fn() + Send + Sync + 'static) -> Result<Monitor, String> {
-        Self::start_inner(background, Some(Arc::new(emergency)))
+        Self::start_inner(background, Some(Arc::new(emergency)), None)
     }
 
-    fn start_inner(background: bool, emergency: Option<Arc<dyn Fn() + Send + Sync>>) -> Result<Monitor, String> {
+    /// Give the cancellation notifier this run's guard before the worker can report a stop.
+    pub fn start_for_run_with_guard(
+        background: bool,
+        report: &OnceLock<Arc<DesktopGuard>>,
+        emergency: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Monitor, String> {
+        Self::start_inner(background, Some(Arc::new(emergency)), Some(report))
+    }
+
+    fn prepare_guard(
+        emergency: Option<Arc<dyn Fn() + Send + Sync>>,
+        report: Option<&OnceLock<Arc<DesktopGuard>>>,
+    ) -> Result<Arc<DesktopGuard>, String> {
+        let mut guard = DesktopGuard::new();
+        guard.emergency = emergency;
+        let guard = Arc::new(guard);
+        if let Some(report) = report {
+            report.set(guard.clone()).map_err(|_| Reason::Monitor.message())?;
+        }
+        Ok(guard)
+    }
+
+    fn start_inner(
+        background: bool,
+        emergency: Option<Arc<dyn Fn() + Send + Sync>>,
+        report: Option<&OnceLock<Arc<DesktopGuard>>>,
+    ) -> Result<Monitor, String> {
         let (tx, rx) = channel();
         let mut current = CURRENT.lock().map_err(|_| Reason::Monitor.message())?;
         if current.is_some() {
             return Err(Reason::Monitor.message().into());
         }
-        let mut guard = DesktopGuard::new();
-        guard.emergency = emergency.clone();
-        let guard = Arc::new(guard);
+        let guard = Self::prepare_guard(emergency.clone(), report)?;
         let worker = guard.clone();
         now();
         let (ready_tx, ready_rx) = channel::<Result<u32, String>>();
@@ -1006,6 +1030,32 @@ impl Drop for Monitor {
 #[cfg(test)]
 mod channel_tests {
     use super::*;
+
+    #[test]
+    fn first_stop_can_report_its_reason_before_start_returns() {
+        let report = Arc::new(OnceLock::<Arc<DesktopGuard>>::new());
+        let observer = Arc::downgrade(&report);
+        let (tx, rx) = channel();
+        let guard = Monitor::prepare_guard(
+            Some(Arc::new(move || {
+                let report = observer.upgrade().unwrap();
+                tx.send(report.get().and_then(|guard| guard.reason())).unwrap();
+            })),
+            Some(&report),
+        )
+        .unwrap();
+        guard.lost();
+        assert_eq!(rx.try_recv(), Ok(Some(Reason::Monitor)));
+    }
+
+    #[test]
+    fn a_filled_report_slot_cannot_describe_a_new_run() {
+        let report = OnceLock::new();
+        let first = Monitor::prepare_guard(None, Some(&report)).unwrap();
+        let next = Monitor::prepare_guard(None, Some(&report));
+        assert_eq!(next.err().as_deref(), Some(Reason::Monitor.message()));
+        assert!(Arc::ptr_eq(report.get().unwrap(), &first));
+    }
 
     #[test]
     fn restriction_ends_both_modes_including_late_commands_and_frames() {

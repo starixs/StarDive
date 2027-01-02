@@ -685,13 +685,12 @@ impl Reservation {
     pub(super) fn monitor(&self, background: bool) -> Result<(), String> {
         self.run.check()?;
         let weak = Arc::downgrade(&self.run);
-        let monitor = Monitor::start_for_run(background, move || {
+        let monitor = Monitor::start_for_run_with_guard(background, &self.run.desktop, move || {
             if let Some(run) = weak.upgrade() {
                 run.interrupt();
             }
         })
         .map_err(|_| freefall_windows::win::desktop_guard::Reason::Monitor.message())?;
-        let _ = self.run.desktop.set(monitor.guard());
         *self.run.monitor.lock().unwrap_or_else(|e| e.into_inner()) = Some(monitor);
         self.run.check()
     }
