@@ -309,6 +309,82 @@ def test_qwen_omni_14_step_http_watermarks_prefix_cache_voice_goal_and_cold_reca
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("transcript", ["", " \u3000", "Which one?"])
+def test_deepseek_voice_only_eval_requires_a_transcript(transcript):
+    from freefall.stardive.eval.audio_e2e import build_eval_cases
+    from freefall.stardive.eval.runner import run_case_for_adapter
+
+    requests = []
+
+    def handler(req):
+        requests.append(req)
+        return httpx.Response(200, text=_chat_sse("ask which one?\n"))
+
+    class ASR:
+        async def transcribe_stream(self, pcm):
+            return SimpleNamespace(transcript=transcript, final_ms=5.0)
+
+    class OfflineAdapter(DeepSeekVLMAdapter):
+        async def open(self, system_prompt):
+            if self._client is None:
+                self._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    async def run():
+        case = next(c for c in build_eval_cases("feishu") if c.case_id == "FEISHU_E11_AMBIGUOUS")
+        adapter = OfflineAdapter("offline", asr=ASR())
+        try:
+            row = await run_case_for_adapter("offline", adapter, case, bytes(640))
+            assert row["asr_ms"] == 5
+            if transcript.strip():
+                assert row["passed"] and len(requests) == 1
+            else:
+                assert not requests
+                assert not row["passed"] and row["final_status"] == "error"
+                assert adapter.last_telemetry.error == "empty_asr_transcript"
+        finally:
+            await adapter.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("cancel", ["before", "during", None])
+def test_deepseek_explicit_text_survives_empty_asr_unless_cancelled(cancel):
+    async def run():
+        calls = []
+        stop = asyncio.Event()
+
+        class ASR:
+            async def transcribe_stream(self, pcm):
+                calls.append("asr")
+                if cancel == "during":
+                    stop.set()
+                return SimpleNamespace(transcript=" ", final_ms=5.0)
+
+        def handler(req):
+            calls.append("vision")
+            text = _flatten_text(json.loads(req.content)["messages"])
+            assert "read the title" in text and "User said:" not in text
+            return httpx.Response(200, text=_chat_sse("done ok\n"))
+
+        adapter = DeepSeekVLMAdapter("offline", asr=ASR())
+        adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        ctx = ContextManager()
+        ctx.start_turn(user_text="read the title", frame=None)
+        if cancel == "before":
+            stop.set()
+        try:
+            stream = adapter.stream_turn(
+                context=ctx, frame=None, user_text="read the title", audio_pcm=bytes(640), cancel_event=stop
+            )
+            assert [chunk async for chunk in stream] == ([] if cancel else ["done ok\n"])
+            assert calls == {"before": [], "during": ["asr"], None: ["asr", "vision"]}[cancel]
+            assert adapter.last_telemetry.cancelled == bool(cancel)
+        finally:
+            await adapter.close()
+
+    asyncio.run(run())
+
+
 def test_deepseek_vlm_14_step_asr_goal_correction_real_usage_watermark_and_no_audio_wire():
     class _FakeASR:
         def __init__(self, transcripts: list[str]) -> None:

@@ -101,6 +101,9 @@ class DeepSeekVLMAdapter(ModelSessionAdapter):
 
         asr_transcript = ""
         if audio_pcm and self.asr is not None:
+            if cancel_event is not None and cancel_event.is_set():
+                tel.cancelled = True
+                return
             asr_res = await self.asr.transcribe_stream(audio_pcm)
             tel.asr_ms = asr_res.final_ms
             tel.transcript = asr_res.transcript
@@ -110,8 +113,12 @@ class DeepSeekVLMAdapter(ModelSessionAdapter):
             tel.cancelled = True
             return
 
-        if asr_transcript:
+        if asr_transcript.strip():
             context.append_turn_user_text(f"User said: {asr_transcript}")
+        elif audio_pcm and self.asr is not None and not user_text.strip():
+            # A frame alone can elicit a plausible answer to an unheard voice prompt.
+            tel.error = "empty_asr_transcript"
+            return
 
         raw_msgs = context.prepare_messages(include_audio=False)
 
