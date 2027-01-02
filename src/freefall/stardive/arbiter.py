@@ -85,7 +85,7 @@ def _restricts_action(words: str) -> bool:
     return bool(
         _NO_TOUCH.search(words)
         or any(not wait["skip"] for wait in _WAIT_FOR_USER.finditer(words))
-        or any(not match[0].startswith(("怎么", "如何", "how ")) for match in _NEGATED_OR_HOWTO.finditer(words))
+        or any(not match[0].startswith(("怎么", "怎麼", "如何", "how ")) for match in _NEGATED_OR_HOWTO.finditer(words))
     )
 
 
