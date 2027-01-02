@@ -2544,13 +2544,13 @@ class QwenDirectLiveAgent:
     def is_voice_playing(self) -> bool:
         return bool(self.speak and time.monotonic() < self._playback_until)
 
-    def _flush_voice_playback(self, *, cancel_actions: bool, reason: str = "other") -> None:
+    def _flush_voice_playback(self, *, cancel_actions: bool, reason: str = "other") -> asyncio.Task[Any] | None:
         rem_ms = max(0, round((self._playback_until - time.monotonic()) * 1000))
         self._playback_until = 0.0
         self._active_spoken_text = ""
         self._spoken_text_at = 0.0
         if not self.speak or self._closed:
-            return
+            return None
         if self._voice_channel is not None:
             self._voice_channel.interrupt(reason=reason)
         self._emit_diag_trace(
@@ -2560,24 +2560,29 @@ class QwenDirectLiveAgent:
             voice_rem_ms=rem_ms,
         )
         with suppress(RuntimeError):
-            self._track_bg_task(
-                asyncio.create_task(
-                    self.s.emit(
-                        "live.activity",
-                        who="user",
-                        active=True,
-                        interrupted=True,
-                        cancel_actions=cancel_actions,
-                    )
+            task = asyncio.create_task(
+                self.s.emit(
+                    "live.activity",
+                    who="user",
+                    active=True,
+                    interrupted=True,
+                    cancel_actions=cancel_actions,
+                    epoch=self._interrupt_seq,
                 )
             )
+            self._track_bg_task(task)
+            return task
+        return None
 
     async def _emit_voice_pcm(self, pcm: bytes, *, ignore_cancel: bool = False) -> None:
         if not pcm or self._closed or (not ignore_cancel and self._cancel_event.is_set()):
             return
+        ep = self._interrupt_seq
         now = time.monotonic()
         if now >= self._playback_until:
-            await self.s.emit("live.activity", who="agent", active=True)
+            await self.s.emit("live.activity", who="agent", active=True, epoch=ep)
+            if self._closed or (not ignore_cancel and self._cancel_event.is_set()) or self._interrupt_seq != ep:
+                return
         chunk_ms = (len(pcm) / float(self.rate * 2)) * 1000.0
         self._playback_until = max(now, self._playback_until) + chunk_ms / 1000.0
         await self.s.emit_media(3, pcm)
@@ -4431,8 +4436,10 @@ class QwenDirectLiveAgent:
                 self.adapter.retire_active_goal()
         self._wake_when_settled = False
         self._cancel_event.set()
-        self._flush_voice_playback(cancel_actions=False, reason="stop")
+        flush_task = self._flush_voice_playback(cancel_actions=False, reason="stop")
         tasks = self._clear_audio_input(speech_reason="cancelled", cancel_tx=True, keep_text_turns=False)
+        if flush_task is not None and not flush_task.done():
+            tasks.append(flush_task)
         task = self._active_turn
         if task is not None and not task.done() and task is not asyncio.current_task():
             tasks.append(task)
@@ -8137,17 +8144,6 @@ class QwenDirectLiveAgent:
                             ):
                                 next_tier = "inspect"
                                 next_inspect_src = "pre_click_roi"
-                                if not text_input and not self._active_voice_turn_had_action:
-                                    self._trigger_dual_voice_ack(
-                                        turn_id=self._active_voice_turn_id,
-                                        goal_hint=live_native_tx
-                                        or local_transcript
-                                        or voice_goal
-                                        or self.context.active_primary_goal_text
-                                        or "",
-                                        verb=cmd.verb,
-                                        sensitive=bool(sensitive_intent or turn_has_secret),
-                                    )
                                 viewport_stack.clear()
                                 viewport_stack.append(None)
                                 roi_origin_global_point = (int(cmd.args["x"]), int(cmd.args["y"]))
@@ -8661,22 +8657,6 @@ class QwenDirectLiveAgent:
                                     )
                                 rcpt, control = "done_needs_hires_verify", "inspect"
                             else:
-                                if (
-                                    not text_input
-                                    and not self._active_voice_turn_had_action
-                                    and cmd.verb in _DUAL_VOICE_ACK_VERBS
-                                ):
-                                    self._trigger_dual_voice_ack(
-                                        turn_id=self._active_voice_turn_id,
-                                        goal_hint=live_native_tx
-                                        or local_transcript
-                                        or voice_goal
-                                        or self.context.active_primary_goal_text
-                                        or "",
-                                        verb=cmd.verb,
-                                        target=str(cmd.args.get("text", "")) if cmd.verb == "open" else "",
-                                        sensitive=bool(sensitive_intent or turn_has_secret),
-                                    )
                                 rcpt, control = await self._dispatch_dsl(
                                     cmd,
                                     raw_frame,
@@ -8694,6 +8674,14 @@ class QwenDirectLiveAgent:
                                     crop_region=step_crop_region,
                                     crop_box=step_crop_box,
                                     crop_src_dim=step_crop_src_dim,
+                                    voice_ack_goal=(
+                                        live_native_tx
+                                        or local_transcript
+                                        or voice_goal
+                                        or self.context.active_primary_goal_text
+                                        or ""
+                                    ),
+                                    voice_ack_sensitive=bool(sensitive_intent or turn_has_secret),
                                 )
                         if rcpt == "own_floating_window" and control == "failed" and own_floating_window_retries < 2:
                             own_floating_window_retries += 1
@@ -11283,7 +11271,19 @@ class QwenDirectLiveAgent:
         crop_region: tuple[float, float, float, float] | None = None,
         crop_box: tuple[int, int, int, int] | None = None,
         crop_src_dim: tuple[int, int] | None = None,
+        voice_ack_goal: str = "",
+        voice_ack_sensitive: bool = False,
     ) -> tuple[str, str]:
+        def _fire_voice_ack() -> None:
+            if not text_input and not self._active_voice_turn_had_action and cmd.verb in _DUAL_VOICE_ACK_VERBS:
+                self._trigger_dual_voice_ack(
+                    turn_id=self._active_voice_turn_id,
+                    goal_hint=voice_ack_goal or self.context.active_primary_goal_text or "",
+                    verb=cmd.verb,
+                    target=str(cmd.args.get("text", "")) if cmd.verb == "open" else "",
+                    sensitive=bool(sensitive_intent or voice_ack_sensitive),
+                )
+
         is_click = cmd.verb in ("click", "double_click", "right_click")
         if not is_click:
             self._roi_reobserved_target = None
@@ -11429,7 +11429,10 @@ class QwenDirectLiveAgent:
                         self.stats["readonly_blocks"] += 1
                         return "blocked_readonly", "blocked"
             result = await self.s.dispatch_ui_tool(cmd.args, readonly=readonly)
-            return ("ui_ok", "continue") if result.get("ok") else (f"ui_error:{result.get('error', 'bad')}", "failed")
+            if result.get("ok"):
+                _fire_voice_ack()
+                return "ui_ok", "continue"
+            return f"ui_error:{result.get('error', 'bad')}", "failed"
 
         if cmd.verb == "wait":
             requested_ms = float(cmd.args.get("ms", 300))
@@ -11465,7 +11468,10 @@ class QwenDirectLiveAgent:
             self._streaming_ink_active = False
             if held:
                 return "frame_held", "failed"
-            return ("ok", "continue") if drawn else ("draw_failed", "failed")
+            if drawn:
+                _fire_voice_ack()
+                return "ok", "continue"
+            return "draw_failed", "failed"
 
         # The native mapping applies desktop origin and scale exactly once.
         # When executing from an ROI crop, map directly from crop-local 0-1000 coords
@@ -11719,15 +11725,19 @@ class QwenDirectLiveAgent:
                     rel_key = str(parsed.args.get("key", ""))
                     if rel_key in self._held_keys:
                         self._held_keys.remove(rel_key)
+                    _fire_voice_ack()
                     return "released", "continue"
                 if parsed.verb == "hold":
                     held_key = str(parsed.args.get("key", ""))
                     if held_key and held_key not in self._held_keys:
                         self._held_keys.append(held_key)
+                    _fire_voice_ack()
                     return "held", "continue"
                 if parsed.verb not in MUTATING:
+                    _fire_voice_ack()
                     return "dispatched", "continue"
                 if parsed.verb == "copy" and step.clipboard_verified:
+                    _fire_voice_ack()
                     self._unconfirmed = ""
                     self._trace("receipt", step=self.context.step_count, status="verified", evidence_seq=raw_frame.seq)
                     return "clipboard_copied", "observe"
@@ -11737,6 +11747,7 @@ class QwenDirectLiveAgent:
                     name, bundle = step.opened
                     self._opened = (name or parsed.args["text"], bundle)
                     self._opened_windows_wire = None
+                _fire_voice_ack()
 
                 def record_barrier() -> None:
                     if barrier is None:
@@ -12244,6 +12255,7 @@ class QwenDirectLiveAgent:
         reply = await self.s.request(self.s.cmd_id, "computer.commands", 15, cmds=[item])
         self.stats["commands_dispatched"] += 1
         if reply and reply.get("ok") is True:
+            _fire_voice_ack()
             if dispatch_clock is not None:
                 dispatch_clock.record(
                     dispatch_t=dispatch_t,

@@ -205,7 +205,7 @@ public enum DiagnosticReport {
 
     private static let agentTraceEnumValues: [String: Set<String>] = [
         "agent": ["stardive", "planner", "seed"],
-        "ev": ["session_start", "step", "timing", "tool", "turn_end", "session_end", "speaker_rejected", "voice_context"],
+        "ev": ["session_start", "step", "timing", "tool", "turn_end", "session_end", "speaker_rejected", "voice_context", "voice_out", "voice_flush"],
         "in": ["voice", "text", "wake", "routine", "other"],
         "mode": ["drive", "background", "other"],
         "capture": ["screen", "app", "other"],
@@ -225,6 +225,11 @@ public enum DiagnosticReport {
         "context": ["independent", "continuation", "reference"],
         "asr": ["final", "partial", "absent"],
         "intent": ["missing_object", "target_conflict", "weak_audio", "extra_action"],
+        "voice_src": ["dual_ack", "dual_issue", "dual_done", "dual_qa", "none"],
+        "voice_flush_reason": [
+            "barge_in", "reference_rerun", "self_quit", "abort", "slow_brain",
+            "ws_retry", "stop", "guard_retry", "other",
+        ],
     ]
 
     private static let agentTraceIntKeys: Set<String> = [
@@ -235,6 +240,7 @@ public enum DiagnosticReport {
         "tok_ready_ms", "disp_ack_ms", "send_inj_ms", "cap_inj_ms", "dur_ms",
         "in_tok", "out_tok", "img_tok", "cache_tok", "jpeg_q", "jpeg_sub",
         "code", "voiced_ms", "utterance_id",
+        "voice_frames", "voice_ms", "voice_overlap_ms", "spoken_chars", "voice_rem_ms",
     ]
 
     private static let agentTraceVerbs: Set<String> = [

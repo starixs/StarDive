@@ -381,5 +381,71 @@ extension PlanningTakeoverTests {
             "cmds": [["cmd_id": "late-direct", "line": "click 10 10", "mode": "drive"]]
         ]))
         #expect(results.count == 1)
+
+        // When speakLive is OFF (default), Listening clears ordinaryTakeover and Turn 2 accepts takeover again
+        // without waiting for a voice live.activity(interrupted: true).
+        s.handle(Envelope(type: EventType.labelUpdated, ts: 3, data: ["label": "Listening"]))
+        s.handle(Envelope(type: EventType.labelUpdated, ts: 4, data: ["label": "Working"]))
+        #expect(s.acceptsTakeover)
+    }
+
+    @MainActor @Test func qwenTakeoverFlushesVoiceCoversTailAudioAndFencesInFlightAgentActive() {
+        final class Output: LiveVoiceOutput {
+            var queued = [Data]()
+            var flushes = 0
+            func play(_ pcm: Data) { queued.append(pcm) }
+            func flush() {
+                queued.removeAll()
+                flushes += 1
+            }
+        }
+        var config = SessionConfig()
+        config.mode = .drive
+        config.recordInputOnly = true
+        config.captureEnabled = false
+        config.sendsMicrophone = true
+        let s = ClientSession(config: config, overlay: OverlayController())
+        let output = Output()
+        s.voice = output
+        s.speakLive = true
+        var nacks = [InputNack]()
+        s.connection.sentTap = { event in
+            if event.type == EventType.inputNack, let nack = try? event.payload(InputNack.self) {
+                nacks.append(nack)
+            }
+        }
+        s.startLive(provider: LiveProviders.qwenDirect)
+        s.handle(Envelope(type: EventType.liveState, ts: 0, data: [
+            "on": true, "provider": .string(LiveProviders.qwenDirect)
+        ]))
+        // Task finished (not busy/planning), but Qwen voice tail audio is playing -> acceptsTakeover is true!
+        let pcm = MediaFrame(kind: .voice, ts: 1, seq: 1, payload: Data(count: 48_000))
+        s.receiveMedia(pcm)
+        #expect(output.queued.count == 1)
+        #expect(s.acceptsTakeover)
+
+        // Physical takeover flushes voice immediately and sends input.nack even during post-task tail audio.
+        s.userInput(.interrupt)
+        #expect(output.queued.isEmpty && output.flushes >= 1)
+        #expect(nacks.count == 1 && nacks[0].scope == .userInput)
+
+        // Stale Listening label and in-flight agent active=true arriving BEFORE interrupted=true must NOT pierce fence.
+        s.handle(Envelope(type: EventType.labelUpdated, ts: 2, data: ["label": "Listening"]))
+        s.handle(Envelope(type: EventType.liveActivity, ts: 2, data: ["who": "agent", "active": true]))
+        s.receiveMedia(pcm)
+        #expect(output.queued.isEmpty)
+
+        // Server confirms interruption boundary (`interrupted: true`); stray VoiceOut still waits for next agent start.
+        s.handle(Envelope(type: EventType.liveActivity, ts: 2, data: [
+            "who": "user", "active": true, "interrupted": true, "cancel_actions": false
+        ]))
+        s.receiveMedia(pcm)
+        #expect(output.queued.isEmpty)
+
+        // Next turn's agent active=true unlocks downlink playback cleanly.
+        s.handle(Envelope(type: EventType.liveActivity, ts: 3, data: ["who": "agent", "active": true]))
+        s.receiveMedia(pcm)
+        #expect(output.queued.count == 1)
+        s.stopLive()
     }
 }

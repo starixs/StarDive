@@ -155,7 +155,14 @@ public final class ClientSession {
     public var confirmCountdown: Double
     /// Live voice playback, copied from `config` so turning spoken replies off
     /// in Settings silences the session that is already open.
-    public var speakLive: Bool { didSet { if oldValue, !speakLive { flushVoice() } } }
+    public var speakLive: Bool {
+        didSet {
+            if oldValue, !speakLive {
+                voiceTakeoverFence = .clear
+                flushVoice()
+            }
+        }
+    }
     public var events = SessionEvents()
     public let clock = SessionClock()
     /// Pure-memory five-gate client final-review fence executed before OS input
@@ -173,10 +180,15 @@ public final class ClientSession {
     private var planning = false
     private enum SeedReply { case idle, active, playbackCanceled, takingOver, interrupted, manual }
     private var seedReply = SeedReply.idle
+    /// Two-phase downlink voice fence for non-Seed live sessions (e.g. Qwen dual-channel audio),
+    /// matching `SeedReply` (`.takingOver` -> `.interrupted` -> `.clear`) and Rust `VoiceTakeoverFence`.
+    private enum VoiceTakeoverFence { case clear, takingOver, interrupted }
+    private var voiceTakeoverFence = VoiceTakeoverFence.clear
     private var awaitingManualInput = false
     private static let seedPCMBytesPerSecond = 24_000.0 * 2
     private var playbackEcho = PlaybackEcho()
     private var seedAudioUntil = 0.0
+    private var voiceAudioUntil = 0.0
     private var effectiveLiveProvider: String? { live?.provider ?? drainingLiveProvider }
     private var seedLive: Bool { LiveProviders.isSeedStream(effectiveLiveProvider) }
     // Hosted voice submits planner tasks. The presence of an open mic cannot
@@ -191,6 +203,9 @@ public final class ClientSession {
     private var seedResponding: Bool {
         seedLive && overlay?.model.confirm == nil && (seedReply == .active || clock.now() < seedAudioUntil)
     }
+    private var qwenVoicePlaying: Bool {
+        stardive && speakLive && overlay?.model.confirm == nil && clock.now() < voiceAudioUntil
+    }
     private var canAskManuallyAfterInterrupt: Bool {
         seedLive && seedReply == .interrupted && overlay != nil
     }
@@ -198,7 +213,7 @@ public final class ClientSession {
     private var takeoverPending: Bool { ordinaryTakeover || liveBlocked }
     var acceptsTakeover: Bool {
         config.interruptsOnInput && !takeoverPending && !stopped &&
-            (planning || seedResponding || busy || !executor.held.isEmpty)
+            (planning || seedResponding || qwenVoicePlaying || busy || !executor.held.isEmpty)
     }
     private var _capturer: ScreenCapturer?
     var capturer: ScreenCapturer? {
@@ -598,19 +613,33 @@ public final class ClientSession {
         ready()
     }
 
+    /// Dual-channel Qwen native audio defaults ON when the user opts in via `speakLive`,
+    /// unless explicitly force-disabled via `STARDIVE_QWEN_NATIVE_AUDIO=0` (1:1 with Windows & Python).
+    static var qwenNativeAudioEnabled: Bool {
+        guard let raw = ProcessInfo.processInfo.environment["STARDIVE_QWEN_NATIVE_AUDIO"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty else {
+            return true
+        }
+        return !["0", "false", "off", "no"].contains(raw)
+    }
+
     private func flushVoice() {
         seedAudioUntil = 0
+        voiceAudioUntil = 0
         playbackEcho = PlaybackEcho()
         voice.flush()
     }
 
     func receiveMedia(_ frame: MediaFrame) {
-        let qwenNativeAudio = ProcessInfo.processInfo.environment["STARDIVE_QWEN_NATIVE_AUDIO"] == "1"
-        guard mayTalk, frame.kind == .voice, !takeoverPending, !appQuitPending, seedReply != .manual, seedReply != .playbackCanceled,
-              live != nil, (!stardive || qwenNativeAudio), speakLive, !stopped,
+        guard mayTalk, frame.kind == .voice, !takeoverPending, voiceTakeoverFence == .clear,
+              !appQuitPending, seedReply != .manual, seedReply != .playbackCanceled,
+              live != nil, (!stardive || Self.qwenNativeAudioEnabled), speakLive, !stopped,
               overlay?.model.confirm?.voice != true else { return }
+        let dur = Double(frame.payload.count) / Self.seedPCMBytesPerSecond
         if seedLive {
-            seedAudioUntil = max(clock.now(), seedAudioUntil) + Double(frame.payload.count) / Self.seedPCMBytesPerSecond
+            seedAudioUntil = max(clock.now(), seedAudioUntil) + dur
+        } else if stardive {
+            voiceAudioUntil = max(clock.now(), voiceAudioUntil) + dur
         }
         playbackEcho.append(frame.payload, at: BuddyModel.now)
         voice.play(frame.payload)
@@ -656,6 +685,7 @@ public final class ClientSession {
         invalidateTalk()
         Self.clearCurrentIf(self)
         if live != nil { flushVoice() }
+        voiceTakeoverFence = .clear
         setDraining(provider: nil, explicit: false)
         lastAudioPausedProvider = nil
         pendingAudioPauses.removeAll()
@@ -1102,7 +1132,7 @@ public final class ClientSession {
             capturing = false
         }
         let hasActiveWork = inFlight != nil || !queue.isEmpty || !executor.held.isEmpty
-            || planning || seedResponding || busy || activeTaskID != nil
+            || planning || seedResponding || qwenVoicePlaying || busy || activeTaskID != nil
             || initialRequest != nil
             || overlay?.model.confirm != nil || pendingConfirmApproval != nil
         if hasActiveWork {
@@ -1473,8 +1503,9 @@ public final class ClientSession {
         if mayTalk, LiveProviders.isDoubao(provider) || LiveProviders.isSeedStream(provider) || LiveProviders.isStarDive(provider) {
             requestedLiveProvider = provider
         }
-        let qwenNativeAudio = ProcessInfo.processInfo.environment["STARDIVE_QWEN_NATIVE_AUDIO"] == "1"
-        let speak = (!LiveProviders.isStarDive(provider) || qwenNativeAudio) && (LiveProviders.isDoubao(provider) ? speaksDoubaoReplies : speakLive)
+        voiceTakeoverFence = .clear
+        let speak = (!LiveProviders.isStarDive(provider) || Self.qwenNativeAudioEnabled)
+            && (LiveProviders.isDoubao(provider) ? speaksDoubaoReplies : speakLive)
         send(EventType.liveStart, LiveStart(provider: provider, speak: speak, record_replay: recordReplay ? true : nil))
     }
 
@@ -1530,6 +1561,7 @@ public final class ClientSession {
         }
         if wasSpokenLive { stopSpeaking() }
         live = nil
+        voiceTakeoverFence = .clear
         setDraining(provider: nil, explicit: false)
         lastAudioPausedProvider = nil
         send(EventType.liveStop, LiveStop())
@@ -2281,6 +2313,7 @@ public final class ClientSession {
                 if !l.on && wasDoubao { stopSpeaking() }
                 if !l.on {
                     endSeedReply()
+                    voiceTakeoverFence = .clear
                     if wasStarDive { halt(nack: nil) }
                     setDraining(provider: nil, explicit: false)
                     lastAudioPausedProvider = nil
@@ -2383,7 +2416,20 @@ public final class ClientSession {
                     } else if seedReply != .interrupted && seedReply != .manual {
                         seedReply = .idle
                     }
-                } else if a.who == "agent", a.active, a.interrupted != true, a.cancel_actions != true, !stopped {
+                } else if a.interrupted == true {
+                    if voiceTakeoverFence == .takingOver {
+                        voiceTakeoverFence = .interrupted
+                    }
+                } else if a.who == "agent", a.active, a.cancel_actions != true, !stopped {
+                    if voiceTakeoverFence == .takingOver {
+                        // In-flight agent-active arrived before server confirmed takeover interruption.
+                        // Keep takeover fencing intact until `interrupted: true` arrives.
+                        return
+                    }
+                    if let ep = a.epoch, ep < finalReviewGate.minAcceptedEpoch {
+                        return
+                    }
+                    voiceTakeoverFence = .clear
                     ordinaryTakeover = false
                 }
                 // Doubao uses the on-device speaker for replies, separate from streamed PCM.
@@ -4238,7 +4284,7 @@ public final class ClientSession {
             initialRequest = nil
         }
         decisionAudio.removeAll()
-        let interruptPlan = scope == .userInput && config.interruptsOnInput && (planning || seedResponding) && !takeoverPending
+        let interruptPlan = scope == .userInput && config.interruptsOnInput && (planning || seedResponding || qwenVoicePlaying) && !takeoverPending
         planning = false
         if scope == nil { overlay?.drawing.store.endDrawingRun() }
         overlay?.model.cancelPreview()  // nothing previewed runs after a stop
@@ -4312,6 +4358,8 @@ public final class ClientSession {
                     flushVoice()
                 } else {
                     ordinaryTakeover = true
+                    if live != nil, speakLive { voiceTakeoverFence = .takingOver }
+                    flushVoice()
                 }
             }
             let id = Envelope.newID()

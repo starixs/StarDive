@@ -268,6 +268,12 @@ private func collectOfficialAccessibilityText(_ view: NSView) -> [String] {
     store.removePersistentDomain(forName: suite)
     defer { store.removePersistentDomain(forName: suite) }
 
+    // Unset official defaults keep opt-in voice reply OFF.
+    let officialDefault = AppState(store: store, edition: .official)
+    #expect(!officialDefault.voiceOn)
+    #expect(!officialDefault.liveVoice)
+    #expect(!officialDefault.speechSettings.enabled)
+
     store.set(true, forKey: "seeFreefall")
     store.set(true, forKey: "drawingsVisible")
     store.set("zh", forKey: "voiceLanguage")
@@ -282,26 +288,32 @@ private func collectOfficialAccessibilityText(_ view: NSView) -> [String] {
     #expect(!official.letModelSeeFreefall)
     #expect(!official.drawingsVisible)
     #expect(official.voiceLanguage.isEmpty)
-    #expect(!official.voiceOn)
-    #expect(!official.liveVoice)
+    // Official edition supports opt-in dual-channel native voice replies (`voiceOn`/`liveVoice`),
+    // while keeping local macOS SystemSpeech (`speechSettings.enabled`) disabled.
+    #expect(official.voiceOn)
+    #expect(official.liveVoice)
     #expect(!official.speechSettings.enabled)
     #expect(official.speechModel.isEmpty)
     #expect(!official.voiceLocal)
     #expect(!official.brainArguments.contains("--stt"))
     #expect(!official.brainArguments.contains("--stt-language"))
 
-    // Official mutations are no-ops and never overwrite open-source UserDefaults.
+    // Official mutations for cut settings are no-ops and never overwrite open-source UserDefaults.
     official.letModelSeeFreefall = true
     official.drawingsVisible = true
     official.voiceLanguage = "en"
-    official.voiceOn = true
+    official.voiceOn = false
     #expect(!official.letModelSeeFreefall)
     #expect(!official.drawingsVisible)
     #expect(official.voiceLanguage.isEmpty)
     #expect(!official.voiceOn)
+    #expect(!official.liveVoice)
     #expect(store.bool(forKey: "seeFreefall"))
     #expect(store.bool(forKey: "drawingsVisible"))
     #expect(store.string(forKey: "voiceLanguage") == "zh")
+    official.voiceOn = true
+    #expect(official.voiceOn)
+    #expect(official.liveVoice)
     #expect(store.bool(forKey: "voiceOn"))
 
     func paneText<V: View>(_ content: V, height: CGFloat = 1400) -> [String] {
@@ -322,7 +334,9 @@ private func collectOfficialAccessibilityText(_ view: NSView) -> [String] {
 
     let officialVoice = paneText(SettingsView(state: official).voice)
     #expect(!officialVoice.contains { $0.contains(tr("口语语言", "Spoken language")) })
+    #expect(officialVoice.contains { $0.contains(tr("语音回复", "Voice replies")) })
     #expect(!officialVoice.contains { $0.contains(tr("朗读回复", "Speak replies")) })
+    #expect(!officialVoice.contains { $0.contains(tr("朗读方式", "Voice engine")) })
     #expect(!officialVoice.contains { $0.contains(tr("本机 Whisper", "local Whisper")) })
     #expect(!officialVoice.contains { $0.contains("SenseVoice") })
 

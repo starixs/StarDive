@@ -2008,20 +2008,27 @@ public struct MicrophoneAudioWatch: Equatable, Sendable {
     }
 }
 
-/// Main-queue adaptive playback echo canceller for 24 kHz mono live voice streams
-/// (aligned with Windows `LocalAec`: vDSP coarse delay search + multi-tap NLMS with
-/// double-talk protection; never gates the mic on playback time or volume alone).
+/// Adaptive playback echo canceller for 24 kHz mono live voice streams
+/// (aligned with Windows `LocalAec`: vDSP coarse delay search with lag hysteresis +
+/// vDSP-vectorized 256-tap NLMS with cold-start convergence latch and double-talk
+/// protection; never gates the mic on playback time or volume alone).
 struct PlaybackEcho {
     private let rate = 24_000.0
     private let history = 12_000 // half a second at 24 kHz
-    private let filterLen = 256  // ~10.7 ms adaptive FIR reverb tail around coarse lag
+    private let filterLen = 256  // ~10.7 ms adaptive FIR reverb tail around anchored lag
+    private let lagPreAnchor = 32
+    private let lagHysteresis = 128
     private var reference: [Double] = []
+    /// Chronological FIR weights (`weights[filterLen - 1]` = tap 0, `weights[0]` = tap `filterLen - 1`)
+    /// so each sample's dot product and NLMS update run as contiguous `vDSP` SIMD ops.
     private var weights: [Double] = []
+    private var lockedLag: Int? = nil
     private var end = 0.0
     private var farEnv = 0.0
     private var nearEnv = 0.0
     private var echoEnv = 0.0
     private var errEnv = 0.0
+    private var converged = false
 
     mutating func append(_ pcm: Data, at now: Double) {
         guard pcm.count.isMultiple(of: 2) else { return }
@@ -2031,6 +2038,12 @@ struct PlaybackEcho {
             if gap >= history {
                 reference.removeAll()
                 weights.removeAll(keepingCapacity: true)
+                lockedLag = nil
+                farEnv = 0
+                nearEnv = 0
+                echoEnv = 0
+                errEnv = 0
+                converged = false
             } else {
                 reference.append(contentsOf: repeatElement(0, count: gap))
             }
@@ -2057,7 +2070,8 @@ struct PlaybackEcho {
         // buffering). Exclude audio queued for playback after capture.
         let played = reference.count - Int((end - time) * rate)
         reference.removeFirst(min(reference.count, max(0, played - history)))
-        let available = min(played, history, reference.count)
+        let currentPlayed = reference.count - Int((end - time) * rate)
+        let available = min(currentPlayed, history, reference.count)
         let n = pcm.count / 2
         guard pcm.count.isMultiple(of: 2), (480...960).contains(n), available >= n else { return pcm }
         let mic = samples(pcm)
@@ -2092,45 +2106,103 @@ struct PlaybackEcho {
         }
 
         // 2. Adaptive multi-tap NLMS for reverberant room tails (35%–80% correlation) with
-        // double-talk freeze so overlapping user speech is never attenuated.
+        // anchored coarse-lag hysteresis, cold-start convergence latch, and double-talk freeze.
         guard bestExplained > energy * 0.35 else { return pcm }
+        let desiredOffset = min(available - n, match.offset + lagPreAnchor)
+        let desiredLag = currentPlayed - desiredOffset
+        if let existing = lockedLag {
+            if abs(desiredLag - existing) > lagHysteresis {
+                lockedLag = desiredLag
+                weights = [Double](repeating: 0, count: filterLen)
+                converged = false
+            }
+        } else {
+            lockedLag = desiredLag
+            weights = [Double](repeating: 0, count: filterLen)
+            converged = false
+        }
+        var nlmsOffset = currentPlayed - (lockedLag ?? desiredLag)
+        if nlmsOffset < 0 || nlmsOffset + n > available {
+            lockedLag = desiredLag
+            nlmsOffset = desiredOffset
+            weights = [Double](repeating: 0, count: filterLen)
+            converged = false
+        }
         if weights.count != filterLen {
             weights = [Double](repeating: 0, count: filterLen)
+            converged = false
         }
-        let mu = 0.30
-        let eps = 1e-4
-        let scale = 1.0 / 32768.0
-        var out = [Int16](repeating: 0, count: n)
-        for k in 0..<n {
-            let d = mic[k] * scale
-            let refIdx = match.offset + k
-            let x0 = reference[refIdx] * scale
-            farEnv = 0.995 * farEnv + 0.005 * (x0 * x0)
-            nearEnv = 0.995 * nearEnv + 0.005 * (d * d)
 
-            let taps = min(filterLen, refIdx + 1)
-            var y = 0.0
-            var norm = eps
-            for t in 0..<taps {
-                let xv = reference[refIdx - t] * scale
-                y += weights[t] * xv
-                norm += xv * xv
+        let sliceStart = max(0, nlmsOffset - (filterLen - 1))
+        let sliceEnd = nlmsOffset + n
+        let sliceCount = sliceEnd - sliceStart
+        var scale = 1.0 / 32768.0
+        var refScaled = [Double](repeating: 0, count: sliceCount)
+        reference.withUnsafeBufferPointer { rBuf in
+            if let rBase = rBuf.baseAddress {
+                vDSP_vsmulD(rBase.advanced(by: sliceStart), 1, &scale, &refScaled, 1, vDSP_Length(sliceCount))
             }
-            let err = d - y
-            echoEnv = 0.995 * echoEnv + 0.005 * (y * y)
-            errEnv = 0.995 * errEnv + 0.005 * (err * err)
+        }
 
-            let nearLouder = nearEnv > 4.0 * max(farEnv, 1e-5)
-            let doubleTalk = echoEnv > 1e-5 && errEnv > 2.2 * echoEnv && errEnv > 1e-4
-            if !nearLouder && !doubleTalk {
-                let step = (mu * err) / norm
-                for t in 0..<taps {
-                    let xv = reference[refIdx - t] * scale
-                    weights[t] = min(4.0, max(-4.0, weights[t] * 0.999995 + step * xv))
+        let eps = 1e-4
+        let flen = filterLen
+        var decay = 0.999995
+        var clipLo = -4.0
+        var clipHi = 4.0
+        var curFarEnv = farEnv
+        var curNearEnv = nearEnv
+        var curEchoEnv = echoEnv
+        var curErrEnv = errEnv
+        var isConverged = converged
+        var out = [Int16](repeating: 0, count: n)
+        refScaled.withUnsafeBufferPointer { rBuf in
+            weights.withUnsafeMutableBufferPointer { wBuf in
+                guard let rBase = rBuf.baseAddress, let wBase = wBuf.baseAddress else { return }
+                for k in 0..<n {
+                    let d = mic[k] * scale
+                    let localEnd = (nlmsOffset + k) - sliceStart
+                    let x0 = rBase[localEnd]
+                    curFarEnv = 0.995 * curFarEnv + 0.005 * (x0 * x0)
+                    curNearEnv = 0.995 * curNearEnv + 0.005 * (d * d)
+
+                    let taps = min(flen, localEnd + 1)
+                    let localStart = localEnd - (taps - 1)
+                    let wStart = flen - taps
+                    let rSeg = rBase.advanced(by: localStart)
+                    let wSeg = wBase.advanced(by: wStart)
+                    let len = vDSP_Length(taps)
+
+                    var y = 0.0
+                    vDSP_dotprD(rSeg, 1, wSeg, 1, &y, len)
+                    var segEnergy = 0.0
+                    vDSP_svesqD(rSeg, 1, &segEnergy, len)
+                    let norm = eps + segEnergy
+
+                    let err = d - y
+                    curEchoEnv = 0.995 * curEchoEnv + 0.005 * (y * y)
+                    curErrEnv = 0.995 * curErrEnv + 0.005 * (err * err)
+                    if !isConverged && curEchoEnv > 1e-5 && curErrEnv < 0.35 * curEchoEnv {
+                        isConverged = true
+                    }
+
+                    let nearLouder = curNearEnv > 4.0 * max(curFarEnv, 1e-5)
+                    let doubleTalk = isConverged && curEchoEnv > 1e-5 && curErrEnv > 2.2 * curEchoEnv && curErrEnv > 1e-4
+                    if !nearLouder && !doubleTalk {
+                        let mu = isConverged ? 0.15 : 0.35
+                        var step = (mu * err) / norm
+                        vDSP_vsmulD(wSeg, 1, &decay, wSeg, 1, len)
+                        vDSP_vsmaD(rSeg, 1, &step, wSeg, 1, wSeg, 1, len)
+                        vDSP_vclipD(wSeg, 1, &clipLo, &clipHi, wSeg, 1, len)
+                    }
+                    out[k] = Int16(clamping: Int((err * 32768.0).rounded()))
                 }
             }
-            out[k] = Int16(clamping: Int((err * 32768.0).rounded()))
         }
+        farEnv = curFarEnv
+        nearEnv = curNearEnv
+        echoEnv = curEchoEnv
+        errEnv = curErrEnv
+        converged = isConverged
         return PCMChunker.littleEndian(out)
     }
 }

@@ -567,6 +567,60 @@
           "clients/windows-app/tests/gateway_live.cjs"
         ]
       }
+    },
+    {
+      "id": "CAP-VOICE-01",
+      "area": "ux",
+      "rule": "R-PROD-22",
+      "summary": "Opt-in dual-channel Qwen voice replies (default OFF across Official & Open-Source on both macOS and Windows; STARDIVE_QWEN_NATIVE_AUDIO=1 default kill-switch; Corner Answer text cards preserved and local OS/WebView TTS disabled during StarDive Qwen Live), post-gate opening acknowledgements with fast-task unstarted-ack cancellation, locked interrupt socket rebuild, interruption-fenced physical takeover voice muting (including post-task tail audio), adaptive playback AEC (vDSP NLMS with convergence latch and lag hysteresis on macOS; LocalAec + 120 s burst-safe playback queue on Windows), and synced agent.trace voice_out/voice_flush diagnostic allowlist.",
+      "brain": {
+        "code": [
+          "src/freefall/live/qwen_voice_channel.py",
+          "src/freefall/live/qwen_direct.py",
+          "src/freefall/agent_trace.py"
+        ],
+        "tests": [
+          "tests/test_qwen_dual_channel_voice.py",
+          "tests/test_fastbrain_f0_contract.py",
+          "tests/test_agent_trace.py"
+        ]
+      },
+      "macos": {
+        "status": "implemented",
+        "code": [
+          "app/Sources/FreefallCore/BrainLaunch.swift",
+          "app/Sources/FreefallCore/DiagnosticReport.swift",
+          "app/Sources/FreefallClient/ClientSession.swift",
+          "app/Sources/FreefallClient/Audio.swift",
+          "app/Sources/FreefallApp/AppState.swift",
+          "app/Sources/FreefallApp/SettingsVoice.swift"
+        ],
+        "tests": [
+          "app/Tests/FreefallCoreTests/BrainLaunchTests.swift",
+          "app/Tests/FreefallCoreTests/RunLogReportTests.swift",
+          "app/Tests/FreefallClientTests/HeadlessLiveTests.swift",
+          "app/Tests/FreefallClientTests/PlanningTakeoverTests.swift",
+          "app/Tests/FreefallAppTests/OfficialEditionAppTests.swift"
+        ]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": [
+          "clients/core/src/session.rs",
+          "clients/windows/src/audio.rs",
+          "clients/windows/src/win/audio.rs",
+          "clients/windows-app/src-tauri/src/brain_manager.rs",
+          "clients/windows-app/src-tauri/src/session_host.rs",
+          "clients/windows-app/ui/app.js",
+          "clients/windows-app/ui/index.html"
+        ],
+        "tests": [
+          "clients/core/src/session.rs",
+          "clients/windows/src/audio.rs",
+          "clients/windows-app/src-tauri/src/brain_manager.rs",
+          "clients/windows-app/tests/compose.cjs"
+        ]
+      }
     }
   ]
 }

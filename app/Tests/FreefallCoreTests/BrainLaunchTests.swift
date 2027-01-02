@@ -102,6 +102,21 @@ import Testing
         #expect(env["FREEFALL_DEXTER_KEY"] == "own-server" && env["FREEFALL_PROVIDER"] == "ollama:m")
         #expect(env["FREEFALL_APP_KEYS"] == "OPENROUTER_API_KEY")
         #expect(env["FREEFALL_EXIT_WITH_APP"] == "1" && env["PYTHONUNBUFFERED"] == "1" && env["PATH"] == "/usr/bin")
+        #expect(env["STARDIVE_QWEN_NATIVE_AUDIO"] == "1")
+        let disabled = BrainLaunch.childEnvironment(
+            base: base,
+            keys: [:],
+            extraEnv: ["STARDIVE_QWEN_NATIVE_AUDIO": "0"],
+            edition: .official
+        )
+        #expect(disabled["STARDIVE_QWEN_NATIVE_AUDIO"] == "0")
+        let officialDefault = BrainLaunch.childEnvironment(
+            base: ["PATH": "/usr/bin", "STARDIVE_QWEN_NATIVE_AUDIO": "0"],
+            keys: [:],
+            providerSpec: "raixis:doubao-seed-2-2-turbo",
+            edition: .official
+        )
+        #expect(officialDefault["STARDIVE_QWEN_NATIVE_AUDIO"] == "1")
         #expect(BrainLaunch.childEnvironment(base: [:], keys: [:])["FREEFALL_APP_KEYS"] == "")
         // Every Keychain account is a key name that is stripped when inherited.
         #expect(BrainLaunch.keyAccounts.allSatisfy { BrainLaunch.isInheritedAPIKeyEnv($0) })

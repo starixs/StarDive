@@ -263,16 +263,28 @@ extension SettingsView {
                 }
             }
         }
-        if !isOfficial {
+        if isOfficial {
+            officialVoiceReplies
+        } else {
             SpeechRecognitionSection(state: state)
             spokenReplies
         }
     }
 
+    var officialVoiceReplies: some View {
+        PreferenceGroup(tr("语音回复", "Voice replies"), icon: "speaker.wave.2") {
+            Toggle(tr("语音回复", "Voice replies"), isOn: $state.voiceOn)
+            PreferenceHint(tr(
+                "开启后，连续语音时同时显示文字并语音回复；关闭后仅显示文字。通话前开启生效，通话中关闭会立即静音。",
+                "When on, hands-free voice replies with both text and speech. When off, replies appear as text only. Turn on before a call; turning off mid-call mutes immediately."
+            ))
+        }
+    }
+
     var cloudSpeechNote: String {
         if state.hostedStarDive {
-            return tr("千问实时语音的回复在小岛显示。下方朗读设置仅适用于其他回复。",
-                      "Qwen Live shows replies in the island. Read-aloud settings apply only to other replies.")
+            return tr("开启后，千问实时语音在显示文字的同时播报语音回复；下方朗读设置仅适用于其他回复。",
+                      "When on, Qwen Live plays spoken replies alongside text. Read-aloud settings below apply only to other replies.")
         }
         if state.usesSeedRealtime {
             return tr("实时会话播放豆包语音原声。下方设置仅用于其他回复。",

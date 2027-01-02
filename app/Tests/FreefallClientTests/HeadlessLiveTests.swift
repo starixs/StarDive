@@ -304,34 +304,55 @@ extension HeadlessLiveTests {
     }
 
     @Test(arguments: [LiveProviders.qwenDirect, LiveProviders.raixisStarDive, "qwen-direct:custom-fast"])
-    func fastBrainLocksAudioInOnlyForBothDirectAndHosted(provider: String) throws {
+    func fastBrainDefaultsAudioInOnlyAndSupportsOptInDualChannelVoice(provider: String) throws {
         final class Output: LiveVoiceOutput {
             var queued: [Data] = []
             func play(_ pcm: Data) { queued.append(pcm) }
             func flush() { queued.removeAll() }
         }
-        let s = session(sendsMicrophone: true)
-        let output = Output()
-        let speech = FakeSpeech()
-        s.voice = output
-        s.speaker = speech
-        s.speakLive = true
-        var sent: [Envelope] = []
-        s.connection.sentTap = { sent.append($0) }
+        // 1) Default (speakLive == false): sends speak: false, drops .voice frames, keeps local TTS silent.
+        let sOff = session(sendsMicrophone: true)
+        let outputOff = Output()
+        let speechOff = FakeSpeech()
+        sOff.voice = outputOff
+        sOff.speaker = speechOff
+        var sentOff: [Envelope] = []
+        sOff.connection.sentTap = { sentOff.append($0) }
 
-        s.startLive(provider: provider)
-        let start = try #require(sent.first { $0.type == EventType.liveStart }).payload(LiveStart.self)
-        #expect(start.provider == provider)
-        #expect(start.speak == false)
+        sOff.startLive(provider: provider)
+        let startOff = try #require(sentOff.first { $0.type == EventType.liveStart }).payload(LiveStart.self)
+        #expect(startOff.provider == provider)
+        #expect(startOff.speak == false)
 
-        s.handle(Envelope(type: EventType.liveState, ts: 1, data: ["on": true, "provider": .string(provider)]))
+        sOff.handle(Envelope(type: EventType.liveState, ts: 1, data: ["on": true, "provider": .string(provider)]))
         let frame = MediaFrame(kind: .voice, ts: 1, seq: 1, payload: PCMChunker.littleEndian(Array(0..<480)))
-        s.receiveMedia(frame)
-        #expect(output.queued.isEmpty)
+        sOff.receiveMedia(frame)
+        #expect(outputOff.queued.isEmpty)
+        sOff.say("fast-brain subtitle only")
+        #expect(speechOff.spoken.isEmpty)
+        sOff.stopLive()
 
-        s.say("fast-brain subtitle only")
-        #expect(speech.spoken.isEmpty)
-        s.stopLive()
+        // 2) Opt-in (speakLive == true): sends speak: true, plays native .voice PCM, keeps local TTS silent.
+        let sOn = session(sendsMicrophone: true)
+        let outputOn = Output()
+        let speechOn = FakeSpeech()
+        sOn.voice = outputOn
+        sOn.speaker = speechOn
+        sOn.speakLive = true
+        var sentOn: [Envelope] = []
+        sOn.connection.sentTap = { sentOn.append($0) }
+
+        sOn.startLive(provider: provider)
+        let startOn = try #require(sentOn.first { $0.type == EventType.liveStart }).payload(LiveStart.self)
+        #expect(startOn.provider == provider)
+        #expect(startOn.speak == true)
+
+        sOn.handle(Envelope(type: EventType.liveState, ts: 1, data: ["on": true, "provider": .string(provider)]))
+        sOn.receiveMedia(frame)
+        #expect(outputOn.queued == [frame.payload])
+        sOn.say("fast-brain subtitle only")
+        #expect(speechOn.spoken.isEmpty)
+        sOn.stopLive()
     }
 
     @Test func playbackEchoSubtracts20msPackets() {
@@ -344,6 +365,60 @@ extension HeadlessLiveTests {
         let residual = result.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
         #expect(residual.count == quiet.count)
         #expect(zip(residual, quiet).allSatisfy { abs(Int($0) - Int($1)) < 20 })
+    }
+
+    @Test func playbackEchoConvergesOnMultiTapReverbAndResetsAfterLongGap() {
+        var filter = PlaybackEcho()
+        let packetLen = 480
+        let totalPackets = 25
+        let totalSamples = packetLen * totalPackets
+        // Broadband pseudo-noise far-end signal so multi-tap reverb enters the 35%–80% NLMS branch.
+        var state: UInt64 = 0x1234_5678_9ABC_DEF0
+        let far: [Double] = (0..<totalSamples).map { _ in
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            let u = Double((state >> 33) & 0x7FFF_FFFF) / Double(0x7FFF_FFFF)
+            return (u * 2.0 - 1.0) * 10_000.0
+        }
+        let lag = 600 // 25 ms acoustic delay
+        var earlyErrEnergy = 0.0
+        var lateErrEnergy = 0.0
+        var lateRawEnergy = 0.0
+        for p in 0..<totalPackets {
+            let start = p * packetLen
+            let t = 1.0 + Double(start) / 24_000.0
+            let farChunk = (start..<(start + packetLen)).map { Int16(clamping: Int(far[$0].rounded())) }
+            filter.append(PCMChunker.littleEndian(farChunk), at: t)
+            guard start >= lag + 120 else { continue }
+            var micChunk = [Int16](repeating: 0, count: packetLen)
+            var rawEnergy = 0.0
+            for k in 0..<packetLen {
+                let idx = start + k - lag
+                let e = 0.55 * far[idx] + 0.30 * far[idx - 42] + 0.18 * far[idx - 96]
+                rawEnergy += e * e
+                micChunk[k] = Int16(clamping: Int(e.rounded()))
+            }
+            let res = filter.subtract(from: PCMChunker.littleEndian(micChunk), capturedAt: t + Double(packetLen) / 24_000.0)
+            let residual = res.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
+            let errEnergy = residual.reduce(0.0) { $0 + Double($1) * Double($1) }
+            if p < 7 {
+                earlyErrEnergy += errEnergy
+            } else if p >= totalPackets - 5 {
+                lateErrEnergy += errEnergy
+                lateRawEnergy += rawEnergy
+            }
+        }
+        #expect(lateRawEnergy > 0)
+        #expect(lateErrEnergy < lateRawEnergy * 0.25)
+        #expect(lateErrEnergy < earlyErrEnergy)
+
+        // After a gap >= 0.5 s, history and envelopes reset cleanly without corrupting fresh playback.
+        let echo = (0..<480).map { Int16(6000 * sin(Double($0) * 0.1)) }
+        let quiet = (0..<480).map { Int16(500 * sin(Double($0) * 0.23)) }
+        filter.append(PCMChunker.littleEndian(echo), at: 10.0)
+        let mixed = PCMChunker.littleEndian(zip(echo, quiet).map(+))
+        let resAfterGap = filter.subtract(from: mixed, capturedAt: 10.08)
+        let residualAfterGap = resAfterGap.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
+        #expect(zip(residualAfterGap, quiet).allSatisfy { abs(Int($0) - Int($1)) < 20 })
     }
 
     @Test func wireCommandRespectsReadonlyModeAndElapsedCreditMs() throws {

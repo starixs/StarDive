@@ -592,3 +592,332 @@ def test_dual_channel_takeover_cancels_voice_channel_and_blocks_late_audio(monke
             await agent.close()
 
     asyncio.run(run())
+
+
+def test_dual_channel_interrupt_rebuilds_socket_and_prevents_stale_crosstalk_and_cancel_race():
+    class _StaleLeakingVoiceSocket(_FakeVoiceSocket):
+        def __init__(self, tag: str, **kw: Any) -> None:
+            super().__init__(**kw)
+            self.tag = tag
+
+        async def _emit_response(self, seq: int, prompt: str) -> None:
+            try:
+                if self.first_audio_delay_s > 0:
+                    await asyncio.sleep(self.first_audio_delay_s)
+                out_id = f"{self.tag}_a_{seq}"
+                resp_id = f"{self.tag}_r_{seq}"
+                self._incoming.put_nowait(json.dumps({"type": "response.created", "response": {"id": resp_id}}))
+                self._incoming.put_nowait(json.dumps({"type": "response.output_item.added", "item": {"id": out_id}}))
+                pcm = (b"\x11\x11" if self.tag == "old" else b"\x22\x22") * 480
+                b64 = base64.b64encode(pcm).decode("ascii")
+                self._incoming.put_nowait(
+                    json.dumps({"type": "response.audio.delta", "response_id": resp_id, "delta": b64})
+                )
+                spoken = "旧语音残余" if self.tag == "old" else "已停止"
+                self._incoming.put_nowait(
+                    json.dumps({"type": "response.audio_transcript.delta", "response_id": resp_id, "delta": spoken})
+                )
+                self._incoming.put_nowait(
+                    json.dumps(
+                        {
+                            "type": "response.done",
+                            "response": {
+                                "id": resp_id,
+                                "status": "completed",
+                                "output": [{"id": out_id}],
+                                "usage": {
+                                    "input_tokens": 760,
+                                    "output_tokens": 20,
+                                    "output_tokens_details": {"text_tokens": 5, "audio_tokens": 15},
+                                },
+                            },
+                        }
+                    )
+                )
+            except asyncio.CancelledError:
+                return
+
+    async def run():
+        sockets: list[_StaleLeakingVoiceSocket] = []
+
+        async def _dial():
+            tag = "old" if not sockets else f"new_{len(sockets)}"
+            sock = _StaleLeakingVoiceSocket(
+                tag,
+                first_audio_delay_s=0.15 if tag == "old" else 0.01,
+                chunk_delay_s=0.01,
+                chunks_per_turn=1,
+            )
+            sockets.append(sock)
+            return sock
+
+        emitted: list[bytes] = []
+        spoken_texts: list[str] = []
+
+        async def _emit(pcm: bytes) -> None:
+            emitted.append(pcm)
+
+        vc = QwenVoiceChannel(ws_factory=_dial, on_audio_delta=_emit, on_spoken_text=spoken_texts.append)
+        await vc.prewarm()
+        assert len(sockets) == 1
+        old_ws = sockets[0]
+
+        vc.begin_turn(1, goal_hint="帮我打开浏览器")
+        vc.notify_action_started(1, goal_hint="帮我打开浏览器", verb="open", target="浏览器")
+        await asyncio.sleep(0.02)
+        # Pre-seed stale audio/done in old_ws receive buffer to simulate in-flight crosstalk.
+        old_ws._incoming.put_nowait(
+            json.dumps(
+                {
+                    "type": "response.audio.delta",
+                    "response_id": "stale_r",
+                    "delta": base64.b64encode(b"\x99\x99" * 480).decode("ascii"),
+                }
+            )
+        )
+        # Interrupt mid-flight and immediately speak a follow-up utterance on the same tick.
+        vc.interrupt(reason="barge_in")
+        assert vc._ack_triggered is False
+        assert vc._ack_audio_started is False
+        vc.speak_reply(2, "已停止", kind="done", is_action_task=False)
+        await vc.wait_idle(timeout=3.0)
+        await vc.close()
+
+        assert old_ws.closed is True, "interrupt must close old WS instead of reusing a dirty socket"
+        assert len(sockets) == 2, f"expected fresh WS after interrupt, got {len(sockets)}"
+        new_ws = sockets[1]
+        assert new_ws.cancel_requests == 0, "stale response.cancel must never hit the rebuilt WS"
+        assert vc.stats.errors == 0
+        assert spoken_texts == ["已停止"], f"stale crosstalk leaked: {spoken_texts}"
+        assert emitted and all(chunk == b"\x22\x22" * 480 for chunk in emitted)
+
+    asyncio.run(run())
+
+
+def test_dual_channel_ignores_response_cancel_not_active_and_mismatched_response_id():
+    class _CancelRaceSocket(_FakeVoiceSocket):
+        async def send(self, raw: str | bytes) -> None:
+            ev = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+            if ev.get("type") == "response.cancel":
+                self.sent.append(ev)
+                self.cancel_requests += 1
+                if self._responder is not None and not self._responder.done():
+                    self._responder.cancel()
+                # Simulate Qwen returning response_cancel_not_active instead of response.done(cancelled).
+                self._incoming.put_nowait(
+                    json.dumps(
+                        {
+                            "type": "error",
+                            "error": {"code": "response_cancel_not_active", "message": "No active response"},
+                        }
+                    )
+                )
+                return
+            await super().send(raw)
+
+        async def _emit_response(self, seq: int, prompt: str) -> None:
+            try:
+                if self.first_audio_delay_s > 0:
+                    await asyncio.sleep(self.first_audio_delay_s)
+                resp_id = f"resp_{seq}"
+                out_id = f"a_{seq}"
+                self._incoming.put_nowait(json.dumps({"type": "response.created", "response": {"id": resp_id}}))
+                # Inject a mismatched stale response_id delta right before real audio!
+                self._incoming.put_nowait(
+                    json.dumps(
+                        {
+                            "type": "response.audio.delta",
+                            "response_id": "resp_stale_0",
+                            "delta": base64.b64encode(b"\x77\x77" * 480).decode("ascii"),
+                        }
+                    )
+                )
+                self._incoming.put_nowait(json.dumps({"type": "response.output_item.added", "item": {"id": out_id}}))
+                self._incoming.put_nowait(
+                    json.dumps(
+                        {
+                            "type": "response.audio.delta",
+                            "response_id": resp_id,
+                            "delta": base64.b64encode(b"\x33\x33" * 480).decode("ascii"),
+                        }
+                    )
+                )
+                self._incoming.put_nowait(
+                    json.dumps(
+                        {
+                            "type": "response.audio_transcript.delta",
+                            "response_id": resp_id,
+                            "delta": "已完成。",
+                        }
+                    )
+                )
+                self._incoming.put_nowait(
+                    json.dumps(
+                        {
+                            "type": "response.done",
+                            "response": {
+                                "id": resp_id,
+                                "status": "completed",
+                                "output": [{"id": out_id}],
+                                "usage": {
+                                    "input_tokens": 760,
+                                    "output_tokens": 18,
+                                    "output_tokens_details": {"text_tokens": 4, "audio_tokens": 14},
+                                },
+                            },
+                        }
+                    )
+                )
+            except asyncio.CancelledError:
+                return
+
+    async def run():
+        sock = _CancelRaceSocket(first_audio_delay_s=0.35, chunk_delay_s=0.01, chunks_per_turn=1)
+        emitted: list[bytes] = []
+        spoken: list[str] = []
+
+        async def _emit(pcm: bytes) -> None:
+            emitted.append(pcm)
+
+        vc = QwenVoiceChannel(
+            ws_factory=lambda: asyncio.sleep(0, result=sock),
+            on_audio_delta=_emit,
+            on_spoken_text=spoken.append,
+        )
+        await vc.prewarm()
+        vc.begin_turn(1, goal_hint="打开设置")
+        vc.notify_action_started(1, goal_hint="打开设置", verb="open", target="设置")
+        await asyncio.sleep(0.02)
+        sock.first_audio_delay_s = 0.01
+        vc.speak_reply(1, "已为您打开设置。", kind="done", is_action_task=True)
+        await vc.wait_idle(timeout=3.0)
+        await vc.close()
+
+        assert vc.stats.errors == 0
+        assert vc.stats.acks_cancelled_before_audio == 1
+        assert spoken == ["已完成。"]
+        assert emitted == [b"\x33\x33" * 480]
+
+    asyncio.run(run())
+
+
+def test_dual_channel_no_premature_ack_when_blocked_by_readonly_or_confirm_gate(monkeypatch):
+    monkeypatch.setattr(raixis_auth, "is_official_build", lambda: False)
+
+    class _ConfirmGateClientWS(_FakeClientWS):
+        async def send(self, raw) -> None:
+            if isinstance(raw, (bytes, bytearray)):
+                self.media.append((raw[0], bytes(raw[13:])))
+                return
+            msg = json.loads(raw)
+            self.events.append(msg)
+            if msg.get("type") == "computer.commands" and self._holder and self._holder[0] is not None:
+                s = self._holder[0]
+                for item in (msg.get("data") or {}).get("cmds") or []:
+                    s.resolve(
+                        item["cmd_id"],
+                        {
+                            "ok": False,
+                            "error": "local_ax_guard_confirm",
+                            "observed": {
+                                "via": "none",
+                                "confirm_token": "tok_send_1",
+                                "confirm_summary": "点击「发送」按钮",
+                            },
+                        },
+                    )
+
+    async def run():
+        # 1) Readonly request: model attempts a mutating click, blocked by readonly gate -> ZERO opening ack.
+        holder: list[Session | None] = [None]
+        s1, _ = _make_session(holder, monkeypatch)
+        vc1 = QwenVoiceChannel(ws_factory=lambda: asyncio.sleep(0, result=_FakeVoiceSocket()))
+        exec1 = _ScriptedExecAdapter(["click 200 200\n", "done 屏幕上显示了设置页。\n"])
+        agent1 = s1.live = QwenDirectLiveAgent(
+            s1,
+            adapter=exec1,
+            speak=True,
+            native_audio_out=True,
+            voice_channel=vc1,
+            stream_dsl_deltas=False,
+        )
+        await agent1.start()
+        try:
+            await agent1._run_utterance(bytes(640), local_transcript="帮我看看屏幕上有什么，不要点")
+            await vc1.wait_idle(timeout=3.0)
+            assert vc1.stats.acks_triggered == 0, "readonly-blocked action must never trigger opening ack"
+            assert agent1._active_voice_turn_had_action is False
+            assert vc1.stats.qa_spoken == 1
+        finally:
+            await agent1.close()
+
+        # 2) Confirmation gate (local_ax_guard_confirm): blocked before execution -> ZERO opening ack.
+        import brain_host
+
+        brain_host.as_brain_host(monkeypatch, "windows")
+        holder2: list[Session | None] = [None]
+        ws2 = _ConfirmGateClientWS(holder2)
+        s2 = holder2[0] = Session(Config(provider="fake:scripted", decider="local", stt="none"), ws2)
+        s2.owner = True
+        s2.owner_proof = "test-proof"
+        s2.local = False
+        s2.consent = True
+        s2.mode = "drive"
+        s2.modes.add("drive")
+        s2.platform = "windows"
+        s2.capabilities.update({"seed.direct", "input.open_app", "input.local_confirm"})
+        s2.media(HEADER.pack(1, 1.0, 1) + _jpeg())
+        vc2 = QwenVoiceChannel(ws_factory=lambda: asyncio.sleep(0, result=_FakeVoiceSocket()))
+        exec2 = _ScriptedExecAdapter(["click 300 300\n"])
+        agent2 = s2.live = QwenDirectLiveAgent(
+            s2,
+            adapter=exec2,
+            speak=True,
+            native_audio_out=True,
+            voice_channel=vc2,
+            stream_dsl_deltas=False,
+        )
+        await agent2.start()
+        try:
+            await agent2._run_utterance(bytes(640), local_transcript="帮我点发送")
+            await vc2.wait_idle(timeout=3.0)
+            assert vc2.stats.acks_triggered == 0, "confirm-gated action must never trigger opening ack"
+            assert agent2._active_voice_turn_had_action is False
+        finally:
+            await agent2.close()
+
+        # 3) Fast allowed action: passes gate, triggers ack, but finishes before ack audio -> cancels ack cleanly.
+        holder3: list[Session | None] = [None]
+        s3, ws3 = _make_session(holder3, monkeypatch, cmd_delay_s=0.01)
+        slow_ack_ws = _FakeVoiceSocket(first_audio_delay_s=0.35, chunk_delay_s=0.01, chunks_per_turn=1)
+        vc3 = QwenVoiceChannel(ws_factory=lambda: asyncio.sleep(0, result=slow_ack_ws))
+        exec3 = _ScriptedExecAdapter(["click 200 200\n", "done 已为您点开了。\n"], step_delay_s=0.01)
+        agent3 = s3.live = QwenDirectLiveAgent(
+            s3,
+            adapter=exec3,
+            speak=True,
+            native_audio_out=True,
+            voice_channel=vc3,
+            stream_dsl_deltas=False,
+            heartbeat_s=0.05,
+        )
+        await agent3.start()
+        try:
+            await agent3._run_utterance(bytes(640), local_transcript="帮我点开这个按钮")
+            await vc3.wait_idle(timeout=3.0)
+            assert vc3.stats.acks_triggered == 1
+            assert vc3.stats.acks_cancelled_before_audio == 1
+            assert vc3.stats.completions_spoken == 1
+            # Agent-active live.activity carries monotonic epoch for client takeover fencing.
+            agent_act = [
+                e
+                for e in ws3.events
+                if e.get("type") == "live.activity"
+                and (e.get("data") or {}).get("who") == "agent"
+                and (e.get("data") or {}).get("active") is True
+            ]
+            assert agent_act and isinstance((agent_act[0].get("data") or {}).get("epoch"), int)
+        finally:
+            await agent3.close()
+
+    asyncio.run(run())

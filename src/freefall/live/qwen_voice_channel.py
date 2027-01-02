@@ -205,6 +205,8 @@ class QwenVoiceChannel:
         self._in_flight_response = False
         self._cancel_ack_event: asyncio.Event | None = None
         self._stale_cancel_dones: int = 0
+        self._ws_dirty = False
+        self._retire_tasks: set[asyncio.Task[None]] = set()
 
     async def _dial_socket(self) -> Any:
         if self._ws_factory is not None:
@@ -272,11 +274,38 @@ class QwenVoiceChannel:
             self._tracked_item_ids.clear()
             return ws
 
+    async def _close_detached_ws(self, ws: Any, *, send_cancel: bool = False) -> None:
+        if send_cancel:
+            with suppress(Exception):
+                await asyncio.wait_for(ws.send(json.dumps({"type": "response.cancel"})), timeout=0.2)
+        with suppress(Exception):
+            await ws_close_bounded(ws, timeout_s=0.5)
+
+    async def _drop_ws_locked(self, *, expected_ws: Any | None = None, send_cancel: bool = False) -> None:
+        """Close and detach `self._ws` while holding `_ws_io_lock`."""
+        ws = self._ws
+        if expected_ws is not None and ws is not expected_ws:
+            return
+        self._ws = None
+        self._tracked_item_ids.clear()
+        self._in_flight_response = False
+        self._stale_cancel_dones = 0
+        self._ws_dirty = False
+        if ws is not None:
+            await self._close_detached_ws(ws, send_cancel=send_cancel)
+
+    async def _retire_dirty_ws(self, dirty_ws: Any, *, send_cancel: bool = False) -> None:
+        async with self._ws_io_lock:
+            await self._drop_ws_locked(expected_ws=dirty_ws, send_cancel=send_cancel)
+
     async def prewarm(self) -> bool:
         if self._closed:
             return False
         try:
-            await self._ensure_connected()
+            async with self._ws_io_lock:
+                if self._ws_dirty:
+                    await self._drop_ws_locked(send_cancel=self._in_flight_response)
+                await self._ensure_connected()
             return True
         except Exception as exc:
             self.stats.errors += 1
@@ -288,6 +317,7 @@ class QwenVoiceChannel:
             task.cancel()
 
     async def _send_response_cancel(self) -> None:
+        """Send `response.cancel` — callers MUST hold `_ws_io_lock`."""
         ws = self._ws
         if ws is None or not self._in_flight_response:
             return
@@ -398,14 +428,15 @@ class QwenVoiceChannel:
         ack_task = self._ack_task
         if self._ack_triggered and ack_task is not None and not ack_task.done():
             if not self._ack_audio_started:
-                # Ultra-fast task finished before opening ack emitted any audio: cancel ack cleanly.
+                # Ultra-fast task finished before opening ack emitted any audio: signal ack_task
+                # to cancel inside `_ws_io_lock` without racing `ws.send` from outside the lock.
                 self.stats.acks_cancelled_before_audio += 1
                 if self._cancel_ack_event is not None:
                     self._cancel_ack_event.set()
-                await self._send_response_cancel()
                 with suppress(asyncio.TimeoutError, Exception, asyncio.CancelledError):
                     await asyncio.wait_for(self._ack_finished.wait(), timeout=0.6)
                 if not ack_task.done():
+                    self._ws_dirty = True
                     ack_task.cancel()
                     with suppress(Exception, asyncio.CancelledError):
                         await ack_task
@@ -460,126 +491,216 @@ class QwenVoiceChannel:
         aborted_early = False
         try:
             async with self._ws_io_lock:
+                if self._ws_dirty:
+                    await self._drop_ws_locked(send_cancel=self._in_flight_response)
                 if self._closed or epoch != self._epoch or (cancel_event is not None and cancel_event.is_set()):
                     return
-                ws = await self._ensure_connected()
-                await self._prune_tracked_items(ws)
-                await ws.send(
-                    json.dumps(
-                        {
-                            "type": "conversation.item.create",
-                            "item": {
-                                "type": "message",
-                                "role": "user",
-                                "content": [{"type": "input_text", "text": prompt}],
-                            },
-                        }
+                try:
+                    ws = await self._ensure_connected()
+                    await self._prune_tracked_items(ws)
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "conversation.item.create",
+                                "item": {
+                                    "type": "message",
+                                    "role": "user",
+                                    "content": [{"type": "input_text", "text": prompt}],
+                                },
+                            }
+                        )
                     )
-                )
-                self._in_flight_response = True
-                await ws.send(json.dumps({"type": "response.create"}))
+                    self._in_flight_response = True
+                    await ws.send(json.dumps({"type": "response.create"}))
 
-                deadline = time.monotonic() + self.timeout_s
-                while True:
-                    if self._closed or epoch != self._epoch:
-                        await self._send_response_cancel()
-                        return
-                    if cancel_event is not None and cancel_event.is_set():
-                        aborted_early = True
-                        await self._send_response_cancel()
-                    rem = deadline - time.monotonic()
-                    if rem <= 0:
-                        raise TimeoutError("voice channel response timeout")
-                    raw = await asyncio.wait_for(ws.recv(), timeout=rem)
-                    if isinstance(raw, bytes):
-                        raw = raw.decode("utf-8", errors="ignore")
-                    ev = json.loads(raw)
-                    et = ev.get("type", "")
-                    if et == "conversation.item.created":
-                        iid = str((ev.get("item") or {}).get("id") or "")
-                        if iid:
-                            self._tracked_item_ids.append(iid)
-                    elif et == "response.output_item.added":
-                        iid = str((ev.get("item") or {}).get("id") or "")
-                        if iid:
-                            self._tracked_item_ids.append(iid)
-                    elif et in ("response.audio.delta", "response.output_audio.delta"):
-                        if aborted_early or (cancel_event is not None and cancel_event.is_set()):
-                            continue
+                    active_response_id = ""
+                    cancel_sent = False
+                    deadline = time.monotonic() + self.timeout_s
+                    while True:
                         if self._closed or epoch != self._epoch:
+                            await self._drop_ws_locked(send_cancel=self._in_flight_response)
+                            return
+                        if cancel_event is not None and cancel_event.is_set() and not cancel_sent:
+                            aborted_early = True
+                            cancel_sent = True
                             await self._send_response_cancel()
-                            return
-                        b64 = ev.get("delta") or ""
-                        if b64:
-                            pcm = base64.b64decode(b64)
-                            if pcm_carry:
-                                pcm = pcm_carry + pcm
-                                pcm_carry = b""
-                            if len(pcm) & 1:
-                                pcm_carry = pcm[-1:]
-                                pcm = pcm[:-1]
-                            if pcm:
-                                if first_audio_ms is None:
-                                    first_audio_ms = (time.monotonic() - t0) * 1000.0
-                                if is_ack:
-                                    self._ack_audio_started = True
-                                frames += 1
-                                audio_bytes += len(pcm)
-                                if self.on_audio_delta is not None:
-                                    res = self.on_audio_delta(pcm)
-                                    if inspect.isawaitable(res):
-                                        await res
-                    elif et in ("response.audio_transcript.delta", "response.output_audio_transcript.delta"):
-                        if aborted_early or (cancel_event is not None and cancel_event.is_set()):
-                            continue
-                        delta = str(ev.get("delta") or "")
-                        if delta:
-                            spoken_parts.append(delta)
-                            if self.on_spoken_text is not None:
-                                self.on_spoken_text(delta)
-                    elif et in ("response.audio_transcript.done", "response.output_audio_transcript.done"):
-                        if aborted_early or (cancel_event is not None and cancel_event.is_set()):
-                            continue
-                        if not spoken_parts:
-                            final_tr = str(ev.get("transcript") or ev.get("text") or "")
-                            if final_tr:
-                                spoken_parts.append(final_tr)
+                            deadline = min(deadline, time.monotonic() + 0.5)
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            if aborted_early:
+                                await self._drop_ws_locked(send_cancel=False)
+                                return
+                            raise TimeoutError("voice channel response timeout")
+                        if cancel_event is not None and not cancel_sent:
+                            recv_task = asyncio.create_task(ws.recv())
+                            cancel_task = asyncio.create_task(cancel_event.wait())
+                            try:
+                                done, pending = await asyncio.wait(
+                                    (recv_task, cancel_task),
+                                    timeout=rem,
+                                    return_when=asyncio.FIRST_COMPLETED,
+                                )
+                                for p in pending:
+                                    p.cancel()
+                                if pending:
+                                    await asyncio.gather(*pending, return_exceptions=True)
+                                if not done:
+                                    raise TimeoutError("voice channel response timeout")
+                                if cancel_task in done and recv_task not in done:
+                                    aborted_early = True
+                                    cancel_sent = True
+                                    await self._send_response_cancel()
+                                    deadline = min(deadline, time.monotonic() + 0.5)
+                                    continue
+                                raw = recv_task.result()
+                            except BaseException:
+                                for t in (recv_task, cancel_task):
+                                    if not t.done():
+                                        t.cancel()
+                                with suppress(Exception, asyncio.CancelledError):
+                                    await asyncio.gather(recv_task, cancel_task, return_exceptions=True)
+                                raise
+                        else:
+                            try:
+                                raw = await asyncio.wait_for(ws.recv(), timeout=rem)
+                            except TimeoutError:
+                                if aborted_early:
+                                    await self._drop_ws_locked(send_cancel=False)
+                                    return
+                                raise
+                        if isinstance(raw, bytes):
+                            raw = raw.decode("utf-8", errors="ignore")
+                        ev = json.loads(raw)
+                        et = ev.get("type", "")
+                        if et == "response.created":
+                            rid = str((ev.get("response") or {}).get("id") or "")
+                            if rid:
+                                active_response_id = rid
+                        elif et == "conversation.item.created":
+                            iid = str((ev.get("item") or {}).get("id") or "")
+                            if iid:
+                                self._tracked_item_ids.append(iid)
+                        elif et == "response.output_item.added":
+                            iid = str((ev.get("item") or {}).get("id") or "")
+                            if iid:
+                                self._tracked_item_ids.append(iid)
+                        elif et in ("response.audio.delta", "response.output_audio.delta"):
+                            ev_rid = str(ev.get("response_id") or "")
+                            if active_response_id and ev_rid and ev_rid != active_response_id:
+                                continue
+                            if aborted_early or (cancel_event is not None and cancel_event.is_set()):
+                                continue
+                            if self._closed or epoch != self._epoch:
+                                await self._drop_ws_locked(send_cancel=self._in_flight_response)
+                                return
+                            b64 = ev.get("delta") or ""
+                            if b64:
+                                pcm = base64.b64decode(b64)
+                                if pcm_carry:
+                                    pcm = pcm_carry + pcm
+                                    pcm_carry = b""
+                                if len(pcm) & 1:
+                                    pcm_carry = pcm[-1:]
+                                    pcm = pcm[:-1]
+                                if pcm:
+                                    if first_audio_ms is None:
+                                        first_audio_ms = (time.monotonic() - t0) * 1000.0
+                                    if is_ack:
+                                        self._ack_audio_started = True
+                                    frames += 1
+                                    audio_bytes += len(pcm)
+                                    if self.on_audio_delta is not None:
+                                        res = self.on_audio_delta(pcm)
+                                        if inspect.isawaitable(res):
+                                            await res
+                        elif et in ("response.audio_transcript.delta", "response.output_audio_transcript.delta"):
+                            ev_rid = str(ev.get("response_id") or "")
+                            if active_response_id and ev_rid and ev_rid != active_response_id:
+                                continue
+                            if aborted_early or (cancel_event is not None and cancel_event.is_set()):
+                                continue
+                            delta = str(ev.get("delta") or "")
+                            if delta:
+                                spoken_parts.append(delta)
                                 if self.on_spoken_text is not None:
-                                    self.on_spoken_text(final_tr)
-                    elif et == "response.done":
-                        resp = ev.get("response") or {}
-                        status = str(resp.get("status") or "")
-                        for out_item in resp.get("output") or ():
-                            if isinstance(out_item, dict) and out_item.get("id"):
-                                oid = str(out_item["id"])
-                                if oid not in self._tracked_item_ids:
-                                    self._tracked_item_ids.append(oid)
-                        if status in ("cancelled", "canceled") and not aborted_early and self._stale_cancel_dones > 0:
-                            self._stale_cancel_dones -= 1
-                            continue
-                        if status in ("cancelled", "canceled") and aborted_early and self._stale_cancel_dones > 0:
-                            self._stale_cancel_dones -= 1
-                        self._in_flight_response = False
-                        if aborted_early:
-                            return
-                        usage = resp.get("usage") or {}
-                        in_tok = int(usage.get("input_tokens") or 0)
-                        out_tok = int(usage.get("output_tokens") or 0)
-                        in_det = usage.get("input_tokens_details") or {}
-                        out_det = usage.get("output_tokens_details") or {}
-                        self.stats.calls += 1
-                        self.stats.input_tokens += in_tok
-                        self.stats.output_tokens += out_tok
-                        self.stats.cached_tokens += int(in_det.get("cached_tokens") or 0)
-                        self.stats.text_output_tokens += int(out_det.get("text_tokens") or 0)
-                        self.stats.audio_output_tokens += int(out_det.get("audio_tokens") or 0)
-                        break
-                    elif et == "error":
-                        self._in_flight_response = False
-                        code = (ev.get("error") or {}).get("code") if isinstance(ev.get("error"), dict) else "error"
-                        if code == "item_not_found":
-                            continue
-                        raise RuntimeError(f"voice_channel_error:{code}")
+                                    self.on_spoken_text(delta)
+                        elif et in ("response.audio_transcript.done", "response.output_audio_transcript.done"):
+                            ev_rid = str(ev.get("response_id") or "")
+                            if active_response_id and ev_rid and ev_rid != active_response_id:
+                                continue
+                            if aborted_early or (cancel_event is not None and cancel_event.is_set()):
+                                continue
+                            if not spoken_parts:
+                                final_tr = str(ev.get("transcript") or ev.get("text") or "")
+                                if final_tr:
+                                    spoken_parts.append(final_tr)
+                                    if self.on_spoken_text is not None:
+                                        self.on_spoken_text(final_tr)
+                        elif et == "response.done":
+                            resp = ev.get("response") or {}
+                            resp_id = str(resp.get("id") or "")
+                            if active_response_id and resp_id and resp_id != active_response_id:
+                                continue
+                            status = str(resp.get("status") or "")
+                            for out_item in resp.get("output") or ():
+                                if isinstance(out_item, dict) and out_item.get("id"):
+                                    oid = str(out_item["id"])
+                                    if oid not in self._tracked_item_ids:
+                                        self._tracked_item_ids.append(oid)
+                            if (
+                                status in ("cancelled", "canceled")
+                                and not aborted_early
+                                and self._stale_cancel_dones > 0
+                            ):
+                                self._stale_cancel_dones -= 1
+                                continue
+                            if status in ("cancelled", "canceled") and aborted_early and self._stale_cancel_dones > 0:
+                                self._stale_cancel_dones -= 1
+                            self._in_flight_response = False
+                            if aborted_early:
+                                return
+                            usage = resp.get("usage") or {}
+                            in_tok = int(usage.get("input_tokens") or 0)
+                            out_tok = int(usage.get("output_tokens") or 0)
+                            in_det = usage.get("input_tokens_details") or {}
+                            out_det = usage.get("output_tokens_details") or {}
+                            self.stats.calls += 1
+                            self.stats.input_tokens += in_tok
+                            self.stats.output_tokens += out_tok
+                            self.stats.cached_tokens += int(in_det.get("cached_tokens") or 0)
+                            self.stats.text_output_tokens += int(out_det.get("text_tokens") or 0)
+                            self.stats.audio_output_tokens += int(out_det.get("audio_tokens") or 0)
+                            break
+                        elif et == "error":
+                            code = (ev.get("error") or {}).get("code") if isinstance(ev.get("error"), dict) else "error"
+                            if code == "item_not_found":
+                                continue
+                            if code == "response_cancel_not_active":
+                                self._stale_cancel_dones = max(0, self._stale_cancel_dones - 1)
+                                if aborted_early:
+                                    self._in_flight_response = False
+                                    return
+                                continue
+                            self._in_flight_response = False
+                            raise RuntimeError(f"voice_channel_error:{code}")
+                except asyncio.CancelledError:
+                    was_in_flight = self._in_flight_response
+                    ws_drop = self._ws
+                    self._ws = None
+                    self._tracked_item_ids.clear()
+                    self._in_flight_response = False
+                    self._stale_cancel_dones = 0
+                    self._ws_dirty = False
+                    if ws_drop is not None:
+                        with suppress(Exception, asyncio.CancelledError):
+                            await asyncio.shield(self._close_detached_ws(ws_drop, send_cancel=was_in_flight))
+                    raise
+                except (ConnectionClosed, Exception) as exc:
+                    self._in_flight_response = False
+                    self.stats.errors += 1
+                    _log.warning("qwen_voice_channel_utterance_failed src=%s err=%s", voice_src, type(exc).__name__)
+                    await self._drop_ws_locked(send_cancel=False)
+                    return
 
             total_ms = (time.monotonic() - t0) * 1000.0
             audio_ms = (audio_bytes / float(self.rate * 2)) * 1000.0
@@ -604,19 +725,6 @@ class QwenVoiceChannel:
                         "dur_ms": round(total_ms),
                     }
                 )
-        except asyncio.CancelledError:
-            self._in_flight_response = False
-            raise
-        except (ConnectionClosed, Exception) as exc:
-            self._in_flight_response = False
-            self.stats.errors += 1
-            _log.warning("qwen_voice_channel_utterance_failed src=%s err=%s", voice_src, type(exc).__name__)
-            ws_drop = self._ws
-            self._ws = None
-            self._tracked_item_ids.clear()
-            if ws_drop is not None:
-                with suppress(Exception):
-                    await ws_close_bounded(ws_drop, timeout_s=0.5)
         finally:
             if is_ack:
                 self._ack_finished.set()
@@ -628,18 +736,27 @@ class QwenVoiceChannel:
         )
         if had_active or self._in_flight_response:
             self.stats.barge_cancels += 1
+        self._ack_triggered = False
+        self._ack_audio_started = False
+        if self._cancel_ack_event is not None:
+            self._cancel_ack_event.set()
         self._cancel_task_nowait(self._ack_task)
         self._cancel_task_nowait(self._reply_task)
         self._ack_finished.set()
-        ws = self._ws
-        if ws is not None and self._in_flight_response:
-            self._in_flight_response = False
-            self._stale_cancel_dones += 1
+        dirty_ws = self._ws
+        if dirty_ws is not None:
+            self._ws_dirty = True
+            was_in_flight = self._in_flight_response
             with suppress(RuntimeError):
-                asyncio.create_task(ws.send(json.dumps({"type": "response.cancel"})))
+                task = asyncio.create_task(
+                    self._retire_dirty_ws(dirty_ws, send_cancel=was_in_flight),
+                    name=f"qwen-voice-retire-{self._epoch}",
+                )
+                self._retire_tasks.add(task)
+                task.add_done_callback(self._retire_tasks.discard)
 
     async def wait_idle(self, *, timeout: float = 5.0) -> None:
-        tasks = [t for t in (self._ack_task, self._reply_task) if t is not None and not t.done()]
+        tasks = [t for t in (self._ack_task, self._reply_task, *self._retire_tasks) if t is not None and not t.done()]
         if not tasks:
             return
         with suppress(asyncio.TimeoutError, Exception, asyncio.CancelledError):
@@ -648,15 +765,13 @@ class QwenVoiceChannel:
     async def close(self) -> None:
         self._closed = True
         self._epoch += 1
+        self._ack_triggered = False
+        self._ack_audio_started = False
         self._cancel_task_nowait(self._ack_task)
         self._cancel_task_nowait(self._reply_task)
         self._ack_finished.set()
-        tasks = [t for t in (self._ack_task, self._reply_task) if t is not None and not t.done()]
+        tasks = [t for t in (self._ack_task, self._reply_task, *self._retire_tasks) if t is not None and not t.done()]
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
-        ws = self._ws
-        self._ws = None
-        self._tracked_item_ids.clear()
-        if ws is not None:
-            with suppress(Exception):
-                await ws_close_bounded(ws, timeout_s=1.0)
+        async with self._ws_io_lock:
+            await self._drop_ws_locked(send_cancel=False)

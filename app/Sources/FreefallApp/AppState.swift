@@ -607,10 +607,6 @@ final class AppState: ObservableObject {
     // Spoken replies (Settings > Voice).
     @Published var voiceOn: Bool {
         didSet {
-            if edition == .official {
-                if voiceOn { voiceOn = false }
-                return
-            }
             defaults.set(voiceOn, forKey: "voiceOn")
             speechChanged(wasEnabled: oldValue)
         }
@@ -619,11 +615,17 @@ final class AppState: ObservableObject {
     @Published var voiceName: String { didSet { defaults.set(voiceName, forKey: "voiceName"); speechChanged() } }
     @Published var voiceRate: Double { didSet { defaults.set(voiceRate, forKey: "voiceRate"); speechChanged() } }
 
-    /// The Live model's voice plays only with Speak replies on (opt-in, off by
-    /// default) and never in a quiet session.
+    /// The Live model's voice plays only with Speak replies / Voice replies on
+    /// (opt-in, off by default) and never in a quiet session.
     var liveVoice: Bool { voiceOn && !quietSessions }
 
     var speechSettings: SpeechSettings {
+        // Official edition routes opt-in voice replies exclusively through StarDive's
+        // dual-channel native audio (`liveVoice`), keeping local macOS SystemSpeech off
+        // (1:1 with Windows Official edition disabling WebView speechSynthesis).
+        if edition == .official {
+            return SpeechSettings(enabled: false, engine: .system, voice: nil, rate: voiceRate)
+        }
         let engine: SpeechSettings.Engine = (singlePlatform || !edition.supportsOpenAI) ? .system : voiceEngine
         return SpeechSettings(enabled: voiceOn, engine: engine, voice: voiceName.isEmpty ? nil : voiceName, rate: voiceRate)
     }
@@ -2106,7 +2108,7 @@ final class AppState: ObservableObject {
         voiceLocal = edition == .official ? false : d.bool(forKey: "voiceLocal")
         voiceLanguage = edition == .official ? "" : (d.string(forKey: "voiceLanguage") ?? "")
         // Answers are written on screen; speaking them is opt-in (off until turned on).
-        voiceOn = edition == .official ? false : (d.object(forKey: "voiceOn") as? Bool ?? false)
+        voiceOn = d.object(forKey: "voiceOn") as? Bool ?? false
         let storedEngine = SpeechSettings.Engine(rawValue: d.string(forKey: "voiceEngine") ?? "") ?? .system  // cloud is opt-in
         voiceEngine = (!edition.supportsOpenAI && storedEngine == .openai) ? .system : storedEngine
         voiceName = d.string(forKey: "voiceName") ?? ""

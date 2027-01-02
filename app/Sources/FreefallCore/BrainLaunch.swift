@@ -227,6 +227,11 @@ public enum BrainLaunch {
         // Derive policy from the bundle even when the child uses a development
         // interpreter. Shell and per-model settings cannot select the edition.
         env["STARDIVE_EDITION"] = edition.rawValue
+        // Enable dual-channel Qwen native voice replies when opted in via `live.start(speak=true)`,
+        // matching Windows `brain_manager.rs` (explicit `extraEnv` can still force "0").
+        if env["STARDIVE_QWEN_NATIVE_AUDIO"] == nil {
+            env["STARDIVE_QWEN_NATIVE_AUDIO"] = "1"
+        }
         if secretsViaStdin {
             env[secretsStdinEnv] = "1"
             env[keychainOwnerEnv] = "app"

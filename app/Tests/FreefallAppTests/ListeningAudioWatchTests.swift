@@ -2266,7 +2266,7 @@ func raixisStarDiveWaitsForFreshOnAndStopsOnAccountChange() throws {
     #expect(!state.live && !state.reviewingReplay)
     island.send(.invoke)
     let start = try #require(sent.first { $0.type == EventType.liveStart }).payload(LiveStart.self)
-    #expect(start.provider == LiveProviders.raixisStarDive && start.speak == false && start.record_replay == nil)
+    #expect(start.provider == LiveProviders.raixisStarDive && start.speak == true && start.record_replay == nil)
     mic.emit()
     report(true, LiveProviders.raixisRealtime)
     #expect(!state.liveReady && client.connection.sentFrames == 0)

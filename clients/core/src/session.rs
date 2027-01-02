@@ -561,6 +561,16 @@ fn is_eligible_animated_gate3_target(snap: &ax_guard::AxTargetSnapshot) -> bool 
     true
 }
 
+/// Downlink voice fence aligned with macOS `SeedReply` (`.takingOver` -> `.interrupted` -> `.active`).
+/// Prevents in-flight `live.activity(who="agent", active=true)` arriving before server confirms
+/// `interrupted: true` from piercing physical takeover muting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VoiceTakeoverFence {
+    Clear,
+    TakingOver,
+    Interrupted,
+}
+
 pub struct Client<T: Transport> {
     dialogue_confirm: Option<PendingDialogueConfirm>,
     dialogue_diagnostics: Vec<(&'static str, Option<&'static str>, Option<i64>)>,
@@ -647,6 +657,8 @@ pub struct Client<T: Transport> {
     /// True while a physical user takeover or explicit Stop Task is pending a new turn/listening boundary.
     /// Separate from sticky `interrupted` (which `runner.rs` inspects at task exit).
     takeover_pending: bool,
+    /// Two-phase downlink voice fence across physical takeover (`TakingOver` -> `Interrupted` -> `Clear`).
+    voice_takeover_fence: VoiceTakeoverFence,
     /// Coalesces duplicate back-to-back `app.quit` frames on the same session.
     app_quit_dispatched: bool,
     /// Unlimited per-session canonical monotonic `cmd_id` deduplicator with
@@ -731,6 +743,7 @@ impl<T: Transport> Client<T> {
             brain_discard_audio: false,
             brain_verified: false,
             takeover_pending: false,
+            voice_takeover_fence: VoiceTakeoverFence::Clear,
             app_quit_dispatched: false,
             seen_cmd_ids: SeenCommands::new(),
             last_finished_cmd_id: None,
@@ -1118,6 +1131,7 @@ impl<T: Transport> Client<T> {
         self.stopped = false;
         self.interrupted = false;
         self.takeover_pending = false;
+        self.voice_takeover_fence = VoiceTakeoverFence::Clear;
         self.last_state_wire = None;
         self.last_state_sent_at = None;
         self.clear_observations();
@@ -1176,6 +1190,7 @@ impl<T: Transport> Client<T> {
         self.gate3_animated_memo = None;
         self.interrupted = false;
         self.takeover_pending = false;
+        self.voice_takeover_fence = VoiceTakeoverFence::Clear;
         self.brain_verified = false;
         self.app_quit_dispatched = false;
         let modes = vec![self.cfg.mode];
@@ -1584,6 +1599,9 @@ impl<T: Transport> Client<T> {
         if scope == NackScope::UserInput {
             self.takeover_pending = true;
         }
+        if matches!(scope, NackScope::UserInput | NackScope::Escape) {
+            self.voice_takeover_fence = VoiceTakeoverFence::TakingOver;
+        }
         self.flush_voice();
         let released = self.release_input();
         self.wake = None;
@@ -1621,6 +1639,7 @@ impl<T: Transport> Client<T> {
             _ => return Err("invalid desktop voice route".into()),
         };
         self.final_gate.reset_epoch_for_new_live_run();
+        self.voice_takeover_fence = VoiceTakeoverFence::Clear;
         self.hosted_qwen_text = false;
         if let Err(err) = self.send(ev::LIVE_START, &payload) {
             self.seed_live = false;
@@ -1632,6 +1651,7 @@ impl<T: Transport> Client<T> {
 
     pub fn stop_seed_live(&mut self) -> Result<(), String> {
         self.seed_live = false;
+        self.voice_takeover_fence = VoiceTakeoverFence::Clear;
         self.hosted_qwen_text = false;
         self.send(ev::LIVE_STOP, &json!({}))
     }
@@ -1982,6 +2002,7 @@ impl<T: Transport> Client<T> {
                     && !self.screens_asleep()
                     && !self.app_quit_dispatched
                     && !self.takeover_pending
+                    && self.voice_takeover_fence == VoiceTakeoverFence::Clear
                 {
                     self.voice_frames_received = self.voice_frames_received.saturating_add(1);
                     if let Some(voice) = self.voice_output.as_mut() {
@@ -2243,6 +2264,9 @@ impl<T: Transport> Client<T> {
             BrainEvent::LiveActivity(activity) => {
                 if activity.interrupted == Some(true) {
                     self.flush_voice();
+                    if self.voice_takeover_fence == VoiceTakeoverFence::TakingOver {
+                        self.voice_takeover_fence = VoiceTakeoverFence::Interrupted;
+                    }
                 }
                 if activity.manual_input == Some(true) {
                     return Ok(());
@@ -2252,6 +2276,16 @@ impl<T: Transport> Client<T> {
                     && activity.interrupted != Some(true)
                     && activity.cancel_actions != Some(true)
                 {
+                    if self.voice_takeover_fence == VoiceTakeoverFence::TakingOver {
+                        return Ok(());
+                    }
+                    if activity
+                        .epoch
+                        .is_some_and(|ep| ep < self.final_gate.min_accepted_epoch())
+                    {
+                        return Ok(());
+                    }
+                    self.voice_takeover_fence = VoiceTakeoverFence::Clear;
                     self.takeover_pending = false;
                 }
                 // ADR 0001: playback-only interruption (interrupted=true, cancel_actions=false)
@@ -2279,6 +2313,7 @@ impl<T: Transport> Client<T> {
             BrainEvent::LiveState(st) => {
                 if !st.on && st.task_active != Some(true) {
                     self.flush_voice();
+                    self.voice_takeover_fence = VoiceTakeoverFence::Clear;
                     self.seed_live = false;
                     self.queue.clear();
                     self.wake = None;
@@ -4044,10 +4079,30 @@ mod tests {
         assert_eq!(c.pump(Duration::ZERO).unwrap(), None);
         assert_eq!(chunks.lock().unwrap().len(), 1);
 
-        // User takeover sets takeover_pending and flushes speaker; in-flight stale frames must be dropped.
+        // User takeover sets takeover_pending + voice takeover fence and flushes speaker;
+        // in-flight stale frames, stale Listening label, AND an in-flight agent active=true
+        // arriving BEFORE server confirms `interrupted: true` must NOT unlock playback.
         c.halt(NackScope::UserInput).unwrap();
         let flushes_after_takeover = flushes.load(std::sync::atomic::Ordering::Relaxed);
         assert!(flushes_after_takeover >= 1);
+        peer.send_text(encode(
+            ev::LABEL_UPDATED,
+            Some("s_takeover_voice"),
+            0.15,
+            2,
+            &json!({"label": "Listening"}),
+        ))
+        .unwrap();
+        let _ = c.pump(Duration::ZERO).unwrap();
+        peer.send_text(encode(
+            ev::LIVE_ACTIVITY,
+            Some("s_takeover_voice"),
+            0.18,
+            3,
+            &json!({"who": "agent", "active": true}),
+        ))
+        .unwrap();
+        let _ = c.pump(Duration::ZERO).unwrap();
         let pcm_stale = vec![0x22u8; 320];
         peer.send_binary(media::encode(MediaKind::VoiceOut, 0.2, 2, &pcm_stale))
             .unwrap();
@@ -4055,26 +4110,45 @@ mod tests {
         assert_eq!(
             chunks.lock().unwrap().len(),
             1,
-            "in-flight VoiceOut frames during takeover_pending must be dropped"
+            "in-flight agent active=true before interrupted=true must NOT pierce takeover voice fence"
         );
 
-        // A fresh agent spoken reply (even pure Q&A without Working->Listening label flip)
-        // clears takeover_pending via live.activity(who=agent, active=true) so new audio plays.
+        // Server confirms interruption boundary (`interrupted: true`), still keeping stray VoiceOut fenced
+        // until the next turn's `live.activity(who=agent, active=true)` arrives.
+        peer.send_text(encode(
+            ev::LIVE_ACTIVITY,
+            Some("s_takeover_voice"),
+            0.25,
+            4,
+            &json!({"who": "user", "active": true, "interrupted": true, "cancel_actions": false}),
+        ))
+        .unwrap();
+        let _ = c.pump(Duration::ZERO).unwrap();
+        peer.send_binary(media::encode(MediaKind::VoiceOut, 0.28, 3, &pcm_stale))
+            .unwrap();
+        assert_eq!(c.pump(Duration::ZERO).unwrap(), None);
+        assert_eq!(
+            chunks.lock().unwrap().len(),
+            1,
+            "stray VoiceOut after interrupted=true must wait for next agent active=true"
+        );
+
+        // Now a fresh agent spoken reply arrives AFTER the interrupted=true boundary and plays cleanly.
         peer.send_text(encode(
             ev::LIVE_ACTIVITY,
             Some("s_takeover_voice"),
             0.3,
-            2,
+            5,
             &json!({"who": "agent", "active": true}),
         ))
         .unwrap();
         let _ = c.pump(Duration::ZERO).unwrap();
         let pcm_new = vec![0x33u8; 320];
-        peer.send_binary(media::encode(MediaKind::VoiceOut, 0.4, 3, &pcm_new))
+        peer.send_binary(media::encode(MediaKind::VoiceOut, 0.4, 4, &pcm_new))
             .unwrap();
         assert_eq!(c.pump(Duration::ZERO).unwrap(), None);
         assert_eq!(chunks.lock().unwrap().len(), 2);
-        assert_eq!(chunks.lock().unwrap()[1], (3, pcm_new));
+        assert_eq!(chunks.lock().unwrap()[1], (4, pcm_new));
     }
 
     #[test]
