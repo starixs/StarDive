@@ -6,7 +6,7 @@
 
 双击便携目录中的 `StarDiveDesktop.exe`，保留同目录的 `bin`、`brain`、Python 文件与配置。系统需要 Windows x64 和 WebView2。程序启动后显示设置和小岛。关闭设置会保留托盘，选择「退出 StarDive」才能关闭程序。「打开指令框」位于「通用与快捷键 → 快捷键」，「任务记录」位于「关于」（自编译版为「高级与关于」）。
 
-首次登录锐识账号后，向导会邀请你录制 10 秒个人声纹。点击「暂不录制」可直接核对权限与共享范围。首次设置时，即使电脑留有旧声纹也会先显示登录页。成功保存新声纹后才会替换旧声纹。已完成设置的用户升级后，检测到旧版或损坏的声纹会提示重录。录制前检查本次运行的小岛任务、通话与麦克风状态。自编译版选择本地模型或自有密钥时无需登录。点击向导右上角的关闭按钮可稍后设置。「高级与关于 → 首次设置」可重新打开向导，「通用 → 系统权限」可单独查看说明和更改共享范围。确认前不会保存向导中的共享范围变更。个人声纹可在语音设置中单独录制。
+首次设置时，官方版先登录锐识账号，自编译版先选择模型与接入方式。然后核对「权限与共享范围」，阅读「使用指南」。不需要录制声纹就能完成向导。要稍后设置，可点击右上角的关闭按钮。要再次打开向导，在官方版「关于」或自编译版「高级与关于」找到「设置向导」，点击「重新打开」。在「通用与快捷键 → 系统权限」可单独查看说明和更改共享范围。确认前不会保存向导中的共享范围变更。
 
 首次设置完成后，小岛会展开，提示你点击麦克风说话或点击键盘输入。此时不会自动录音、共享画面或执行指令。新手建议会显示当前操作模式，点击「整理待办」等建议会按当前模式提交。
 
@@ -32,12 +32,14 @@
 
 官方版默认使用锐识连续语音。连续通话优先使用原生 WASAPI 采集，每 20 毫秒通过本机 WebSocket 发送一帧音频。WebView2 回退采集也使用这条连接。校准、声纹管理和模型下载通过独立的本机工具完成。
 
-「语音」中的校准和灵敏度按麦克风保存，可选「安静独处」「自动」「近场抗扰」。声纹校验默认关闭。选择「仅本次通话」时，用本次通话的有效语音建立临时声纹，挂断后失效，不会覆盖已保存的个人声纹。
+在官方版「账号与语音 → 语音」或自编译版「模型与语音 → 语音」选择麦克风。下次录音、录入声纹或通话时会使用所选设备。在「收音灵敏度与校准」可选「安静独处」「自动」或「近场抗扰」，设置按麦克风保存。
+
+结束小岛任务或通话后，点「校准当前麦克风」（已校准时为「重新校准」）。先保持环境原样 3 秒，再自然朗读 10 秒。声纹模型就绪后，可勾选「校准时同步更新个人声纹（不自动开启）」，复用这段朗读并保留原来的开关状态。要清除本设备的校准参数并恢复自动档，点「清除校准」，再点「确认清除校准」。
 
 自编译版选择本机转写时只能单次录音。旧版本的本机连续转写设置会转为本机单次转写。录音通过本机 WebSocket 交给本机服务，识别失败不会改发云端。转写完成后，客户端会重新核对共享范围和模型设置，再决定是否提交文字任务。
 单次转写时，在「正在连接麦克风」阶段再次点麦克风即可取消。看到「正在听」后再次点击会结束录音并转写。要丢弃录音，请点「停止」。
 连续语音等待麦克风授权时，点「停止」即可改用文字或重新发起通话。之后再允许上一次的麦克风请求，也不会启动已取消的通话。
-客户端使用本机 FireRedVAD 检测人声。所选麦克风断开时，请重新连接设备或在语音设置中改选「系统默认」。
+客户端使用本机 FireRedVAD 检测人声。若无法录音，请在 Windows 隐私设置中检查是否允许桌面应用访问麦克风。所选麦克风断开时，请重新连接设备或在语音设置中改选「系统默认」。
 
 选择锐识云端转写和连续语音后，客户端根据登录账号返回的实时权限自动选择通道。未开通时按句处理。已开通时本机检测到说话后才连接锐识，转发声音和所选画面，包括开口前最多半秒的声音。实时通话按时长计费，语音回复结束后静默约 5 秒断开语音连接，进行中的任务继续。停用朗读不会停止计费，要结束共享请停止通话。
 
@@ -46,19 +48,22 @@
 检查更新时图形版仅核对独立的 Windows EXE 签名清单（`stardive/windows/`），不跨通道拉取主线后台热更新源。
 锐识在起音时暂停派发，核对有效转写后才中断原任务。用户停止和键鼠接管保持独立。
 
-「模型与语音 → 语音 → 个人声纹」由单次录音与连续语音统一共用，默认关闭。首次使用前先校验本机模型，仅在缺失或校验失败时提示下载。点击「下载模型」后显示实际下载量与进度，校验通过后再点击「开始录制」开启麦克风。再次录制直接复用已校验的模型。声纹模型 `ERes2NetV2`（68.1 MB）保存到用户目录的 `models/speaker-eres2netv2-v1`，校验值在 `src/freefall/audio/speaker_embedding.py`；流式人声检测由安装包内置的 `FireRedVAD`（`brain/models/firered-vad/`）在本地运行，零降级。
-点击「开始录制」后独自朗读 10 秒，取消或离开页面会释放麦克风。录制成功后自动开启校验。检测到旧版或无法读取的声纹时，客户端会提示「当前声纹不可用，请重新录制」。选择「稍后再录」会保留原有文件和设置，仍可通过设置页顶部的提醒重新录制。有效声纹可继续使用。
-本机用 Windows DPAPI 加密保存一份统一声纹向量（`%LOCALAPPDATA%\StarDive\Service\.stardive\speaker-eres2netv2-v1.bin`），原始样本不落盘。关闭开关保留档案，确认删除移除档案并同步清理历史旧档案。录音样本和声纹特征不会交给云端。
+### 录制和管理个人声纹
 
-启用后，按原语音服务的共享范围发送通过核对的语音。多人或过短的片段可能被漏听，混音和录音回放可能被误接受。
-声纹不能用来授权，紧急停止仍可点停止或连按两次 Esc。
+在同一「语音」页展开「个人声纹（可选）」。声纹校验默认关闭。单次录音与连续语音可以共用同一份声纹。
 
-离线检查使用 `tests/settings.cjs` 的模拟界面、`tests/voice_filter.py` 的合成音频和仓库
-`tests/test_ark_live.py` 的模拟转写与任务。不可将这些结果当成真人麦克风或云端语音验收。
+1. 点「录制声纹（10 秒）」。客户端会检查本机模型。若模型缺失或校验失败，点「下载模型」可查看进度。已通过校验的模型可复用。
+2. 结束小岛任务或通话，点「开始录制（10 秒）」，独自朗读 10 秒。取消录制或离开页面会释放麦克风。录制成功后会开启「仅响应我的声音」。
+3. 要更换声纹，点「重新录制声纹（10 秒）」。如果升级后出现「当前声纹不可用，请重新录制」的提示，选择「稍后再录」会保留原有文件和设置。以后可从设置页顶部的提醒进入重录。
+4. 关闭「仅响应我的声音」会保留档案。要删除声纹，点「删除声纹」，再点「确认删除」。如果本机还有通用声纹档案，也会一起删除。客户端还会尝试清理旧版档案。
+
+声纹录入和比对在本机完成。客户端不保存录入时的原始音频，也不上传这段录音或声纹特征。客户端使用当前 Windows 用户的 DPAPI 加密声纹向量。默认数据目录为 `%LOCALAPPDATA%\StarDive\Service\.stardive`。通用档案名为 `speaker-eres2netv2-v1.bin`，按麦克风保存的文件名会附加设备标识的摘要。切换锐识账号不会切换 Windows 用户的声纹档案。声纹模型 `ERes2NetV2`（约 68 MB）默认位于该目录下的 `models/speaker-eres2netv2-v1`，校验值见 `src/freefall/audio/speaker_embedding.py`。
+
+个人声纹只用于过滤语音，不能验证真实身份或代替操作授权。通话时仍按所选服务和共享范围发送数据。短句可能漏听，混音、噪声或回放可能被误接受。紧急时请点「停止」或在普通桌面上 1 秒内连按两次 Esc。
 
 ## 任务模型与语音服务
 
-在「模型与语音 → 模型与服务」选择任务模型。自编译版与官方版分别保存模型选择和共享范围，切换版本时请重新核对。
+自编译版在「模型与语音 → 模型与服务」选择任务模型。官方版在「账号与语音 → 锐识账号与积分」核对账号。两个版本分别保存模型选择和共享范围，切换版本时请重新核对。
 
 - **本机 Ollama / 本地兼容服务**　启动 Ollama、LM Studio、llama-server 或 vLLM，在设置中填写已安装且支持看图的模型名称，例如 `qwen3-vl:4b-instruct`。服务地址留空默认连接 `http://localhost:11434/v1`，也支持自定义本地或 HTTPS 远程地址。
 - **自定义（OpenAI 兼容）**　填写兼容服务（中转站、自建网关、vLLM、OneAPI 等）的 `/v1` 地址或完整的 `/v1/chat/completions` 地址和模型 ID。验证连接时会查询同一路径前缀下的 `/models`，保留网关查询参数。API Key 为可选，无鉴权服务可留空验证和使用。
@@ -66,21 +71,10 @@
 - **星图锐识（仅官方安装包）**　官方安装包使用锐识账号登录网关的 `doubao-seed-2-2-turbo`，按锐识积分计费，不读取或删除已保存的第三方密钥；开源自编译版不包含此入口。
 
 开源自编译版的本机 Ollama 和自备密钥支持文字任务与本机单次语音转写（SenseVoice / Qwen3-ASR / 本机 Whisper）；连续语音和锐识云端转写仅在官方安装包中提供。
-在「账号与语音 → 语音」（自编译版为「模型与语音 → 语音」）选择麦克风，设置应用于下一次录音、声纹录入和通话。「收音灵敏度与校准」按麦克风保存设置。校准时先保持环境原样 3 秒，再朗读 10 秒。勾选同步更新个人声纹会复用本次朗读，保留原来的声纹开关状态。
 
 官方版使用锐识语音服务。自编译版仅可在「语音转文字」选择本机模型（默认内置 SenseVoice）或启用本机 Whisper 服务，不包含锐识云端转写；使用本机转写时仅支持单次录音，旧版本的本机连续转写选项会转为本机单次转写。千问 Qwen3-ASR 0.6B、1.7B 权重不随安装包分发，选择时仅检查本机状态。点击下载后才会向 Hugging Face 请求固定版本的社区 ONNX 文件，逐文件校验 SHA-256，再由 sherpa-onnx 加载。0.6B 可复制校验相符的 Blurt 缓存。千问自动识别语言。
 
 本机识别失败不会把录音转发给云端。连续语音需要登录锐识，按授权发送任务文字、画面和控件。支持前台（默认）和后台模式，支持静默超时自动暂停聆听并关麦（默认 5 分钟，可在语音设置中调整或关闭），点击停止或连按两次 Esc 结束。单次录音还可用本机 Whisper 服务，需要先启动兼容服务，固定使用 `http://127.0.0.1:8178/v1/audio/transcriptions`。
-
-### 说话人校验（Windows 试用版）
-
-在「模型与语音 → 语音 → 连续语音 · 锐识网关」选择模式。只对新通话生效。键盘和单次转写不使用此过滤器。
-
-- **仅本次通话**默认开启。开始后请先独自说一句完整的指令。锁定前，足够长的候选语音会交给原有网关转写并判断是否在对助手说话。首条有效指令的说话人成为本次参考，结束通话即清除。旁人先说出有效指令也可能被锁定，遇到这种情况请停止并重开。
-- **使用本机声纹**需要独自连续朗读 10 秒。声纹向量由当前 Windows 用户的 DPAPI 加密，存放在 `%LOCALAPPDATA%\StarDive\Service\.stardive\speaker-eres2netv2-v1.bin`，与单次转写及本机同一 Windows 用户的锐识账号共用。原始录音不写入文件。选择「删除声纹」并再次确认可移除它。关闭校验不会删除已保存的声纹。
-- **关闭校验**沿用原有网关语音流程。校验启用时，Silero VAD 检测语音，CAM++ 在本地计算相似度。已锁定后，不匹配的独立语句不送网关。等待校验时会暂缓下一次键鼠操作，并在继续前核对画面。若转写期间又说话，最多合并四段中的有效指令。
-
-此功能不能验证真实身份或分离同时说话的声音。短句、回放、重叠说话和环境噪声都可能误判。语音停止也受识别影响，紧急停止请连按两次 Esc 或点停止。原有共享、授权及任务执行规则不变。
 
 ### 前台应用启动和操作复查
 
@@ -100,7 +94,7 @@
 
 ## 使用
 
-1. 在「模型与语音 → 模型与服务」确认任务接收方。使用锐识时请登录账号。退出账号也会影响共用登录状态的旧测试版。
+1. 在设置中核对[任务模型与语音服务](#任务模型与语音服务)。使用锐识时请登录账号。退出账号也会影响共用登录状态的旧测试版。
 2. 在「隐私与安全」选择要共享的单一屏幕（支持「开始共享时鼠标所在屏幕」或指定具体显示器）。重新选择屏幕时，需要明确选择目标；多屏环境下其余屏幕严格隔离，如果所选屏幕已失效，本次任务停止。
 3. 默认前台模式（使用真实键鼠，响应物理接管与双击 Esc）。后台操作通过 UI Automation 和窗口消息工作。整屏后台需要先点击目标再输入，滚动不会授权后续键盘输入。敏感操作确认默认开启，两个版本分别保存选择。旧版保存的关闭状态可能来自默认值，升级后会先询问，请在「隐私与安全 → 安全」复核。高风险操作会通过对话确认暂停等待用户明确同意或取消，不会自动放行；超时自动拒绝。管理员窗口、使用自定义输入的游戏和部分浏览器控件可能拒绝后台消息。
 4. 点击小岛键盘或按 Ctrl + Shift + Space，先核对共享范围和服务，输入后回车提交。使用本机 SenseVoice 时录音在本机转写，切到锐识转写则单独确认。转写文本可先编辑。
@@ -123,51 +117,72 @@
 ## 结构
 
 - Tauri 2 独立工作区、WebView2 本地页面、托盘和快捷键放在 `src-tauri` 与 `ui`。结构参考 [freefall-windows](https://github.com/lingdujieshuo/freefall-windows/tree/c82914b05135a308e14cb09ea63f05deb3792c80/clients/windows-app)。图标来自本仓库。图形入口不加载 WPF。
-- `bridge.py` 用独立管道启动仓库的 Python 服务和 Rust 控制客户端，检查一次性所有者证明和唯一接收方。操作确认沿用本机安全设置。模型输出作为数据呈现。子进程继承的模型配置由 Rust 启动器清理。
-- `native.py` 枚举物理显示器。所选显示器绑定句柄和边界，多屏环境下严格隔离未共享显示器。
+- `src-tauri/src/session_host.rs` 中的 Rust 客户端通过本机 WebSocket 连接常驻 Python 服务，传输任务、画面和语音。建立连接时双方核验所有者证明，客户端再核对模型与接收方声明。操作确认沿用本机安全设置。模型输出作为数据呈现。Rust 启动器会清理子进程继承的模型配置。
+- `src-tauri/src/brain_manager.rs` 启动本机服务时默认使用 `127.0.0.1:8765`。如果端口已被占用，即使占用者是其他 StarDive 服务，也会依次尝试 `8766` 至 `8775`。全部被占用时会报告启动失败。
+- `bridge.py` 处理麦克风校准、声纹管理和模型准备等本机操作。`src-tauri/src/desktop_enum.rs` 为设置页和小岛枚举物理显示器，每次只共享一个屏幕。
 - 旧版 `windows-ui` WPF 代码与 `DesktopUpdate.py` 已彻底清理下线；`windows-ui/` 仅保留现行 Tauri 桌面端的 NSIS 安装脚本（`Setup.nsi` / `package.ps1`）与共享资源。
 
 ## 本地构建与验证
 
-在 Windows x64 上准备 PowerShell 7、Python 3.13、Rust MSVC、C++ 构建工具与 Windows SDK。在仓库根目录运行以下命令，输出目录须尚不存在。构建后可双击输出目录的 `StarDiveDesktop.exe`。
+在 Windows x64 上准备 PowerShell 7、Python 3.13、Rust MSVC、C++ 构建工具与 Windows SDK。在仓库根目录运行以下命令，输出目录须尚不存在。如需制作[本地安装包](#本地安装包)，建议先打包，再启动便携版，避免把运行产生的文件带入安装包。只使用便携版时，构建完成即可双击输出目录的 `StarDiveDesktop.exe`。
 
 ```powershell
 $out = 'dist/StarDive-Windows'
 & ./clients/windows-app/build.ps1 -Output $out -HostPython python
 ```
 
-脚本默认构建未签名的自编译版，`-Profile release` 只决定优化级别。官方发布流程在构建前设置 `$env:STARDIVE_EDITION = 'official'`，将版本写入桌面程序和内置 Python 服务。运行时不能通过环境变量切换版本。
+脚本默认构建未签名的自编译版。`-Profile release` 是默认的优化构建配置。官方发布流程在构建前设置 `$env:STARDIVE_EDITION = 'official'`，将发行版选择写入桌面程序和内置 Python 服务。运行时不能通过环境变量切换发行版。
 
-脚本默认从 `clients/windows-app/src-tauri/Cargo.toml` 读取 Windows 桌面版本号（可通过 `-Version` 覆盖）。未指定 `-Brain` 时，优先使用 `clients/windows/packaging/out/stage/brain` 下已有的内嵌 Python 运行时，缺失时自动准备。构建会下载并校验缺少的说话人和人声检测模型。也可用 `-SpeakerModels` 指定包含模型和许可证的目录。
+- **版本号**默认取自 `clients/windows-app/src-tauri/Cargo.toml`。`-Version` 可覆盖准备内置运行时和写入 `brain/manifest.json` 所用的版本号。它不会改写桌面程序的 Cargo 或 Tauri 版本，也不会设置 NSIS 安装程序的版本。
+- **内置 Python** 可通过 `-Brain` 指定。未指定时，脚本优先复用 `clients/windows/packaging/out/stage/brain`。缺少解释器或所需的 Win32 模块时，脚本会调用 `build-msi.ps1 -SkipMsi` 准备运行时。
+- **人声检测**需要 `firered_vad.onnx` 和 `cmvn.json`。脚本会校验这两个文件，缺失或校验失败时重新下载，再复制到便携包的 `brain/models/firered-vad/`。内置 FireRedVAD 无法加载时，构建会停止。
 
-构建完成后，在同一 PowerShell 窗口运行离线检查。
+可用 `-SpeakerModels` 指定上述两个文件的缓存目录。默认目录为 `.scratch/voice-tests`。只传 `-CacheDir` 时，脚本会使用该目录下的 `speaker-models` 子目录。构建时无需预先准备声纹模型或测试录音。`ERes2NetV2` 在录制个人声纹时按需下载。
+
+### 检查与故障诊断
+
+麦克风或语音服务仍不可用时，在官方版「关于」或自编译版「高级与关于」中找到「故障诊断」。点「包含哪些内容？」查看报告范围，再按需点「复制诊断报告」。分享前请复查剪贴板内容。
+
+以下命令沿用同一 PowerShell 窗口中的 `$out`。先准备好 Rust 依赖和 Node.js。`voice_models.py` 在临时目录用内存数据模拟下载，检查进度、缓存复用与损坏恢复，无需真人录音。
 
 ```powershell
 & "$out/brain/python/python.exe" -I -B -X utf8 -u clients/windows-app/tests/offline.py
+& "$out/brain/python/python.exe" -I -B -X utf8 -u clients/windows-app/tests/voice_models.py
 cargo test --manifest-path clients/Cargo.toml --locked -p freefall-windows -p freefall-client-core --lib
 cargo test --manifest-path clients/windows-app/src-tauri/Cargo.toml --locked --bin StarDiveDesktop -- confirmation:: live_mic:: funnel::
 node clients/windows-app/tests/compose.cjs
-# 使用安装了 Playwright 的环境，将模拟设置页和小岛截图存入已有的验收目录。
+node clients/windows-app/tests/surface.cjs
+```
+
+以下界面检查需要 Playwright 和 Microsoft Edge。`settings.cjs` 需要截图目录。这里在便携目录外新建一个专用目录。
+
+```powershell
+$evidence = Join-Path $env:TEMP ("StarDive-check-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $evidence | Out-Null
 node clients/windows-app/tests/settings.cjs $evidence
 node clients/windows-app/tests/confirmation.cjs $evidence
 node clients/windows-app/tests/answer.cjs $evidence
 node clients/windows-app/tests/gateway_live.cjs
 node clients/windows-app/tests/desktop_guard.cjs $evidence
-node clients/windows-app/tests/surface.cjs
 node clients/windows-app/tests/pinned.cjs
 ```
 
-测试说话人校验时，另将 [sherpa-onnx 说话人模型发布页](https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models)中 fangjun、leijun、liudehua 的 14 个测试 WAV 放到 `.scratch/voice-tests`。用便携包的 `brain/python/python.exe -I -B -X utf8` 分别运行 `clients/windows-app/tests/speaker_session.py` 和 `clients/windows-app/tests/speaker_pipe.py`。仅使用公开录音和临时配置，网关及任务为测试替身。录音不包含在便携包里。
+`settings.cjs` 使用模拟设置页。仓库根目录下的 `tests/test_windows_speaker_profile.py` 覆盖 Windows 声纹与语音过滤，`tests/test_ark_live.py` 覆盖模拟转写与任务。这些检查不能替代真人麦克风和云端语音验收。
 
-`tests/webview.cjs` 使用本机 Playwright 和临时 WebView2 用户目录。传入便携目录、尚不存在的配置目录、截图输出目录。仅在没有其他 Tauri 实例时运行。它只操作测试界面。
-
+需要实测 WebView2 时，请在获准使用的测试桌面上退出其他 Tauri 实例。`clients/windows-app/tests/webview.cjs` 会启动便携版并通过 Playwright 操作测试界面。依次传入便携目录、尚不存在的临时配置目录和截图输出目录。
 
 ## 本地安装包
 
-使用 PowerShell 7 和 NSIS 3，将 makensis.exe 放入 PATH。仅从刚构建、可信且未经运行的便携目录打包，输出文件必须位于该目录之外且尚不存在。在上面的构建命令后运行以下命令。
+使用 PowerShell 7 和 NSIS 3，将 `makensis.exe` 放入 PATH。使用刚构建的可信便携目录，先确认其中没有运行日志、缓存和用户数据。`-CaptionStage` 指向便携目录，`-CaptionOutput` 指向目录外的新 `.exe` 文件。该文件及其 `.sha256` 校验文件都必须尚不存在。安装程序版本默认取自 `windows-ui/Setup.nsi` 的 `CAPTION_VERSION`。可用 `-CaptionVersion` 覆盖，三段版本号会自动补上第四段 `.0`。
 
 ~~~powershell
 & ./windows-ui/package.ps1 -CaptionStage $out -CaptionOutput 'dist/StarDive-Caption-Setup.exe'
 ~~~
 
-生成当前用户安装程序和 SHA-256 校验文件，不签名、不发布。安装目标机仍需 WebView2。离线用例覆盖合成画面和模拟回执，混合 DPI、真实语音打断和各应用的窗口关闭效果需要实机复核。
+生成当前用户安装程序和 SHA-256 校验文件，不签名、不发布。安装目标机仍需 WebView2。
+
+- **首次安装**请选择空目录，默认位置为 `%LOCALAPPDATA%\Programs\StarDiveDesktop`。
+- **覆盖升级**请沿用原安装目录。若提示程序或后台服务占用文件，请从系统托盘完全退出 StarDive，再重试安装。检测到已安装的版本更高时，安装程序会取消本次安装。
+- **安装中断**后若提示有未恢复的备份，请先退出 StarDive，保留安装目录下的 `.stardive-rollback`，对照其中的 `manifest.txt` 核对并恢复文件。
+
+离线用例覆盖合成画面和模拟回执，混合 DPI、真实语音打断和各应用的窗口关闭效果需要实机复核。
