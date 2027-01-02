@@ -2,7 +2,6 @@ import AppKit
 import CoreServices
 import FreefallClient
 import FreefallCore
-import SwiftUI
 
 /// "Check for Updates..." and automatic launch / daily checks (design: src/freefall/update.py).
 ///
@@ -286,9 +285,7 @@ final class UpdateController: NSObject {
     @discardableResult
     func focusActiveAlert() -> Bool {
         guard let window = activeAlertWindow, window.isVisible else { return false }
-        NSApp.activate(ignoringOtherApps: true)
-        window.orderFrontRegardless()
-        window.makeKeyAndOrderFront(nil)
+        Self.activateAlertWindow(window)
         return true
     }
 
@@ -377,7 +374,9 @@ final class UpdateController: NSObject {
         default:
             sourceText = tr("将下载 \(sizeText)。", "\(sizeText) download. ")
         }
-        let safeDefault: Int? = automatic ? 1 : nil
+        // Keep "Update now" (button 0) as the native macOS blue primary button and bind
+        // "Later" (button 1) to Escape; destructive restart/rollback prompts still use safeDefault=1.
+        let safeDefault: Int? = nil
         let shouldPresent: () -> Bool = { [weak self] in
             guard let self else { return false }
             guard case .available(let current) = self.phase, current.version == o.version else { return false }
@@ -390,6 +389,7 @@ final class UpdateController: NSObject {
                 + tr("仅更新本机核心服务，无需重装应用或重新授权，几秒即可生效。", "Updates the local service only — no reinstall or permission re-prompt needed."),
                 buttons: [tr("立即更新", "Update now"), tr("稍后", "Later"), tr("更新说明", "Release notes")],
                 safeDefault: safeDefault,
+                cancelButton: 1,
                 shouldPresent: shouldPresent
             ) { [weak self] a in
                 guard let self else { return }
@@ -425,6 +425,7 @@ final class UpdateController: NSObject {
             + editionNote,
             buttons: [tr("立即更新", "Update now"), tr("稍后", "Later"), tr("更新说明", "Release notes")],
             safeDefault: safeDefault,
+            cancelButton: 1,
             shouldPresent: shouldPresent
         ) { [weak self] a in
             guard let self else { return }
@@ -717,11 +718,13 @@ final class UpdateController: NSObject {
     /// for the lifetime of the modal loop, stalling every subsequent `DispatchQueue.main.async` callback (such as
     /// later update checks) if the dialog sits behind another window.
     func presentAlert(_ title: String, _ info: String, buttons: [String], safeDefault: Int? = nil,
+                      cancelButton: Int? = nil,
                       completion: @escaping (NSApplication.ModalResponse) -> Void = { _ in }) {
-        presentConditionalAlert(title, info, buttons: buttons, safeDefault: safeDefault, shouldPresent: nil, completion: completion)
+        presentConditionalAlert(title, info, buttons: buttons, safeDefault: safeDefault, cancelButton: cancelButton, shouldPresent: nil, completion: completion)
     }
 
     private func presentConditionalAlert(_ title: String, _ info: String, buttons: [String], safeDefault: Int? = nil,
+                                         cancelButton: Int? = nil,
                                          shouldPresent: (() -> Bool)?,
                                          completion: @escaping (NSApplication.ModalResponse) -> Void) {
         CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue) { [weak self] in
@@ -729,7 +732,7 @@ final class UpdateController: NSObject {
             if let shouldPresent, !shouldPresent() { return }
             if self.focusActiveAlert() { return }
             let response = self.alertRunner?(title, info, buttons, safeDefault)
-                ?? self.runFloatingAlert(title, info, buttons: buttons, safeDefault: safeDefault)
+                ?? self.runFloatingAlert(title, info, buttons: buttons, safeDefault: safeDefault, cancelButton: cancelButton)
             completion(response)
         }
         CFRunLoopWakeUp(CFRunLoopGetMain())
@@ -783,329 +786,62 @@ final class UpdateController: NSObject {
         return panel
     }
 
-    @discardableResult
-    /// `safeDefault`: the index of the button that Return/Space presses on automatic
-    /// prompts (e.g. Later / Keep), preventing stray keystrokes from triggering an
-    /// update or restart while keeping button 0 ("Update now" / "Restart") visually
-    /// highlighted in StarDive brand blue in both active and inactive states.
-    func runFloatingAlert(_ title: String, _ info: String, buttons: [String], safeDefault: Int? = nil) -> NSApplication.ModalResponse {
-        MainActor.assumeIsolated {
-            NSApp.activate(ignoringOtherApps: true)
-            let panel = UpdateAlertPanel(title: title, info: info, buttons: buttons, safeDefault: safeDefault)
-            panel.center()
-            activeAlertWindow = panel
-            defer {
-                panel.orderOut(nil)
-                activeAlertWindow = nil
+    static func configureAlertButtons(_ alert: NSAlert, safeDefault: Int?, cancelButton: Int? = nil) {
+        if let i = safeDefault, alert.buttons.indices.contains(i) {
+            for b in alert.buttons { b.keyEquivalent = "" }
+            alert.buttons[i].keyEquivalent = "\r"
+            alert.window.initialFirstResponder = alert.buttons[i]
+        } else if let first = alert.buttons.first {
+            for b in alert.buttons { b.keyEquivalent = "" }
+            first.keyEquivalent = "\r"
+            if let c = cancelButton, c != 0, alert.buttons.indices.contains(c) {
+                alert.buttons[c].keyEquivalent = "\u{1b}"
             }
-            panel.makeKeyAndOrderFront(nil)
-            return NSApp.runModal(for: panel)
-        }
-    }
-}
-
-/// StarDive-branded standalone floating update dialog matching Windows `update.html`.
-/// Keeps button 0 ("立即更新" / "Update now") consistently rendered in StarDive brand blue
-/// whether active or inactive (avoiding macOS NSAlert inactive-window graying and `safeDefault`
-/// turning "稍后" blue), while routing Return/Space/Escape safely according to `safeDefault`.
-final class UpdateAlertPanel: NSPanel, NSWindowDelegate {
-    static let primaryButtonIndex = 0
-    static let dialogWidth: CGFloat = 444
-    static let minDialogHeight: CGFloat = 120
-    static let maxDialogHeight: CGFloat = 420
-
-    let buttonCount: Int
-    let safeDefault: Int?
-    private(set) var scrollsInfo = false
-    private var finished = false
-
-    var dismissResponse: NSApplication.ModalResponse {
-        Self.dismissResponse
-    }
-
-    static var dismissResponse: NSApplication.ModalResponse {
-        .cancel
-    }
-
-    static func modalResponse(forButtonIndex index: Int) -> NSApplication.ModalResponse {
-        switch index {
-        case 0: return .alertFirstButtonReturn
-        case 1: return .alertSecondButtonReturn
-        case 2: return .alertThirdButtonReturn
-        default: return NSApplication.ModalResponse(rawValue: NSApplication.ModalResponse.alertFirstButtonReturn.rawValue + index)
         }
     }
 
-    static func keyResponse(keyCode: UInt16, buttonCount: Int, safeDefault: Int?) -> NSApplication.ModalResponse? {
-        guard buttonCount > 0 else { return nil }
-        switch keyCode {
-        case 53:  // Escape
-            return dismissResponse
-        case 36, 76:  // Return / Numpad Enter
-            if let safe = safeDefault, safe >= 0, safe < buttonCount {
-                return modalResponse(forButtonIndex: safe)
-            }
-            return modalResponse(forButtonIndex: 0)
-        case 49:  // Space
-            if let safe = safeDefault, safe >= 0, safe < buttonCount {
-                return modalResponse(forButtonIndex: safe)
-            }
-            return nil
-        default:
-            return nil
-        }
-    }
-
-    init(title: String, info: String, buttons: [String], safeDefault: Int?) {
-        self.buttonCount = buttons.count
-        self.safeDefault = safeDefault
-        super.init(
-            contentRect: NSRect(x: 0, y: 0, width: Self.dialogWidth, height: 220),
-            styleMask: [.titled, .closable],
-            backing: .buffered,
-            defer: false
+    static func activateApp() {
+        // On macOS 14+/26, a background app launched with `.prohibited` -> `.regular` must
+        // explicitly force-activate so the native blue primary button renders active on the
+        // very first frame instead of appearing gray until clicked.
+        _ = NSRunningApplication.current.activate(
+            options: [.activateAllWindows, NSApplication.ActivationOptions(rawValue: 1 << 1)]
         )
-        self.title = tr("StarDive 更新", "StarDive Update")
-        isFloatingPanel = true
-        hidesOnDeactivate = false
-        isReleasedWhenClosed = false
-        isMovableByWindowBackground = true
-        backgroundColor = NSColor(Theme.Palette.surface)
-        delegate = self
-        UpdateController.configureAlertWindow(self)
-
-        let choose: (Int) -> Void = { [weak self] index in
-            self?.finish(with: Self.modalResponse(forButtonIndex: index))
-        }
-        let measureHost = NSHostingView(rootView: UpdateAlertView(
-            title: title,
-            info: info,
-            buttons: buttons,
-            safeDefault: safeDefault,
-            scrollInfo: false,
-            onChoose: choose
-        ))
-        measureHost.frame = NSRect(x: 0, y: 0, width: Self.dialogWidth, height: 220)
-        measureHost.layoutSubtreeIfNeeded()
-        let naturalHeight = ceil(measureHost.fittingSize.height)
-        let needsScroll = naturalHeight > Self.maxDialogHeight
-        scrollsInfo = needsScroll
-        let height = max(Self.minDialogHeight, min(Self.maxDialogHeight, naturalHeight))
-
-        let finalHost: NSHostingView<UpdateAlertView>
-        if needsScroll {
-            finalHost = NSHostingView(rootView: UpdateAlertView(
-                title: title,
-                info: info,
-                buttons: buttons,
-                safeDefault: safeDefault,
-                scrollInfo: true,
-                onChoose: choose
-            ))
-        } else {
-            finalHost = measureHost
-        }
-        finalHost.frame = NSRect(x: 0, y: 0, width: Self.dialogWidth, height: height)
-        contentView = finalHost
-        setContentSize(NSSize(width: Self.dialogWidth, height: height))
+        NSApp.activate(ignoringOtherApps: true)
     }
 
-    override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { false }
-
-    override func sendEvent(_ event: NSEvent) {
-        switch event.type {
-        case .keyDown, .keyUp, .flagsChanged, .scrollWheel,
-             .leftMouseDown, .leftMouseUp, .leftMouseDragged,
-             .rightMouseDown, .rightMouseUp, .rightMouseDragged:
-            if InjectedInput.isOurs(event.cgEvent) { return }
-        default: break
-        }
-        super.sendEvent(event)
+    static func activateAlertWindow(_ window: NSWindow) {
+        activateApp()
+        window.orderFrontRegardless()
+        window.makeKeyAndOrderFront(nil)
     }
 
-    override func keyDown(with event: NSEvent) {
-        let disallowed: NSEvent.ModifierFlags = [.command, .control, .option]
-        if event.modifierFlags.intersection(disallowed).isEmpty,
-           let response = Self.keyResponse(keyCode: event.keyCode, buttonCount: buttonCount, safeDefault: safeDefault) {
-            finish(with: response)
-            return
+    @discardableResult
+    /// Runs a native floating `NSAlert`.
+    /// - `safeDefault`: when set (e.g. destructive Restart / Go back dialogs), binds Return
+    ///   and initial focus to that button so a stray keypress never restarts the app.
+    /// - When `safeDefault` is `nil` (e.g. "Update available"), button 0 ("Update now")
+    ///   remains the native macOS blue primary button and optional `cancelButton` binds Escape.
+    func runFloatingAlert(_ title: String, _ info: String, buttons: [String], safeDefault: Int? = nil,
+                          cancelButton: Int? = nil) -> NSApplication.ModalResponse {
+        let a = NSAlert()
+        a.icon = NSApp.applicationIconImage
+        a.messageText = title
+        a.informativeText = info
+        for b in buttons { a.addButton(withTitle: b) }
+        Self.configureAlertButtons(a, safeDefault: safeDefault, cancelButton: cancelButton)
+        a.layout()
+        Self.configureAlertWindow(a.window)
+        activeAlertWindow = a.window
+        defer { activeAlertWindow = nil }
+        Self.activateApp()
+        let alertWindow = a.window
+        CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) { [weak alertWindow] in
+            guard let alertWindow, alertWindow.isVisible else { return }
+            Self.activateAlertWindow(alertWindow)
         }
-        super.keyDown(with: event)
-    }
-
-    override func cancelOperation(_ sender: Any?) {
-        finish(with: dismissResponse)
-    }
-
-    func windowShouldClose(_ sender: NSWindow) -> Bool {
-        finish(with: dismissResponse)
-        return false
-    }
-
-    private func finish(with response: NSApplication.ModalResponse) {
-        guard !finished else { return }
-        finished = true
-        if NSApp.modalWindow === self {
-            NSApp.stopModal(withCode: response)
-        } else {
-            orderOut(nil)
-        }
-    }
-}
-
-private struct UpdateAlertView: View {
-    let title: String
-    let info: String
-    let buttons: [String]
-    let safeDefault: Int?
-    let scrollInfo: Bool
-    let onChoose: (Int) -> Void
-    @FocusState private var focusedButton: Int?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 10) {
-                Image(nsImage: NSApp.applicationIconImage)
-                    .resizable()
-                    .interpolation(.high)
-                    .frame(width: 28, height: 28)
-                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                Text(title)
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(Theme.Palette.ink)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 20)
-            .padding(.top, 18)
-            .padding(.bottom, 13)
-
-            Rectangle()
-                .fill(Theme.Palette.hairline)
-                .frame(height: 1)
-
-            if !info.isEmpty {
-                if scrollInfo {
-                    ScrollView(.vertical) {
-                        Text(info)
-                            .font(.system(size: 13))
-                            .foregroundStyle(Theme.Palette.ink2)
-                            .lineSpacing(4.5)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 20)
-                            .padding(.vertical, 15)
-                    }
-                    .frame(maxHeight: .infinity)
-                } else {
-                    Text(info)
-                        .font(.system(size: 13))
-                        .foregroundStyle(Theme.Palette.ink2)
-                        .lineSpacing(4.5)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.horizontal, 20)
-                        .padding(.vertical, 15)
-                }
-
-                Rectangle()
-                    .fill(Theme.Palette.hairline)
-                    .frame(height: 1)
-            }
-
-            HStack(spacing: 8) {
-                if buttons.count >= 3 {
-                    UpdateAlertLinkButton(title: buttons[2]) { onChoose(2) }
-                        .focused($focusedButton, equals: 2)
-                }
-                Spacer(minLength: 8)
-                if buttons.count >= 2 {
-                    UpdateAlertSecondaryButton(title: buttons[1]) { onChoose(1) }
-                        .focused($focusedButton, equals: 1)
-                }
-                if !buttons.isEmpty {
-                    UpdateAlertPrimaryButton(title: buttons[0]) { onChoose(0) }
-                        .focused($focusedButton, equals: 0)
-                }
-            }
-            .padding(.horizontal, 20)
-            .padding(.top, 12)
-            .padding(.bottom, 16)
-        }
-        .frame(width: UpdateAlertPanel.dialogWidth, alignment: .leading)
-        .background(Theme.Palette.surface)
-        .onAppear {
-            if let safe = safeDefault, buttons.indices.contains(safe) {
-                focusedButton = safe
-            }
-        }
-    }
-}
-
-private struct UpdateAlertPrimaryButton: View {
-    let title: String
-    let action: () -> Void
-    @State private var hovering = false
-
-    var body: some View {
-        Button(action: action) {
-            Text(title)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(Color.white)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 7)
-                .background(
-                    RoundedRectangle(cornerRadius: Theme.Radius.button, style: .continuous)
-                        .fill(Theme.Palette.brand.opacity(hovering ? 0.9 : 1.0))
-                )
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering = $0 }
-    }
-}
-
-private struct UpdateAlertSecondaryButton: View {
-    let title: String
-    let action: () -> Void
-    @State private var hovering = false
-
-    var body: some View {
-        Button(action: action) {
-            Text(title)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(Theme.Palette.ink)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 7)
-                .background(
-                    RoundedRectangle(cornerRadius: Theme.Radius.button, style: .continuous)
-                        .fill(hovering ? Theme.Palette.quiet : Theme.Palette.elevated)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: Theme.Radius.button, style: .continuous)
-                        .stroke(Theme.Palette.hairlineStrong, lineWidth: 1)
-                )
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering = $0 }
-    }
-}
-
-private struct UpdateAlertLinkButton: View {
-    let title: String
-    let action: () -> Void
-    @State private var hovering = false
-
-    var body: some View {
-        Button(action: action) {
-            Text(title)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(Theme.Palette.accent)
-                .underline(hovering)
-                .padding(.horizontal, 4)
-                .padding(.vertical, 4)
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering = $0 }
+        CFRunLoopWakeUp(CFRunLoopGetMain())
+        return a.runModal()
     }
 }
 

@@ -561,7 +561,7 @@ private func sampleUpdateOffer(version: String = "0.3.0", current: String = "0.2
 }
 
 @MainActor
-@Test func launchAvailablePromptsSafeDefaultAndLaterSuppressesSameVersionUntilManualOrNewer() throws {
+@Test func launchAvailablePromptsPrimaryUpdateAndLaterSuppressesSameVersionUntilManualOrNewer() throws {
     let suite = "com.starixs.StarDive.update-launch-prompt-tests"
     let (state, u) = try #require(restingUpdate(suite))
     defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
@@ -581,7 +581,7 @@ private func sampleUpdateOffer(version: String = "0.3.0", current: String = "0.2
     #expect(u.phase == .available(offer))
     #expect(prompts.count == 1)
     #expect(prompts[0].buttons == [tr("立即更新", "Update now"), tr("稍后", "Later"), tr("更新说明", "Release notes")])
-    #expect(prompts[0].safeDefault == 1)
+    #expect(prompts[0].safeDefault == nil)
     #expect(u.dismissedPromptVersion == "0.3.0")
     #expect(state.updateNote != nil)
 
@@ -590,15 +590,15 @@ private func sampleUpdateOffer(version: String = "0.3.0", current: String = "0.2
     RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1))
     #expect(prompts.count == 1)
 
-    // A strictly newer version arriving while running prompts again with safeDefault on Later.
+    // A strictly newer version arriving while running prompts again with "Update now" as primary blue button.
     let newer = sampleUpdateOffer(version: "0.3.1", current: "0.2.0", kind: "brain_patch")
     u.handle(.available(newer), trigger: .daily)
     RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1))
     #expect(prompts.count == 2)
-    #expect(prompts[1].safeDefault == 1)
+    #expect(prompts[1].safeDefault == nil)
     #expect(u.dismissedPromptVersion == "0.3.1")
 
-    // Manual menu action always opens the prompt even after "Later", without safeDefault suppression.
+    // Manual menu action always opens the prompt even after "Later".
     u.menuAction()
     RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1))
     #expect(prompts.count == 3)
@@ -774,7 +774,7 @@ private func sampleUpdateOffer(version: String = "0.3.0", current: String = "0.2
     u.handle(.available(offer), trigger: .launch)
     RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1))
     #expect(prompts.count == 1)
-    #expect(prompts[0].safeDefault == 1)
+    #expect(prompts[0].safeDefault == nil)
 
     // Real active work (single-shot recording, working task, confirmation) MUST still block promptBusy.
     state.listening = true
@@ -857,50 +857,38 @@ private func sampleUpdateOffer(version: String = "0.3.0", current: String = "0.2
 }
 
 @MainActor
-@Test func updateAlertPanelKeepsPrimaryActionBlueAndSafeDefaultKeyboardIsolated() {
+@Test func nativeUpdateAlertMakesUpdateNowPrimaryBlueAndLaterEscape() {
     _ = NSApplication.shared
 
-    // Button 0 ("立即更新" / "Update now") is ALWAYS the primary blue action regardless of safeDefault.
-    #expect(UpdateAlertPanel.primaryButtonIndex == 0)
-    #expect(UpdateAlertPanel.modalResponse(forButtonIndex: 0) == .alertFirstButtonReturn)
-    #expect(UpdateAlertPanel.modalResponse(forButtonIndex: 1) == .alertSecondButtonReturn)
-    #expect(UpdateAlertPanel.modalResponse(forButtonIndex: 2) == .alertThirdButtonReturn)
+    // 1) "Update available" prompt (safeDefault == nil, cancelButton == 1):
+    //    button 0 ("立即更新") gets "\r" (native macOS blue primary button),
+    //    button 1 ("稍后") gets Escape and never turns blue,
+    //    button 2 ("更新说明") stays plain.
+    let offerAlert = NSAlert()
+    offerAlert.addButton(withTitle: "立即更新")
+    offerAlert.addButton(withTitle: "稍后")
+    offerAlert.addButton(withTitle: "更新说明")
+    UpdateController.configureAlertButtons(offerAlert, safeDefault: nil, cancelButton: 1)
+    #expect(offerAlert.buttons[0].keyEquivalent == "\r")
+    #expect(offerAlert.buttons[1].keyEquivalent == "\u{1b}")
+    #expect(offerAlert.buttons[2].keyEquivalent == "")
 
-    // With safeDefault == 1 (automatic prompt / restart), Return/Enter/Space route to Later
-    // without ever turning "Later" blue or firing "Update now" accidentally; Escape returns .cancel
-    // so dismissing 2-button fail/tell alerts never opens the secondary Releases URL.
-    #expect(UpdateAlertPanel.keyResponse(keyCode: 36, buttonCount: 3, safeDefault: 1) == .alertSecondButtonReturn)
-    #expect(UpdateAlertPanel.keyResponse(keyCode: 76, buttonCount: 3, safeDefault: 1) == .alertSecondButtonReturn)
-    #expect(UpdateAlertPanel.keyResponse(keyCode: 49, buttonCount: 3, safeDefault: 1) == .alertSecondButtonReturn)
-    #expect(UpdateAlertPanel.keyResponse(keyCode: 53, buttonCount: 3, safeDefault: 1) == .cancel)
+    // 2) Destructive restart / rollback prompt (safeDefault == 1):
+    //    retains safeDefault focus and Return on "稍后" / "保留".
+    let restartAlert = NSAlert()
+    restartAlert.addButton(withTitle: "重启")
+    restartAlert.addButton(withTitle: "稍后")
+    UpdateController.configureAlertButtons(restartAlert, safeDefault: 1, cancelButton: nil)
+    #expect(restartAlert.buttons[0].keyEquivalent == "")
+    #expect(restartAlert.buttons[1].keyEquivalent == "\r")
+    #expect(restartAlert.window.initialFirstResponder === restartAlert.buttons[1])
 
-    // Without safeDefault (manual prompt or fail/tell dialog), Return triggers primary and Escape returns .cancel.
-    #expect(UpdateAlertPanel.keyResponse(keyCode: 36, buttonCount: 3, safeDefault: nil) == .alertFirstButtonReturn)
-    #expect(UpdateAlertPanel.keyResponse(keyCode: 53, buttonCount: 2, safeDefault: nil) == .cancel)
-    #expect(UpdateAlertPanel.keyResponse(keyCode: 49, buttonCount: 3, safeDefault: nil) == nil)
-    #expect(UpdateAlertPanel.keyResponse(keyCode: 53, buttonCount: 1, safeDefault: nil) == .cancel)
-
-    // Panel layout, scrolling overflow clamp, and window level smoke checks.
-    let panel = UpdateAlertPanel(
-        title: "发现新版本 StarDive 0.0.35（当前 0.0.34）",
-        info: "将从国内官方镜像下载 250.1 MB。支持断点续传，下载并验证签名后将提示重启安装。",
-        buttons: ["立即更新", "稍后", "更新说明"],
-        safeDefault: 1
-    )
-    #expect(panel.level == .floating)
-    #expect(panel.collectionBehavior.contains(.moveToActiveSpace))
-    #expect(panel.collectionBehavior.contains(.fullScreenAuxiliary))
-    #expect(panel.frame.width >= 420)
-    #expect(panel.frame.height >= 120)
-    #expect(!panel.scrollsInfo)
-    #expect(panel.dismissResponse == .cancel)
-
-    let single = UpdateAlertPanel(title: "已是最新版本", info: "", buttons: ["好"], safeDefault: nil)
-    #expect(single.dismissResponse == .cancel)
-    #expect(single.contentLayoutRect.height <= 160)
-
-    let longInfo = Array(repeating: "验证失败详情：请检查网络连接或前往发布页查看完整说明。", count: 40).joined(separator: "\n")
-    let overflowing = UpdateAlertPanel(title: "StarDive 更新失败", info: longInfo, buttons: ["好", "查看发布记录"], safeDefault: nil)
-    #expect(overflowing.scrollsInfo)
-    #expect(overflowing.contentLayoutRect.height <= UpdateAlertPanel.maxDialogHeight + 1)
+    // 3) 2-button error/info dialog ("好", "查看发布记录", cancelButton == nil):
+    //    button 0 ("好") gets "\r", button 1 ("查看发布记录") must NOT bind Escape.
+    let failAlert = NSAlert()
+    failAlert.addButton(withTitle: "好")
+    failAlert.addButton(withTitle: "查看发布记录")
+    UpdateController.configureAlertButtons(failAlert, safeDefault: nil, cancelButton: nil)
+    #expect(failAlert.buttons[0].keyEquivalent == "\r")
+    #expect(failAlert.buttons[1].keyEquivalent == "")
 }
