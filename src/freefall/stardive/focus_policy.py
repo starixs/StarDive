@@ -63,7 +63,9 @@ _MULTILINE_BODY_ROLES = frozenset({"axtextarea", "axwebarea", "document"})
 
 # Explicit recipient / address chip fields (strictly bounded so chat placeholders like
 # "发消息给 林清河" or "Reply to Alice" never false-match).
-_RECIPIENT_ZH_RE = re.compile(r"(?:收件人|抄送|密送|添加收件人|收件邮箱|邮箱地址|邮件地址|联系人(?:输入|框|栏|列表)?)")
+_RECIPIENT_ZH_RE = re.compile(
+    r"(?:收件人|抄送|密送|添加收件人|收件[邮郵]箱|[邮郵]箱地址|[邮郵]件地址|(?:联系|聯繫|聯絡)人(?:[输輸]入|框|[栏欄]|列表)?)"
+)
 _RECIPIENT_EN_RE = re.compile(
     r"(?:^\s*(?:to|cc|bcc)(?:\s*[:：]|(?:[_-]?|\s+)(?:field|address(?:field)?|recipients?|input|box))?\s*$|"
     r"^\s*recipients?[_-]?field\s*$|"
@@ -73,18 +75,18 @@ _RECIPIENT_EN_RE = re.compile(
 
 # Explicit single-line subject / title fields.
 _SUBJECT_RE = re.compile(
-    r"(?:(?:邮件)?主题|标题|^\s*subject(?:\s*[:：]|(?:[_-]?|\s+)(?:line|field|input|box))?\s*$|"
+    r"(?:(?:[邮郵]件)?主[题題]|[标標][题題]|^\s*subject(?:\s*[:：]|(?:[_-]?|\s+)(?:line|field|input|box))?\s*$|"
     r"^\s*email[_-]?subject\s*$|\bemail\s+subject\b)",
     re.I,
 )
 
 # Explicit search / filter inputs.
 _SEARCH_ROLES = frozenset({"axsearchfield", "searchbox"})
-_SEARCH_TITLE_RE = re.compile(r"(?:搜索|查找|检索|筛选|\b(?:search|find|filter)\b)", re.I)
+_SEARCH_TITLE_RE = re.compile(r"(?:搜索|搜尋|查找|检索|檢索|筛选|篩選|\b(?:search|find|filter)\b)", re.I)
 
 # Explicit multi-line body/composer hints that override accidental substring collisions.
 _BODY_TITLE_RE = re.compile(
-    r"(?:正文|邮件内容|写邮件内容|消息内容|\b(?:message\s+body|email\s+body|compose\s+body|body)\b)",
+    r"(?:正文|[邮郵]件[内內]容|[写寫][邮郵]件[内內]容|訊息[内內]容|消息[内內]容|\b(?:message\s+body|email\s+body|compose\s+body|body)\b)",
     re.I,
 )
 
@@ -95,32 +97,32 @@ _EMAIL_LIST_SEP_RE = re.compile(r"[,;，；\s]+")
 # Sentence punctuation indicating prose/body text rather than a contact lookup token.
 _SENTENCE_PUNCT_RE = re.compile(r"[，。！？；：\n!?;]")
 _MULTI_RECIPIENT_GOAL_RE = re.compile(
-    r"(?:抄送|密送|同时发给|一并发给|还有|以及|两位|两人|多个收件人|几个人|"
+    r"(?:抄送|密送|同时[发發][给給]|同時[发發][给給]|一[并併][发發][给給]|还有|還有|以及|两[位人]|兩[位人]|多[个個]收件人|[几幾][个個]人|"
     r"\b(?:cc|bcc|also\s+send\s+to|and\s+also|both\s+recipients|multiple\s+recipients)\b)",
     re.I,
 )
 _BODY_OR_SUBJECT_ONLY_GOAL_RE = re.compile(
-    r"(?:主题|标题|正文|邮件内容|消息内容|祝词|祝福|写一[段篇封份]|"
+    r"(?:主[题題]|[标標][题題]|正文|[邮郵]件[内內]容|訊息[内內]容|消息[内內]容|祝[词詞]|祝福|[写寫]一[段篇封份]|"
     r"\b(?:subject|body|greeting|message\s+body|email\s+body)\b)",
     re.I,
 )
 _RECIPIENT_GOAL_CUE_RE = re.compile(
-    r"(?:收件人|抄送|密送|联系人|发给|发送给|邮箱|地址|"
+    r"(?:收件人|抄送|密送|(?:联系|聯繫|聯絡)人|[发發][给給]|[发發]送[给給]|[邮郵]箱|地址|"
     r"\b(?:recipient|recipients|send\s+to|cc|bcc|email\s+address)\b)",
     re.I,
 )
 _BODY_ONLY_GOAL_RE = re.compile(
-    r"(?:正文|邮件内容|消息内容|祝词|祝福|写一[段篇封份]|总结|周报|日报|"
+    r"(?:正文|[邮郵]件[内內]容|訊息[内內]容|消息[内內]容|祝[词詞]|祝福|[写寫]一[段篇封份]|总结|總結|周[报報]|週[报報]|日[报報]|"
     r"\b(?:body|greeting|summary|message\s+body|email\s+body)\b)",
     re.I,
 )
-_SUBJECT_GOAL_CUE_RE = re.compile(r"(?:主题|标题|\bsubject\b|\btitle\b)", re.I)
+_SUBJECT_GOAL_CUE_RE = re.compile(r"(?:主[题題]|[标標][题題]|\bsubject\b|\btitle\b)", re.I)
 
 # Calendar / schedule / segmented date-time picker tasks (interaction semantics, never by app name).
 _SCHEDULE_TIME_PICKER_GOAL_RE = re.compile(
-    r"(?:日程|会议|预约|提醒|闹钟|日历|排期|复盘会|例会|周会|站会|"
-    r"提前\s*\d+\s*(?:分钟|小时)|"
-    r"(?:明天|后天|今天|下周[一二三四五六日天]?|\d+月\d+[日号])\s*(?:上午|下午|晚上|中午)?\s*\d{1,2}\s*(?:点|时|:|：)\s*(?:到|至|-|—)\s*\d{1,2}\s*(?:点|时)|"
+    r"(?:日程|[会會][议議]|预约|預約|提醒|闹钟|鬧鐘|日历|日曆|排期|复盘会|復盤會|例会|例會|周会|週會|站会|站會|"
+    r"提前\s*\d+\s*(?:分钟|分鐘|小时|小時)|"
+    r"(?:明天|后天|後天|今天|下周[一二三四五六日天]?|下週[一二三四五六日天]?|\d+月\d+[日号號])\s*(?:上午|下午|晚上|中午)?\s*\d{1,2}\s*(?:[点點]|[时時]|:|：)\s*(?:到|至|-|—)\s*\d{1,2}\s*(?:[点點]|[时時])|"
     r"\b(?:calendar|schedule|meeting|event|appointment|reminder|alarm|date\s*picker|time\s*picker)\b)",
     re.I,
 )
@@ -349,14 +351,14 @@ def describe_crop_region_zh(crop_region: tuple[float, float, float, float] | Non
 
 # Utterances that scold, insult, or report bugs about the assistant itself.
 _USER_AI_COMPLAINT_RE = re.compile(
-    r"(?:(?:你|这(?:个)?(?:软件|程序|助手|玩意|东西)?)(?:是什么|是不是|真是|太|好)?(?:智障|人工智障|白痴|傻逼|傻瓜|笨蛋|蠢货|废柴|垃圾|弱智|蠢死了|笨死了|瞎了)|"
-    r"你有病吧|你傻吗|你蠢吗|什么破玩意|什么垃圾(?:软件|助手|东西)|真(?:是)?智障|人工智障|"
-    r"你在(?:干什么|干嘛|搞什么|做什么|发什么疯|胡搞什么)|"
-    r"(?:怎么|为什么|咋|居然|竟然|又)(?:自己)?(?:乱|胡乱|误)?(?:发消息|发出去|发送|发错|点错|打错|写错|输错|乱发|乱点|乱打|乱输)|"
-    r"(?:^|[，,。！？\s])(?:别|不要|千万别|停下来别)?(?:乱发|胡乱发|误发|发错了|发送错了|点错了|打错了|写错了|输错了|发错人了)(?:[，,。！？!?\s]|$)|"
-    r"(?:交互|命令|执行|发送)逻辑.{0,8}(?:bug|漏洞|偏差|问题|出错|失控)|"
-    r"(?:程序|助手|系统).{0,6}(?:失控|乱发|自己发出去)|"
-    r"把.{0,12}(?:吐槽|骂人|攻击性|不该输出).{0,8}发(?:了)?出去|"
+    r"(?:(?:你|[这這](?:[个個])?(?:软件|軟體|程序|程式|助手|玩意|[东東]西)?)(?:是什么|是什麼|是不是|真是|太|好)?(?:智障|人工智障|白[痴癡]|傻逼|傻瓜|笨蛋|蠢[货貨]|[废廢]柴|垃圾|弱智|蠢死了|笨死了|瞎了)|"
+    r"你有病吧|你傻[吗嗎]|你蠢[吗嗎]|(?:什么|什麼)破玩意|(?:什么|什麼)垃圾(?:软件|軟體|助手|[东東]西)?|真(?:是)?智障|人工智障|"
+    r"你在(?:干什么|幹什麼|干嘛|幹嘛|搞什么|搞什麼|做什么|做什麼|发什么疯|發什麼瘋|胡搞什么|胡搞什麼)|"
+    r"(?:怎么|怎麼|为什么|為什麼|咋|居然|竟然|又)(?:自己)?(?:乱|亂|胡乱|胡亂|误|誤)?(?:发消息|發消息|发出去|發出去|发送|發送|发错|發錯|点错|點錯|打错|打錯|写错|寫錯|输错|輸錯|乱发|亂發|乱点|亂點|乱打|亂打|乱输|亂輸)|"
+    r"(?:^|[，,。！？\s])(?:别|別|不要|千万别|千萬別|停下来别|停下來別)?(?:乱发|亂發|胡乱发|胡亂發|误发|誤發|发错了|發錯了|发送错了|發送錯了|点错了|點錯了|打错了|打錯了|写错了|寫錯了|输错了|輸錯了|发错人了|發錯人了)(?:[，,。！？!?\s]|$)|"
+    r"(?:交互|命令|执行|執行|发送|發送)(?:逻辑|邏輯).{0,8}(?:bug|漏洞|偏差|问题|問題|出错|出錯|失控)|"
+    r"(?:程序|程式|助手|系统|系統).{0,6}(?:失控|乱发|亂發|自己发出去|自己發出去)|"
+    r"把.{0,12}(?:吐槽|骂人|罵人|攻击性|攻擊性|不该输出|不該輸出).{0,8}(?:发|發)(?:了)?出去|"
     r"\b(?:what\s+is\s+wrong\s+with\s+you|are\s+you\s+(?:stupid|dumb|crazy|broken)|"
     r"why\s+did\s+you\s+(?:send|type|click)\s+(?:that|the\s+wrong)|stop\s+sending\s+random)\b)",
     re.I,
@@ -364,43 +366,44 @@ _USER_AI_COMPLAINT_RE = re.compile(
 
 # Explicit delegation where the user intends to send/quote a message to someone else.
 _EXPLICIT_DELEGATED_MESSAGE_RE = re.compile(
-    r"(?:(?<!乱)(?<!误)(?<!错)(?<!别)(?<!不要)(?:帮我|替我|请)?(?:发给|发送给|回复(?:他|她|对方)|跟(?:他|她)说|告诉(?:他|她)|转告)|"
-    r"(?:输入|打进|写进)(?:下面|以下|这句|这段)|"
+    r"(?:(?<!乱)(?<!亂)(?<!誤)(?<!误)(?<!错)(?<!錯)(?<!别)(?<!別)(?<!不要)(?:帮我|幫我|替我|请|請)?(?:发给|發給|发送给|發送給|(?:回复|回覆)(?:他|她|对方|對方)|跟(?:他|她)(?:说|說)|(?:告诉|告訴)(?:他|她)|转告|轉告)|"
+    r"(?:输入|輸入|打进|打進|写进|寫進)(?:下面|以下|这句|這句|这段|這段)|"
     r"\b(?:reply\s+to\s+(?:him|her|them)|tell\s+(?:him|her|them)|send\s+(?:him|her|them)\s+['\"“]))",
     re.I,
 )
 
 # Mistake/complaint verb phrases stripped before checking for a positive replacement action.
 _COMPLAINT_ERROR_PHRASE_RE = re.compile(
-    r"(?:(?:怎么|为什么|咋|别|不要|千万别|居然|竟然|又)?(?:自己|自动)?(?:乱|胡乱|误)?(?:发送|发|点|打|写|输)(?:错|乱|出去了?)|"
-    r"(?:别|不要|千万别|怎么|为什么).{0,6}(?:乱|胡乱)?(?:发送|发给|发消息|发出去|点击?|输入|操作)|"
-    r"把.{0,12}(?:吐槽|骂人|攻击性|不该输出).{0,8}发(?:了)?出去)",
+    r"(?:(?:怎么|怎麼|为什么|為什麼|咋|别|別|不要|千万别|千萬別|居然|竟然|又)?(?:自己|自动|自動)?(?:乱|亂|胡乱|胡亂|误|誤)?(?:发送|發送|发|發|点|點|打|写|寫|输|輸)(?:错|錯|乱|亂|出去了?)|"
+    r"(?:别|別|不要|千万别|千萬別|怎么|怎麼|为什么|為什麼).{0,6}(?:乱|亂|胡乱|胡亂)?(?:发送|發送|发给|發給|发消息|發消息|发出去|發出去|点击?|點擊?|输入|輸入|操作)|"
+    r"把.{0,12}(?:吐槽|骂人|罵人|攻击性|攻擊性|不该输出|不該輸出).{0,8}(?:发|發)(?:了)?出去)",
     re.I,
 )
 
 # Assistant status narration, apologies, or self-critiques that must NEVER be typed into external apps.
 _AI_META_REPLY_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
-        r"^(?:好的[，,。！\s]*)?(?:我)?(?:已经|已)(?:成功)?(?:将|把|帮您|帮你|为您|为你)"
-        r".{0,28}(?:发送给|发给|发送到|填[写入]到|输入到|打开了|点击了|完成了|处理完成)"
+        r"^(?:好的[，,。！\s]*)?(?:我)?(?:已经|已經|已)(?:成功)?(?:将|將|把|帮您|幫您|帮你|幫你|为您|為您|为你|為你)"
+        r".{0,28}(?:发送给|發送給|发给|發給|发送到|發送到|填[写寫入]到|输入到|輸入到|打开了|打開了|点击了|點擊了|完成了|处理完成|處理完成)"
     ),
     re.compile(
-        r"^(?:我)?(?:已|已经)(?:成功)?(?:为您|为你|帮您|帮你)"
-        r"(?:发送|提交|打开|完成|填入|整理好|处理好)"
+        r"^(?:我)?(?:已|已经|已經)(?:成功)?(?:为您|為您|为你|為你|帮您|幫您|帮你|幫你)"
+        r"(?:发送|發送|提交|打开|打開|完成|填入|整理好|处理好|處理好)"
     ),
     re.compile(
-        r"^(?:已填入当前输入框|已生成正文（|检测到任务停滞|当前进度与笔记已保存|"
-        r"当前处于只读模式|未通过本地安全确认|无法核实上一步是否生效|当前请求仅做说明或标注)"
+        r"^(?:已填入当前输入框|已填入當前輸入框|已生成正文（|检测到任务停滞|檢測到任務停滯|当前进度与笔记已保存|當前進度與筆記已保存|"
+        r"当前处于只读模式|當前處於只讀模式|當前處於唯讀模式|未通过本地安全确认|未通過本地安全確認|无法核实上一步是否生效|無法核實上一步是否生效|"
+        r"当前请求仅做说明或标注|當前請求僅做說明或標註)"
     ),
     re.compile(
-        r"^(?:非常|实在)?(?:抱歉|对不起|不好意思)[，,、\s]*(?:我)?(?:刚才|刚刚|未能|无法|没有找到|发错了|点错了|出错了|误发)"
+        r"^(?:非常|实在|實在)?(?:抱歉|对不起|對不起|不好意思)[，,、\s]*(?:我)?(?:刚才|剛才|刚刚|剛剛|未能|无法|無法|没有找到|沒有找到|发错了|發錯了|点错了|點錯了|出错了|出錯了|误发|誤發)"
     ),
     re.compile(
-        r"(?:错误触发了.{0,12}(?:发送|执行)逻辑|失控的消息发送逻辑|"
-        r"把不该输出的吐槽内容.{0,8}发了出去|交互逻辑本身就有.{0,6}bug|"
-        r"程序自己失控乱发消息|命令执行的逻辑出了偏差|"
-        r"任务运行过程中只要检测到鼠标移动就会直接被打断|"
-        r"检测到任务停滞（|当前进度与笔记已保存，请指示下一步)"
+        r"(?:(?:错误触发了|錯誤觸發了).{0,12}(?:发送|發送|执行|執行)(?:逻辑|邏輯)|失控的消息(?:发送逻辑|發送邏輯)|"
+        r"把不该输出的吐槽内容.{0,8}发了出去|把不該輸出的吐槽內容.{0,8}發了出去|交互(?:逻辑|邏輯)本身就有.{0,6}bug|"
+        r"(?:程序|程式)自己失控(?:乱发|亂發)消息|命令(?:执行|執行)的(?:逻辑|邏輯)出了偏差|"
+        r"任务运行过程中只要检测到鼠标移动就会直接被打断|任務運行過程中只要檢測到鼠標移動就會直接被打斷|"
+        r"检测到任务停滞（|檢測到任務停滯（|当前进度与笔记已保存(?:，请指示下一步)?|當前進度與筆記已保存(?:，請指示下一步)?)"
     ),
     re.compile(
         r"^(?:I\s+have\s+(?:already\s+)?(?:sent|typed|opened|completed)\s+(?:the\s+)?(?:requested|summary|message)|"
@@ -412,11 +415,22 @@ _AI_META_REPLY_PATTERNS: tuple[re.Pattern[str], ...] = (
 # Read-only analysis / explanation / bug-review queries whose output belongs in the
 # assistant card rather than auto-inserted into whatever chat/editor happens to be focused.
 _ANALYSIS_OR_META_QUERY_RE = re.compile(
-    r"(?:(?:深度|详细|全面|系统|仔细)?(?:分析|剖析|拆解|解读|解释|排查|诊断|评估|对比)|"
-    r"为什么(?:会|刚才|刚刚)?(?:报错|出错|失败|乱发|发错|点错|打断|卡住|失控|停滞)|"
-    r"(?:复盘|梳理|总结)一下.{0,12}(?:原因|问题|bug|报错|翻车|失控|故障)|"
+    r"(?:(?:深度|详细|詳細|全面|系统|系統|仔细|仔細)?(?:分析|剖析|拆解|解读|解讀|解释|解釋|排查|诊断|診斷|评估|評估|对比|對比)|"
+    r"(?:为什么|為什麼)(?:会|會|刚才|剛才|刚刚|剛剛)?(?:报错|報錯|出错|出錯|失败|失敗|乱发|亂發|发错|發錯|点错|點錯|打断|打斷|卡住|失控|停滞|停滯)|"
+    r"(?:复盘|復盤|梳理|总结|總結)一下.{0,12}(?:原因|问题|問題|bug|报错|報錯|翻车|翻車|失控|故障)|"
     r"\b(?:analy[sz]e|analysis|explain|diagnose|debug|deep[- ]?dive|post[- ]?mortem|why\s+did)\b)",
     re.I,
+)
+
+
+# Traditional Chinese desktop-action cues that keep a complaint actionable
+# (mirrors the simplified write-intent words intent._WRITE_INTENT recognizes,
+# so a Traditional "點錯了，點右邊那個" still allows the replacement action).
+_TRADITIONAL_ACTION_CUE_RE = re.compile(
+    r"(?:點擊|單擊|雙擊|右擊|點一下|點兩下|點開|點進|點選|"
+    r"點(?:這個|那個|這裡|那裡|左邊|右邊|中間|第|確定|確認|取消|儲存|保存|發送|提交|登入|登錄|下一步|繼續|重試|關閉|按鈕)|"
+    r"打開|開啟|啟動|切換到?|關閉|關掉|輸入|寫[進到]|填[寫進到]|打[進到字]|貼上|複製|匯出|選擇|換成|改成|刪掉|"
+    r"滾動|拖[動拽]|移動鼠標|按一下|按下|按回車|發給|發送|保存|提交|刪除|新建)"
 )
 
 
@@ -439,7 +453,7 @@ def is_user_meta_complaint_to_ai(text: str | None) -> bool:
         return False
     remaining = _COMPLAINT_ERROR_PHRASE_RE.sub(" ", cleaned)
     remaining, _ = _NEGATED_OR_HOWTO.subn(" ", remaining)
-    if _WRITE_INTENT.search(remaining):
+    if _WRITE_INTENT.search(remaining) or _TRADITIONAL_ACTION_CUE_RE.search(remaining):
         return False
     return True
 
@@ -471,13 +485,13 @@ def is_analysis_or_meta_query(text: str | None) -> bool:
 # ---------------------------------------------------------------------------
 
 _CALC_COMPUTE_GOAL_RE = re.compile(
-    r"(?:计算器|科学计算|根号|平方根|立方根|开方|开根号|三角函数|正弦|余弦|正切|对数|次方|幂运算|阶乘|"
+    r"(?:计算器|計算器|科学计算|科學計算|根号|根號|平方根|立方根|开方|開方|开根号|開根號|三角函数|三角函數|正弦|余弦|餘弦|正切|对数|對數|次方|幂运算|冪運算|阶乘|階乘|"
     r"[√∛∜]|"
     r"\b(?:calculator|scientific\s+mode|sqrt|square\s+root|cube\s+root|factorial)\b)",
     re.I,
 )
 _CODE_OR_SHEET_CONTEXT_RE = re.compile(
-    r"(?:python|javascript|typescript|terminal|shell|bash|zsh|excel|sheets|numbers|表格|公式|代码|脚本|终端|vscode|cursor)",
+    r"(?:python|javascript|typescript|terminal|shell|bash|zsh|excel|sheets|numbers|表格|公式|代码|代碼|脚本|腳本|终端|終端|vscode|cursor)",
     re.I,
 )
 # Bare English math function names that trigger destructive single-letter hotkeys
@@ -515,11 +529,11 @@ def looks_like_calculator_word_function_type(text: str | None) -> bool:
 # ---------------------------------------------------------------------------
 
 _HOLLOW_PROMISE_DONE_RE = re.compile(
-    r"(?:^(?:好的|明白|收到|没问题|当然|可以|行|没问题[，,]?\s*好的)[，,。！!~\s]*"
-    r"(?:我)?(?:这就|马上|立刻|立即|现在就?|接下来|稍后|正在|先)"
-    r"(?:帮您|帮你|为您|为你|去|来|开始)?(?:制定|规划|安排|查询|搜索|打开|查找|处理|准备|制作|整理|写|查|做|操作|切换|点击?|输入|收集|搜集|核对|审核)|"
-    r"^(?:我)?(?:这就|马上|立刻|立即|正在|先)(?:帮您|帮你|为您|为你)(?:制定|规划|安排|查询|搜索|打开|查找|处理|准备|制作|整理|写|查|收集|搜集|核对|审核)|"
-    r"(?:请稍等|请稍候|稍等一下|稍等片刻|正在为您(?:生成|规划|查询|整理|处理|制定|搜索|查找))|"
+    r"(?:^(?:好的|明白|收到|没问题|沒問題|当然|當然|可以|行|沒問題[，,]?\s*好的)[，,。！!~\s]*"
+    r"(?:我)?(?:这就|這就|马上|馬上|立刻|立即|现在就?|現在就?|接下来|接下來|稍后|稍後|正在|先)"
+    r"(?:帮您|幫您|帮你|幫你|为您|為您|为你|為你|去|来|來|开始|開始)?(?:制定|规划|規劃|安排|查询|查詢|搜索|搜尋|打开|打開|查找|处理|處理|准备|準備|制作|製作|整理|写|寫|查|做|操作|切换|切換|点击?|點擊?|输入|輸入|收集|搜集|核对|核對|审核|審核)|"
+    r"^(?:我)?(?:这就|這就|马上|馬上|立刻|立即|正在|先)(?:帮您|幫您|帮你|幫你|为您|為您|为你|為你)(?:制定|规划|規劃|安排|查询|查詢|搜索|搜尋|打开|打開|查找|处理|處理|准备|準備|制作|製作|整理|写|寫|查|收集|搜集|核对|核對|审核|審核)|"
+    r"(?:请稍等|請稍等|请稍候|請稍候|稍等一下|稍等片刻|正在为您(?:生成|规划|查询|整理|处理|制定|搜索|查找)|正在為您(?:生成|規劃|查詢|整理|處理|制定|搜尋|查找))|"
     r"\b(?:i(?:'ll|\s+will)\s+(?:now\s+)?(?:plan|create|make|search|find|open|check|draft|write|prepare|organize)|"
     r"let\s+me\s+(?:plan|create|make|search|find|open|check|draft|write|prepare)|"
     r"working\s+on\s+it|please\s+wait(?:\s+a\s+moment)?)\b)",
@@ -527,13 +541,13 @@ _HOLLOW_PROMISE_DONE_RE = re.compile(
 )
 
 _HOLLOW_DELIVERABLE_DONE_RE = re.compile(
-    r"(?:(?:已经|已)(?:成功)?(?:为您|为你|帮您|帮你)(?:制定|规划|设计|拟定|编写|撰写|起草|生成|整理|汇总|搜集|收集)(?:了|好|完成|完毕)?|"
+    r"(?:(?:已经|已經|已)(?:成功)?(?:为您|為您|帮您|幫您|帮你|幫你|为你|為你)(?:制定|规划|規劃|设计|設計|拟定|擬定|编写|編寫|撰写|撰寫|起草|生成|整理|汇总|匯總|彙總|搜集|收集)(?:了|好|完成|完毕|完畢)?|"
     r"\b(?:i\s+have\s+(?:already\s+)?(?:planned|created|drafted|prepared|compiled|generated)\s+(?:your|the)\s+"
     r"(?:itinerary|plan|schedule|guide|report|summary|proposal))\b)",
     re.I,
 )
 _DONE_NEGATIVE_OR_REFUSAL_RE = re.compile(
-    r"(?:无法|不能|失败|找不到|未找到|没有找到|取消|拒绝|暂不支持|不支持|需要您|请您|请问|\b(?:cannot|can't|unable|failed|not\s+found)\b)",
+    r"(?:无法|無法|不能|失败|失敗|找不到|未找到|没有找到|沒有找到|取消|拒绝|拒絕|暂不支持|暫不支持|不支持|需要您|请您|請您|请问|請問|\b(?:cannot|can't|unable|failed|not\s+found)\b)",
     re.I,
 )
 
@@ -563,36 +577,36 @@ def looks_like_hollow_deliverable_done(text: str | None) -> bool:
 # ---------------------------------------------------------------------------
 
 _EXPLICIT_LITERAL_INPUT_GOAL_RE = re.compile(
-    r"(?:把(?:这句|这段|下面|以下|刚才这句|这句话|这段话)(?:话|内容|文字)?(?:发给|发送给|输入|打[进到]|写[进入到]|回复)|"
-    r"(?:输入|打[进到]|写[进入到])(?:下面|以下|这句|这段|原文)|"
-    r"(?:发给|发送给|回复(?:他|她|对方)|跟(?:他|她)说|告诉(?:他|她)|转告(?:他|她)?)\s*[:：\"“「']|"
+    r"(?:把(?:这句|這句|这段|這段|下面|以下|刚才这句|剛才這句|这句话|這句話|这段话|這段話)(?:话|話|内容|內容|文字)?(?:发给|發給|发送给|發送給|输入|輸入|打[进到]|打[進到]|写[进入到]|寫[進進入到]|回复|回覆)|"
+    r"(?:输入|輸入|打[进到]|打[進到]|写[进入到]|寫[進進入到])(?:下面|以下|这句|這句|这段|這段|原文)|"
+    r"(?:发给|發給|发送给|發送給|(?:回复|回覆)(?:他|她|对方|對方)|跟(?:他|她)(?:说|說)|(?:告诉|告訴)(?:他|她)|(?:转告|轉告)(?:他|她)?)\s*[:：\"“「']|"
     r"\b(?:type\s+(?:this|the\s+following)\s+verbatim|send\s+(?:him|her|them)\s+['\"“]|literal(?:ly)?\s+type)\b)",
     re.I,
 )
 _USER_CORRECTION_TO_AI_RE = re.compile(
-    r"(?:(?:不是的?|不对|错了)[，,、\s]*(?:我)?(?:让你|叫你|要你|是让你|说了|说的是)|"
-    r"(?:我)?(?:没让你|不是让你|让你|叫你)(?:整理|搜集|收集|查|找|发|写|做|画|算|点|开)|"
-    r"你现在(?:给我|帮我|替我)(?:搜集|收集|整理|查|找|重新|改|写|做)|"
+    r"(?:(?:不是的?|不对|不對|错了|錯了)[，,、\s]*(?:我)?(?:让你|讓你|叫你|要你|是让你|是讓你|说了|說了|说的是|說的是)|"
+    r"(?:我)?(?:没让你|沒讓你|不是让你|不是讓你|让你|讓你|叫你)(?:整理|搜集|收集|查|找|发|發|写|寫|做|画|畫|算|点|點|开|開)|"
+    r"(?:你现在|你現在)(?:给我|給我|帮我|幫我|替我)(?:搜集|收集|整理|查|找|重新|改|写|寫|做)|"
     r"\b(?:no,?\s+i\s+(?:asked|told)\s+you\s+to|i\s+didn'?t\s+ask\s+you\s+to)\b)",
     re.I,
 )
 _USER_QUESTION_ABOUT_AI_OUTPUT_RE = re.compile(
-    r"(?:为什么你(?:的|刚才|刚刚|这里|给的|列的|找的|写的)?|"
-    r"你怎么(?:只|没有|没|把|又|不)|"
-    r"你(?:刚才|刚刚)(?:给|列|找|写|搜|查|发)的.{0,12}(?:不对|错了|少了|漏了|只有|没有|怎么|为什么)|"
+    r"(?:(?:为什么|為什麼)你(?:的|刚才|剛才|刚刚|剛剛|这里|這裡|给的|給的|列的|找的|写的|寫的)?|"
+    r"你(?:怎么|怎麼)(?:只|没有|沒有|没|沒|把|又|不)|"
+    r"你(?:刚才|剛才|刚刚|剛剛)(?:给|給|列|找|写|寫|搜|查|发|發)的.{0,12}(?:不对|不對|错了|錯了|少了|漏了|只有|没有|沒有|怎么|怎麼|为什么|為什麼)|"
     r"\bwhy\s+(?:did|do|does|are)\s+you(?:r)?\b)",
     re.I,
 )
 _USER_COMMAND_SHELL_RE = re.compile(
-    r"^(?:请|麻烦|那|现在|再)?(?:你(?:现在)?)?(?:帮我|给我|替我|为我)\s*"
-    r"(?:找(?:一下|一找)?|查(?:一下|一查|找)?|搜(?:一下|集|索)?|收集|整理|汇总|总结|梳理|盘点|列举|统计|调研|分析|制定|规划)|"
+    r"^(?:请|請|麻烦|麻煩|那|现在|現在|再)?(?:你(?:现在|現在)?)?(?:帮我|幫我|给我|給我|替我|为我|為我)\s*"
+    r"(?:找(?:一下|一找)?|查(?:一下|一查|找)?|搜(?:一下|集|索)?|搜尋(?:一下)?|收集|搜集|整理|汇总|匯總|彙總|总结|總結|梳理|盘点|盤點|列举|列舉|统计|統計|调研|調研|分析|制定|规划|規劃)|"
     r"^(?:please\s+)?(?:help\s+me\s+)?(?:find|search\s+for|collect|gather|compile|summarize|plan)\s+",
     re.I,
 )
 _INFO_GATHERING_QUERY_RE = re.compile(
-    r"(?:搜集|收集|检索|盘点|列举|查找|找一下|查一下|搜一下|"
-    r"(?:整理|汇总|梳理).{0,16}(?:新闻|资讯|动态|榜单|排行|电影|综艺|事件|资料|信息)|"
-    r"(?:最新|今年|\d{2,4}年(?:全年)?).{0,12}(?:新闻|资讯|动态|榜单|排行|热点)|"
+    r"(?:搜集|收集|检索|檢索|盘点|盤點|列举|列舉|查找|找一下|查一下|搜一下|搜尋一下|"
+    r"(?:整理|汇总|匯總|彙總|梳理).{0,16}(?:新闻|新聞|资讯|資訊|动态|動態|榜单|榜單|排行|电影|電影|综艺|綜藝|事件|资料|資料|信息|訊息)|"
+    r"(?:最新|今年|\d{2,4}年(?:全年)?).{0,12}(?:新闻|新聞|资讯|資訊|动态|動態|榜单|榜單|排行|热点|熱點)|"
     r"\b(?:gather|collect|compile|research|roundup)\s+(?:all\s+)?(?:news|info|information|rankings|list)\b)",
     re.I,
 )
@@ -660,12 +674,12 @@ def is_info_gathering_or_ai_followup_query(text: str | None) -> bool:
 # ---------------------------------------------------------------------------
 
 _DOC_AUDIT_OBJECT_RE = re.compile(
-    r"(?:发票|报销|审批(?:单|流)?|单据|票据|收据|凭证|对账单|账单|报销单|费用明细|"
+    r"(?:发票|發票|报销|報銷|(?:审批|審批)(?:单|單|流)?|单据|單據|票据|票據|收据|收據|凭证|憑證|对账单|對帳單|對賬單|账单|帳單|賬單|报销单|報銷單|费用明细|費用明細|"
     r"\b(?:invoice|invoices|receipt|receipts|reimbursement|expense\s+report|approval\s+form|voucher)\b)",
     re.I,
 )
 _DOC_AUDIT_ACTION_RE = re.compile(
-    r"(?:看(?:一下|看)?|审核|核对|核验|查验|审查|检查|比对|对比|汇总|核算|算一下|金额|总额|对不对|有无问题|有没有问题|"
+    r"(?:看(?:一下|看)?|审核|審核|核对|核對|核验|核驗|查验|查驗|审查|審查|检查|檢查|比对|比對|对比|對比|汇总|匯總|彙總|核算|算一下|金额|金額|总额|總額|对不对|對不對|有无问题|有無問題|有没有问题|有沒有問題|"
     r"\b(?:check|verify|audit|review|inspect|compare|amount|total|reconcile)\b)",
     re.I,
 )
