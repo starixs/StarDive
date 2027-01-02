@@ -132,7 +132,8 @@ def parse(vendor: str, body: Any) -> list[Model]:
             model = PARSERS[vendor](entry)
         except (TypeError, ValueError):
             continue
-        if model:
+        # A blank ID or negative context makes the entire cache unreadable.
+        if model and model.id.strip() and model.context >= 0:
             out.append(model)
     return sorted(out, key=lambda m: m.id)
 

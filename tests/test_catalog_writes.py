@@ -45,6 +45,30 @@ def test_cache_follows_the_server_that_served_the_catalog(tmp_path, monkeypatch,
     assert [m.id for m in catalog.load(vendor, cfg, transport=offline).models] == ["public"]
 
 
+@pytest.mark.parametrize(
+    "vendor,invalid",
+    [
+        ("openrouter", {"id": "invalid", "context_length": -1}),
+        ("vercel", {"id": "invalid", "context_window": "-1"}),
+        ("openrouter", {"id": "  "}),
+    ],
+)
+def test_invalid_row_does_not_break_offline_catalog(tmp_path, vendor, invalid):
+    cfg = Config(data_dir=str(tmp_path))
+    rows = [invalid, {"id": "available"}]
+    online = httpx.MockTransport(lambda _: httpx.Response(200, json={"data": rows}))
+    offline = httpx.MockTransport(lambda _: httpx.Response(503))
+
+    fresh = catalog.load(vendor, cfg, transport=online)
+    cached = catalog.load(vendor, cfg, transport=offline)
+    fallback = catalog.load(vendor, cfg, refresh=True, transport=offline)
+
+    assert fresh.source == "network" and cached.source == "cache"
+    assert fallback.source.startswith("stale cache")
+    assert [m.id for m in fresh.models] == ["available"]
+    assert fresh.models == cached.models == fallback.models
+
+
 def test_overlapping_refreshes_publish_only_complete_files(tmp_path, monkeypatch):
     cfg = Config(data_dir=str(tmp_path))
     target = catalog.cache_path(cfg, "openrouter")
