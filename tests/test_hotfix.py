@@ -239,6 +239,48 @@ def test_extract_brain_archive_refuses_unsafe_entries(tmp_path, kind, name):
         hotfix.extract_brain_archive(tar_path, tmp_path / "dest")
 
 
+@pytest.mark.parametrize(
+    "edition, expected_mac",
+    [(None, b"source"), ("opensource", b"source"), ("official", b"official"), ("  OFFICIAL  ", b"official")],
+)
+def test_hotfix_uses_the_same_macos_dependency_lock_as_the_dmg(tmp_path, monkeypatch, edition, expected_mac):
+    builder = _load_module("sign_update_manifest", "scripts/sign_update_manifest.py")
+    if edition is None:
+        monkeypatch.delenv("STARDIVE_EDITION", raising=False)
+    else:
+        monkeypatch.setenv("STARDIVE_EDITION", edition)
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    (scripts / "brain-lock.txt").write_bytes(b"source")
+    (scripts / "brain-lock-official.txt").write_bytes(b"official")
+    (scripts / "brain-lock-windows.txt").write_bytes(b"windows")
+    fixture = tmp_path / "input.txt"
+    fixture.write_bytes(b"synthetic metadata input")
+    manifest = builder.build_hotfix_manifest(
+        version="1.2.3.1", min_shell_version="1.2.3", brain_archive=fixture, root=tmp_path
+    )
+    assert manifest["deps_sha256"] == {
+        "macos-arm64": hashlib.sha256(expected_mac).hexdigest(),
+        "windows-x64": hashlib.sha256(b"windows").hexdigest(),
+    }
+
+
+def test_hotfix_explicit_dependencies_take_precedence_over_edition(tmp_path, monkeypatch):
+    builder = _load_module("sign_update_manifest", "scripts/sign_update_manifest.py")
+    monkeypatch.setenv("STARDIVE_EDITION", "official")
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    (scripts / "brain-lock-official.txt").write_bytes(b"official")
+    (scripts / "brain-lock-windows.txt").write_bytes(b"windows")
+    fixture = tmp_path / "input.txt"
+    fixture.write_bytes(b"synthetic metadata input")
+    explicit = {"macos-arm64": "a" * 64}
+    manifest = builder.build_hotfix_manifest(
+        version="1.2.3.1", min_shell_version="1.2.3", brain_archive=fixture, root=tmp_path, deps_sha256=explicit
+    )
+    assert manifest["deps_sha256"] == {"macos-arm64": "a" * 64}
+
+
 def test_end_to_end_hotfix_check_apply_fallback_and_health_rollback(tmp_path, monkeypatch):
     signer = _load_module("sign_update_manifest", "scripts/sign_update_manifest.py")
     key_path, keys_file = _make_keypair(tmp_path)

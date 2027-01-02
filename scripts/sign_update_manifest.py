@@ -198,7 +198,9 @@ def build_hotfix_manifest(
         raise SystemExit(f"error: brain archive not found: {brain_archive}")
     if deps_sha256 is None:
         deps_sha256 = {}
-        mac_lock = root / "scripts" / "brain-lock.txt"
+        # Match the lock selected for the bundled runtime by dmg_brain.stage.
+        official = os.environ.get("STARDIVE_EDITION", "").strip().lower() == "official"
+        mac_lock = root / "scripts" / ("brain-lock-official.txt" if official else "brain-lock.txt")
         win_lock = root / "scripts" / "brain-lock-windows.txt"
         if mac_lock.is_file():
             deps_sha256["macos-arm64"] = _sha256(mac_lock)
