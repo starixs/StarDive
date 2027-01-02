@@ -130,10 +130,16 @@ try {
 }
 Build-DesktopComponent "$PSScriptRoot/src-tauri/Cargo.toml" 'target' @()
 
+$desktopDir = "$root/target/$subDir"
+$desktopFiles = & $HostPython -I (Join-Path $repo 'scripts\ci\check_msi.py') desktop-files "$desktopDir/StarDiveDesktop.exe"
+if ($LASTEXITCODE -ne 0) { throw "Could not determine the Windows desktop files to package" }
+
 $dest = (New-Item -ItemType Directory -Path $Output).FullName
 New-Item -ItemType Directory -Path "$dest/bin" | Out-Null
 Copy-Item -LiteralPath "$root/core/$subDir/stardive-windows.exe" -Destination "$dest/bin/"
-Copy-Item -LiteralPath "$root/target/$subDir/StarDiveDesktop.exe" -Destination $dest
+foreach ($file in $desktopFiles) {
+    Copy-Item -LiteralPath (Join-Path $desktopDir $file) -Destination $dest
+}
 
 # Verify neither Rust binary imports VC++ runtime DLLs (VCRUNTIME140.dll / MSVCP140.dll) missing on clean Windows.
 foreach ($exe in @("$dest/bin/stardive-windows.exe", "$dest/StarDiveDesktop.exe")) {

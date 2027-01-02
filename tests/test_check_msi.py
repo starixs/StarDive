@@ -202,6 +202,35 @@ def test_the_command_line_exits_1_and_names_the_dll(tmp_path):
     assert done.returncode == 0, done.stderr
 
 
+def test_desktop_files_follow_the_executable_not_a_stale_loader(tmp_path, capsys):
+    exe = tmp_path / "StarDiveDesktop.exe"
+    loader = tmp_path / "WebView2Loader.dll"
+    loader.write_bytes(b"fixture")
+    args = ["check_msi.py", "desktop-files", str(exe)]
+
+    exe.write_bytes(pe(["KERNEL32.dll"]))
+    assert check_msi.main(args) == 0
+    assert capsys.readouterr().out.splitlines() == [exe.name]
+
+    exe.write_bytes(pe(["KERNEL32.dll", "WEBVIEW2LOADER.dll"]))
+    assert check_msi.main(args) == 0
+    files = capsys.readouterr().out.splitlines()
+    assert files == [exe.name, loader.name]
+
+    # The NSIS stage accepts the same desktop files, without admitting arbitrary DLLs.
+    package = (ROOT / "windows-ui/package.ps1").read_text(encoding="utf-8")
+    allowed = re.search(r"\$relative -notmatch '([^']+)'", package).group(1)
+    assert all(re.fullmatch(allowed, name) for name in files)
+    assert not re.fullmatch(allowed, "Other.dll")
+
+
+def test_desktop_files_reject_a_missing_loader(tmp_path, capsys):
+    exe = tmp_path / "StarDiveDesktop.exe"
+    exe.write_bytes(pe([], ["WebView2Loader.dll"]))
+    assert check_msi.main(["check_msi.py", "desktop-files", str(exe)]) == 1
+    assert "WebView2Loader.dll" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("encoding, shown", [("cp1252", r"café-\u5ba2\u6237\u7aef"), ("utf-8", "café-客户端")])
 @pytest.mark.parametrize("command, suffix", [("imports", ".exe"), ("tables", ".msi")])
 @pytest.mark.parametrize("valid", [True, False])

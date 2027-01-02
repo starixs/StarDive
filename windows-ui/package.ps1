@@ -28,7 +28,7 @@ if($items.Count -eq 0 -or ($items | Where-Object {$_.Attributes -band [IO.FileAt
 $files=@($items | Where-Object {-not $_.PSIsContainer})
 foreach($file in $files){
  $relative=$file.FullName.Substring($stage.Length+1)
- if($relative -notmatch '^(brain\\(python|models)\\.+|brain\\boot\.py|brain\\manifest\.json|bin\\stardive-windows\.exe|StarDiveDesktop\.exe|bridge\.py|native\.py|desktop\.toml|LICENSE|LICENSES\\(Freefall-MIT|SILERO-LICENSE)\.txt|NOTICE\.md)$' -or
+ if($relative -notmatch '^(brain\\(python|models)\\.+|brain\\boot\.py|brain\\manifest\.json|bin\\stardive-windows\.exe|StarDiveDesktop\.exe|WebView2Loader\.dll|bridge\.py|native\.py|desktop\.toml|LICENSE|LICENSES\\(Freefall-MIT|SILERO-LICENSE)\.txt|NOTICE\.md)$' -or
     $relative -match '(^|\\)(\.stardive|\.env|\.git|__pycache__)(\\|$)|\.(log|jsonl|db|sqlite|key|pyc|bin|wav)$'){
    throw "Unexpected file in Caption stage: $relative"
  }
