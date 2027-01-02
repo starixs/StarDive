@@ -6,7 +6,7 @@ import re
 from typing import AsyncIterator, Sequence
 
 from ..redact import redact_provider_text
-from ._http import sse_json
+from ._http import closing_sse, sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec, label_views
 
 
@@ -126,7 +126,7 @@ class GeminiProvider:
             truncated = False
             yielded = False
             try:
-                async for ev in sse_json(
+                events = sse_json(
                     url,
                     headers=headers,
                     payload=payload,
@@ -134,33 +134,35 @@ class GeminiProvider:
                     finish="finishReason",
                     base_url=self.base_url,
                     model_spec=self.name,
-                ):
-                    received = received or bool(ev.get("candidates") or ev.get("usageMetadata"))
-                    if "error" in ev:
-                        err = ev["error"] if isinstance(ev["error"], dict) else {}
-                        status = err.get("status", "unknown")
-                        detail = redact_provider_text(str(err.get("message") or ""))[:200]
-                        raise ProviderError.from_stream(
-                            f"Gemini error: {status}" + (f": {detail}" if detail else ""),
-                            err.get("code"),
-                            received=received,
-                        )
-                    for cand in ev.get("candidates", []):
-                        for part in cand.get("content", {}).get("parts", []):
-                            text = part.get("text")
-                            if text and not part.get("thought"):
-                                self.timing.mark_token()
-                                # Any output rules out retrying the first request.
-                                # Only a nonblank reply confirms the fallback.
-                                if not yielded:
-                                    yielded = not retried or not text.isspace()
-                                yield text
-                        if cand.get("finishReason") == "MAX_TOKENS":
-                            truncated = True
-                    usage = ev.get("usageMetadata")
-                    if usage:
-                        self.timing.input_tokens = usage.get("promptTokenCount")
-                        self.timing.output_tokens = usage.get("candidatesTokenCount")
+                )
+                async with closing_sse(events):
+                    async for ev in events:
+                        received = received or bool(ev.get("candidates") or ev.get("usageMetadata"))
+                        if "error" in ev:
+                            err = ev["error"] if isinstance(ev["error"], dict) else {}
+                            status = err.get("status", "unknown")
+                            detail = redact_provider_text(str(err.get("message") or ""))[:200]
+                            raise ProviderError.from_stream(
+                                f"Gemini error: {status}" + (f": {detail}" if detail else ""),
+                                err.get("code"),
+                                received=received,
+                            )
+                        for cand in ev.get("candidates", []):
+                            for part in cand.get("content", {}).get("parts", []):
+                                text = part.get("text")
+                                if text and not part.get("thought"):
+                                    self.timing.mark_token()
+                                    # Any output rules out retrying the first request.
+                                    # Only a nonblank reply confirms the fallback.
+                                    if not yielded:
+                                        yielded = not retried or not text.isspace()
+                                    yield text
+                            if cand.get("finishReason") == "MAX_TOKENS":
+                                truncated = True
+                        usage = ev.get("usageMetadata")
+                        if usage:
+                            self.timing.input_tokens = usage.get("promptTokenCount")
+                            self.timing.output_tokens = usage.get("candidatesTokenCount")
             except ProviderError as exc:
                 if not yielded and _drop_thinking_for_retry(payload, exc, max_tokens):
                     retried = True

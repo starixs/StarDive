@@ -163,3 +163,57 @@ def test_a_second_refusal_is_raised_not_looped():
 def test_a_500_mentioning_reasoning_is_not_retried():
     with pytest.raises(ProviderError):
         run(provider(), [httpx.Response(500, json=MANDATORY)])
+
+
+@pytest.mark.parametrize("status,body", [(503, None), (529, ["internal"]), (503, {"detail": "internal"})])
+@pytest.mark.parametrize(
+    "responses,stop_at,expected,waits,outcome",
+    [
+        (("busy", "mandatory", "ok"), None, ["off", "off"], 1, "error"),
+        (("mandatory", "busy", "ok"), None, ["off", "low"], 0, "error"),
+        (("busy", "mandatory", "ok"), 2, ["off", "off"], 1, "stopped"),
+        (("mandatory", "ok"), 1, ["off"], 0, "stopped"),
+        (("mandatory", "ok"), None, ["off", "low"], 0, "asked"),
+        (("busy", "ok"), None, ["off", "off"], 1, "asked"),
+    ],
+)
+def test_nontext_overload_and_reasoning_share_one_retry(
+    monkeypatch, status, body, responses, stop_at, expected, waits, outcome
+):
+    from test_brain import _live
+
+    brain, _, backend, _ = _live("", max_turns=1, early_done_threshold=None)
+    brain.provider = provider()
+    sent, delays = [], []
+
+    async def backoff(delay):
+        delays.append(delay)
+
+    def reply(request):
+        payload = json.loads(request.content)
+        sent.append(payload["reasoning"].get("effort", "off"))
+        if len(sent) == stop_at:
+            brain.killswitch.trigger("stopped while waiting for headers")
+        match responses[len(sent) - 1]:
+            case "mandatory":
+                return httpx.Response(400, json=MANDATORY)
+            case "busy":
+                event = {"error": {"code": status, "message": body}}
+                return httpx.Response(200, text=f"data: {json.dumps(event)}\n\n")
+            case _:
+                return sse('say "ok"\n')
+
+    async def run_turn():
+        brain._blip_sleep = backoff
+        async with httpx.AsyncClient(transport=httpx.MockTransport(reply), trust_env=False) as client:
+            monkeypatch.setattr("freefall.providers._http.client", lambda _: client)
+            return await brain.run("Describe the picture")
+
+    try:
+        result = asyncio.run(run_turn())
+        assert sent == expected
+        assert result.status == outcome
+        assert len(delays) == waits
+        assert not backend.posted
+    finally:
+        brain.tasks.close()

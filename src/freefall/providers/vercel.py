@@ -19,7 +19,7 @@ from typing import Any, AsyncIterator, Sequence
 
 from ..commands import quote
 from ..redact import redact_provider_text
-from ._http import sse_json
+from ._http import closing_sse, sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 from .openai_compatible import OpenAICompatibleProvider
 
@@ -100,7 +100,7 @@ class VercelProvider(OpenAICompatibleProvider):
         self.timing = StreamTiming()
         calls: dict[int, dict[str, str]] = {}  # index -> {"name", "arguments"}
         received = False
-        async for ev in sse_json(
+        events = sse_json(
             f"{self.base_url}/chat/completions",
             headers=self.headers(),
             payload=self.request(messages, images, tools, max_tokens),
@@ -108,31 +108,32 @@ class VercelProvider(OpenAICompatibleProvider):
             finish="finish_reason",
             base_url=self.base_url,
             model_spec=self.name,
-        ):
-            received = received or bool(ev.get("choices") or ev.get("usage"))
-            if "error" in ev:
-                err = ev["error"]
-                msg = err.get("message", "") if isinstance(err, dict) else str(err)
-                raise ProviderError.from_stream(
-                    f"vercel error: {redact_provider_text(msg)[:200]}", None, received=received
-                )
-            for choice in ev.get("choices") or []:
-                delta = choice.get("delta") or {}
-                text = delta.get("content")
-                if text:
-                    self.timing.mark_token()
-                    yield text
-                for tc in delta.get("tool_calls") or []:
-                    slot = calls.setdefault(int(tc.get("index", len(calls))), {"name": "", "arguments": ""})
-                    fn = tc.get("function") or {}
-                    slot["name"] += fn.get("name") or ""
-                    slot["arguments"] += fn.get("arguments") or ""
-                if choice.get("finish_reason") in ("length", "max_tokens"):
-                    truncated = True
-            usage = ev.get("usage")
-            if usage:
-                self.timing.input_tokens = usage.get("prompt_tokens")
-                self.timing.output_tokens = usage.get("completion_tokens")
+        )
+        async with closing_sse(events):
+            async for ev in events:
+                received = received or bool(ev.get("choices") or ev.get("usage"))
+                if "error" in ev:
+                    msg, _ = self._stream_error_parts(ev["error"])
+                    raise ProviderError.from_stream(
+                        f"vercel error: {redact_provider_text(msg)[:200]}", None, received=received
+                    )
+                for choice in ev.get("choices") or []:
+                    delta = choice.get("delta") or {}
+                    text = delta.get("content")
+                    if text:
+                        self.timing.mark_token()
+                        yield text
+                    for tc in delta.get("tool_calls") or []:
+                        slot = calls.setdefault(int(tc.get("index", len(calls))), {"name": "", "arguments": ""})
+                        fn = tc.get("function") or {}
+                        slot["name"] += fn.get("name") or ""
+                        slot["arguments"] += fn.get("arguments") or ""
+                    if choice.get("finish_reason") in ("length", "max_tokens"):
+                        truncated = True
+                usage = ev.get("usage")
+                if usage:
+                    self.timing.input_tokens = usage.get("prompt_tokens")
+                    self.timing.output_tokens = usage.get("completion_tokens")
         self.timing.truncated = truncated
         if calls and truncated:
             raise ProviderError("incomplete Vercel tool calls at the token limit")

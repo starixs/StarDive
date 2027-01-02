@@ -51,6 +51,7 @@ from ..open_links import SCHEME
 from ..providers.base import Message, Provider, ProviderError, blip_delay, next_step, unreadable_reply
 from freefall.act.keys import normalize_key
 from freefall.providers.raixis import step_request_context
+from ..providers.replay import PlannerReplay
 from ..redact import error_text
 from ..safety.gate import (
     AX_FOCUS_FAILED,
@@ -3880,7 +3881,8 @@ class Brain:
             if step_request_id is None:
                 step_request_id = uuid.uuid4().hex
                 step_attempt = 0
-            with step_request_context(step_request_id, step_attempt):
+                replay = PlannerReplay(self._stopping)
+            with step_request_context(step_request_id, step_attempt), replay.bind():
                 turn_task = asyncio.create_task(self._turn(turn))
             if early is not None:
                 try:
@@ -3935,7 +3937,7 @@ class Brain:
                     turn -= 1  # the same turn again
                     continue
                 wait = blip_delay(exc) if self._model_failed else None
-                if wait is not None and may_retry:
+                if wait is not None and may_retry and not replay.exhausted:
                     # A model blip (busy, a 5xx, a timeout, a dropped stream)
                     # before any line of this turn went to the dispatcher:
                     # nothing ran, so planning the turn once more is safe.

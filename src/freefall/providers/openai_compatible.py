@@ -9,8 +9,9 @@ from urllib.parse import urlsplit
 from ..commands import model_space
 from ..config import _is_loopback
 from ..redact import redact_provider_text
-from ._http import sse_json
+from ._http import closing_sse, sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec, label_views
+from .replay import current_replay
 
 OLLAMA_PORT = 11434
 # Thinking off on Ollama. /v1/chat/completions reads `reasoning_effort`
@@ -101,6 +102,22 @@ class OpenAICompatibleProvider:
             h["authorization"] = f"Bearer {self._key}"
         return h
 
+    @staticmethod
+    def _stream_error_parts(error: object) -> tuple[str, object]:
+        """Keep a diagnostic code separate from eligibility to resend a frame."""
+        raw = error.get("message", "") if isinstance(error, dict) else error
+        code = error.get("code") if isinstance(error, dict) else None
+        if isinstance(raw, str) and raw.strip():
+            return raw, code
+        message = "no error message"
+        if type(code) is int and 100 <= code <= 599:
+            message += f" (code {code})"
+        # Missing/blank messages and [] already reached the normal status check.
+        # For malformed messages, only an explicit overload can justify a replay.
+        if not isinstance(raw, str) and raw != [] and code not in (503, 529):
+            code = None
+        return message, code
+
     def payload(self, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
         p = build_payload(self.model, messages, images, max_tokens)
         if self.think_off:
@@ -123,7 +140,7 @@ class OpenAICompatibleProvider:
         truncated = False
         self.timing = StreamTiming()
         received = False
-        async for ev in sse_json(
+        events = sse_json(
             _chat_completions_url(self.base_url),
             headers=self.headers(),
             payload=self.payload(messages, images, max_tokens),
@@ -132,32 +149,35 @@ class OpenAICompatibleProvider:
             base_url=self.base_url,
             model_spec=self.name,
             map_http_error=_deepseek_error if is_deepseek else None,
-        ):
-            # Even a tool fragment or an unfinished line is already output.
-            received = received or bool(ev.get("choices") or ev.get("usage"))
-            if "error" in ev:
-                err = ev["error"]
-                if is_deepseek:
-                    message = "DeepSeek stream failed"
-                else:
-                    msg = err.get("message", "") if isinstance(err, dict) else str(err)
-                    message = f"{self.vendor} error: {redact_provider_text(msg)[:200]}"
-                raise ProviderError.from_stream(
-                    message,
-                    err.get("code") if isinstance(err, dict) else None,
-                    received=received,
-                )
-            for choice in ev.get("choices") or []:
-                text = delta_text(choice.get("delta") or {})
-                if text:
-                    self.timing.mark_token()
-                    yield text
-                if choice.get("finish_reason") in ("length", "max_tokens"):
-                    truncated = True
-            usage = ev.get("usage")
-            if usage:
-                self.timing.input_tokens = usage.get("prompt_tokens")
-                self.timing.output_tokens = usage.get("completion_tokens")
+        )
+        async with closing_sse(events):
+            async for ev in events:
+                # Even a tool fragment or an unfinished line is already output.
+                received = received or bool(ev.get("choices") or ev.get("usage"))
+                if "error" in ev:
+                    err = ev["error"]
+                    if is_deepseek:
+                        message = "DeepSeek stream failed"
+                        code = err.get("code") if isinstance(err, dict) else None
+                    else:
+                        msg, code = self._stream_error_parts(err)
+                        if not received and type(code) is int and code in (503, 529):
+                            replay = current_replay.get()
+                            if replay is not None and not isinstance(err.get("message", ""), str):
+                                replay.nontext_overload = True
+                        message = f"{self.vendor} error: {redact_provider_text(msg)[:200]}"
+                    raise ProviderError.from_stream(message, code, received=received)
+                for choice in ev.get("choices") or []:
+                    text = delta_text(choice.get("delta") or {})
+                    if text:
+                        self.timing.mark_token()
+                        yield text
+                    if choice.get("finish_reason") in ("length", "max_tokens"):
+                        truncated = True
+                usage = ev.get("usage")
+                if usage:
+                    self.timing.input_tokens = usage.get("prompt_tokens")
+                    self.timing.output_tokens = usage.get("completion_tokens")
         self.timing.truncated = truncated
         self.timing.mark_done()
 

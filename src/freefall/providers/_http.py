@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import json
+import re
 import ssl as _ssl
 from collections.abc import Callable
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
-from typing import Any, AsyncIterator, Literal
+from typing import Any, AsyncGenerator, AsyncIterator, Literal
 from urllib.request import getproxies
 
 import anyio
@@ -396,6 +398,9 @@ async def _drain_refusal(stream: httpx.AsyncByteStream) -> None:
                 return
 
 
+_SSE_EOL = re.compile(r"\r\n?|\n")
+
+
 async def _sse_lines(resp: httpx.Response) -> AsyncIterator[str]:
     """Yield SSE lines split only on CR, LF and CRLF.
 
@@ -420,30 +425,22 @@ async def _sse_lines(resp: httpx.Response) -> AsyncIterator[str]:
             raise
         if text is None:
             break
-        start = 0
-        i = 0
-        n = len(text)
-        while i < n:
-            if pending_lf:
-                pending_lf = False
-                if text[i] == "\n":  # the LF half of a CRLF: not a line ending
-                    i += 1
-                    start = i
-                    continue
-            ch = text[i]
-            if ch == "\r":
-                buffer.append(text[start:i])
-                yield "".join(buffer)
-                buffer = []
-                pending_lf = True
-                start = i + 1
-            elif ch == "\n":
-                buffer.append(text[start:i])
-                yield "".join(buffer)
-                buffer = []
-                start = i + 1
-            i += 1
-        if start < n:
+        if not text:
+            continue
+        if "\n" not in text and "\r" not in text:
+            # A non-empty fragment breaks adjacency with a preceding CR.
+            pending_lf = False
+            buffer.append(text)
+            continue
+        start = 1 if pending_lf and text[0] == "\n" else 0
+        pending_lf = text[-1] == "\r"
+        # Search lazily so a consumer stopping at the first event need not split the tail.
+        while ending := _SSE_EOL.search(text, start):
+            buffer.append(text[start : ending.start()])
+            yield "".join(buffer)
+            buffer = []
+            start = ending.end()
+        if start < len(text):
             buffer.append(text[start:])
 
     if buffer:
@@ -453,7 +450,17 @@ async def _sse_lines(resp: httpx.Response) -> AsyncIterator[str]:
 async def _sse_data(resp: httpx.Response, lines: AsyncIterator[str], *, responses: bool) -> AsyncIterator[str | None]:
     """Mark event boundaries with None, including a missing final blank line."""
     saw_data = False
+    first_line = True
     async for line in lines:
+        if first_line:
+            first_line = False
+            # SSE allows one leading UTF-8 BOM. A utf-8-sig decoder already consumed it.
+            if (
+                line.startswith("\ufeff")
+                and resp.headers.get("content-type", "").partition(";")[0].strip().lower() == "text/event-stream"
+                and codecs.lookup(resp.encoding or "utf-8").name == "utf-8"
+            ):
+                line = line[1:]
         if not line:
             yield None
         elif line.startswith("data:"):
@@ -520,6 +527,19 @@ class _StreamEnd:
             self.finished = True
 
 
+@asynccontextmanager
+async def closing_sse(events: AsyncGenerator[dict[str, Any], None]) -> AsyncIterator[None]:
+    """Release a reply before the adapter returns or starts another request."""
+    try:
+        yield
+    finally:
+        # An in-band error, terminal event or early stop can leave the HTTP
+        # stream suspended at yield. A secondary close error must not replace
+        # that outcome. Read errors and caller cancellation still propagate.
+        with suppress(httpx.HTTPError):
+            await events.aclose()
+
+
 async def sse_json(
     url: str,
     *,
@@ -533,7 +553,7 @@ async def sse_json(
     map_http_error: Callable[[httpx.Response], ProviderError | None] | None = None,
     finish: Literal["finish_reason", "finishReason"] | None = None,
     timeout: httpx.Timeout | float | None = None,
-) -> AsyncIterator[dict[str, Any]]:
+) -> AsyncGenerator[dict[str, Any], None]:
     """POST `payload` and yield each SSE `data:` JSON object as it arrives.
     `model_spec` ("ollama:qwen2.5vl:7b") is named when the server answers 404."""
     c = client(base_url or _origin(url))

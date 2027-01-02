@@ -20,6 +20,7 @@ from typing import AsyncIterator, Sequence
 
 from .base import Frame, Message, ProviderError, ToolSpec
 from .openai_compatible import OpenAICompatibleProvider
+from .replay import current_replay
 
 # Reasoning tokens a mandatory-reasoning model may spend at effort "low" on
 # top of the turn's own max_tokens. Billed only when used.
@@ -87,6 +88,11 @@ class OpenRouterProvider(OpenAICompatibleProvider):
             # An HTTP 400 comes before any text, so nothing was yielded yet.
             if self.reasoning_required or not reasoning_mandatory(exc):
                 raise
+            replay = current_replay.get()
+            if replay is not None:
+                if replay.stopping() or replay.nontext_overload:
+                    raise
+                replay.negotiated = True
             self.reasoning_required = True
             async for text in super().stream(messages, images=images, tools=tools, max_tokens=max_tokens):
                 answered = answered or bool(text.strip())
