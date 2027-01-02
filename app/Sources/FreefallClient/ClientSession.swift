@@ -606,7 +606,7 @@ public final class ClientSession {
 
     func receiveMedia(_ frame: MediaFrame) {
         let qwenNativeAudio = ProcessInfo.processInfo.environment["STARDIVE_QWEN_NATIVE_AUDIO"] == "1"
-        guard mayTalk, frame.kind == .voice, !liveBlocked, !appQuitPending, seedReply != .manual, seedReply != .playbackCanceled,
+        guard mayTalk, frame.kind == .voice, !takeoverPending, !appQuitPending, seedReply != .manual, seedReply != .playbackCanceled,
               live != nil, (!stardive || qwenNativeAudio), speakLive, !stopped,
               overlay?.model.confirm?.voice != true else { return }
         if seedLive {
@@ -2383,6 +2383,8 @@ public final class ClientSession {
                     } else if seedReply != .interrupted && seedReply != .manual {
                         seedReply = .idle
                     }
+                } else if a.who == "agent", a.active, a.interrupted != true, a.cancel_actions != true, !stopped {
+                    ordinaryTakeover = false
                 }
                 // Doubao uses the on-device speaker for replies, separate from streamed PCM.
                 if a.interrupted == true, LiveProviders.isDoubao(live?.provider) { stopSpeaking() }

@@ -540,3 +540,55 @@ def test_dual_channel_carries_odd_pcm_byte_across_audio_deltas():
         assert b"".join(emitted) == b"\x10\x20\x30\x40\x50\x60"
 
     asyncio.run(run())
+
+
+def test_dual_channel_takeover_cancels_voice_channel_and_blocks_late_audio(monkeypatch):
+    monkeypatch.setattr(raixis_auth, "is_official_build", lambda: False)
+
+    async def run():
+        holder: list[Session | None] = [None]
+        s, ws = _make_session(holder, monkeypatch)
+        fake_voice_ws = _FakeVoiceSocket(first_audio_delay_s=0.01, chunk_delay_s=0.08, chunks_per_turn=4)
+        vc = QwenVoiceChannel(ws_factory=lambda: asyncio.sleep(0, result=fake_voice_ws))
+        exec_adapter = _ScriptedExecAdapter(["done 这是一段正在播报的回复。\n"])
+        agent = s.live = QwenDirectLiveAgent(
+            s,
+            adapter=exec_adapter,
+            speak=True,
+            native_audio_out=True,
+            voice_channel=vc,
+            stream_dsl_deltas=False,
+        )
+        await agent.start()
+        try:
+            await agent._run_utterance(bytes(640), local_transcript="帮我介绍一下")
+            # Wait until first audio frame arrives while remaining chunks are still streaming.
+            for _ in range(40):
+                if any(kind == 3 for kind, _ in ws.media):
+                    break
+                await asyncio.sleep(0.01)
+            before_count = sum(1 for kind, _ in ws.media if kind == 3)
+            assert before_count >= 1
+            # Agent-active signal was emitted so client clears any prior takeover gate.
+            assert any(
+                e.get("type") == "live.activity"
+                and (e.get("data") or {}).get("who") == "agent"
+                and (e.get("data") or {}).get("active") is True
+                for e in ws.events
+            )
+
+            await agent.takeover("input")
+            await asyncio.sleep(0.02)
+            assert agent._cancel_event.is_set()
+            assert fake_voice_ws.cancel_requests >= 1
+            after_takeover = sum(1 for kind, _ in ws.media if kind == 3)
+
+            # Even if a late audio frame races cancel, it must NOT enter client media.
+            await agent._on_dual_voice_audio_delta(b"\x01\x02" * 80)
+            await asyncio.sleep(0.12)
+            final_count = sum(1 for kind, _ in ws.media if kind == 3)
+            assert final_count == after_takeover
+        finally:
+            await agent.close()
+
+    asyncio.run(run())

@@ -2571,12 +2571,14 @@ class QwenDirectLiveAgent:
         if not pcm or self._closed or (not ignore_cancel and self._cancel_event.is_set()):
             return
         now = time.monotonic()
+        if now >= self._playback_until:
+            await self.s.emit("live.activity", who="agent", active=True)
         chunk_ms = (len(pcm) / float(self.rate * 2)) * 1000.0
         self._playback_until = max(now, self._playback_until) + chunk_ms / 1000.0
         await self.s.emit_media(3, pcm)
 
     async def _on_dual_voice_audio_delta(self, pcm: bytes) -> None:
-        await self._emit_voice_pcm(pcm, ignore_cancel=True)
+        await self._emit_voice_pcm(pcm)
 
     def _emit_dual_voice_trace(self, fields: dict[str, Any]) -> None:
         self._emit_diag_trace(**fields)
@@ -4087,6 +4089,7 @@ class QwenDirectLiveAgent:
         self._interrupt_seq += 1
         self._interrupt_reason = "memory_revoked"
         self._cancel_event.set()
+        self._flush_voice_playback(cancel_actions=False, reason="stop")
         self._clear_audio_input(speech_reason="cancelled", cancel_tx=True, keep_text_turns=False)
         active = self._active_turn
         if active is not None and not active.done() and active is not asyncio.current_task():
@@ -4423,6 +4426,7 @@ class QwenDirectLiveAgent:
                 self.adapter.retire_active_goal()
         self._wake_when_settled = False
         self._cancel_event.set()
+        self._flush_voice_playback(cancel_actions=False, reason="stop")
         tasks = self._clear_audio_input(speech_reason="cancelled", cancel_tx=True, keep_text_turns=False)
         task = self._active_turn
         if task is not None and not task.done() and task is not asyncio.current_task():
@@ -5096,7 +5100,7 @@ class QwenDirectLiveAgent:
             await self.s.emit("say", text=text, **extra)
         else:
             await self.s.emit("live.transcript", role="agent", text=text, final=True, **extra)
-            if self._voice_channel is not None and not self._closed:
+            if self._voice_channel is not None and not self._closed and not self._cancel_event.is_set():
                 v_kind = (
                     "issue"
                     if kind in ("question", "issue")
