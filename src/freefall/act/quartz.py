@@ -158,6 +158,10 @@ class QuartzBackend:
             text = e.text or ""
             if not text:
                 return
+            # This backend posts to the HID event tap (system-wide input), which
+            # takes the whole string in one down/up pair. Only the macOS client's
+            # background (per-PID) path splits one scalar per event; some apps
+            # consume just the first character of a multi-character event there.
             for down in (True, False):
                 ev = Q.CGEventCreateKeyboardEvent(self.source, 0, down)
                 Q.CGEventKeyboardSetUnicodeString(ev, len(text.encode("utf-16-le")) // 2, text)

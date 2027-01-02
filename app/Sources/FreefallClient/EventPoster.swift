@@ -131,6 +131,12 @@ public final class CGEventPoster: EventPoster {
         return event
     }
 
+    /// Background (per-PID) input delivers one Unicode scalar per event;
+    /// system input keeps the whole string in one event.
+    static func unicodeChunks(_ text: String, perScalar: Bool) -> [String] {
+        perScalar ? text.unicodeScalars.map(String.init) : [text]
+    }
+
     func tag(_ ev: CGEvent, flags: UInt64) {
         ev.setIntegerValueField(.eventSourceUserData, value: StarDive.eventTag)
         ev.flags = CGEventFlags(rawValue: flags)
@@ -229,14 +235,22 @@ public final class CGEventPoster: EventPoster {
             deliver(ev, target)
             stateLock.withLock { downStrokes[key] = e.kind == .keyDown ? stroke : nil }
         case .unicode:
-            let units = Array((e.text ?? "").utf16)
-            for down in [true, false] {
-                guard let ev = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: down) else {
-                    throw PostError.createFailed("unicode")
+            // Posting a multi-character Unicode event to one PID is not reliable:
+            // some apps (e.g. Calculator) consume only the first character. In
+            // background mode deliver one scalar per event with a short gap.
+            let perScalar: Bool = { if case .process = target { return true } else { return false } }()
+            let chunks = Self.unicodeChunks(e.text ?? "", perScalar: perScalar)
+            for (i, chunk) in chunks.enumerated() {
+                let units = Array(chunk.utf16)
+                for down in [true, false] {
+                    guard let ev = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: down) else {
+                        throw PostError.createFailed("unicode")
+                    }
+                    units.withUnsafeBufferPointer { ev.keyboardSetUnicodeString(stringLength: units.count, unicodeString: $0.baseAddress) }
+                    tag(ev, flags: e.flags)
+                    deliver(ev, target)
                 }
-                units.withUnsafeBufferPointer { ev.keyboardSetUnicodeString(stringLength: units.count, unicodeString: $0.baseAddress) }
-                tag(ev, flags: e.flags)
-                deliver(ev, target)
+                if perScalar && i + 1 < chunks.count { usleep(8_000) }
             }
         case .scroll:
             guard let ev = CGEvent(scrollWheelEvent2Source: source, units: .line, wheelCount: 2, wheel1: Int32(e.dy), wheel2: Int32(e.dx), wheel3: 0) else {
