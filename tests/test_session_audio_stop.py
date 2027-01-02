@@ -3,6 +3,7 @@
 import asyncio
 import json
 from types import SimpleNamespace
+from unittest.mock import call
 
 import pytest
 
@@ -10,7 +11,70 @@ from freefall.config import Config
 from freefall.providers.fake import FakeProvider
 from freefall.server.session import HEADER, Session
 
+from test_early_stt import quiet, voiced
 from test_server import frame
+from test_talk_packet_gap import END, recording, release
+
+
+@pytest.mark.parametrize("after_take", [False, True])
+def test_stop_cancels_early_speech_on_both_sides_of_the_handoff(monkeypatch, after_take):
+    async def run():
+        started, taken = asyncio.Event(), asyncio.Event()
+        result = asyncio.get_running_loop().create_future()
+
+        async def transcribe(pcm, rate):
+            started.set()
+            return await result
+
+        monkeypatch.setattr("freefall.server.session.make_stt", lambda *_: SimpleNamespace(transcribe=transcribe))
+        async with recording(early="on") as (s, _):
+            s.media(HEADER.pack(2, 0, 1) + voiced(600) + quiet(400))
+            await started.wait()
+            take = s.early.take
+
+            async def observe_take():
+                taken.set()
+                return await take()
+
+            monkeypatch.setattr(s.early, "take", observe_take)
+            await s.receive(END)
+            if after_take:
+                await taken.wait()
+            # Without yielding here, Stop wins before listen() can even start.
+            await s.stop(notify=False)
+            assert taken.is_set() is after_take
+            assert s.transcription.cancelled() and result.cancelled()
+            s.start.assert_not_awaited()
+            s.transcribe.assert_not_awaited()
+
+    asyncio.run(asyncio.wait_for(run(), 3))
+
+
+def test_finishing_one_listener_preserves_the_next_early_recording(monkeypatch):
+    async def run():
+        results = asyncio.Queue()
+
+        async def transcribe(pcm, rate):
+            result = asyncio.get_running_loop().create_future()
+            results.put_nowait(result)
+            return await result
+
+        monkeypatch.setattr("freefall.server.session.make_stt", lambda *_: SimpleNamespace(transcribe=transcribe))
+        async with recording(early="on") as (s, _):
+            s.media(HEADER.pack(2, 0, 1) + voiced(600) + quiet(400))
+            first = await results.get()
+            await s.receive(END)
+            s.media(HEADER.pack(2, 0, 2) + voiced(600) + quiet(400))
+            second = await results.get()
+            first.set_result("first request")
+            await s.transcription
+            assert not second.done()
+            second.set_result("second request")
+            await release(s)
+            assert s.start.await_args_list == [call("first request", user=True), call("second request", user=True)]
+            s.transcribe.assert_not_awaited()
+
+    asyncio.run(asyncio.wait_for(run(), 3))
 
 
 @pytest.mark.parametrize("scope", ["escape", "user-input"])
