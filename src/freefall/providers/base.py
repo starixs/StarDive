@@ -314,6 +314,17 @@ class StreamTiming:
         if self.first_token_at is None:
             self.first_token_at = time.perf_counter()
 
+    def record_usage(self, usage: object, *, input_key: str | None = None, output_key: str | None = None) -> None:
+        """Keep valid counts across partial events without interrupting the text stream."""
+        if not isinstance(usage, dict):
+            return
+        incoming = usage.get(input_key) if input_key else None
+        outgoing = usage.get(output_key) if output_key else None
+        if type(incoming) is int and incoming >= 0:
+            self.input_tokens = incoming
+        if type(outgoing) is int and outgoing >= 0:
+            self.output_tokens = outgoing
+
     def mark_done(self) -> None:
         self.done_at = time.perf_counter()
 

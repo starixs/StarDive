@@ -105,9 +105,10 @@ class OpenAIResponses:
                     elif kind == "response.completed":
                         self.timing.mark_done()
                         done = event.get("response")
-                        usage = (done.get("usage") or {}) if isinstance(done, dict) else {}
-                        self.timing.input_tokens = usage.get("input_tokens")
-                        self.timing.output_tokens = usage.get("output_tokens")
+                        if isinstance(done, dict):
+                            self.timing.record_usage(
+                                done.get("usage"), input_key="input_tokens", output_key="output_tokens"
+                            )
                         return
                     elif kind in (
                         "error",

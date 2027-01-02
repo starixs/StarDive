@@ -83,10 +83,11 @@ class AnthropicProvider:
                     self.timing.mark_token()
                     yield text
             elif kind == "message_start":
-                usage = ev.get("message", {}).get("usage", {})
-                self.timing.input_tokens = usage.get("input_tokens")
+                message = ev.get("message")
+                if isinstance(message, dict):
+                    self.timing.record_usage(message.get("usage"), input_key="input_tokens")
             elif kind == "message_delta":
-                self.timing.output_tokens = ev.get("usage", {}).get("output_tokens")
+                self.timing.record_usage(ev.get("usage"), output_key="output_tokens")
                 if (ev.get("delta") or {}).get("stop_reason") == "max_tokens":
                     self.timing.truncated = True
             elif kind == "error":

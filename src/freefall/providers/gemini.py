@@ -157,10 +157,9 @@ class GeminiProvider:
                                 yield text
                         if cand.get("finishReason") == "MAX_TOKENS":
                             truncated = True
-                    usage = ev.get("usageMetadata")
-                    if usage:
-                        self.timing.input_tokens = usage.get("promptTokenCount")
-                        self.timing.output_tokens = usage.get("candidatesTokenCount")
+                    self.timing.record_usage(
+                        ev.get("usageMetadata"), input_key="promptTokenCount", output_key="candidatesTokenCount"
+                    )
             except ProviderError as exc:
                 if not yielded and _drop_thinking_for_retry(payload, exc, max_tokens):
                     retried = True

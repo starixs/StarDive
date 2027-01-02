@@ -129,10 +129,7 @@ class VercelProvider(OpenAICompatibleProvider):
                     slot["arguments"] += fn.get("arguments") or ""
                 if choice.get("finish_reason") in ("length", "max_tokens"):
                     truncated = True
-            usage = ev.get("usage")
-            if usage:
-                self.timing.input_tokens = usage.get("prompt_tokens")
-                self.timing.output_tokens = usage.get("completion_tokens")
+            self.timing.record_usage(ev.get("usage"), input_key="prompt_tokens", output_key="completion_tokens")
         self.timing.truncated = truncated
         if calls and truncated:
             raise ProviderError("incomplete Vercel tool calls at the token limit")
