@@ -79,6 +79,12 @@ RECHARGE_URL = f"{DEFAULT_WEB_BASE}/recharge?tab=credits&from=stardive"
 
 RAIXIS_ONLY_ERROR = "StarDive 官方发行版仅支持锐识账号接入（raixis:*）。请运行 `stardive login` 注册或登录锐识账号。"
 LOGIN_REQUIRED_ERROR = "尚未登录锐识账号。请先运行 `stardive login` 注册或登录锐识账号后再使用 StarDive。"
+OFFICIAL_STT_ERROR = (
+    "官方版转写设置不兼容。请检查 ~/.config/stardive/config.toml 或 --config 指定文件中的 stt，"
+    "以及环境变量 FREEFALL_STT 和命令行参数 --stt。"
+    f"云端转写可使用锐识（raixis:*，如 {RAIXIS_SEED}）。"
+    "off 只关闭单次转写，不关闭实时语音。需要本地转写请使用开源自编译版。"
+)
 
 KEYCHAIN_SERVICE = "com.starixs.StarDive"
 KEYCHAIN_ACCOUNT = "RAIXIS_TEST_SESSION" if RAIXIS_TEST else "RAIXIS_SESSION"
@@ -2147,9 +2153,7 @@ def enforce_raixis_config(cfg: Config, *, allow_self_test_demo: bool = False) ->
             f"{RAIXIS_ONLY_ERROR}（不支持 decider={cfg.decider!r}；请使用 structured:{RAIXIS_SEED} 或 local）"
         )
     if not is_raixis_stt(cfg.stt):
-        raise ConfigError(
-            f"{RAIXIS_ONLY_ERROR}（不支持 stt={cfg.stt!r}；官方发行版不提供本机离线转写，请使用 {RAIXIS_SEED} 或 off）"
-        )
+        raise ConfigError(OFFICIAL_STT_ERROR)
     if not is_raixis_live_provider(cfg.live_provider):
         raise ConfigError(f"{RAIXIS_ONLY_ERROR}（不支持 live_provider={cfg.live_provider!r}；请使用 {RAIXIS_SEED}）")
     if not is_raixis_grounder(cfg.grounder):

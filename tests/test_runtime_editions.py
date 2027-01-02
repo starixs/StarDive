@@ -122,6 +122,99 @@ def test_source_doctor_reports_selected_local_server(monkeypatch, empty_config, 
     assert "OPENAI_API_KEY" in out and "example-synthetic" not in out
 
 
+@pytest.mark.parametrize(
+    ("origin", "spec"),
+    [
+        ("desktop", "sensevoice:small"),
+        ("file", "qwen3-asr:1.7b"),
+        ("env", "whisper-local"),
+        ("flag", "unknown:synthetic-model"),
+    ],
+)
+def test_official_incompatible_stt_reports_settings_before_login(
+    official_build, monkeypatch, empty_config, capsys, origin, spec
+):
+    from freefall import config
+
+    monkeypatch.setattr(config, "CONFIG_PATHS", [empty_config])
+    monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: pytest.fail("unexpected account check"))
+    argv = ["serve", "--app-provider", RAIXIS_SEED]
+    if origin == "desktop":
+        monkeypatch.setenv("FREEFALL_EXIT_WITH_APP", "1")
+        empty_config.write_text(f'stt = "{spec}"\n', encoding="utf-8")
+    elif origin == "file":
+        custom = empty_config.with_name("custom.toml")
+        custom.write_text(f'stt = "{spec}"\n', encoding="utf-8")
+        argv += ["--config", str(custom)]
+    elif origin == "env":
+        monkeypatch.setenv("FREEFALL_STT", spec)
+    else:
+        argv += ["--stt", spec]
+
+    assert cli.main(argv) == 2
+    error = capsys.readouterr().err
+    assert error.startswith("error: 官方版转写设置不兼容。")
+    assert spec not in error and "stardive login" not in error
+    assert all(item in error for item in ("config.toml", "--config", "FREEFALL_STT", "--stt", "raixis:*", "off"))
+
+
+@pytest.mark.parametrize("official, spec", [(True, RAIXIS_SEED), (True, "off"), (False, "sensevoice:small")])
+def test_compatible_stt_settings_are_preserved(monkeypatch, empty_config, official, spec):
+    monkeypatch.setenv("STARDIVE_EDITION", "official" if official else "opensource")
+    args = cli.build_parser().parse_args(["serve", "--config", str(empty_config), "--stt", spec])
+    assert cli._command_config(args).stt == spec
+
+
+@pytest.mark.parametrize("spec", ["sensevoice:small", "qwen3-asr:1.7b", "whisper-local", "unknown:synthetic-model"])
+def test_official_doctor_flags_unsupported_stt_without_probing(official_build, monkeypatch, empty_config, capsys, spec):
+    from freefall.audio import local_speech, stt
+    from freefall.capture import displays
+
+    monkeypatch.setenv("COLUMNS", "512")
+    monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: True)
+    monkeypatch.setattr(cli, "_host_app", lambda: "test")
+    monkeypatch.setattr(cli, "_perm_checks", lambda: [])
+    monkeypatch.setattr(cli.app_status, "check", lambda: ([], [], False))
+    monkeypatch.setattr(cli, "_port_open", lambda *args: False)
+    monkeypatch.setattr(cli, "app_selection", lambda: (None, None))
+    monkeypatch.setattr(displays, "list_displays", lambda: [])
+    monkeypatch.setattr(displays, "cursor_position", lambda: (0, 0))
+    monkeypatch.setattr(local_speech, "problem", lambda *_: pytest.fail("unexpected local model check"))
+    monkeypatch.setattr(stt, "probe_local", lambda *_: pytest.fail("unexpected Whisper probe"))
+    empty_config.write_text(f'stt = "{spec}"\n', encoding="utf-8")
+
+    assert cli.main(["doctor", "--config", str(empty_config)]) == 0
+    out = capsys.readouterr().out
+    assert "stt=<unsupported>" in out and raixis_auth.OFFICIAL_STT_ERROR in out
+    assert spec not in out and "speech-model install" not in out and "All good" not in out
+    assert empty_config.read_text(encoding="utf-8") == f'stt = "{spec}"\n'
+
+
+def test_doctor_keeps_source_local_and_scripted_voice_checks(monkeypatch):
+    from freefall.audio import local_speech
+
+    monkeypatch.setenv("STARDIVE_EDITION", "opensource")
+    monkeypatch.setattr(local_speech, "problem", lambda spec: "fixture repair")
+    assert cli.voice_check(Config(stt="sensevoice:small"))[1] == "fixture repair"
+    monkeypatch.setenv("STARDIVE_EDITION", "official")
+    assert "scripted" in cli.voice_check(Config(stt="fake:fixture"))[0]
+    assert cli.voice_check(Config(stt="off"))[1] is None
+
+
+@pytest.mark.parametrize("official", [False, True])
+def test_voice_off_suggests_only_available_transcription(monkeypatch, empty_config, official):
+    monkeypatch.setenv("STARDIVE_EDITION", "official" if official else "opensource")
+    args = cli.build_parser().parse_args(["run", "--config", str(empty_config), "--voice", "--stt", "off"])
+    cfg = cli._command_config(args)
+    with pytest.raises(SystemExit) as exc:
+        asyncio.run(cli._voice_start(args, cfg, None, None, None))
+    message = str(exc.value)
+    assert cfg.stt == "off" and "voice is off" in message
+    assert ("sensevoice:small" in message) is not official
+    if official:
+        assert "--text" in message and f"--stt {RAIXIS_SEED}" in message and "cloud" in message
+
+
 def test_official_service_rechecks_mcp_and_live_overrides(official_build, monkeypatch, empty_config):
     async def run():
         s = Session(Config(data_dir=str(empty_config.parent)))

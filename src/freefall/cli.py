@@ -807,8 +807,15 @@ LOCAL_STT_START = (
 )
 
 
+def _unsupported_official_stt(spec: str) -> bool:
+    return raixis_auth.is_official_build() and split_spec(spec)[0] != "fake" and not raixis_auth.is_raixis_stt(spec)
+
+
 def voice_check(cfg: Config, probe=None) -> tuple[str, str | None]:
     """(status line, fix or None) for speech-to-text. Sends no audio."""
+    if _unsupported_official_stt(cfg.stt):
+        return "unsupported by the official release", raixis_auth.OFFICIAL_STT_ERROR
+
     from .audio import local_speech
     from .audio.stt import LOCAL_VENDOR, language_name, probe_local
 
@@ -986,7 +993,8 @@ def cmd_doctor(args) -> int:
         else:
             print_report(line.strip(), rest="  ")
     print()
-    print_report(f"Configured: provider={cfg.provider} decider={cfg.decider} stt={cfg.stt}", rest="  ")
+    stt = "<unsupported>" if _unsupported_official_stt(cfg.stt) else cfg.stt
+    print_report(f"Configured: provider={cfg.provider} decider={cfg.decider} stt={stt}", rest="  ")
     selection = (None, None) if sys.platform == "win32" else app_selection()
     for line in selected_key_report(cfg, *selection):
         print_report(line, rest="  ")
@@ -1318,6 +1326,11 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
 
     if split_spec(cfg.stt)[0] == "off":
         # public #1220: refuse before recording anything.
+        if raixis_auth.is_official_build():
+            raise SystemExit(
+                "speech-to-text: voice is off. Use --text instead of --voice or --voice-file, "
+                f"or select --stt {RAIXIS_SEED} for Raixis cloud transcription."
+            )
         raise SystemExit(
             "speech-to-text: voice is off. Pass --stt with a speech model on this computer "
             "(sensevoice:small) or the hosted one you want."

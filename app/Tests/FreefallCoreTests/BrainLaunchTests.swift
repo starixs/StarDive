@@ -353,6 +353,25 @@ import Testing
         #expect(throws: BrainLaunch.LaunchError.notInstalled) { try command(.init(python: "/gone/python"), files: []) }
     }
 
+    @Test func officialTranscriptionErrorExplainsBothChoicesWithoutEchoingTheLog() {
+        let failure = "error: 官方版转写设置不兼容。fixture-detail"
+        let note = BrainLaunch.explain(logTail: "starting\n\(failure)\n\n", port: 8765, bundled: true)
+        #expect(note.contains(tr("开源版", "open-source build")))
+        #expect(note.contains("~/.config/stardive/config.toml"))
+        #expect(note.contains("\"off\""))
+        #expect(note.contains(tr("设置 → 关于 → 运行服务", "Settings > About > Desktop service")))
+        #expect(note.contains(tr("重试", "Retry")))
+        #expect(note.contains(tr("实时语音仍可能向服务商发送音频", "Live voice can still send audio to the provider")))
+        #expect(!note.contains("fixture-detail"))
+    }
+
+    @Test func onlyTheLastStartupErrorCanTriggerTheTranscriptionHint() {
+        let failure = "error: 官方版转写设置不兼容。"
+        for tail in ["\(failure)\nerror: another setting", "warning: quoted \(failure)", "error: 其他设置不兼容。"] {
+            #expect(!BrainLaunch.explain(logTail: tail, port: 8765, bundled: true).contains("config.toml"))
+        }
+    }
+
     @Test func explainsCommonFailuresInPlainWords() {
         #expect(BrainLaunch.explain(logTail: "ModuleNotFoundError: No module named 'websockets'", port: 8765).contains("make app"))
         #expect(BrainLaunch.explain(logTail: "error: port 8765 is already in use.", port: 8765).hasPrefix(tr("端口 8765 已被", "Port 8765 is taken")))

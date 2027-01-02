@@ -694,6 +694,17 @@ public enum BrainLaunch {
     /// `make app`.
     public static func explain(logTail: String, port: Int, bundled: Bool = false) -> String {
         let t = logTail
+        let last = t.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.last { !$0.isEmpty }
+        if last?.hasPrefix("error: 官方版转写设置不兼容。") == true {
+            return tr(
+                "官方版无法使用当前转写设置。要用本机模型，请使用开源版。\n"
+                    + "若要关闭按键转写，请先备份 ~/.config/stardive/config.toml，再将其中的 stt 设为 \"off\"。"
+                    + "前往「设置 → 关于 → 运行服务」点「重试」。实时语音仍可能向服务商发送音频。",
+                "This transcription setting is unavailable in the official app. Use the open-source build for local models.\n"
+                    + "To disable push-to-talk transcription, back up ~/.config/stardive/config.toml and set stt = \"off\" in that file. "
+                    + "Choose Settings > About > Desktop service > Retry. Live voice can still send audio to the provider."
+            )
+        }
         if bundled && (t.contains("No module named") || t.contains("ModuleNotFoundError")
             || t.contains("Library not loaded") || t.contains("code signature")) {
             return tr("StarDive 内置服务已损坏，请重新下载并替换应用。",
@@ -715,7 +726,6 @@ public enum BrainLaunch {
             return tr("运行服务需要 Python 3.11 或更高版本，请运行 make app。",
                       "The brain needs Python 3.11 or newer. Run: make app")
         }
-        let last = t.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.last { !$0.isEmpty }
         if let last, !last.isEmpty {
             return tr("本机服务已退出，请查看 ~/Library/Logs/StarDive/brain.log。",
                       "The brain stopped: \(last.prefix(160))")
