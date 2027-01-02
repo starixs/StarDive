@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import re
 import shutil
+import sqlite3
 import time
 import uuid
 from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from freefall.stardive.agent_os.models import (
     ArtifactRecord,
@@ -89,6 +91,7 @@ class AgentOSStore:
         encryption_key: bytes | None = None,
         markdown_dir: str | Path | None = None,
     ) -> None:
+        self._in_delivery = False
         self._owns_cold_store = cold_store is None
         self.cold_store = cold_store or ColdMemoryStore(
             db_path,
@@ -110,6 +113,25 @@ class AgentOSStore:
     def close(self) -> None:
         if self._owns_cold_store:
             self.cold_store.close()
+
+    @contextlib.contextmanager
+    def delivery_transaction(self) -> Iterator[int]:
+        """Publish all versions, receipts and the terminal run in one synchronous write."""
+        with self._lock:
+            if self.db.in_transaction:
+                raise RuntimeError("cannot nest a delivery transaction")
+            with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                self._in_delivery = True
+                try:
+                    yield self.latest_seq()
+                finally:
+                    self._in_delivery = False
+
+    def _delivery_write(self):
+        # Called under the shared RLock. A nested SQLite context would commit
+        # the outer transaction as soon as the first artifact is inserted.
+        return contextlib.nullcontext() if self._in_delivery else self.db
 
     def _seal(self, text: str) -> str:
         return self.cold_store._seal_text(text)
@@ -230,6 +252,38 @@ class AgentOSStore:
         with self._lock:
             row = self.db.execute("SELECT value FROM os_meta WHERE key = 'privacy_epoch'").fetchone()
             return int(row[0]) if row else 1
+
+    def context_epoch(self) -> int:
+        """No view or summary can use a store in the middle of a clear."""
+        with self._lock:
+            values = dict(
+                self.db.execute("SELECT key, value FROM os_meta WHERE key IN ('privacy_epoch', 'pending_purge_epoch')")
+            )
+            return int(values.get("privacy_epoch", 0)) if values.get("pending_purge_epoch") == "0" else 0
+
+    def file_task_epoch(self, matter_id: str | None) -> int:
+        """Validate the current file-task scope without loading historical text."""
+        with self._lock:
+            epoch = self.privacy_epoch()
+            if epoch <= 0 or epoch != self.context_epoch():
+                raise sqlite3.OperationalError("file task context unavailable")
+            if matter_id:
+                status = self.db.execute("SELECT status FROM os_matters WHERE matter_id = ?", (matter_id,)).fetchone()
+                # A first task may predate its matter row. A missing parent
+                # with surviving records cannot be treated as a new matter.
+                if status is None:
+                    orphaned = self.db.execute(
+                        """SELECT EXISTS(SELECT 1 FROM os_tasks WHERE matter_id = ?1)
+                               OR EXISTS(SELECT 1 FROM os_events WHERE matter_id = ?1)
+                               OR EXISTS(SELECT 1 FROM os_artifacts WHERE matter_id = ?1)
+                               OR EXISTS(SELECT 1 FROM os_engine_runs WHERE matter_id = ?1)""",
+                        (matter_id,),
+                    ).fetchone()
+                    if orphaned and orphaned[0]:
+                        raise sqlite3.OperationalError("file task context incomplete")
+                elif status[0] != "active":
+                    raise sqlite3.OperationalError("file task context inactive")
+            return epoch
 
     def _bump_privacy_epoch_locked(self) -> int:
         row = self.db.execute("SELECT value FROM os_meta WHERE key = 'privacy_epoch'").fetchone()
@@ -439,7 +493,7 @@ class AgentOSStore:
         eid = (event_id or f"ev-{uuid.uuid4().hex}").strip()
         sanitized_payload = self._sanitize_payload(payload)
         now = time.time()
-        with self._lock, self.db:
+        with self._lock, self._delivery_write():
             if not self._epoch_valid_locked(expected_privacy_epoch):
                 return None
             existing = self.db.execute(
@@ -571,7 +625,7 @@ class AgentOSStore:
         min_revision: int | None = None,
     ) -> TaskRecord | None:
         now = time.time()
-        with self._lock, self.db:
+        with self._lock, self._delivery_write():
             if not self._epoch_valid_locked(expected_privacy_epoch):
                 return None
             existing = self.db.execute(
@@ -651,7 +705,7 @@ class AgentOSStore:
             milestone=self._open(row[11]),
             needs_input=bool(row[12]),
             question=self._open(row[13]),
-            privacy_epoch=int(row[14] or 1),
+            privacy_epoch=int(row[14] or 0),
             updated_at=float(row[15] or 0.0),
         )
 
@@ -745,7 +799,7 @@ class AgentOSStore:
         caps = tuple(dict.fromkeys(str(c).strip().lower() for c in capabilities if str(c).strip()))
         if not caps and artifact_type.lower() in ("pptx", "ppt", "slides", "pdf", "docx"):
             caps = ("pages",)
-        with self._lock, self.db:
+        with self._lock, self._delivery_write():
             if not self._epoch_valid_locked(expected_privacy_epoch):
                 return None
             row = self.db.execute(
@@ -779,8 +833,9 @@ class AgentOSStore:
                     now,
                 ),
             )
+            defer_view = self._in_delivery
         rec = self.get_artifact(aid, version=next_ver)
-        if matter_id:
+        if matter_id and not defer_view:
             self.sync_matter_markdown(matter_id)
         return rec
 
@@ -802,7 +857,7 @@ class AgentOSStore:
             verification_status=str(row[9] or "unverified"),
             summary=self._open(row[10]),
             capabilities=caps,
-            privacy_epoch=int(row[12] or 1),
+            privacy_epoch=int(row[12] or 0),
             created_at=float(row[13] or 0.0),
         )
 
@@ -872,15 +927,12 @@ class AgentOSStore:
             items = [self._row_to_artifact(r) for r in rows]
         if not latest_only:
             return items[:limit]
-        seen: set[str] = set()
-        deduped: list[ArtifactRecord] = []
+        latest: dict[str, ArtifactRecord] = {}
         for item in items:
-            if item.artifact_id not in seen:
-                seen.add(item.artifact_id)
-                deduped.append(item)
-                if len(deduped) >= limit:
-                    break
-        return deduped
+            # Wall time can jump backwards between versions of the same artifact.
+            if item.artifact_id not in latest or item.version > latest[item.artifact_id].version:
+                latest[item.artifact_id] = item
+        return list(latest.values())[:limit]
 
     # ------------------------------------------------------------------
     # Structured memory rules
@@ -1072,7 +1124,7 @@ class AgentOSStore:
     ) -> EngineRunRecord | None:
         now = time.time()
         safe_transcript = self._sanitize_payload(run.transcript)
-        with self._lock, self.db:
+        with self._lock, self._delivery_write():
             if not self._epoch_valid_locked(expected_privacy_epoch):
                 return None
             epoch = self.privacy_epoch()
@@ -1124,7 +1176,7 @@ class AgentOSStore:
             status=str(row[5]),
             transcript=transcript,
             revoked=bool(row[7]),
-            privacy_epoch=int(row[8] or 1),
+            privacy_epoch=int(row[8] or 0),
             updated_at=float(row[9] or 0.0),
         )
 
@@ -1162,6 +1214,31 @@ class AgentOSStore:
             if matter_id is not None and row[0] != matter_id:
                 return False
             return True
+
+    def can_resume_file_task(self, task: TaskRecord, prior_run_id: str | None) -> bool:
+        """Recheck the bound run and thread ownership without opening any transcript."""
+        if not (task.matter_id and task.engine_thread_id and prior_run_id and task.privacy_epoch > 0):
+            return False
+        with self._lock:
+            row = self.db.execute(
+                """
+                SELECT run_id = ? AND task_id = ? AND matter_id = ? AND status = 'completed'
+                       AND revoked = 0 AND privacy_epoch = ?
+                       AND EXISTS (SELECT 1 FROM os_matters AS m
+                                   WHERE m.matter_id = os_engine_runs.matter_id AND m.status = 'active')
+                FROM os_engine_runs WHERE engine_kind = ? AND thread_id = ?
+                ORDER BY updated_at DESC, rowid DESC LIMIT 1
+                """,
+                (
+                    prior_run_id,
+                    task.task_id,
+                    task.matter_id,
+                    task.privacy_epoch,
+                    task.engine_kind,
+                    task.engine_thread_id,
+                ),
+            ).fetchone()
+            return bool(row and row[0])
 
     def list_authorized_engine_runs(
         self,

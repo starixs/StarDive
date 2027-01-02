@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -58,8 +58,45 @@ class EngineTaskResult:
     status: str
     final_text: str = ""
     artifacts: tuple[ArtifactRecord, ...] = ()
-    evidence_state: EvidenceState = EvidenceState.VERIFIED
+    evidence_state: EvidenceState = EvidenceState.UNKNOWN
     error: str = ""
+    changed_files: int = 0
+    desktop_verified: bool = False
+
+    def message(self) -> str:
+        if (
+            self.status == "completed"
+            and self.evidence_state == EvidenceState.VERIFIED
+            and self.desktop_verified
+            and not self.artifacts
+        ):
+            return self.final_text or "已核实本次桌面操作。"
+        if self.status == "completed" and self.evidence_state == EvidenceState.VERIFIED and self.artifacts:
+            lines = [f"- `{a.ref}` {a.title} ({a.location})" for a in self.artifacts]
+            return "\n\n".join(filter(None, (self.final_text, "已核实产出物：\n" + "\n".join(lines))))
+        reason = {
+            "denied": "文件任务中的操作已被拒绝，已停止。",
+            "failed": "文件任务失败，未能核实交付。",
+            "timeout": "文件任务已超时，结果尚未核实。",
+            "interrupted": "文件任务已中断。",
+        }.get(self.status, "未能核实全部文件是否已交付，已停止自动执行。")
+        if self.changed_files:
+            return f"{reason}工作区有 {self.changed_files} 个文件发生变化，请先核对这些文件。"
+        return reason + "请先核对工作区中的文件。"
+
+    def as_task(self, task: TaskRecord) -> TaskRecord:
+        return replace(
+            task,
+            run_id=self.run_id,
+            status=self.status,
+            evidence_state=self.evidence_state,
+            engine_thread_id=self.thread_id or task.engine_thread_id,
+            milestone=(
+                self.final_text[:200] or ("本次桌面操作已核实" if self.desktop_verified else "文件交付已核实")
+                if self.status == "completed"
+                else self.message()
+            ),
+        )
 
 
 ApprovalCallback = Callable[[EngineApprovalRequest], Awaitable[EngineApprovalDecision]]
@@ -72,6 +109,17 @@ def sha256_file(path: Path) -> str:
         while chunk := fh.read(65536):
             h.update(chunk)
     return h.hexdigest()
+
+
+def same_task_run(saved: TaskRecord, task: TaskRecord) -> bool:
+    return (
+        saved.task_id == task.task_id
+        and saved.run_id == task.run_id
+        and saved.matter_id == task.matter_id
+        and saved.target_id == task.target_id
+        and saved.target_generation == task.target_generation
+        and saved.privacy_epoch == task.privacy_epoch
+    )
 
 
 class ObservedDesktopToolGate:
@@ -127,6 +175,25 @@ class ObservedDesktopToolGate:
         if not obs_ok:
             return EvidenceState.NOT_EXECUTED, obs_reason
 
+        owner = self.coord.store.get_task(task_id)
+        epoch = self.coord.store.privacy_epoch()
+
+        def current() -> bool:
+            if self.is_run_revoked(run_id) or self.coord.store.privacy_epoch() != epoch:
+                return False
+            saved = self.coord.store.get_task(task_id)
+            if owner is None:
+                return saved is None
+            return (
+                owner.run_id == run_id
+                and owner.target_id == target_id
+                and owner.privacy_epoch == epoch
+                and saved is not None
+                and same_task_run(saved, owner)
+            )
+
+        if not current():
+            return EvidenceState.NOT_EXECUTED, "run_revoked"
         if not self.coord.write_lease.acquire(task_id, run_id):
             return EvidenceState.NOT_EXECUTED, "desktop_write_lease_busy"
 
@@ -136,9 +203,12 @@ class ObservedDesktopToolGate:
             except Exception:
                 return EvidenceState.NOT_EXECUTED, "bad_command"
             verdict = await self.safety_gate.assess(cmd, under=under)
+            if not current():
+                return EvidenceState.NOT_EXECUTED, "run_revoked"
             if verdict.action == "deny":
                 self.coord.record_action_evidence(
                     task_id=task_id,
+                    expected_privacy_epoch=epoch,
                     action_key=action_key,
                     action_summary=dsl_line,
                     evidence_state=EvidenceState.DENIED,
@@ -150,6 +220,7 @@ class ObservedDesktopToolGate:
                 if confirm_fn is None:
                     self.coord.record_action_evidence(
                         task_id=task_id,
+                        expected_privacy_epoch=epoch,
                         action_key=action_key,
                         action_summary=dsl_line,
                         evidence_state=EvidenceState.DENIED,
@@ -157,11 +228,12 @@ class ObservedDesktopToolGate:
                     )
                     return EvidenceState.DENIED, f"confirm_required:{verdict.reason}"
                 approved = await confirm_fn(cmd, verdict)
-                if self.is_run_revoked(run_id):
+                if not current():
                     return EvidenceState.NOT_EXECUTED, "run_revoked"
                 if not approved:
                     self.coord.record_action_evidence(
                         task_id=task_id,
+                        expected_privacy_epoch=epoch,
                         action_key=action_key,
                         action_summary=dsl_line,
                         evidence_state=EvidenceState.DENIED,
@@ -179,16 +251,21 @@ class ObservedDesktopToolGate:
                 if not recheck_ok:
                     return EvidenceState.NOT_EXECUTED, recheck_reason
 
-            if self.is_run_revoked(run_id):
+            if not current():
                 return EvidenceState.NOT_EXECUTED, "run_revoked"
 
             ok, receipt = await executor(dsl_line)
             if consume_on_mutation and cmd.verb in MUTATING:
                 self.coord.consume_observation(observation_id)
+            if not current():
+                # Dispatch already happened. Never claim it was not executed
+                # or attach the old receipt to a replacement with the same ID.
+                return EvidenceState.UNKNOWN, "run_revoked"
 
             state = evidence_from_receipt(ok=ok, receipt=receipt, error=("" if ok else receipt))
             self.coord.record_action_evidence(
                 task_id=task_id,
+                expected_privacy_epoch=epoch,
                 action_key=action_key,
                 action_summary=dsl_line,
                 evidence_state=state,

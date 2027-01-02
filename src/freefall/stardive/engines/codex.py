@@ -7,8 +7,12 @@ import inspect
 import logging
 import re
 import shlex
+import sqlite3
+import threading
 import time
 import uuid
+from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -23,7 +27,6 @@ from freefall.providers.chatgpt import (
 )
 from freefall.safety.gate import SafetyGate
 from freefall.stardive.agent_os.context_view import (
-    CODEX_USER_FACING_INSTRUCTIONS,
     SlowBrainContextView,
     build_codex_user_facing_instructions,
 )
@@ -33,7 +36,9 @@ from freefall.stardive.agent_os.models import (
     EngineRunRecord,
     EvidenceState,
     TaskRecord,
+    evidence_from_receipt,
 )
+from freefall.stardive.dsl import ActionCommand
 from freefall.stardive.engines.base import (
     ApprovalCallback,
     EngineApprovalDecision,
@@ -43,18 +48,34 @@ from freefall.stardive.engines.base import (
     ObservedDesktopToolGate,
     ProgressCallback,
     SlowBrainEngine,
-    sha256_file,
+    same_task_run,
+)
+from freefall.stardive.engines.delivery import (
+    delivery_result,
+    original_is_unambiguous,
+    original_matches,
+    prepare_delivery,
+    register_delivery,
+    requires_original,
+    snapshot_workdir,
 )
 from freefall.stardive.engines.desktop_mcp import (
     DESKTOP_MCP_DEFAULT_SERVER_NAME,
     DESKTOP_MCP_ENV_VAR_RE,
     DESKTOP_MCP_SERVER_NAME_RE,
     DESKTOP_MCP_URL_RE,
+    DesktopActionResult,
     DesktopBridgeHooks,
     DesktopMcpBridge,
+    DesktopObservation,
 )
 
 _log = logging.getLogger(__name__)
+
+# Different sessions may share a matter directory, even through parent aliases.
+# Do not let overlapping snapshots attribute a sibling run's writes to this turn.
+_WORKSPACE_LOCK = threading.Lock()
+_BUSY_WORKSPACES: set[Path] = set()
 
 # Features disabled when StarDive hosts Codex so Codex thinks and StarDive owns desktop hands/memory.
 _DISABLED_CODEX_FEATURES: tuple[str, ...] = (
@@ -148,8 +169,6 @@ def build_codex_slow_brain_argv(
     return argv
 
 
-_IGNORED_WORKSPACE_DIRS: frozenset[str] = frozenset({".git", ".codex", "__pycache__", ".venv", "node_modules"})
-
 _CODEX_DELIVERABLE_RE = re.compile(
     r"(?:(?:做|写|生成|制作|整理|输出|修改|重构|开发|编写).{0,24}?"
     r"(?:ppt|pptx|幻灯片|演示文稿|excel|xlsx|表格|csv|pdf|word|docx|脚本|代码|程序|网页|html|markdown|报告文件))|"
@@ -191,6 +210,19 @@ _CODEX_STAGE_SUMMARIES: dict[str, str] = {
     "agentMessage": "正在整理完成说明…",
 }
 _DEFAULT_PROGRESS_THROTTLE_S = 1.5
+_CODEX_ERROR_REFUSAL_RE = re.compile(
+    r"(?:python-pptx|ModuleNotFoundError|FileNotFoundError|PermissionError|Traceback|ImportError|"
+    r"无法生成|未能生成|无法创建|未能创建|生成失败|创建失败|制作失败|缺少依赖|未安装|没有安装|"
+    r"cannot\s+(?:create|generate|write|build)|failed\s+to\s+(?:create|generate|write|build)|"
+    r"missing\s+dependency|not\s+installed)",
+    re.I,
+)
+
+
+def is_codex_usable_outline(text: str) -> bool:
+    """Only substantive, multi-line final content can be shown as a partial result."""
+    cleaned = (text or "").strip()
+    return len(cleaned) >= 80 and "\n" in cleaned and not _CODEX_ERROR_REFUSAL_RE.search(cleaned)
 
 
 def is_codex_slow_brain_intent(text: str, *, has_matter_file_artifact: bool = False) -> bool:
@@ -209,6 +241,28 @@ def is_codex_slow_brain_intent(text: str, *, has_matter_file_artifact: bool = Fa
     if has_matter_file_artifact and re.search(r"(?:改一下|修改|更新|重做|导出|加一页|删一页|润色文件)", cleaned):
         return True
     return False
+
+
+def is_codex_desktop_only(text: str) -> bool:
+    """Only a single, explicit Codex navigation request can finish without a file."""
+    request = re.fullmatch(
+        r"(?:请|麻烦)?(?:帮我)?(?:用|让|交给)\s*codex\s*(?:帮我)?"
+        r"([\w-]+(?:\s+[\w-]+)?)[。！？!?]?",
+        (text or "").strip(),
+        re.I,
+    )
+    if request is None or not _CODEX_UI_ONLY_RE.fullmatch(request[1]):
+        return False
+    action = request[1]
+    return not (
+        requires_original(action)
+        or re.search(
+            r"并|再|后|同时|以及|顺便|保存|导出|另存|下载|截图|复制|新建|生成|制作|做|写|改|编辑|整理|输出|转成|转为|"
+            r"文档|文件|报告|表格|幻灯片|演示|代码|脚本|图片|ppt|pdf|docx?|xlsx?|csv|word|excel|markdown|html",
+            action,
+            re.I,
+        )
+    )
 
 
 def is_incomplete_codex_deliverable_request(text: str, *, has_matter_file_artifact: bool = False) -> bool:
@@ -247,34 +301,30 @@ def _normalize_command_text(raw_command: Any, raw_params: dict[str, Any] | None 
     return "\n".join(dict.fromkeys(parts)).strip()
 
 
-def _snapshot_workdir(workdir: Path) -> dict[Path, tuple[int, int]]:
-    snap: dict[Path, tuple[int, int]] = {}
-    if not workdir.exists():
-        return snap
-    for p in workdir.rglob("*"):
-        if any(part in _IGNORED_WORKSPACE_DIRS for part in p.relative_to(workdir).parts):
-            continue
-        if p.is_file() and not p.is_symlink():
-            try:
-                st = p.stat()
-                snap[p.resolve()] = (st.st_mtime_ns, st.st_size)
-            except OSError:
-                continue
-    return snap
-
-
-def _extract_file_change_paths(item: dict[str, Any]) -> list[str]:
-    paths: list[str] = []
-    if isinstance(item.get("path"), str) and item["path"].strip():
-        paths.append(item["path"].strip())
-    changes = item.get("changes")
-    if isinstance(changes, list):
-        for ch in changes:
-            if isinstance(ch, dict):
-                cp = ch.get("path") or ch.get("file") or ch.get("filePath")
-                if isinstance(cp, str) and cp.strip():
-                    paths.append(cp.strip())
-    return paths
+def _declared_files(item: dict[str, Any]) -> list[dict[str, Any]]:
+    """Keep explicit delivery claims distinct from the files touched by a tool."""
+    if item.get("status") not in (None, "completed") or item.get("error") is not None:
+        return [{}]
+    if item.get("type") == "artifactDelivered":
+        return [item]
+    changes = item.get("changes", [])
+    if not isinstance(changes, list):
+        return [{}]
+    files: list[dict[str, Any]] = []
+    for change in ([item] if "path" in item else []) + changes:
+        if not isinstance(change, dict):
+            return [{}]
+        name = change.get("path") or change.get("file") or change.get("filePath")
+        kind = change.get("kind")
+        kind = kind.get("type") if isinstance(kind, dict) else kind
+        claim: dict[str, Any] = {"type": "fileChange", "path": name, "deleted": kind == "delete"}
+        for key in ("task_id", "run_id", "matter_id", "content_hash"):
+            if key in item and key in change and item[key] != change[key]:
+                return [{}]
+            if key in item or key in change:
+                claim[key] = change.get(key, item.get(key))
+        files.append(claim)
+    return files or [{}]
 
 
 class CodexSlowBrainEngine(SlowBrainEngine):
@@ -309,9 +359,10 @@ class CodexSlowBrainEngine(SlowBrainEngine):
         self.effort = effort
         self.turn_timeout_s = max(1.0, float(turn_timeout_s))
         self.progress_throttle_s = max(0.0, float(progress_throttle_s))
+        self._active_runs: dict[str, str] = {}
+        # task_id -> (client, thread_id, turn_id, run_id)
         self._active_clients: dict[str, tuple[CodexRpcClient, str, str, str]] = {}
         self._active_bridges: dict[str, DesktopMcpBridge] = {}
-        # task_id -> (client, thread_id, turn_id, run_id)
 
     def active_desktop_bridge(self, task_id: str) -> DesktopMcpBridge | None:
         return self._active_bridges.get(task_id)
@@ -380,6 +431,7 @@ class CodexSlowBrainEngine(SlowBrainEngine):
         workdir: Path,
         *,
         desktop_bridge: DesktopMcpBridge | None = None,
+        may_start: Callable[[], bool],
     ) -> CodexRpcClient:
         if self._client_factory is not None:
             kwargs: dict[str, Any] = {}
@@ -394,7 +446,6 @@ class CodexSlowBrainEngine(SlowBrainEngine):
             client = self._client_factory(workdir, **kwargs)
             if inspect.isawaitable(client):
                 client = await client
-            await client.start()
             return client
         argv = await asyncio.to_thread(
             build_codex_slow_brain_argv,
@@ -404,14 +455,18 @@ class CodexSlowBrainEngine(SlowBrainEngine):
                 desktop_bridge.server_name if desktop_bridge is not None else DESKTOP_MCP_DEFAULT_SERVER_NAME
             ),
         )
+        if not may_start():
+            raise RuntimeError("run revoked before client startup")
         env = child_env(argv[0])
         if desktop_bridge is not None:
             env.update(desktop_bridge.child_env_overrides())
         transport = ProcessTransport(argv, str(workdir), env=env)
-        await transport.start()
-        client = CodexClient(transport)
-        await client.start()
-        return client
+        try:
+            await transport.start()
+            return CodexClient(transport)
+        except (Exception, asyncio.CancelledError):
+            await transport.close()
+            raise
 
     def _thread_params(self, workdir: Path, instructions: str) -> dict[str, Any]:
         return {
@@ -449,6 +504,7 @@ class CodexSlowBrainEngine(SlowBrainEngine):
         approval_callback: ApprovalCallback | None = None,
         progress_callback: ProgressCallback | None = None,
         desktop_hooks: DesktopBridgeHooks | None = None,
+        is_current: Callable[[], bool] | None = None,
     ) -> EngineTaskResult:
         return await self._run_session(
             task=task,
@@ -459,6 +515,7 @@ class CodexSlowBrainEngine(SlowBrainEngine):
             approval_callback=approval_callback,
             progress_callback=progress_callback,
             desktop_hooks=desktop_hooks,
+            is_current=is_current,
         )
 
     async def resume_task(
@@ -471,27 +528,32 @@ class CodexSlowBrainEngine(SlowBrainEngine):
         approval_callback: ApprovalCallback | None = None,
         progress_callback: ProgressCallback | None = None,
         desktop_hooks: DesktopBridgeHooks | None = None,
+        is_current: Callable[[], bool] | None = None,
     ) -> EngineTaskResult:
         """Resume ONLY if the thread was created by StarDive, belongs to this matter, and is unrevoked."""
         candidate_tid = task.engine_thread_id
-        authorized = bool(
+        if not (
             candidate_tid
-            and self.store.is_authorized_engine_thread(
-                engine_kind=self.engine_kind,
-                thread_id=candidate_tid,
-                matter_id=task.matter_id,
+            and candidate_tid in view.authorized_thread_ids
+            and view.prior_run_id
+            and view.matter_id == task.matter_id
+            and view.task_id == task.task_id
+            and view.privacy_epoch == task.privacy_epoch
+        ):
+            return EngineTaskResult(
+                task.task_id, task.run_id, "", "interrupted", evidence_state=EvidenceState.NOT_EXECUTED
             )
-        )
         prompt = f"{view.brief_text}\n\n后续要求：{followup_prompt}"
         return await self._run_session(
             task=task,
             view=view,
             workdir=workdir,
             prompt_text=prompt,
-            resume_thread_id=candidate_tid if authorized else None,
+            resume_thread_id=candidate_tid,
             approval_callback=approval_callback,
             progress_callback=progress_callback,
             desktop_hooks=desktop_hooks,
+            is_current=is_current,
         )
 
     async def _run_session(
@@ -505,59 +567,263 @@ class CodexSlowBrainEngine(SlowBrainEngine):
         approval_callback: ApprovalCallback | None,
         progress_callback: ProgressCallback | None,
         desktop_hooks: DesktopBridgeHooks | None = None,
+        is_current: Callable[[], bool] | None,
     ) -> EngineTaskResult:
-        workdir.mkdir(parents=True, exist_ok=True)
-        pre_turn_files = _snapshot_workdir(workdir)
+        if view.task_id != task.task_id or view.matter_id != task.matter_id or view.privacy_epoch != task.privacy_epoch:
+            return EngineTaskResult(
+                task.task_id, task.run_id, "", "interrupted", evidence_state=EvidenceState.NOT_EXECUTED
+            )
+        workdir = workdir.absolute()
         run_id = task.run_id or f"run-{uuid.uuid4().hex[:10]}"
         snapshot_epoch = view.privacy_epoch
+        task = replace(task, run_id=run_id, engine_kind=self.engine_kind, privacy_epoch=snapshot_epoch)
         transcript: list[dict[str, Any]] = []
         desktop_bridge: DesktopMcpBridge | None = None
         client: CodexRpcClient | None = None
         thread_id = ""
-        turn_id = ""
+        denied_in_turn = False
+        turn_status = "unknown"
+        final_text = ""
+        unphased_text = ""
+        command_succeeded = False
+        reserved_workspace = None
+        delivered_files: list[dict[str, Any]] = []
+        changed: set[Path] = set()
+        owns_run = False
+        accepting_actions = False
+        desktop_verified = False
+        desktop_conflict = False
+        unverified_actions = 0
+
+        def revoked() -> bool:
+            if owns_run and self._active_runs.get(task.task_id) != run_id:
+                return True
+            try:
+                if self.tool_gate.is_run_revoked(run_id) or (is_current is not None and not is_current()):
+                    return True
+                saved = self.store.get_task(task.task_id)
+                return self.store.privacy_epoch() != snapshot_epoch or (
+                    saved is not None and not same_task_run(saved, task)
+                )
+            except sqlite3.Error:
+                return True
+
+        def may_start() -> bool:
+            # Only a resume requires a prior run. Never re-read its metadata
+            # once the user, session or matter has withdrawn authorization.
+            if revoked():
+                return False
+            if not resume_thread_id:
+                return True
+            return self.coord.current_matter_id == task.matter_id and self.store.can_resume_file_task(
+                task, view.prior_run_id
+            )
+
+        def finish(
+            status: str,
+            registered: tuple[ArtifactRecord, ...] = (),
+            after_seq: int | None = None,
+            *,
+            desktop: bool = False,
+        ) -> EngineTaskResult:
+            evidence = {
+                "denied": EvidenceState.DENIED,
+                "completed": EvidenceState.VERIFIED,
+            }.get(status, EvidenceState.UNKNOWN)
+            result = EngineTaskResult(
+                task_id=task.task_id,
+                run_id=run_id,
+                thread_id=thread_id,
+                status=status,
+                final_text=final_text if status in ("completed", "incomplete") else "",
+                artifacts=registered if status == "completed" else (),
+                evidence_state=evidence,
+                changed_files=len(changed),
+                desktop_verified=desktop,
+            )
+            finished = [
+                *transcript,
+                {
+                    "ts": time.time(),
+                    "event": "turn_finished",
+                    **({"desktop_verified": True} if desktop else {}),
+                    **(
+                        {
+                            "registered_after": after_seq,
+                            "file_stamps": [list(post_turn_files[Path(a.location)]) for a in registered],
+                        }
+                        if registered
+                        else {}
+                    ),
+                    "status": status,
+                    "final_text": result.final_text[:1500],
+                    "artifacts": [a.ref for a in result.artifacts],
+                    "changed_files": len(changed),
+                },
+            ]
+            try:
+                mirrored = self._mirror_run(run_id, task, thread_id, status, finished, snapshot_epoch)
+                current = self.store.get_task(task.task_id)
+                # A late run may close its own mirror but cannot replace a newer task.
+                saved = None
+                if current is None or same_task_run(current, task):
+                    saved = self.store.upsert_task(
+                        result.as_task(task),
+                        expected_privacy_epoch=snapshot_epoch,
+                        min_revision=current.revision if current else 0,
+                    )
+                if status == "completed" and (mirrored is None or saved is None):
+                    raise ValueError("delivery state declined")
+                if registered and result.final_text:
+                    reply_seq = self.coord.record_assistant_reply(
+                        text=result.final_text,
+                        path_kind="slow_brain:codex",
+                        matter_id=task.matter_id,
+                        task_id=task.task_id,
+                        referenced_artifact_ref=registered[-1].ref,
+                        expected_privacy_epoch=snapshot_epoch,
+                    )
+                    if reply_seq is None:
+                        raise ValueError("delivery reply declined")
+            except sqlite3.Error:
+                if status == "completed":
+                    raise
+                # A retiring session can close its store while the transport drains.
+                return EngineTaskResult(task.task_id, run_id, thread_id, "interrupted")
+            return result
 
         try:
+            # A repeated call cannot restart or overwrite an accepted run.
+            if run_id in self._active_runs.values() or self.store.get_engine_run(run_id) is not None:
+                return EngineTaskResult(task.task_id, run_id, "", "unknown")
+            if not may_start() or workdir.is_symlink():
+                return finish("interrupted")
+            editing = requires_original(task.goal)
+            if editing and (
+                not resume_thread_id
+                or view.target_artifact is None
+                or not original_is_unambiguous(task.goal, view.target_artifact, view.artifacts)
+            ):
+                return finish("unknown")
+            workdir.mkdir(parents=True, exist_ok=True)
+            root = workdir.resolve(strict=True)
+            with _WORKSPACE_LOCK:
+                busy = root in _BUSY_WORKSPACES
+                if not busy:
+                    _BUSY_WORKSPACES.add(root)
+                    reserved_workspace = root
+            if busy:
+                return finish("unknown")
+            # Reserve this run before the first await. Only its owner may publish
+            # a late startup response, steer the turn, or withdraw desktop access.
+            previous = self._active_runs.get(task.task_id)
+            if previous is not None:
+                self.tool_gate.revoke_run(previous)
+                old_bridge = self._active_bridges.pop(task.task_id, None)
+                if old_bridge is not None:
+                    old_bridge.revoke()
+            self._active_runs[task.task_id] = run_id
+            owns_run = True
             if desktop_hooks is not None:
                 server_name = (
                     DESKTOP_MCP_DEFAULT_SERVER_NAME
                     if self._client_factory is not None
                     else await asyncio.to_thread(self._resolve_desktop_server_name_sync)
                 )
+                if not may_start():
+                    return finish("interrupted")
+                execute = desktop_hooks.execute
+
+                async def checked_execute(
+                    cmd: ActionCommand, line: str, obs: DesktopObservation
+                ) -> DesktopActionResult:
+                    nonlocal desktop_verified, unverified_actions
+                    if not accepting_actions or revoked():
+                        return DesktopActionResult(False, "run_revoked")
+                    # A pending or failed second action must not borrow the first
+                    # action's success, even when the peer sends its terminal early.
+                    unverified_actions += 1
+                    receipt = await execute(cmd, line, obs)
+                    if not accepting_actions or revoked():
+                        return DesktopActionResult(False, "run_revoked")
+                    state = evidence_from_receipt(
+                        ok=receipt.ok,
+                        receipt=receipt.receipt,
+                        via=receipt.via,
+                        posted=receipt.posted,
+                        error=receipt.error,
+                    )
+                    if (
+                        receipt.ok is True
+                        and not receipt.error
+                        and receipt.via != "none"
+                        and receipt.posted != "unknown"
+                        and state == EvidenceState.VERIFIED
+                    ):
+                        unverified_actions -= 1
+                        desktop_verified |= cmd.verb not in ("wait", "move")
+                    return receipt
+
                 desktop_bridge = DesktopMcpBridge(
                     tool_gate=self.tool_gate,
                     task_id=task.task_id,
                     run_id=run_id,
                     target_id=task.target_id,
-                    hooks=desktop_hooks,
+                    hooks=replace(desktop_hooks, execute=checked_execute),
                     progress_callback=progress_callback,
                     server_name=server_name,
                 )
                 await desktop_bridge.start()
+                if not may_start():
+                    return finish("interrupted")
                 self._active_bridges[task.task_id] = desktop_bridge
 
-            client = await self._open_client(workdir, desktop_bridge=desktop_bridge)
+            client = await self._open_client(workdir, desktop_bridge=desktop_bridge, may_start=may_start)
+            if not may_start():
+                return finish("interrupted")
+            # Own the client before an interruptible handshake so cancellation
+            # still closes exactly this instance.
+            await client.start()
             instructions = build_codex_user_facing_instructions(
                 desktop_mcp_server_name=(desktop_bridge.server_name if desktop_bridge is not None else None)
             )
             params = self._thread_params(workdir, instructions=instructions)
+            if not may_start():
+                return finish("interrupted")
             if resume_thread_id:
-                try:
-                    res = await client.request(
-                        "thread/resume",
-                        {**params, "threadId": resume_thread_id},
-                        timeout=90.0,
-                    )
-                except Exception:
-                    # Clean rebuild from authoritative StarDive task facts when resume fails.
-                    res = await client.request("thread/start", params, timeout=90.0)
+                # An uncertain resume is never permission to start a new thread.
+                res = await client.request(
+                    "thread/resume",
+                    {**params, "threadId": resume_thread_id},
+                    timeout=90.0,
+                )
             else:
                 res = await client.request("thread/start", params, timeout=90.0)
 
-            thread_id = str((res.get("thread") or {}).get("id") or "")
-            if not thread_id:
+            returned_id = (res.get("thread") or {}).get("id")
+            if not isinstance(returned_id, str) or not returned_id.strip():
                 raise RuntimeError("codex returned empty thread id")
+            if resume_thread_id and returned_id != resume_thread_id:
+                return finish("unknown")
+            thread_id = returned_id
 
+            if not may_start():
+                return finish("interrupted")
+            pre_turn_files = await asyncio.to_thread(snapshot_workdir, workdir)
+            # The original can change while a thread is opening. A changed
+            # target must stop the turn before the peer can write anything.
+            if revoked():
+                return finish("interrupted")
+            if editing:
+                target = view.target_artifact
+                if target is None or not await asyncio.to_thread(original_matches, task, workdir, target):
+                    return finish("unknown")
+                if revoked() or self.store.get_artifact(target.artifact_id) != target:
+                    return finish("interrupted")
             q = client.subscribe(thread_id)
+            if not may_start():
+                return finish("interrupted")
+            accepting_actions = True
             turn_res = await client.request(
                 "turn/start",
                 {
@@ -567,33 +833,33 @@ class CodexSlowBrainEngine(SlowBrainEngine):
                 },
                 timeout=90.0,
             )
-            turn_id = str((turn_res.get("turn") or {}).get("id") or f"turn-{uuid.uuid4().hex[:8]}")
-            self._active_clients[task.task_id] = (client, thread_id, turn_id, run_id)
-
-            running_task = TaskRecord(
-                task_id=task.task_id,
-                matter_id=task.matter_id,
-                goal=task.goal,
+            if not may_start():
+                return finish("interrupted")
+            turn_id = (turn_res.get("turn") or {}).get("id")
+            if not isinstance(turn_id, str) or not turn_id.strip():
+                return finish("unknown")
+            # A verified desktop action can update the queued task while
+            # turn/start is awaiting its response. Never adopt another run.
+            queued = self.store.get_task(task.task_id)
+            if queued is not None and (queued.run_id != run_id or queued.status not in ("queued", "running")):
+                return finish("interrupted")
+            running_task = replace(
+                task,
                 status="running",
                 evidence_state=EvidenceState.DISPATCHED,
-                run_id=run_id,
-                revision=task.revision,
-                engine_kind=self.engine_kind,
                 engine_thread_id=thread_id,
-                target_id=task.target_id,
-                target_generation=task.target_generation,
                 milestone="慢脑已启动",
-                privacy_epoch=snapshot_epoch,
             )
-            self.store.upsert_task(running_task, expected_privacy_epoch=snapshot_epoch)
+            revision = queued.revision if queued and (desktop_verified or unverified_actions) else task.revision
+            if revoked() or not self.store.upsert_task(
+                running_task, expected_privacy_epoch=snapshot_epoch, min_revision=revision
+            ):
+                return finish("interrupted")
             transcript.append({"ts": time.time(), "event": "turn_started", "thread_id": thread_id, "turn_id": turn_id})
-            self._mirror_run(run_id, task, thread_id, "running", transcript, snapshot_epoch)
+            if not self._mirror_run(run_id, task, thread_id, "running", transcript, snapshot_epoch):
+                return finish("interrupted")
 
-            messages: list[str] = []
-            delivered_files: list[dict[str, Any]] = []
-            turn_status = "completed"
-            evidence_state = EvidenceState.VERIFIED
-            denied_in_turn = False
+            self._active_clients[task.task_id] = (client, thread_id, turn_id, run_id)
             last_progress_stage = ""
             last_progress_at = float("-inf")
 
@@ -616,6 +882,7 @@ class CodexSlowBrainEngine(SlowBrainEngine):
                     cb_res = progress_callback(
                         {
                             "task_id": task.task_id,
+                            "run_id": run_id,
                             "method": method,
                             "item_type": item_type,
                             "stage": stage,
@@ -631,14 +898,27 @@ class CodexSlowBrainEngine(SlowBrainEngine):
                 async with asyncio.timeout(self.turn_timeout_s):
                     while True:
                         msg = await q.get()
-                        if msg is None:
-                            turn_status = "interrupted"
-                            evidence_state = EvidenceState.UNKNOWN
+                        if msg is None or revoked():
                             break
                         method = str(msg.get("method") or "")
                         p = msg.get("params") or {}
+                        # The subscription scopes the thread, not the turn.
+                        # A stale notification cannot prematurely finish this turn.
+                        owner = p.get("turnId")
+                        foreign = p.get("threadId", thread_id) != thread_id or (owner is not None and owner != turn_id)
+                        if "id" in msg and (foreign or owner is None):
+                            await client.reply(msg, {"decision": "decline"})
+                            denied_in_turn |= not foreign
+                            continue
+                        if foreign:
+                            continue
+                        if method == "turn/completed" and (p.get("turn") or {}).get("id") != turn_id:
+                            continue
                         if method != "item/agentMessage/delta":
                             transcript.append({"ts": time.time(), "method": method})
+                        if method == "error" and p.get("willRetry") is not True:
+                            turn_status = "failed"
+                            break
 
                         if "id" in msg:
                             cmd_norm = _normalize_command_text(p.get("command"), dict(p))
@@ -662,12 +942,11 @@ class CodexSlowBrainEngine(SlowBrainEngine):
                                     "reason": decision.reason,
                                 }
                             )
-                            if decision.approved:
+                            if decision.approved and not revoked():
                                 await client.reply(msg, decision.response_payload or {"decision": "accept"})
                             else:
-                                await client.reply(msg, {"decision": "decline"})
                                 denied_in_turn = True
-                                evidence_state = EvidenceState.DENIED
+                                await client.reply(msg, {"decision": "decline"})
                             continue
 
                         if method == "item/started":
@@ -695,16 +974,45 @@ class CodexSlowBrainEngine(SlowBrainEngine):
                         if method == "item/completed":
                             item = p.get("item") or {}
                             itype = str(item.get("type") or "")
-                            if itype == "agentMessage" and item.get("text"):
-                                messages.append(str(item["text"]))
-                            elif itype == "artifactDelivered" and item.get("path"):
-                                delivered_files.append(dict(item))
-                            elif itype == "fileChange":
-                                for changed_path in _extract_file_change_paths(item):
-                                    delivered_files.append({"path": changed_path})
+                            if owner != turn_id:
+                                if itype in ("artifactDelivered", "fileChange"):
+                                    delivered_files.append({})
+                                continue
+                            if item.get("status") not in (None, "completed") or item.get("error") is not None:
+                                desktop_conflict = True
+                            if itype == "agentMessage" and item.get("status") in (None, "completed"):
+                                text = item.get("text")
+                                if isinstance(text, str) and text.strip():
+                                    if item.get("phase") == "final_answer":
+                                        final_text = text.strip()
+                                    elif item.get("phase") is None:
+                                        unphased_text = text.strip()
+                            elif itype in ("artifactDelivered", "fileChange"):
+                                delivered_files.extend(_declared_files(item))
+                            elif itype == "mcpToolCall":
+                                output = item.get("result")
+                                if isinstance(output, dict) and output.get("isError") is True:
+                                    desktop_conflict = True
+                            elif itype == "commandExecution":
+                                code = item.get("exitCode")
+                                succeeded = (
+                                    item.get("status") == "completed"
+                                    and type(code) is int
+                                    and code == 0
+                                    and item.get("error") is None
+                                )
+                                command_succeeded |= succeeded
+                                desktop_conflict |= not succeeded
                             if progress_callback is not None:
                                 try:
-                                    cb_res = progress_callback({"task_id": task.task_id, "method": method, "item_type": itype})
+                                    cb_res = progress_callback(
+                                        {
+                                            "task_id": task.task_id,
+                                            "run_id": run_id,
+                                            "method": method,
+                                            "item_type": itype,
+                                        }
+                                    )
                                     if inspect.isawaitable(cb_res):
                                         await cb_res
                                 except Exception as exc:
@@ -712,127 +1020,135 @@ class CodexSlowBrainEngine(SlowBrainEngine):
 
                         if method == "turn/completed":
                             turn_obj = p.get("turn") or {}
-                            raw_status = str(turn_obj.get("status") or "completed")
+                            raw_status = turn_obj.get("status")
                             if raw_status in ("interrupted", "cancelled"):
                                 turn_status = "interrupted"
-                                evidence_state = EvidenceState.DENIED if denied_in_turn else EvidenceState.NOT_EXECUTED
-                            elif raw_status == "failed":
+                            elif raw_status == "failed" or turn_obj.get("error") is not None:
                                 turn_status = "failed"
-                                evidence_state = EvidenceState.DENIED if denied_in_turn else EvidenceState.UNKNOWN
-                            elif denied_in_turn:
-                                evidence_state = EvidenceState.DENIED
+                            elif raw_status in ("completed", "timeout", "denied"):
+                                turn_status = raw_status
                             break
             except TimeoutError:
                 turn_status = "timeout"
-                evidence_state = EvidenceState.UNKNOWN
                 transcript.append({"ts": time.time(), "event": "turn_timeout", "timeout_s": self.turn_timeout_s})
                 try:
                     await self.interrupt_task(task)
                 except Exception as exc:
                     _log.debug("codex_timeout_interrupt_err err=%s", type(exc).__name__)
 
-            # Also discover real workspace file creations/updates produced by Codex even without explicit artifact items.
-            seen_paths: set[Path] = set()
-            for df in delivered_files:
-                fp = Path(str(df["path"]))
-                if not fp.is_absolute():
-                    fp = (workdir / fp).resolve()
-                else:
-                    fp = fp.resolve()
-                seen_paths.add(fp)
+            accepting_actions = False
+            active = self._active_clients.get(task.task_id)
+            if active and active[3] == run_id and active[0] is client:
+                self._active_clients.pop(task.task_id)
+            # Freeze the candidate set at the terminal event. A late write during
+            # close cannot create a candidate or replace the bytes we will verify.
+            post_turn_files = await asyncio.to_thread(snapshot_workdir, workdir)
+            changed = {p for p, meta in post_turn_files.items() if pre_turn_files.get(p) != meta}
+            closing, client = client, None
+            await closing.close()
+            if turn_status != "timeout" and revoked():
+                return finish("interrupted")
+            if denied_in_turn:
+                turn_status = "denied"
+            if workdir.resolve(strict=True) != root:
+                return finish("unknown")
             if turn_status == "completed":
-                post_turn_files = _snapshot_workdir(workdir)
-                for fpath, meta in sorted(post_turn_files.items()):
-                    if fpath not in seen_paths and pre_turn_files.get(fpath) != meta:
-                        delivered_files.append({"path": str(fpath)})
-                        seen_paths.add(fpath)
-
-            registered: list[ArtifactRecord] = []
-            registered_paths: set[Path] = set()
-            for df in delivered_files:
-                fpath = Path(str(df["path"]))
-                if not fpath.is_absolute():
-                    fpath = (workdir / fpath).resolve()
-                else:
-                    fpath = fpath.resolve()
-                if fpath in registered_paths:
-                    continue
-                if fpath.exists() and fpath.is_file():
-                    registered_paths.add(fpath)
-                    art = self.coord.register_artifact(
-                        artifact_id=df.get("artifact_id"),
-                        matter_id=task.matter_id,
-                        task_id=task.task_id,
-                        artifact_type=str(df.get("artifact_type") or fpath.suffix.lstrip(".") or "file"),
-                        title=str(df.get("title") or fpath.stem),
-                        location=str(fpath),
-                        content_hash=sha256_file(fpath),
-                        derived_from=str(df.get("derived_from") or ""),
-                        verification_status="verified",
-                        summary=str(df.get("summary") or ""),
-                        expected_privacy_epoch=snapshot_epoch,
+                final_text = final_text or unphased_text
+                # A file cannot prove desktop navigation, and an action
+                # receipt cannot prove delivery of a requested document.
+                desktop_only = is_codex_desktop_only(task.goal)
+                claims: dict[Path, dict[str, Any]] | None = {}
+                if not desktop_only:
+                    claims = await asyncio.to_thread(
+                        prepare_delivery,
+                        task,
+                        workdir,
+                        {p: post_turn_files[p] for p in changed},
+                        delivered_files,
+                        command_succeeded,
+                        existing=pre_turn_files.keys(),
+                        target=view.target_artifact,
                     )
-                    if art is not None:
-                        registered.append(art)
-
-            final_text = "\n".join(messages).strip()
-            transcript.append(
-                {
-                    "ts": time.time(),
-                    "event": "turn_finished",
-                    "status": turn_status,
-                    "final_text": final_text[:1500],
-                    "artifacts": [a.ref for a in registered],
-                }
-            )
-            self._mirror_run(run_id, task, thread_id, turn_status, transcript, snapshot_epoch)
-            self.store.upsert_task(
-                TaskRecord(
-                    task_id=task.task_id,
-                    matter_id=task.matter_id,
-                    goal=task.goal,
-                    status=turn_status,
-                    evidence_state=evidence_state,
-                    run_id=run_id,
-                    revision=task.revision + 1,
-                    engine_kind=self.engine_kind,
-                    engine_thread_id=thread_id,
-                    target_id=task.target_id,
-                    target_generation=task.target_generation,
-                    milestone=final_text[:200] or turn_status,
-                    privacy_epoch=snapshot_epoch,
-                ),
-                expected_privacy_epoch=snapshot_epoch,
-            )
-            if final_text:
-                self.coord.record_assistant_reply(
-                    text=final_text,
-                    path_kind="slow_brain:codex",
-                    matter_id=task.matter_id,
-                    task_id=task.task_id,
-                    referenced_artifact_ref=registered[-1].ref if registered else "",
-                    expected_privacy_epoch=snapshot_epoch,
+                if revoked():
+                    return finish("interrupted")
+                desktop = (
+                    desktop_only
+                    and not changed
+                    and not delivered_files
+                    and view.target_artifact is None
+                    and desktop_verified
+                    and not unverified_actions
+                    and not desktop_conflict
                 )
-            return EngineTaskResult(
-                task_id=task.task_id,
-                run_id=run_id,
-                thread_id=thread_id,
-                status=turn_status,
-                final_text=final_text,
-                artifacts=tuple(registered),
-                evidence_state=evidence_state,
-            )
+                if claims or desktop:
+                    # No await, filesystem scan or asynchronous callback inside
+                    # the transaction. Any rejected write discards the batch.
+                    transaction = self.coord.delivery_batch(task) if claims else self.store.delivery_transaction()
+                    with transaction as scope:
+                        live = self.store.get_engine_run(run_id)
+                        current = self.store.get_task(task.task_id)
+                        if (
+                            revoked()
+                            or current is None
+                            or current.status != "running"
+                            or live is None
+                            or live.revoked
+                            or live.status != "running"
+                            or live.task_id != task.task_id
+                            or live.thread_id != thread_id
+                            or live.matter_id != task.matter_id
+                            or live.privacy_epoch != snapshot_epoch
+                        ):
+                            self.tool_gate.revoke_run(run_id)
+                            raise ValueError("delivery revoked")
+                        if isinstance(scope, tuple) and claims:
+                            after_seq, batch = scope
+                            register_delivery(self.coord, task, claims, batch, target=view.target_artifact)
+                            result = finish("completed", tuple(batch), after_seq)
+                        else:
+                            result = finish("completed", desktop=desktop)
+                        pending = asyncio.current_task()
+                        if pending is not None and pending.cancelling():
+                            raise asyncio.CancelledError
+                        if revoked() or delivery_result(task, result, workdir, self.coord) != result:
+                            raise ValueError("delivery ownership changed")
+                    return result
+                if not desktop_only and claims == {} and is_codex_usable_outline(final_text):
+                    turn_status = "incomplete"
+                else:
+                    turn_status = "unknown"
+        except asyncio.CancelledError:
+            self.tool_gate.revoke_run(run_id)
+            finish("interrupted")
+            raise
+        except Exception as exc:
+            _log.warning("codex_turn_failed err=%s", type(exc).__name__)
+            turn_status = "interrupted" if revoked() else "denied" if denied_in_turn else "unknown"
         finally:
-            self._active_clients.pop(task.task_id, None)
-            bridge_to_close = self._active_bridges.pop(task.task_id, None) or desktop_bridge
-            if bridge_to_close is not None:
-                bridge_to_close.revoke()
+            accepting_actions = False
+            active = self._active_clients.get(task.task_id)
+            if active and active[3] == run_id and active[0] is client:
+                self._active_clients.pop(task.task_id)
+            if owns_run and self._active_runs.get(task.task_id) == run_id:
+                self._active_runs.pop(task.task_id)
+            if desktop_bridge is not None:
+                if self._active_bridges.get(task.task_id) is desktop_bridge:
+                    self._active_bridges.pop(task.task_id)
+                desktop_bridge.revoke()
             try:
                 if client is not None:
                     await client.close()
+            except Exception as exc:
+                _log.debug("codex_close_failed err=%s", type(exc).__name__)
             finally:
-                if bridge_to_close is not None:
-                    await bridge_to_close.aclose()
+                try:
+                    if desktop_bridge is not None:
+                        await desktop_bridge.aclose()
+                finally:
+                    if reserved_workspace is not None:
+                        with _WORKSPACE_LOCK:
+                            _BUSY_WORKSPACES.discard(reserved_workspace)
+        return finish(turn_status)
 
     def _mirror_run(
         self,
@@ -842,9 +1158,9 @@ class CodexSlowBrainEngine(SlowBrainEngine):
         status: str,
         transcript: list[dict[str, Any]],
         privacy_epoch: int,
-    ) -> None:
+    ) -> EngineRunRecord | None:
         """Persist StarDive's own encrypted mirror copy of the Codex run."""
-        self.store.save_engine_run(
+        return self.store.save_engine_run(
             EngineRunRecord(
                 run_id=run_id,
                 task_id=task.task_id,
@@ -853,16 +1169,32 @@ class CodexSlowBrainEngine(SlowBrainEngine):
                 thread_id=thread_id,
                 status=status,
                 transcript=list(transcript),
-                revoked=False,
+                revoked=status in ("timeout", "interrupted", "denied", "unknown", "incomplete"),
                 privacy_epoch=privacy_epoch,
             ),
             expected_privacy_epoch=privacy_epoch,
         )
 
+    def _owns_run(self, task: TaskRecord) -> bool:
+        if not task.run_id or self._active_runs.get(task.task_id) != task.run_id:
+            return False
+        try:
+            current = self.store.get_task(task.task_id)
+            return task.privacy_epoch == self.store.privacy_epoch() and (
+                current is None or same_task_run(current, task)
+            )
+        except sqlite3.Error:
+            return False
+
     async def steer_task(self, task: TaskRecord, instruction: str) -> bool:
         """Cache-preserving mid-task steer via Codex `turn/steer`."""
         entry = self._active_clients.get(task.task_id)
-        if entry is None:
+        if (
+            entry is None
+            or entry[3] != task.run_id
+            or not self._owns_run(task)
+            or self.tool_gate.is_run_revoked(task.run_id)
+        ):
             return False
         client, thread_id, turn_id, _ = entry
         await client.request(
@@ -878,21 +1210,18 @@ class CodexSlowBrainEngine(SlowBrainEngine):
 
     async def interrupt_task(self, task: TaskRecord) -> bool:
         """Two-step hard stop: revoke local tool authority + turn/interrupt + clean background terminals."""
-        bridge = self._active_bridges.get(task.task_id)
-        if bridge is not None:
-            bridge.revoke()
-        if task.run_id:
-            self.tool_gate.revoke_run(task.run_id)
-        entry = self._active_clients.get(task.task_id)
-        if entry is None:
-            if bridge is not None or task.run_id:
-                self.coord.invalidate_observations("engine_interrupt", target_id=task.target_id)
-                return True
+        if not self._owns_run(task):
             return False
-        client, thread_id, turn_id, run_id = entry
         # Step 0: immediately revoke tool-gate authority & invalidate desktop observations.
-        self.tool_gate.revoke_run(run_id)
+        bridge = self._active_bridges.get(task.task_id)
+        if bridge is not None and bridge.run_id == task.run_id:
+            bridge.revoke()
+        self.tool_gate.revoke_run(task.run_id)
         self.coord.invalidate_observations("engine_interrupt", target_id=task.target_id)
+        entry = self._active_clients.get(task.task_id)
+        if entry is None or entry[3] != task.run_id:
+            return True
+        client, thread_id, turn_id, _ = entry
         # Step 1: interrupt active Codex turn.
         await client.request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id}, timeout=15.0)
         # Step 2: clean any background terminal processes Codex spawned (proven required in verify_stop.py).

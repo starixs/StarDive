@@ -12,7 +12,6 @@ import logging
 import math
 import os
 import re
-import shutil
 import sqlite3
 import sys
 import tempfile
@@ -253,6 +252,8 @@ from .base import resample_pcm16
 from .seed_context import shared_frame_bounds
 
 _log = logging.getLogger(__name__)
+TURN_STORE_ERROR = "本地对话存储不可用，本次操作已停止。请检查存储空间和访问权限。"
+_FILE_STORE_ERRORS = (sqlite3.Error, OSError, ValueError)
 DEFAULT_MODEL = "qwen3.8-omni-flash-realtime"
 INSPECT_FRAME_WAIT_S = 1.5
 _TurnAuthority = tuple[tuple[Any, ...], int, bool]
@@ -4042,33 +4043,8 @@ class QwenDirectLiveAgent:
             expected_privacy_epoch=ingest.privacy_epoch,
         )
 
-    _CODEX_FILE_DELIVERABLE_RE = re.compile(
-        r"(?:ppt|pptx|幻灯片|演示文稿|excel|xlsx|表格|csv|pdf|word|docx|文档|网页|html|脚本|代码|程序|报告文件|方案文件|markdown)",
-        re.I,
-    )
-    _CODEX_ERROR_REFUSAL_RE = re.compile(
-        r"(?:python-pptx|ModuleNotFoundError|FileNotFoundError|PermissionError|Traceback|ImportError|"
-        r"无法生成|未能生成|无法创建|未能创建|生成失败|创建失败|制作失败|缺少依赖|未安装|没有安装|"
-        r"cannot\s+(?:create|generate|write|build)|failed\s+to\s+(?:create|generate|write|build)|"
-        r"missing\s+dependency|not\s+installed)",
-        re.I,
-    )
     _CODEX_PROBE_FAIL_TTL_S = 30.0
     _CODEX_VISIBLE_FOLDER_NAME = "StarDive 产出"
-
-    @classmethod
-    def _looks_like_codex_error_or_refusal(cls, text: str) -> bool:
-        cleaned = (text or "").strip()
-        if not cleaned:
-            return True
-        return bool(cls._CODEX_ERROR_REFUSAL_RE.search(cleaned))
-
-    @classmethod
-    def _looks_like_codex_usable_outline(cls, text: str) -> bool:
-        cleaned = (text or "").strip()
-        if len(cleaned) < 80 or "\n" not in cleaned:
-            return False
-        return not cls._looks_like_codex_error_or_refusal(cleaned)
 
     @staticmethod
     def _is_temp_or_test_path(path: Path) -> bool:
@@ -4109,50 +4085,38 @@ class QwenDirectLiveAgent:
             return documents / self._CODEX_VISIBLE_FOLDER_NAME, f"文稿「{self._CODEX_VISIBLE_FOLDER_NAME}」文件夹"
         return None, ""
 
-    def _mirror_artifacts_to_visible_dir(
+    async def _mirror_artifacts_to_visible_dir(
         self,
         artifacts: Sequence[Any],
         ws_root: Path,
+        *,
+        is_current: Callable[[], bool] | None = None,
     ) -> tuple[Path | None, list[Path], str]:
-        """Copy verified workspace files (non-symlink, inside `ws_root`) to a user-visible directory."""
+        """Mirror the whole verified batch or leave only the original workspace files."""
+        from freefall.stardive.engines.delivery import publish_visible_copies, stage_visible_copies
+
         target_dir, folder_label = self._resolve_codex_visible_output_dir(ws_root)
-        if target_dir is None or not artifacts:
+        if target_dir is None or not artifacts or target_dir.is_symlink():
             return None, [], ""
         try:
-            ws_resolved = ws_root.resolve()
-        except OSError:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            target = target_dir.resolve(strict=True)
+            with tempfile.TemporaryDirectory(dir=target, prefix=".stardive-") as staging:
+                worker = asyncio.create_task(asyncio.to_thread(stage_visible_copies, artifacts, ws_root, Path(staging)))
+                try:
+                    files = await asyncio.shield(worker)
+                except asyncio.CancelledError:
+                    # Drain the writer before removing its private directory.
+                    with suppress(Exception):
+                        await worker
+                    raise
+                if (is_current is not None and not is_current()) or target_dir.resolve(strict=True) != target:
+                    return None, [], ""
+                copied = publish_visible_copies(files, target)
+            return target_dir, copied, folder_label
+        except (OSError, ValueError, RuntimeError) as exc:
+            _log.debug("codex_artifact_mirror_skip err=%s", type(exc).__name__)
             return None, [], ""
-        copied: list[Path] = []
-        created_dir = False
-        for art in artifacts:
-            loc = str(getattr(art, "location", "") or "").strip()
-            if not loc:
-                continue
-            src = Path(loc)
-            try:
-                if src.is_symlink() or not src.is_file():
-                    continue
-                src_resolved = src.resolve()
-                if not src_resolved.is_relative_to(ws_resolved):
-                    continue
-                if not created_dir:
-                    target_dir.mkdir(parents=True, exist_ok=True)
-                    created_dir = True
-                dest = target_dir / src.name
-                if dest.exists():
-                    stem, suffix = src.stem, src.suffix
-                    idx = 2
-                    while (target_dir / f"{stem}_{idx}{suffix}").exists():
-                        idx += 1
-                    dest = target_dir / f"{stem}_{idx}{suffix}"
-                shutil.copy2(src_resolved, dest)
-                copied.append(dest)
-            except OSError as exc:
-                _log.debug("codex_artifact_mirror_skip err=%s", type(exc).__name__)
-                continue
-        if not copied:
-            return None, [], ""
-        return target_dir, copied, folder_label
 
     def _codex_window_identity(self) -> str:
         st = getattr(self.s, "state", None)
@@ -4425,6 +4389,7 @@ class QwenDirectLiveAgent:
         if (
             not cleaned
             or readonly
+            or getattr(self.s, "readonly_mode", False)
             or sensitive
             or is_readonly_intent(cleaned)
             or is_sensitive_intent(cleaned)
@@ -4433,7 +4398,52 @@ class QwenDirectLiveAgent:
             or self.s.frame_hold() is not None
         ):
             return None, "none"
-        self._sync_agent_os_store()
+        from freefall.stardive.agent_os.models import EvidenceState, ReferenceResolution, TaskRecord
+        from freefall.stardive.engines.base import EngineTaskResult, same_task_run
+        from freefall.stardive.engines.codex import (
+            CodexSlowBrainEngine,
+            is_codex_desktop_only,
+            is_codex_slow_brain_intent,
+            is_codex_usable_outline,
+            is_incomplete_codex_deliverable_request,
+        )
+        from freefall.stardive.engines.delivery import (
+            delivery_result,
+            original_is_unambiguous,
+            original_matches,
+            requires_original,
+        )
+
+        if not self._pending_codex_ask_query and not is_codex_slow_brain_intent(cleaned, has_matter_file_artifact=True):
+            return None, "none"
+
+        released = False
+
+        async def _release_concurrent_native_turn() -> None:
+            nonlocal released
+            if native_vad_turn is None or released:
+                return
+            released = True
+            abort_fn = getattr(self.native_vad, "abort_turn", None)
+            if callable(abort_fn):
+                with suppress(Exception):
+                    await abort_fn(native_vad_turn, "codex_slow_brain")
+            else:
+                native_vad_turn.cancel_event.set()
+                native_vad_turn.stop_tx()
+                if native_vad_turn.output_ids and isinstance(self.adapter, QwenRealtimeAdapter):
+                    with suppress(Exception):
+                        await self.adapter.discard_native_output(set(native_vad_turn.output_ids))
+
+        async def store_failure(exc: Exception) -> tuple[str, str]:
+            self.stats["last_error"] = f"store_err:{type(exc).__name__}"
+            await _release_concurrent_native_turn()
+            return TURN_STORE_ERROR, "store_error"
+
+        try:
+            self._sync_agent_os_store()
+        except _FILE_STORE_ERRORS as exc:
+            return await store_failure(exc)
         coord = getattr(self.s, "coordinator", None)
         views = getattr(self.s, "context_views", None)
         engine = getattr(self.s, "slow_brain_engine", None)
@@ -4454,32 +4464,92 @@ class QwenDirectLiveAgent:
             ):
                 return None, "none"
 
-        from freefall.stardive.agent_os.models import EvidenceState, TaskRecord
-        from freefall.stardive.engines.codex import (
-            is_codex_slow_brain_intent,
-            is_incomplete_codex_deliverable_request,
-        )
-
+        store = coord.store
         eff_matter = coord.current_matter_id
-        has_file_art = bool(
-            eff_matter
-            and any(
-                a.location for a in coord.store.list_artifacts(matter_id=eff_matter, latest_only=True, limit=6)
+        session_id = self.s.voice_session_id
+        generation = self.context.revoke_generation
+        turn_owner = self._active_turn
+        admitted = False
+
+        def can_read_history() -> bool:
+            return bool(
+                self.s.memory_on
+                and not self._memory_suspended
+                and not self._memory_revoked
+                and not self._writer_closing_store
+                and store.cold_store is self.context.store
+                and not getattr(store.cold_store, "closed", False)
             )
-        )
+
+        allow_history = can_read_history()
+        history_matter = eff_matter if allow_history else None
+        try:
+            epoch = store.file_task_epoch(history_matter)
+            has_file_art = bool(
+                history_matter
+                and any(a.location for a in store.list_artifacts(matter_id=history_matter, latest_only=True, limit=6))
+            )
+        except _FILE_STORE_ERRORS as exc:
+            return await store_failure(exc)
         pending_ask_q = self._pending_codex_ask_query
         if pending_ask_q:
             self._pending_codex_ask_query = ""
-            if (
-                not is_codex_slow_brain_intent(cleaned, has_matter_file_artifact=has_file_art)
-                and not has_desktop_action_intent(cleaned)
-            ):
+            if not is_codex_slow_brain_intent(
+                cleaned, has_matter_file_artifact=has_file_art
+            ) and not has_desktop_action_intent(cleaned):
                 candidate_combined = f"{pending_ask_q}，{cleaned}".strip()
                 if is_codex_slow_brain_intent(candidate_combined, has_matter_file_artifact=has_file_art):
                     cleaned = candidate_combined
 
         if not is_codex_slow_brain_intent(cleaned, has_matter_file_artifact=has_file_art):
             return None, "none"
+
+        def store_current() -> bool:
+            return (
+                not self._closed
+                and self.s.coordinator is coord
+                and self.s.context_views is views
+                and self.s.slow_brain_engine is engine
+                and views.coord is coord
+                and views.store is store
+                and coord.store is store
+                and coord.current_matter_id == eff_matter
+                and self.s.voice_session_id == session_id
+                and self.context.revoke_generation == generation
+                and can_read_history() == allow_history
+                # A first task can predate its matter. Once accepted, its own
+                # task row must not be mistaken for orphaned prior history.
+                and (store.context_epoch() if admitted else store.file_task_epoch(history_matter)) == epoch
+            )
+
+        def authorized() -> bool:
+            return (
+                self._active_turn is turn_owner
+                and not getattr(self.s, "readonly_mode", False)
+                and not self._turn_block_reason(authority)
+                and self.s.frame_hold() is None
+                and store_current()
+            )
+
+        async def ask(question: str) -> tuple[str, str]:
+            self._pending_ask_options.clear()
+            self._awaiting_ask_reply = True
+            if native_vad_turn is not None:
+                native_vad_turn.reply_emitted = True
+            await self._emit_reply(question, text_input=text_input, kind="question")
+            return question, "asked"
+
+        desktop_only = is_codex_desktop_only(cleaned)
+        editing = requires_original(cleaned) and not desktop_only
+        select_file = "请说明要修改哪一份文件。"
+        if editing and not has_file_art:
+            await _release_concurrent_native_turn()
+            try:
+                if not authorized():
+                    return None, "cancelled"
+            except _FILE_STORE_ERRORS as exc:
+                return await store_failure(exc)
+            return await ask(select_file)
 
         probe = getattr(self.s, "_codex_probe_result", None)
         probe_at = float(getattr(self.s, "_codex_probe_at", 0.0) or 0.0)
@@ -4490,7 +4560,13 @@ class QwenDirectLiveAgent:
             and (time.monotonic() - probe_at) >= self._CODEX_PROBE_FAIL_TTL_S
         )
         if probe is None or probe_expired:
-            probe = await engine.probe()
+            try:
+                probe = await engine.probe()
+            except Exception as exc:
+                # Provider failures have a different owner from local context reads.
+                _log.warning("codex_probe_failed err=%s", type(exc).__name__)
+                await _release_concurrent_native_turn()
+                return "文件制作服务暂时无法使用，本次操作已停止。", "failed"
             self.s._codex_probe_result = probe
             self.s._codex_probe_at = time.monotonic()
             print(
@@ -4498,93 +4574,167 @@ class QwenDirectLiveAgent:
                 file=sys.stderr,
                 flush=True,
             )
-        if not getattr(probe, "callable", False):
-            return None, "none"
-        # Re-check authority / frame_hold / cancel AFTER awaiting async probe so a
-        # mid-probe secure-window hold or cancellation never launches Codex.
-        if (
-            self._closed
-            or self._cancel_event.is_set()
-            or self._turn_block_reason(authority)
-            or self.s.frame_hold() is not None
-        ):
-            return None, "none"
-
-        async def _release_concurrent_native_turn() -> None:
-            if native_vad_turn is None:
-                return
-            abort_fn = getattr(self.native_vad, "abort_turn", None)
-            if callable(abort_fn):
-                with suppress(Exception):
-                    await abort_fn(native_vad_turn, "codex_slow_brain")
-            else:
-                native_vad_turn.cancel_event.set()
-                native_vad_turn.stop_tx()
-                if native_vad_turn.output_ids and isinstance(self.adapter, QwenRealtimeAdapter):
-                    with suppress(Exception):
-                        await self.adapter.discard_native_output(set(native_vad_turn.output_ids))
+        # A persistent screen hold belongs to the existing pause-notice
+        # path. A superseded file request may never resume ordinary planning.
+        try:
+            if self._turn_block_reason(authority) == "frame_held" and store_current():
+                return None, "none"
+            if not authorized():
+                await _release_concurrent_native_turn()
+                return None, "cancelled"
+            if not getattr(probe, "callable", False):
+                return None, "none"
+            await _release_concurrent_native_turn()
+            if not authorized():
+                return None, "cancelled"
+            ref_res = (
+                coord.resolve_artifact_reference(cleaned, matter_id=history_matter)
+                if history_matter and not desktop_only
+                else ReferenceResolution(resolved=None)
+            )
+            if not authorized():
+                return None, "cancelled"
+        except _FILE_STORE_ERRORS as exc:
+            return await store_failure(exc)
 
         if is_incomplete_codex_deliverable_request(cleaned, has_matter_file_artifact=has_file_art):
-            await _release_concurrent_native_turn()
-            ask_msg = "好的，请告诉我这份文档或演示文稿的主题和大致内容，我马上为你制作。"
             self._pending_codex_ask_query = cleaned
-            self._pending_ask_options.clear()
-            self._awaiting_ask_reply = True
-            if native_vad_turn is not None:
-                native_vad_turn.reply_emitted = True
-            await self._emit_reply(ask_msg, text_input=text_input, kind="question")
-            return ask_msg, "asked"
-
-        ref_res = coord.resolve_artifact_reference(cleaned, matter_id=eff_matter)
-        if ref_res.ambiguous and ref_res.clarification_prompt:
-            await _release_concurrent_native_turn()
-            return ref_res.clarification_prompt, "done"
-
-        await _release_concurrent_native_turn()
+            return await ask("好的，请告诉我这份文档或演示文稿的主题和大致内容，我马上为你制作。")
+        if ref_res.ambiguous:
+            question = select_file if editing else ref_res.clarification_prompt or "请说明要操作哪一份文件。"
+            waiting = TaskRecord(
+                task_id=f"T-{uuid.uuid4().hex[:8]}",
+                matter_id=eff_matter,
+                goal=cleaned,
+                status="awaiting_input",
+                needs_input=True,
+                question=question,
+                privacy_epoch=epoch,
+            )
+            try:
+                if store.upsert_task(waiting, expected_privacy_epoch=epoch, min_revision=0) is None:
+                    return None, "cancelled"
+            except _FILE_STORE_ERRORS as exc:
+                return await store_failure(exc)
+            return await ask(question)
 
         data_dir = getattr(getattr(self.s, "cfg", None), "data_dir", "") or ""
         ws_root = (
             Path(data_dir).expanduser() / "workspaces" / (eff_matter or "default")
             if data_dir
             else Path.home() / ".stardive" / "workspaces" / (eff_matter or "default")
-        )
-        prior_tasks = (
-            coord.store.list_tasks(matter_id=eff_matter, limit=5) if eff_matter else []
-        )
-        resumable = next(
-            (t for t in prior_tasks if t.engine_kind == "codex" and t.engine_thread_id),
-            None,
-        )
-        task_id = resumable.task_id if resumable is not None else f"T-{uuid.uuid4().hex[:8]}"
-        task = TaskRecord(
-            task_id=task_id,
-            matter_id=eff_matter,
-            goal=cleaned,
-            status="queued",
-            evidence_state=EvidenceState.PLANNED,
-            run_id=f"run-{uuid.uuid4().hex[:8]}",
-            revision=(resumable.revision + 1) if resumable is not None else 1,
-            engine_kind="codex",
-            engine_thread_id=resumable.engine_thread_id if resumable is not None else "",
-            privacy_epoch=coord.store.privacy_epoch(),
-        )
-        coord.store.upsert_task(task)
-        sb_view = views.build_slow_brain_view(
-            task=task,
-            raw_utterance=cleaned,
-            intent_hint=cleaned,
-            target_artifact_ref=ref_res.resolved.ref if ref_res.resolved is not None else None,
-        )
+        ).absolute()
+        target = ref_res.resolved
+        try:
+            prior_tasks = (
+                store.list_tasks(matter_id=history_matter, limit=5) if history_matter and not desktop_only else []
+            )
+            resumable = next(
+                (
+                    t
+                    for t in prior_tasks
+                    if t.engine_kind == "codex"
+                    and t.engine_thread_id
+                    and t.status == "completed"
+                    and t.evidence_state == EvidenceState.VERIFIED
+                    and t.privacy_epoch == epoch
+                    and (not editing or (target is not None and target.task_id == t.task_id))
+                ),
+                None,
+            )
+            if not authorized():
+                return None, "cancelled"
+            if editing and resumable is None:
+                return await ask(select_file)
+            task = TaskRecord(
+                task_id=resumable.task_id if resumable is not None else f"T-{uuid.uuid4().hex[:8]}",
+                matter_id=eff_matter,
+                goal=cleaned,
+                status="queued",
+                evidence_state=EvidenceState.PLANNED,
+                run_id=f"run-{uuid.uuid4().hex[:8]}",
+                revision=(resumable.revision + 1) if resumable is not None else 1,
+                engine_kind="codex",
+                engine_thread_id=resumable.engine_thread_id if resumable is not None else "",
+                privacy_epoch=epoch,
+            )
+            sb_view = views.build_slow_brain_view(
+                task=task,
+                raw_utterance=cleaned,
+                intent_hint=cleaned,
+                target_artifact_ref=target.ref if target is not None else None,
+                include_history=allow_history,
+                prior_run_id=resumable.run_id if resumable else None,
+            )
+            if not authorized():
+                return None, "cancelled"
+            if sb_view.privacy_epoch <= 0 or sb_view.privacy_epoch != epoch:
+                raise sqlite3.OperationalError("file task context expired")
+            if sb_view.matter_id != eff_matter or sb_view.task_id != task.task_id:
+                return None, "cancelled"
+            thread_allowed = resumable is None or resumable.engine_thread_id in sb_view.authorized_thread_ids
+            if editing:
+                verified = (
+                    thread_allowed
+                    and target is not None
+                    and sb_view.target_artifact == target
+                    and original_is_unambiguous(cleaned, target, sb_view.artifacts)
+                    and await asyncio.to_thread(original_matches, task, ws_root, target)
+                )
+                if not authorized():
+                    return None, "cancelled"
+                if not verified:
+                    return await ask(select_file)
+            # Do not replace an earlier completion until every read has
+            # succeeded. Compare revisions to protect a newer owner as well.
+            if not thread_allowed or self.s._active_slow_brain_task is not None or not authorized():
+                return None, "cancelled"
+        except _FILE_STORE_ERRORS as exc:
+            return await store_failure(exc)
+
+        # The progress notification may yield to a stop or a scope change.
         await self.s.emit(
             "live.transcript",
             role="agent",
-            text="正在整理内容与排版，制作期间可随时补充要求或说「停」取消…",
+            text=(
+                "正在处理桌面任务，可随时说「停」取消…"
+                if desktop_only
+                else "正在整理内容与排版，制作期间可随时补充要求或说「停」取消…"
+            ),
             final=False,
         )
+        try:
+            if self.s._active_slow_brain_task is not None or not authorized():
+                return None, "cancelled"
+            if editing and target is not None:
+                matches = await asyncio.to_thread(original_matches, task, ws_root, target)
+                if not authorized() or self.s._active_slow_brain_task is not None:
+                    return None, "cancelled"
+                if not matches or store.get_artifact(target.artifact_id) != target:
+                    return await ask(select_file)
+            if resumable is not None and (
+                sb_view.prior_run_id != resumable.run_id or not store.can_resume_file_task(task, resumable.run_id)
+            ):
+                return None, "cancelled"
+            saved_task = store.upsert_task(task, expected_privacy_epoch=epoch, min_revision=task.revision - 1)
+            if saved_task is None:
+                return None, "cancelled"
+            task = saved_task
+            admitted = True
+        except _FILE_STORE_ERRORS as exc:
+            return await store_failure(exc)
+
+        def is_current() -> bool:
+            return self.s._active_slow_brain_task is task and authorized()
 
         async def _on_codex_progress(ev: dict[str, Any]) -> None:
             summary = str(ev.get("summary") or "").strip()
-            if not summary or self._closed or self._cancel_event.is_set() or self.s.stopping:
+            if not summary or not is_current():
+                return
+            if ev.get("task_id", task.task_id) != task.task_id or ev.get("run_id", task.run_id) != task.run_id:
+                return
+            saved = coord.store.get_task(task.task_id)
+            if saved is None or not same_task_run(saved, task) or saved.status not in ("queued", "running"):
                 return
             await self.s.emit("live.transcript", role="agent", text=summary, final=False)
 
@@ -4593,10 +4743,12 @@ class QwenDirectLiveAgent:
             authority=authority,
             text_input=text_input,
         )
-        call_fn = engine.resume_task if (resumable is not None and resumable.engine_thread_id) else engine.start_task
+        call_fn = engine.resume_task if resumable is not None else engine.start_task
         call_kwargs: dict[str, Any] = {"workdir": ws_root}
-        if resumable is not None and resumable.engine_thread_id:
+        if resumable is not None:
             call_kwargs["followup_prompt"] = cleaned
+        if isinstance(engine, CodexSlowBrainEngine):
+            call_kwargs["is_current"] = is_current
         try:
             sig = inspect.signature(call_fn)
             has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
@@ -4612,46 +4764,105 @@ class QwenDirectLiveAgent:
         self._in_background_slow_brain = True
         if self.native_vad is not None:
             self._last_native_vad_barge_aborts = int(getattr(self.native_vad, "barge_aborts", 0) or 0)
+
+        # Once the engine takes the task it may have written files. No result,
+        # including an exception or a blank response, authorizes a second attempt.
+        result = EngineTaskResult(task.task_id, task.run_id, "", "unknown")
+        raw: EngineTaskResult | None = None
         try:
-            res = await call_fn(task, sb_view, **call_kwargs)
+            if is_current():
+                raw = await call_fn(task, sb_view, **call_kwargs)
+                if is_current():
+                    result = delivery_result(task, raw, ws_root, coord)
+                    if (
+                        isinstance(raw, EngineTaskResult)
+                        and raw.task_id == task.task_id
+                        and raw.run_id == task.run_id
+                        and raw.thread_id
+                        and not raw.error
+                        and not raw.artifacts
+                        and not desktop_only
+                        and (
+                            (raw.status == "incomplete" and raw.evidence_state == EvidenceState.UNKNOWN)
+                            or (raw.status == "completed" and raw.evidence_state == EvidenceState.VERIFIED)
+                        )
+                        and is_codex_usable_outline(raw.final_text)
+                    ):
+                        result = replace(result, status="incomplete", final_text=raw.final_text.strip())
+        except asyncio.CancelledError:
+            result = replace(result, status="interrupted")
+            raise
         except Exception as exc:
             _log.warning("codex_slow_brain_failed err=%s", type(exc).__name__)
-            print(f"stardive agent_os.codex failed err={type(exc).__name__}", file=sys.stderr, flush=True)
-            return None, "none"
         finally:
-            self._in_background_slow_brain = False
-            if getattr(self.s, "_active_slow_brain_task", None) is task:
-                self.s._active_slow_brain_task = None
+            # A coordinator can retire (and close its DB) while the engine awaits.
+            # Cleanup cannot publish into its successor or mask CancelledError.
+            current = False
+            try:
+                if store_current():
+                    saved = coord.store.get_task(task.task_id)
+                    if saved is not None and same_task_run(saved, task):
+                        current = is_current()
+                        if not current:
+                            result = EngineTaskResult(task.task_id, task.run_id, "", "interrupted")
+                        if saved.status != result.status or saved.evidence_state != result.evidence_state:
+                            coord.store.upsert_task(
+                                result.as_task(saved),
+                                expected_privacy_epoch=task.privacy_epoch,
+                                min_revision=saved.revision,
+                            )
+            except _FILE_STORE_ERRORS:
+                current = False
+            finally:
+                if self.s._active_slow_brain_task is task:
+                    self.s._active_slow_brain_task = None
+                if self.s._active_slow_brain_task is None:
+                    self._in_background_slow_brain = False
+
+        if not current:
+            return None, "cancelled"
 
         print(
-            f"stardive agent_os.codex done status={res.status} evidence={res.evidence_state.value} artifacts={len(res.artifacts)}",
+            f"stardive agent_os.codex done status={result.status} evidence={result.evidence_state.value} artifacts={len(result.artifacts)}",
             file=sys.stderr,
             flush=True,
         )
-
-        if res.status in ("interrupted", "cancelled"):
-            return "", "cancelled"
-
-        requires_file = bool(self._CODEX_FILE_DELIVERABLE_RE.search(cleaned))
-        final_text = (res.final_text or "").strip()
+        if result.status == "incomplete":
+            return f"暂未能直接生成文件，先为你整理好了完整内容大纲：\n\n{result.final_text}", "incomplete"
         if (
-            res.status != "completed"
-            or res.evidence_state in (EvidenceState.DENIED, EvidenceState.UNKNOWN)
-            or (requires_file and len(res.artifacts) == 0)
+            result.status == "interrupted"
+            and isinstance(raw, EngineTaskResult)
+            and raw.evidence_state == EvidenceState.NOT_EXECUTED
         ):
-            if (
-                res.status == "completed"
-                and res.evidence_state not in (EvidenceState.DENIED, EvidenceState.UNKNOWN)
-                and self._looks_like_codex_usable_outline(final_text)
-            ):
-                return f"暂未能直接生成文件，先为你整理好了完整内容大纲：\n\n{final_text}", "done"
-            return None, "none"
+            return "", "cancelled"
+        if result.status != "completed":
+            outcome = {
+                "denied": "blocked",
+                "failed": "failed",
+                "interrupted": "cancelled",
+                "timeout": "timeout",
+            }.get(result.status, "unknown")
+            if desktop_only:
+                return "未能确认桌面任务已完成，已停止自动执行。", outcome
+            return result.message(), outcome
 
+        final_text = (result.final_text or "").strip()
         parts: list[str] = []
         if final_text:
             parts.append(final_text)
-        if res.artifacts:
-            target_dir, copied_paths, folder_label = self._mirror_artifacts_to_visible_dir(res.artifacts, ws_root)
+        if result.artifacts:
+
+            def still_delivered() -> bool:
+                try:
+                    return authorized() and delivery_result(task, result, ws_root, coord) == result
+                except _FILE_STORE_ERRORS:
+                    return False
+
+            target_dir, copied_paths, folder_label = await self._mirror_artifacts_to_visible_dir(
+                result.artifacts, ws_root, is_current=still_delivered
+            )
+            if not still_delivered():
+                return None, "cancelled"
             if (
                 target_dir is not None
                 and copied_paths
@@ -4684,12 +4895,14 @@ class QwenDirectLiveAgent:
                 file_names = "、".join(p.name for p in copied_paths)
                 parts.append(f"文件已保存在{folder_label}（{file_names}）。")
             else:
-                file_names = "、".join(Path(a.location).name for a in res.artifacts if getattr(a, "location", ""))
+                file_names = "、".join(Path(a.location).name for a in result.artifacts if getattr(a, "location", ""))
                 if file_names:
-                    parts.append(f"已生成文件（{file_names}）。")
+                    parts.append(f"文件已生成在工作区（{file_names}）。")
         reply = "\n\n".join(parts).strip()
-        if not reply:
-            return None, "none"
+        if desktop_only and result.desktop_verified and not reply:
+            reply = "已核实本次桌面操作。"
+        if not authorized():
+            return None, "cancelled"
         return reply, "done"
 
     def _apply_vfs_write_state(self, rev: int, notes_seq: int, result: dict[str, Any], notes_text: str | None) -> None:
@@ -8117,6 +8330,13 @@ class QwenDirectLiveAgent:
             self._ingest_agent_os_turn(turn_query_for_os, source="voice", modality="voice")
         coord_for_fb = getattr(self.s, "coordinator", None)
         views_for_fb = getattr(self.s, "context_views", None)
+        # A file request may never load the previous focus via the generic
+        # prompt tail before its restricted task view is built.
+        if turn_query_for_os and not self.s.memory_on:
+            from freefall.stardive.engines.codex import is_codex_slow_brain_intent
+
+            if self._pending_codex_ask_query or is_codex_slow_brain_intent(turn_query_for_os):
+                views_for_fb = None
         if coord_for_fb is not None and views_for_fb is not None and turn_query_for_os:
             fb_view = views_for_fb.build_fast_brain_view(
                 query_text=turn_query_for_os,
@@ -8248,6 +8468,7 @@ class QwenDirectLiveAgent:
         speech_label_draws = 0
         zero_action_plain_reply = False
         hollow_unexecuted_done = False
+        turn_used_slow_brain: bool
         turn_replies: list[str] = []
         turn_action_summaries: list[str] = []
 
@@ -8288,6 +8509,29 @@ class QwenDirectLiveAgent:
                     native_vad_turn.reply_emitted = True
                 turn_replies.append(text)
                 await self._emit_reply(text, text_input=text_input)
+
+        async def report_delivery(reply: str | None, status: str) -> str:
+            nonlocal turn_used_slow_brain
+            if not reply or self._turn_block_reason(turn_authority):
+                return "cancelled"
+            if native_vad_turn is not None:
+                native_vad_turn.reply_emitted = True
+            if status == "store_error":
+                await self.s.emit("error", code="task", message=TURN_STORE_ERROR)
+                return "failed"
+            if status == "asked":
+                # The delegation boundary already sent the single clarification.
+                return status
+            if status == "done":
+                turn_used_slow_brain = True
+                await answer(reply)
+            elif text_input and self is getattr(self.s, "_qwen_text_agent", None):
+                await self._emit_action_failure(reply, text_input=True)
+            else:
+                # In Live, final replies count as success and task errors may
+                # hide the next turn. Keep partial content visible without either.
+                await self.s.emit("live.transcript", role="agent", text=reply, final=False)
+            return status
 
         last_compactions = self.context.compactions
         last_ws_pruned = int(getattr(self.adapter, "_ws_pruned_items", 0) or 0)
@@ -9022,21 +9266,11 @@ class QwenDirectLiveAgent:
                         sensitive=sensitive_intent,
                         native_vad_turn=active_native_turn,
                     )
-                    if codex_status == "done" and codex_reply:
+                    if codex_status != "none":
+                        if active_native_turn is None and prestreamed_audio:
+                            await self._retire_prestreamed_audio("codex")
                         active_native_turn = None
-                        turn_used_slow_brain = True
-                        await answer(codex_reply)
-                        outcome = "done"
-                        early_confirm_done = True
-                    elif codex_status == "asked":
-                        active_native_turn = None
-                        if codex_reply:
-                            turn_replies.append(codex_reply)
-                        outcome = "asked"
-                        early_confirm_done = True
-                    elif codex_status == "cancelled":
-                        active_native_turn = None
-                        outcome = "cancelled"
+                        outcome = await report_delivery(codex_reply, codex_status)
                         early_confirm_done = True
                     elif active_native_turn is not None and active_native_turn.cancel_event.is_set():
                         active_native_turn = None
@@ -10200,6 +10434,7 @@ class QwenDirectLiveAgent:
                 control = "continue"
                 blocked_reason: str | None = None
                 replied_this_step = False
+                delivery_reply: str | None = None
 
                 # Input streams immediately on complete lines. A final statement
                 # or question waits for the provider's completion status.
@@ -12721,6 +12956,7 @@ class QwenDirectLiveAgent:
                         else:
                             native_slow_reply: str | None = None
                             native_slow_status = "none"
+                            file_task = False
                             if (
                                 step_native_turn is not None
                                 and index == 0
@@ -12782,7 +13018,8 @@ class QwenDirectLiveAgent:
                                         readonly=native_slow_readonly,
                                         sensitive=sensitive_intent,
                                     )
-                                if native_slow_status == "none":
+                                file_task = native_slow_status != "none"
+                                if not file_task:
                                     native_slow_reply, native_slow_status = await self._try_web_search_qa(
                                         native_tx,
                                         authority=turn_authority,
@@ -12801,7 +13038,7 @@ class QwenDirectLiveAgent:
                                         generation=_turn_write_gen(),
                                         turn_action_summaries=turn_action_summaries,
                                     )
-                            if native_slow_status in ("done", "confirm_handoff", "asked", "cancelled"):
+                            if file_task or native_slow_status in ("done", "confirm_handoff", "asked", "cancelled"):
                                 if (
                                     step_native_turn is not None
                                     and step_native_turn.output_ids
@@ -12809,7 +13046,11 @@ class QwenDirectLiveAgent:
                                 ):
                                     with suppress(Exception):
                                         await self.adapter.discard_native_output(set(step_native_turn.output_ids))
-                                if native_slow_status == "done" and native_slow_reply:
+                                if file_task:
+                                    control = await report_delivery(native_slow_reply, native_slow_status)
+                                    delivery_reply = native_slow_reply or ""
+                                    executed.append("slow_brain_answer" if control == "done" else control)
+                                elif native_slow_status == "done" and native_slow_reply:
                                     turn_used_slow_brain = True
                                     await answer(native_slow_reply)
                                     executed.append("slow_brain_answer")
@@ -13168,7 +13409,16 @@ class QwenDirectLiveAgent:
                         executed.append("blocked_readonly")
                     await self._emit_reply("当前请求仅做说明或标注，未执行键鼠操作。", text_input=text_input)
                     blocked_by = None
-                terminal = control in ("done", "asked", "cancelled", "failed", "blocked", "incomplete")
+                terminal = control in (
+                    "done",
+                    "asked",
+                    "cancelled",
+                    "failed",
+                    "blocked",
+                    "incomplete",
+                    "unknown",
+                    "timeout",
+                )
 
                 tel = self.adapter.last_telemetry
                 if self.replay:
@@ -13414,7 +13664,10 @@ class QwenDirectLiveAgent:
                 archived_reply = (
                     "\n".join(step_remapped_lines) if (step_crop_active and step_remapped_lines) else raw_text
                 )
-                if check_voice and self._voice_question:
+                if delivery_reply is not None:
+                    # The speculative native answer was discarded; never restore it from history.
+                    archived_reply = delivery_reply
+                elif check_voice and self._voice_question:
                     archived_reply = self._voice_question
                 self.context.queue_turn(turn_rec, archived_reply, last_receipt, generation=_turn_write_gen())
                 if self.flywheel is not None:
@@ -13962,11 +14215,15 @@ class QwenDirectLiveAgent:
                 self._paused_goal_acted = False
                 self.context.set_avoid_toggles_summary("")
             if not self_quit_emitted and isinstance(self.adapter, QwenRealtimeAdapter):
-                retire_goal = goal_status in ("done", "cancelled", "unknown") or (
-                    goal_status in ("error", "incomplete", "failed", "blocked")
-                    and not self._checkpoint_paused
-                    and not self._takeover_paused
-                    and not self._pending_ask_options
+                retire_goal = (
+                    goal_status in ("done", "cancelled", "unknown")
+                    or (goal_status == "timeout" and not turn_err)
+                    or (
+                        goal_status in ("error", "incomplete", "failed", "blocked")
+                        and not self._checkpoint_paused
+                        and not self._takeover_paused
+                        and not self._pending_ask_options
+                    )
                 )
                 if retire_goal:
                     self._paused_voice_ask_goal = ""

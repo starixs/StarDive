@@ -74,11 +74,14 @@ class _FakeCodexClient:
             q = self.queues[tid]
             if not self.hold_open:
                 if self.delivered_file is not None:
-                    self.delivered_file.write_bytes(b"fake-pptx-binary-v1")
+                    from deliverable_files import document_bytes
+
+                    self.delivered_file.write_bytes(document_bytes(".pptx"))
                     q.put_nowait(
                         {
                             "method": "item/completed",
                             "params": {
+                                "turnId": "turn_1",
                                 "item": {
                                     "type": "artifactDelivered",
                                     "artifact_id": "A1",
@@ -86,17 +89,20 @@ class _FakeCodexClient:
                                     "title": "年度总结",
                                     "path": str(self.delivered_file),
                                     "summary": "共 8 页，包含营收增长与明年路线图。",
-                                }
+                                },
                             },
                         }
                     )
                 q.put_nowait(
                     {
                         "method": "item/completed",
-                        "params": {"item": {"type": "agentMessage", "text": "已完成年度总结 PPT。"}},
+                        "params": {
+                            "turnId": "turn_1",
+                            "item": {"type": "agentMessage", "text": "已完成年度总结 PPT。"},
+                        },
                     }
                 )
-                q.put_nowait({"method": "turn/completed", "params": {"turn": {"status": "completed"}}})
+                q.put_nowait({"method": "turn/completed", "params": {"turn": {"id": "turn_1", "status": "completed"}}})
             return {"turn": {"id": "turn_1"}}
         if method == "turn/steer":
             return {"ok": True}
@@ -665,7 +671,8 @@ def test_case10_codex_engine_mirror_two_step_interrupt_and_thread_authorization(
     task2 = TaskRecord(task_id="T-stop", matter_id=matter.matter_id, goal="长命令", status="queued", run_id="run-2")
 
     async def _run_and_stop() -> None:
-        runner = asyncio.create_task(engine2.start_task(task2, sb_view, workdir=tmp_path / "work"))
+        stop_view = views.build_slow_brain_view(task=task2, raw_utterance=task2.goal, intent_hint=task2.goal)
+        runner = asyncio.create_task(engine2.start_task(task2, stop_view, workdir=tmp_path / "work"))
         for _ in range(50):
             if task2.task_id in engine2._active_clients:
                 break
@@ -882,7 +889,8 @@ def test_case14_payment_only_backs_out_unlabeled_click_and_profile_resolution(mo
     assert resolve_risk_profile(cfg_explicit) == "strict"
 
 
-def test_case15_codex_list_command_denial_real_file_discovery_and_timeout(tmp_path: Path):
+@pytest.mark.parametrize("request_command", [True, False], ids=["denied", "authorized"])
+def test_case15_codex_list_command_denial_real_file_discovery_and_timeout(tmp_path: Path, request_command: bool):
     from freefall.stardive.engines.codex import is_codex_slow_brain_intent
 
     assert is_codex_slow_brain_intent("帮我做一份年度总结 PPT") is True
@@ -916,23 +924,30 @@ def test_case15_codex_list_command_denial_real_file_discovery_and_timeout(tmp_pa
                 # Simulate real codex creating a file in workdir and asking approval for list-form rm -rf /
                 out_file = workdir / "summary_report.md"
                 out_file.write_text("# 年度汇报\n核心数据已完成", encoding="utf-8")
+                if request_command:
+                    await self._q.put(
+                        {
+                            "id": 99,
+                            "method": "item/commandExecution/requestApproval",
+                            "params": {"turnId": "turn_real", "command": ["rm", "-rf", "/"]},
+                        }
+                    )
                 await self._q.put(
                     {
-                        "id": 99,
-                        "method": "item/commandExecution/requestApproval",
-                        "params": {"command": ["rm", "-rf", "/"]},
+                        "method": "item/completed",
+                        "params": {
+                            "turnId": "turn_real",
+                            "item": {"type": "fileChange", "changes": [{"path": "summary_report.md"}]},
+                        },
                     }
                 )
                 await self._q.put(
                     {
                         "method": "item/completed",
-                        "params": {"item": {"type": "fileChange", "changes": [{"path": "summary_report.md"}]}},
-                    }
-                )
-                await self._q.put(
-                    {
-                        "method": "item/completed",
-                        "params": {"item": {"type": "agentMessage", "text": "已生成年度汇报草稿"}},
+                        "params": {
+                            "turnId": "turn_real",
+                            "item": {"type": "agentMessage", "text": "已生成年度汇报草稿"},
+                        },
                     }
                 )
                 await self._q.put(
@@ -957,15 +972,26 @@ def test_case15_codex_list_command_denial_real_file_discovery_and_timeout(tmp_pa
     engine = CodexSlowBrainEngine(coord, client_factory=lambda _wd: fake_real)
     task = TaskRecord(task_id="T-real", matter_id=matter.matter_id, goal="写年度汇报", status="queued")
     res = asyncio.run(
-        engine.start_task(task, views.build_slow_brain_view(task=task, raw_utterance="写年度汇报", intent_hint="写年度汇报"), workdir=workdir)
+        engine.start_task(
+            task,
+            views.build_slow_brain_view(task=task, raw_utterance="写年度汇报", intent_hint="写年度汇报"),
+            workdir=workdir,
+        )
     )
-    # List-argv `["rm", "-rf", "/"]` MUST be declined and mark evidence_state as DENIED
-    assert fake_real.replies and fake_real.replies[0]["result"] == {"decision": "decline"}
-    assert res.evidence_state == EvidenceState.DENIED
-    # Real `fileChange` + workspace file must be verified & registered automatically
-    assert len(res.artifacts) == 1
-    assert res.artifacts[0].title == "summary_report"
-    assert len(res.artifacts[0].content_hash) == 64
+    if request_command:
+        # List-argv denial preserves evidence of a partial write without publishing a verified draft.
+        assert fake_real.replies and fake_real.replies[0]["result"] == {"decision": "decline"}
+        assert res.evidence_state == EvidenceState.DENIED
+        assert res.status == "denied" and not res.artifacts
+        assert (workdir / "summary_report.md").read_text(encoding="utf-8").startswith("# 年度汇报")
+        assert not store.list_artifacts(matter_id=matter.matter_id)
+        assert store.get_engine_run(res.run_id).transcript[-1]["changed_files"] == 1
+    else:
+        # Real fileChange + workspace file is verified and registered on a successful turn.
+        assert res.evidence_state == EvidenceState.VERIFIED
+        assert len(res.artifacts) == 1
+        assert res.artifacts[0].title == "summary_report"
+        assert len(res.artifacts[0].content_hash) == 64
 
     # 2. Stalled turn must hit turn_timeout_s and execute two-step interrupt instead of hanging forever
     class _HangingCodexClient(_RealShapeCodexClient):
@@ -1211,7 +1237,19 @@ def test_case19_codex_ux_instructions_progress_stages_timeout_and_incomplete_det
                 await self._q.put(
                     {
                         "method": "item/started",
-                        "params": {"item": {"type": "fileChange", "path": "/Users/secret/新年贺词.pptx"}},
+                        "params": {
+                            "turnId": "turn_ux",
+                            "item": {"type": "fileChange", "path": "/Users/secret/新年贺词.pptx"},
+                        },
+                    }
+                )
+                from deliverable_files import document_bytes
+
+                (workdir / "新年贺词.pptx").write_bytes(document_bytes(".pptx"))
+                await self._q.put(
+                    {
+                        "method": "item/completed",
+                        "params": {"turnId": "turn_ux", "item": {"type": "fileChange", "path": "新年贺词.pptx"}},
                     }
                 )
                 for chunk in ("已", "完成", "共", "5页", "演示文稿"):
@@ -1219,7 +1257,14 @@ def test_case19_codex_ux_instructions_progress_stages_timeout_and_incomplete_det
                 await self._q.put(
                     {
                         "method": "item/completed",
-                        "params": {"item": {"type": "agentMessage", "text": "已完成 5 页新年贺词演示文稿。"}},
+                        "params": {
+                            "turnId": "turn_ux",
+                            "item": {
+                                "type": "agentMessage",
+                                "phase": "final_answer",
+                                "text": "已完成 5 页新年贺词演示文稿。",
+                            },
+                        },
                     }
                 )
                 await self._q.put(
@@ -1259,6 +1304,7 @@ def test_case19_codex_ux_instructions_progress_stages_timeout_and_incomplete_det
     res = asyncio.run(engine.start_task(task, sb_view, workdir=workdir, progress_callback=_on_progress))
     assert res.status == "completed"
     assert res.final_text == "已完成 5 页新年贺词演示文稿。"
+    assert [Path(a.location).name for a in res.artifacts] == ["新年贺词.pptx"]
 
     # Verify developerInstructions uses CODEX_USER_FACING_INSTRUCTIONS and turn/start sends brief_text once.
     thread_start_params = next(p for m, p in fake.requests if m == "thread/start")
@@ -1295,8 +1341,8 @@ def test_case20_codex_qwen_direct_e2e_ux_fragment_merge_bare_ask_mirror_fallback
     3. Streams immediate start progress + stage progress summaries via `live.transcript(final=False)`.
     4. Strips `A1@1`/hidden-path jargon, safely mirrors real workspace files (skipping symlinks &
        auto-suffixing `_2` on collision) to the visible output folder, and attempts `open` in drive mode.
-    5. Never swallows failed / DENIED / 0-artifact dependency error as `done` (returns `(None, "none")`),
-       while preserving usable multi-line outline fallback and quiet `"cancelled"` on interrupt.
+    5. A dependency error or outline after handoff ends the attempt without claiming file delivery.
+       Explicit interruption remains terminal.
     6. Input mouse bump (`takeover(scope="input")`) never kills running Codex; explicit cancel /
        `_interrupt_for_voice(stop=True)` triggers 2-step `interrupt_task`; failed probe caches expire after 30s.
     """
@@ -1304,6 +1350,8 @@ def test_case20_codex_qwen_direct_e2e_ux_fragment_merge_bare_ask_mirror_fallback
     import json
     import time
     from io import BytesIO
+    from types import SimpleNamespace
+    from zipfile import ZipFile
 
     brain_host.as_brain_host(monkeypatch, "macos")
 
@@ -1414,7 +1462,7 @@ def test_case20_codex_qwen_direct_e2e_ux_fragment_merge_bare_ask_mirror_fallback
             workdir.mkdir(parents=True, exist_ok=True)
             spec = self.script.pop(0)
             if callable(spec):
-                return await spec(task, workdir, progress_callback)
+                return await spec(task, view, workdir, progress_callback)
             return spec
 
         async def resume_task(
@@ -1455,70 +1503,55 @@ def test_case20_codex_qwen_direct_e2e_ux_fragment_merge_bare_ask_mirror_fallback
         gate_started = asyncio.Event()
         gate_release = asyncio.Event()
 
-        async def _success_with_progress(task: TaskRecord, workdir: Path, progress_cb):
+        versions: list[bytes] = []
+
+        async def _make_deck(task, view, workdir, progress_cb):
+            class _DeckClient(_FakeCodexClient):
+                async def request(self, method, params, *, timeout):
+                    if method != "turn/start":
+                        return await super().request(method, params, timeout=timeout)
+                    from deliverable_files import document_bytes
+
+                    pptx = workdir / "新年贺词.pptx"
+                    title = f"Version {len(versions) + 1}".encode()
+                    with ZipFile(BytesIO(document_bytes(".pptx"))) as original, ZipFile(pptx, "w") as deck:
+                        for name in original.namelist():
+                            deck.writestr(name, original.read(name).replace(b"Report", title))
+                    versions.append(pptx.read_bytes())
+                    queue = self.queues[params["threadId"]]
+                    queue.put_nowait(
+                        {
+                            "method": "item/completed",
+                            "params": {"turnId": "turn_1", "item": {"type": "fileChange", "path": pptx.name}},
+                        }
+                    )
+                    queue.put_nowait(
+                        {"method": "turn/completed", "params": {"turn": {"id": "turn_1", "status": "completed"}}}
+                    )
+                    return {"turn": {"id": "turn_1"}}
+
+            # Exercise the actual run mirror, document checks and file ownership.
+            host = CodexSlowBrainEngine(coord, client_factory=lambda _: _DeckClient())
+            return await host.start_task(task, view, workdir=workdir, progress_callback=progress_cb)
+
+        async def _success_with_progress(task: TaskRecord, view, workdir: Path, progress_cb):
             if progress_cb is not None:
                 await progress_cb({"stage": "reasoning", "summary": "正在构思内容与结构…"})
                 await progress_cb({"stage": "fileChange", "summary": "正在写入成稿文件…"})
             gate_started.set()
             await gate_release.wait()
-            pptx = workdir / "新年贺词.pptx"
-            pptx.write_bytes(b"PK-fake-pptx-v1")
-            # Symlink pointing outside workspace MUST be skipped by mirror!
             outside = tmp_path / "secret.txt"
             outside.write_text("TOP_SECRET", encoding="utf-8")
             sym = workdir / "leak.txt"
             sym.symlink_to(outside)
-            art_real = coord.register_artifact(
-                matter_id=task.matter_id,
-                task_id=task.task_id,
-                artifact_type="pptx",
-                title="新年贺词",
-                location=str(pptx),
-                content_hash="abc123",
-                verification_status="verified",
+            assert await ag._mirror_artifacts_to_visible_dir([SimpleNamespace(location=str(sym))], workdir) == (
+                None,
+                [],
+                "",
             )
-            art_sym = coord.register_artifact(
-                matter_id=task.matter_id,
-                task_id=task.task_id,
-                artifact_type="txt",
-                title="leak",
-                location=str(sym),
-                content_hash="def456",
-                verification_status="verified",
-            )
-            return EngineTaskResult(
-                task_id=task.task_id,
-                run_id=task.run_id,
-                thread_id="thr_1",
-                status="completed",
-                evidence_state=EvidenceState.VERIFIED,
-                final_text="已完成 5 页新年贺词演示文稿。",
-                artifacts=tuple(a for a in (art_real, art_sym) if a is not None),
-            )
+            return await _make_deck(task, view, workdir, progress_cb)
 
-        async def _collision_second(task: TaskRecord, workdir: Path, progress_cb):
-            pptx = workdir / "新年贺词.pptx"
-            pptx.write_bytes(b"PK-fake-pptx-v2")
-            art_real = coord.register_artifact(
-                matter_id=task.matter_id,
-                task_id=task.task_id,
-                artifact_type="pptx",
-                title="新年贺词",
-                location=str(pptx),
-                content_hash="xyz789",
-                verification_status="verified",
-            )
-            return EngineTaskResult(
-                task_id=task.task_id,
-                run_id=task.run_id,
-                thread_id="thr_2",
-                status="completed",
-                evidence_state=EvidenceState.VERIFIED,
-                final_text="已重新生成一版。",
-                artifacts=(art_real,) if art_real is not None else (),
-            )
-
-        async def _failed_missing_dep(task: TaskRecord, _workdir: Path, _cb):
+        async def _failed_missing_dep(task: TaskRecord, _view, _workdir: Path, _cb):
             return EngineTaskResult(
                 task_id=task.task_id,
                 run_id=task.run_id,
@@ -1529,7 +1562,7 @@ def test_case20_codex_qwen_direct_e2e_ux_fragment_merge_bare_ask_mirror_fallback
                 artifacts=(),
             )
 
-        async def _usable_outline_fallback(task: TaskRecord, _workdir: Path, _cb):
+        async def _usable_outline_fallback(task: TaskRecord, _view, _workdir: Path, _cb):
             outline = (
                 "# 新年贺词演示文稿大纲\n"
                 "- 第1页 封面：辞旧迎新，共启新程\n"
@@ -1548,7 +1581,7 @@ def test_case20_codex_qwen_direct_e2e_ux_fragment_merge_bare_ask_mirror_fallback
                 artifacts=(),
             )
 
-        async def _interrupted_run(task: TaskRecord, _workdir: Path, _cb):
+        async def _interrupted_run(task: TaskRecord, _view, _workdir: Path, _cb):
             return EngineTaskResult(
                 task_id=task.task_id,
                 run_id=task.run_id,
@@ -1561,7 +1594,7 @@ def test_case20_codex_qwen_direct_e2e_ux_fragment_merge_bare_ask_mirror_fallback
 
         engine = _ScriptedCodexEngine(
             coord,
-            [_success_with_progress, _collision_second, _failed_missing_dep, _usable_outline_fallback, _interrupted_run],
+            [_success_with_progress, _make_deck, _failed_missing_dep, _usable_outline_fallback, _interrupted_run],
         )
         s.slow_brain_engine = engine
 
@@ -1604,7 +1637,7 @@ def test_case20_codex_qwen_direct_e2e_ux_fragment_merge_bare_ask_mirror_fallback
             await asyncio.wait_for(run_task, timeout=2.0)
 
             assert engine.calls == ["帮我做个PPT 主题是新年贺词"]
-            assert any(r == "codex_slow_brain" for _, r in nv.aborts)
+            assert nv.aborts == [(nt_frag, "codex_slow_brain")]
             partials = ws.partials()
             assert any("正在整理内容与排版" in p for p in partials), partials
             assert "正在构思内容与结构…" in partials and "正在写入成稿文件…" in partials
@@ -1613,7 +1646,7 @@ def test_case20_codex_qwen_direct_e2e_ux_fragment_merge_bare_ask_mirror_fallback
             assert "A1@1" not in delivered_reply and "已核实产出物" not in delivered_reply
             assert str(tmp_path / "data" / "workspaces") not in delivered_reply
             assert "StarDive 产出" in delivered_reply
-            assert (visible_dir / "新年贺词.pptx").read_bytes() == b"PK-fake-pptx-v1"
+            assert (visible_dir / "新年贺词.pptx").read_bytes() == versions[0]
             assert not (visible_dir / "leak.txt").exists()
             assert any(str(visible_dir) in oc for oc in ws.open_cmds), ws.open_cmds
 
@@ -1624,16 +1657,20 @@ def test_case20_codex_qwen_direct_e2e_ux_fragment_merge_bare_ask_mirror_fallback
                 text_input=True,
             )
             assert st2 == "done" and r2 is not None and "新年贺词_2.pptx" in r2
-            assert (visible_dir / "新年贺词.pptx").read_bytes() == b"PK-fake-pptx-v1"
-            assert (visible_dir / "新年贺词_2.pptx").read_bytes() == b"PK-fake-pptx-v2"
+            assert (visible_dir / "新年贺词.pptx").read_bytes() == versions[0]
+            assert (visible_dir / "新年贺词_2.pptx").read_bytes() == versions[1]
 
-            # 4. 0-artifact dependency error MUST NOT return `done` (returns None, "none" for smooth fallback).
+            assert versions[0] != versions[1]
+            opened = list(ws.open_cmds)
+            registered = coord.store.list_artifacts()
+
+            # 4. The engine already accepted this request. Do not delegate it again.
             r3, st3 = await ag._try_codex_slow_brain(
                 "帮我做一个季度复盘PPT",
                 authority=ag._capture_authority(),
                 text_input=True,
             )
-            assert (r3, st3) == (None, "none")
+            assert st3 == "unknown" and r3 and "未能核实" in r3
 
             # 5. 0-artifact valid multi-line outline returns plain Chinese outline note + outline.
             r4, st4 = await ag._try_codex_slow_brain(
@@ -1641,7 +1678,7 @@ def test_case20_codex_qwen_direct_e2e_ux_fragment_merge_bare_ask_mirror_fallback
                 authority=ag._capture_authority(),
                 text_input=True,
             )
-            assert st4 == "done" and r4 is not None
+            assert st4 == "incomplete" and r4 is not None
             assert r4.startswith("暂未能直接生成文件，先为你整理好了完整内容大纲：")
             assert "第1页 封面" in r4
 
@@ -1652,6 +1689,9 @@ def test_case20_codex_qwen_direct_e2e_ux_fragment_merge_bare_ask_mirror_fallback
                 text_input=True,
             )
             assert (r5, st5) == ("", "cancelled")
+            assert ws.open_cmds == opened
+            assert coord.store.list_artifacts() == registered
+            assert sorted(p.name for p in visible_dir.iterdir()) == ["新年贺词.pptx", "新年贺词_2.pptx"]
 
             # 7. Voice `_interrupt_for_voice(stop=True)` triggers 2-step `interrupt_task(active_sb)`.
             active_dummy = TaskRecord(task_id="T-stop-v", matter_id=None, goal="做PPT", status="running")
@@ -1684,7 +1724,7 @@ def test_case20_codex_qwen_direct_e2e_ux_fragment_merge_bare_ask_mirror_fallback
                 text_input=True,
             )
             assert engine.probe_calls == p_before + 2
-            assert st_ready == "done" and r_ready is not None
+            assert st_ready == "incomplete" and r_ready and "第1页 封面" in r_ready
         finally:
             await ag.close()
 

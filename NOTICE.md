@@ -16,6 +16,10 @@ Freefall 及其贡献者享有的代码继续按 [MIT 许可](LICENSES/Freefall-
 
 The StarDive additions and modifications licensable by Starixs and their respective rights holders in this distribution are offered under the [PolyForm Noncommercial License 1.0.0](LICENSE). Commercial use of those parts requires separate permission, subject to the purposes and exceptions in that license. See the [inherited MIT notice](LICENSES/Freefall-MIT.txt) for Freefall and prior MIT material. Nothing here revokes earlier grants, changes third-party licenses, or restricts rights already available under MIT. The Python distribution contains material under both licenses. This is a source-available community project.
 
+## PDF document checks
+
+The bundled Python runtime uses [pypdf 7.4.2](https://pypi.org/project/pypdf/7.4.2/) to verify PDF page structure. Its BSD-3-Clause copyright notice and license are distributed in `pypdf-7.4.2.dist-info/licenses/LICENSE`.
+
 <a id="anthropic-zh"></a>
 
 ## Starixs 对 Anthropic 的立场

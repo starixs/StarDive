@@ -629,8 +629,18 @@ def test_codex_engine_starts_and_revokes_desktop_bridge_across_lifecycle(tmp_pat
                     )
                     assert json.loads(r2.json()["result"]["content"][0]["text"])["ok"] is True
                 q = self.queues["thr_mcp_1"]
-                q.put_nowait({"method": "item/completed", "params": {"item": {"type": "agentMessage", "text": "已帮你打开浏览器并完成操作。"}}})
-                q.put_nowait({"method": "turn/completed", "params": {"turn": {"status": "completed"}}})
+                q.put_nowait(
+                    {
+                        "method": "item/completed",
+                        "params": {
+                            "turnId": "turn_mcp_1",
+                            "item": {"type": "agentMessage", "text": "已帮你打开浏览器并完成操作。"},
+                        },
+                    }
+                )
+                q.put_nowait(
+                    {"method": "turn/completed", "params": {"turn": {"id": "turn_mcp_1", "status": "completed"}}}
+                )
                 return {"turn": {"id": "turn_mcp_1"}}
             return {}
 

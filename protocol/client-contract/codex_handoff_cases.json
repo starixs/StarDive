@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "description": "R-AGENTOS-02. Start with one verified navigation receipt and no files. Vary one ownership, request or terminal field.",
+  "cases": [
+    {"id": "none", "expected": "completed"},
+    {"id": "different_run", "expected": "unknown"},
+    {"id": "different_target", "expected": "unknown"},
+    {"id": "unknown", "expected": "unknown"},
+    {"id": "file", "expected": "unknown"},
+    {"id": "mixed", "expected": "unknown"},
+    {"id": "changed", "expected": "unknown"},
+    {"id": "reported", "expected": "unknown"},
+    {"id": "unverified", "expected": "unknown"},
+    {"id": "missing_count", "expected": "unknown"},
+    {"id": "zero_flag", "expected": "unknown"},
+    {"id": "prior_thread", "expected": "unknown"},
+    {"id": "other_goal", "expected": "unknown"}
+  ]
+}

@@ -77,6 +77,8 @@ class SlowBrainContextView:
     artifacts: tuple[ArtifactRecord, ...]
     authorized_thread_ids: tuple[str, ...]
     brief_text: str
+    target_artifact: ArtifactRecord | None = None
+    prior_run_id: str | None = None
 
 
 class ContextViewBuilder:
@@ -289,24 +291,48 @@ class ContextViewBuilder:
         raw_utterance: str,
         intent_hint: str,
         target_artifact_ref: str | None = None,
+        include_history: bool = True,
+        prior_run_id: str | None = None,
     ) -> SlowBrainContextView:
         """Strictly isolated task view for Codex: only current matter rules, facts, and authorized threads."""
         eff_matter = task.matter_id
-        epoch = self.store.privacy_epoch()
+        epoch = self.store.context_epoch()
+        # A new task may have a temporary constraint even when access to
+        # prior matters, preferences, files and threads has been disabled.
+        history_matter = eff_matter if include_history else None
         rules = tuple(
             self.scope.resolve_effective_rules(
-                matter_id=eff_matter,
+                matter_id=history_matter,
                 task_id=task.task_id,
                 query_text=f"{raw_utterance} {intent_hint}",
-                include_global=True,
+                include_global=include_history,
             )
         )
-        summary_md, covered_seq, facts = self._immediate_facts_for_matter(eff_matter)
-        artifacts = tuple(self.store.list_artifacts(matter_id=eff_matter, latest_only=True, limit=10)) if eff_matter else ()
-        runs = self.store.list_authorized_engine_runs(matter_id=eff_matter) if eff_matter else []
+        summary_md, covered_seq, facts = self._immediate_facts_for_matter(history_matter)
+        artifacts = (
+            tuple(self.store.list_artifacts(matter_id=history_matter, latest_only=True, limit=10))
+            if history_matter
+            else ()
+        )
+        runs = self.store.list_authorized_engine_runs(matter_id=history_matter) if history_matter else []
+        if task.engine_thread_id:
+            # An older success in the same thread cannot attest a later run.
+            runs = [
+                r
+                for r in runs
+                if r.thread_id == task.engine_thread_id
+                and r.run_id == prior_run_id
+                and r.status == "completed"
+                and r.task_id == task.task_id
+                and r.matter_id == task.matter_id
+                and r.engine_kind == task.engine_kind
+                and r.privacy_epoch == epoch
+            ]
         thread_ids = tuple(dict.fromkeys(r.thread_id for r in runs if r.thread_id))
 
-        target_art = self.store.get_artifact_by_ref(target_artifact_ref) if target_artifact_ref else None
+        target_art = (
+            self.store.get_artifact_by_ref(target_artifact_ref) if include_history and target_artifact_ref else None
+        )
         if target_art is not None and target_art.matter_id != eff_matter:
             target_art = None
 
@@ -348,4 +374,6 @@ class ContextViewBuilder:
             artifacts=artifacts,
             authorized_thread_ids=thread_ids,
             brief_text="\n\n".join(sections),
+            target_artifact=target_art,
+            prior_run_id=prior_run_id if task.engine_thread_id in thread_ids else None,
         )

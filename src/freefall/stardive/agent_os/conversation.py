@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import re
+import sqlite3
 import threading
 import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -236,10 +239,30 @@ class ConversationCoordinator:
         )
         return ev.seq if ev is not None else None
 
+    @contextmanager
+    def delivery_batch(self, task: TaskRecord) -> Iterator[tuple[int, list[ArtifactRecord]]]:
+        """Hold focus steady until the versioned batch has committed successfully."""
+        artifacts: list[ArtifactRecord] = []
+        with self._lock:
+            with self.store.delivery_transaction() as after_seq:
+                yield after_seq, artifacts
+                if not artifacts:
+                    raise ValueError("empty artifact batch")
+            self._focus_artifact_ref = artifacts[-1].ref
+        if task.matter_id:
+            try:
+                self.store.sync_matter_markdown(task.matter_id)
+            except (OSError, sqlite3.Error) as exc:
+                import logging
+
+                # A derived view cannot undo a committed delivery.
+                logging.getLogger(__name__).warning("artifact_view_sync_failed err=%s", type(exc).__name__)
+
     def register_artifact(
         self,
         *,
         artifact_id: str | None = None,
+        run_id: str = "",
         matter_id: str | None = None,
         task_id: str | None = None,
         artifact_type: str,
@@ -269,7 +292,7 @@ class ConversationCoordinator:
         )
         if art is None:
             return None
-        self.store.append_event(
+        event = self.store.append_event(
             conversation_id=self.conversation_id,
             matter_id=eff_matter,
             task_id=task_id,
@@ -277,6 +300,7 @@ class ConversationCoordinator:
             source="coordinator",
             payload={
                 "ref": art.ref,
+                **({"run_id": run_id} if run_id else {}),
                 "artifact_id": art.artifact_id,
                 "version": art.version,
                 "artifact_type": art.artifact_type,
@@ -286,8 +310,11 @@ class ConversationCoordinator:
             },
             expected_privacy_epoch=expected_privacy_epoch,
         )
-        with self._lock:
-            self._focus_artifact_ref = art.ref
+        if event is None:
+            return None
+        if not run_id:
+            with self._lock:
+                self._focus_artifact_ref = art.ref
         return art
 
     def resolve_artifact_reference(
