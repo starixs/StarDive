@@ -17,14 +17,20 @@ struct VisibleControls {
         }
         guard items.count == parts.count, (1...3).contains(items.count) else { return nil }
         if items.count == 1 { return "你指的是「\(items[0].title ?? "")」吗？" }
-        let horizontal = Set(items.map(\.x)).count == items.count
-        let order = items.map { horizontal ? $0.x : $0.y }.sorted()
+        // Offer a direction only when the entire control lies beyond the other choices,
+        // matching server.controls.extreme. Keep the displayed numbers in proposal order.
+        var needsNumber = false
         let names = items.enumerated().map { i, item -> String in
-            let v = horizontal ? item.x : item.y
-            let position = v == order.first ? (horizontal ? "左" : "上") : v == order.last ? (horizontal ? "右" : "下") : "中"
+            let others = items.indices.filter { $0 != i }
+            let position: String
+            if others.allSatisfy({ item.x + item.w <= items[$0].x }) { position = "左" }
+            else if others.allSatisfy({ items[$0].x + items[$0].w <= item.x }) { position = "右" }
+            else if others.allSatisfy({ item.y + item.h <= items[$0].y }) { position = "上" }
+            else if others.allSatisfy({ items[$0].y + items[$0].h <= item.y }) { position = "下" }
+            else { position = ""; needsNumber = true }
             return "\(i + 1). \(position)「\(item.title ?? "")」"
         }
-        return "你指的是哪个？" + names.joined(separator: "  ")
+        return (needsNumber ? "请按序号选择目标：" : "你指的是哪个？") + names.joined(separator: "  ")
     }
 
     static func label(_ item: AXElementInfo) -> AXElementInfo? {

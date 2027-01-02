@@ -12,6 +12,18 @@ import Testing
         #expect(VisibleControls.question("请选择目标 #1", rows)?.contains("下载") == true)
     }
 
+    @Test func labelOnlyDirectionsThatIdentifyOneControl() {
+        let top = AXElementInfo(role: "AXButton", title: "下载", x: 20, y: 80, w: 70, h: 30, n: 1)
+        var bottom = AXElementInfo(role: "AXButton", title: "下载", x: 21, y: 180, w: 70, h: 30, n: 3)
+        let prompt = "请选择目标 #3 #1"
+        #expect(VisibleControls.question(prompt, [top, bottom]) == "你指的是哪个？1. 下「下载」  2. 上「下载」")
+        bottom.x = top.x + top.w
+        #expect(VisibleControls.question(prompt, [top, bottom]) == "你指的是哪个？1. 右「下载」  2. 左「下载」")
+        bottom.x -= 1
+        bottom.y = top.y + top.h - 1
+        #expect(VisibleControls.question(prompt, [top, bottom]) == "请按序号选择目标：1. 「下载」  2. 「下载」")
+    }
+
     @Test func localControlsOnlyExposeNamesAndGeometry() throws {
         var field = AXElementInfo(role: "AXSearchField", title: "搜索", id: "internal", value: "private", x: 10, y: 20, w: 90, h: 20)
         let item = try #require(VisibleControls.label(field))
