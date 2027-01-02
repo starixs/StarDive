@@ -1,8 +1,8 @@
 import Foundation
 
 /// The macOS permission that lets StarDive press and type in other apps.
-/// - macOS < 27.2: "Accessibility" / "辅助功能"
-/// - macOS 27.2: "Device Control and Data Access" / "设备控制和数据访问"
+/// - macOS < 27: "Accessibility" / "辅助功能"
+/// - macOS 27.0–27.2: "Device Control and Data Access" / "设备控制和数据访问"
 /// - macOS >= 27.3: "System & App Protection Override" (support.apple.com/149699, public #1508)
 public enum ControlPermission {
     public static let deviceControlName = "Device Control and Data Access"
@@ -11,7 +11,7 @@ public enum ControlPermission {
     public static let overrideChineseName = "系统与 App 保护覆盖"
 
     static func movesToDeviceControl(_ v: OperatingSystemVersion) -> Bool {
-        v.majorVersion == 27 && v.minorVersion == 2
+        v.majorVersion == 27 && v.minorVersion < 3
     }
 
     static func movesToOverride(_ v: OperatingSystemVersion) -> Bool {
