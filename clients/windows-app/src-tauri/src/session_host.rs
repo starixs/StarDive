@@ -4662,6 +4662,7 @@ fn execute_live(
         };
 
     let speak_voice = negotiate_playback(official, supports_voice, req["read"].as_bool());
+    let _ = voice_player.take_diag();
     crate::log_bridge_note(
         "INFO",
         "live_route",
@@ -6031,6 +6032,28 @@ fn execute_live(
             None,
             Some(s.client.voice_frames_received() as i64),
         );
+        let playback_diag = voice_player.take_diag();
+        if playback_diag.overflow_dropped_samples > 0 {
+            crate::log_bridge_note(
+                "WARNING",
+                "live_voice_playback_overflow",
+                Some("samples"),
+                None,
+                Some(playback_diag.overflow_dropped_samples as i64),
+            );
+        }
+        if playback_diag.render_underruns > 0 {
+            crate::log_bridge_note(
+                "WARNING",
+                "live_voice_playback_underrun",
+                Some("events"),
+                None,
+                Some(playback_diag.render_underruns as i64),
+            );
+        }
+        if playback_diag.overflow_dropped_samples == 0 && playback_diag.render_underruns == 0 {
+            crate::log_bridge_note("INFO", "live_voice_playback_diag", Some("clean"), None, Some(0));
+        }
         sync_trace_command_results(&s.client, &mut recorded_results_total, &mut turn_trace);
         fail_closed_confirm(app, &mut s.client, &mut pending_confirm, Some(&mut turn_trace));
         let _ = s.client.release_input();

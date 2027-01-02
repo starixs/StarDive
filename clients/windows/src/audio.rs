@@ -51,26 +51,31 @@ pub struct AudioDeviceInfo {
     pub is_default: bool,
 }
 
-/// Hard upper bound (in samples) for resampled hardware-rate playback output
-/// (`<= 8 seconds` at `hardware_sample_rate`).
+/// Cap queued 24 kHz mono downlink audio at 120 seconds (~11.5 MB peak in RAM)
+/// so bursty cloud voice synthesis (often 6-9x real time) never overflows on long replies.
+pub const MAX_PLAYBACK_QUEUE_SAMPLES: usize = TARGET_SAMPLE_RATE as usize * 120;
+
+/// Target low-latency staging depth (500 ms at hardware sample rate) for
+/// resampled render output feeding WASAPI. Keeping staging small and pacing
+/// pulls from the 24 kHz queue guarantees `pending_out` never drops from the
+/// active playhead.
 pub fn max_render_pending_samples(hardware_sample_rate: u32) -> usize {
-    (hardware_sample_rate.max(TARGET_SAMPLE_RATE) as usize).saturating_mul(8)
+    (hardware_sample_rate.max(TARGET_SAMPLE_RATE) as usize) / 2
 }
 
-/// Push resampled output samples into `pending_out`, dropping the oldest samples
-/// if the buffer would exceed `cap` so memory stays strictly bounded to `<= 8s`.
-pub fn push_render_pending(pending_out: &mut VecDeque<f32>, samples: &[f32], cap: usize) {
-    let cap = cap.max(1);
-    if samples.len() >= cap {
-        pending_out.clear();
-        pending_out.extend(samples[samples.len() - cap..].iter().copied());
-        return;
-    }
-    let total = pending_out.len() + samples.len();
-    if total > cap {
-        let drop_n = total - cap;
-        pending_out.drain(0..drop_n);
-    }
+/// Append newly decoded 24 kHz mono samples into the playback waiting queue
+/// without ever evicting samples at the front (active playhead). Returns the
+/// number of tail samples dropped if `cap` was exceeded.
+pub fn enqueue_playback_samples(queue: &mut VecDeque<f32>, samples: &[f32], cap: usize) -> usize {
+    let avail = cap.saturating_sub(queue.len());
+    let keep = samples.len().min(avail);
+    queue.extend(samples[..keep].iter().copied());
+    samples.len() - keep
+}
+
+/// Append resampled hardware-rate samples into `pending_out` without evicting
+/// samples at the active playhead. Callers pace pulls via `pop_playback_batch`.
+pub fn push_render_pending(pending_out: &mut VecDeque<f32>, samples: &[f32]) {
     pending_out.extend(samples.iter().copied());
 }
 
@@ -78,14 +83,17 @@ pub fn push_render_pending(pending_out: &mut VecDeque<f32>, samples: &[f32], cap
 /// - When `flush_epoch != *seen_flush`, advances `*seen_flush` and returns `true`
 ///   WITHOUT popping from `queue` so samples pushed AFTER `flush()` (e.g. a new
 ///   utterance after barge-in) are never pulled into `in_scratch` and discarded.
-/// - When `pending_out_len >= pending_out_cap`, pauses draining from `queue` to
-///   respect the hardware-rate `<= 8s` bound.
+/// - When `pending_out_len >= pending_out_target`, pauses draining from `queue`.
+/// - Otherwise caps the pop count to the 24 kHz equivalent of the free slots in
+///   `pending_out` so resampling never overflows or chops the playhead.
+#[allow(clippy::too_many_arguments)]
 pub fn pop_playback_batch(
     queue: &mut VecDeque<f32>,
     flush_epoch: u64,
     seen_flush: &mut u64,
     pending_out_len: usize,
-    pending_out_cap: usize,
+    pending_out_target: usize,
+    hardware_sample_rate: u32,
     max_take: usize,
     out: &mut Vec<f32>,
 ) -> bool {
@@ -94,10 +102,13 @@ pub fn pop_playback_batch(
         return true;
     }
     out.clear();
-    if pending_out_len >= pending_out_cap {
+    if pending_out_len >= pending_out_target {
         return false;
     }
-    let take = queue.len().min(max_take);
+    let free_out = pending_out_target - pending_out_len;
+    let hw_rate = hardware_sample_rate.max(TARGET_SAMPLE_RATE) as u64;
+    let fit_in = ((free_out as u64).saturating_mul(TARGET_SAMPLE_RATE as u64) / hw_rate).max(1) as usize;
+    let take = queue.len().min(max_take).min(fit_in);
     for _ in 0..take {
         if let Some(s) = queue.pop_front() {
             out.push(s);
@@ -715,6 +726,30 @@ pub fn pcm16_mono_to_f32(pcm: &[u8], out: &mut Vec<f32>) {
     }
 }
 
+/// Stream-safe PCM16LE mono decoder that carries any odd trailing byte across
+/// chunk boundaries so sample endianness never slips into full-scale static.
+pub fn pcm16_mono_stream_to_f32(pcm: &[u8], carry: &mut Option<u8>, out: &mut Vec<f32>) {
+    if pcm.is_empty() {
+        return;
+    }
+    let mut rest = pcm;
+    if let Some(prev) = carry.take() {
+        let s = i16::from_le_bytes([prev, rest[0]]);
+        out.push((s as f32 / 32768.0).clamp(-1.0, 1.0));
+        rest = &rest[1..];
+    }
+    let chunks = rest.chunks_exact(2);
+    let rem = chunks.remainder();
+    out.reserve(chunks.len());
+    for chunk in chunks {
+        let s = i16::from_le_bytes([chunk[0], chunk[1]]);
+        out.push((s as f32 / 32768.0).clamp(-1.0, 1.0));
+    }
+    if let Some(&last) = rem.first() {
+        *carry = Some(last);
+    }
+}
+
 /// Encode mono `f32` samples (already at `fmt.sample_rate`) into interleaved
 /// WASAPI hardware render bytes matching `fmt.channels` and `fmt.format`.
 pub fn write_mono_f32_to_output(mono: &[f32], fmt: StreamFormat, out: &mut [u8]) {
@@ -1160,12 +1195,12 @@ mod tests {
     }
 
     #[test]
-    fn playback_flush_preserves_post_flush_samples_and_pending_out_caps_at_8s() {
+    fn playback_flush_preserves_post_flush_samples_and_paces_staging() {
         let mut queue: VecDeque<f32> = VecDeque::new();
         let mut seen_flush = 0u64;
         let mut scratch = Vec::new();
-        let cap_48k = max_render_pending_samples(48_000);
-        assert_eq!(cap_48k, 48_000 * 8);
+        let target_48k = max_render_pending_samples(48_000);
+        assert_eq!(target_48k, 24_000); // 500 ms @ 48 kHz
 
         // Simulate flush() having already cleared old samples and incremented epoch to 1,
         // followed immediately by the first 170 ms (4080 samples @ 24 kHz) of a new reply.
@@ -1175,26 +1210,45 @@ mod tests {
         }
 
         // First worker poll sees flushed=true and MUST NOT consume the new post-flush samples.
-        let flushed = pop_playback_batch(&mut queue, flush_epoch, &mut seen_flush, 0, cap_48k, 4096, &mut scratch);
+        let flushed = pop_playback_batch(
+            &mut queue,
+            flush_epoch,
+            &mut seen_flush,
+            0,
+            target_48k,
+            48_000,
+            4096,
+            &mut scratch,
+        );
         assert!(flushed);
         assert_eq!(seen_flush, 1);
         assert!(scratch.is_empty());
         assert_eq!(queue.len(), 4080, "post-flush samples must stay intact in queue");
 
         // Next iteration drains the post-flush samples cleanly without losing the first 170 ms.
-        let flushed2 = pop_playback_batch(&mut queue, flush_epoch, &mut seen_flush, 0, cap_48k, 4096, &mut scratch);
+        let flushed2 = pop_playback_batch(
+            &mut queue,
+            flush_epoch,
+            &mut seen_flush,
+            0,
+            target_48k,
+            48_000,
+            4096,
+            &mut scratch,
+        );
         assert!(!flushed2);
         assert_eq!(scratch.len(), 4080);
         assert_eq!(scratch[0], 0.0);
 
-        // When pending_out reaches cap, pop_playback_batch pauses draining from queue.
+        // When pending_out reaches target, pop_playback_batch pauses draining from queue.
         queue.push_back(0.5);
         let flushed3 = pop_playback_batch(
             &mut queue,
             flush_epoch,
             &mut seen_flush,
-            cap_48k,
-            cap_48k,
+            target_48k,
+            target_48k,
+            48_000,
             4096,
             &mut scratch,
         );
@@ -1202,11 +1256,124 @@ mod tests {
         assert!(scratch.is_empty());
         assert_eq!(queue.len(), 1);
 
-        // push_render_pending enforces the hardware-rate cap and retains freshest samples.
-        let mut pending_out = VecDeque::new();
-        push_render_pending(&mut pending_out, &[1.0, 2.0, 3.0], 4);
-        push_render_pending(&mut pending_out, &[4.0, 5.0, 6.0], 4);
-        assert_eq!(pending_out.into_iter().collect::<Vec<_>>(), vec![3.0, 4.0, 5.0, 6.0]);
+        // When only 480 output frames (10 ms @ 48 kHz) are free, pop_playback_batch pulls
+        // at most 240 input samples (10 ms @ 24 kHz) instead of a full 4096-sample batch.
+        let mut big_queue: VecDeque<f32> = (0..4096).map(|i| i as f32).collect();
+        let _ = pop_playback_batch(
+            &mut big_queue,
+            flush_epoch,
+            &mut seen_flush,
+            target_48k - 480,
+            target_48k,
+            48_000,
+            4096,
+            &mut scratch,
+        );
+        assert_eq!(scratch.len(), 240);
+
+        // enqueue_playback_samples caps at tail and NEVER evicts the active front.
+        let mut bounded = VecDeque::new();
+        assert_eq!(enqueue_playback_samples(&mut bounded, &[1.0, 2.0, 3.0], 4), 0);
+        assert_eq!(enqueue_playback_samples(&mut bounded, &[4.0, 5.0, 6.0], 4), 2);
+        assert_eq!(bounded.into_iter().collect::<Vec<_>>(), vec![1.0, 2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn long_burst_playback_preserves_continuity_without_front_drop() {
+        // Reproduce a 20 s spoken reply (480,000 samples @ 24 kHz) arriving in a fast burst
+        // (~7x real time) into both 48 kHz and 44.1 kHz render loops consuming 10 ms per tick.
+        let total_in = TARGET_SAMPLE_RATE as usize * 20;
+        let burst_per_tick = TARGET_SAMPLE_RATE as usize * 7 / 100; // 7x real-time arrival
+
+        let src: Vec<f32> = (0..total_in)
+            .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / TARGET_SAMPLE_RATE as f32).sin() * 0.5)
+            .collect();
+
+        for &hw_rate in &[48_000u32, 44_100u32] {
+            let tick_frames = (hw_rate / 100) as usize;
+            let target = max_render_pending_samples(hw_rate);
+            let mut queue: VecDeque<f32> = VecDeque::new();
+            let mut pending_out: VecDeque<f32> = VecDeque::new();
+            let mut resampler = LinearResampler::new(TARGET_SAMPLE_RATE, hw_rate);
+            let mut scratch = Vec::with_capacity(4096);
+            let mut resampled = Vec::with_capacity(8192);
+            let mut played: Vec<f32> =
+                Vec::with_capacity((total_in as u64 * hw_rate as u64 / TARGET_SAMPLE_RATE as u64) as usize);
+            let mut seen_flush = 0u64;
+            let mut fed = 0usize;
+            let mut max_pending_seen = 0usize;
+
+            while fed < total_in || !queue.is_empty() || !pending_out.is_empty() {
+                if fed < total_in {
+                    let end = (fed + burst_per_tick).min(total_in);
+                    let dropped = enqueue_playback_samples(&mut queue, &src[fed..end], MAX_PLAYBACK_QUEUE_SAMPLES);
+                    assert_eq!(dropped, 0, "hw_rate={hw_rate}: 20 s reply must fit within queue cap");
+                    fed = end;
+                }
+                let _ = pop_playback_batch(
+                    &mut queue,
+                    0,
+                    &mut seen_flush,
+                    pending_out.len(),
+                    target,
+                    hw_rate,
+                    4096,
+                    &mut scratch,
+                );
+                if !scratch.is_empty() {
+                    resampled.clear();
+                    resampler.process(&scratch, &mut resampled);
+                    push_render_pending(&mut pending_out, &resampled);
+                    max_pending_seen = max_pending_seen.max(pending_out.len());
+                }
+                let take = tick_frames.min(pending_out.len());
+                for _ in 0..take {
+                    if let Some(s) = pending_out.pop_front() {
+                        played.push(s);
+                    }
+                }
+            }
+
+            let expected_out = ((total_in as u64 * hw_rate as u64) / TARGET_SAMPLE_RATE as u64) as usize;
+            assert!(
+                played.len().abs_diff(expected_out) <= 16,
+                "hw_rate={hw_rate}: expected ~{expected_out} continuous output samples (zero dropped), got {}",
+                played.len()
+            );
+            assert!(
+                max_pending_seen <= target + 16,
+                "hw_rate={hw_rate}: staging depth stayed bounded (got {max_pending_seen}, target {target})"
+            );
+            let max_jump = played.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+            assert!(
+                max_jump < 0.08,
+                "hw_rate={hw_rate}: playback waveform had sharp playhead discontinuity (buzzing): max_jump={max_jump:.4}"
+            );
+        }
+    }
+
+    #[test]
+    fn pcm16_stream_carries_odd_trailing_byte_across_chunks() {
+        let samples: [i16; 4] = [1000, -16384, 24576, -500];
+        let mut raw = Vec::new();
+        for s in samples {
+            raw.extend_from_slice(&s.to_le_bytes());
+        }
+        let mut expected = Vec::new();
+        pcm16_mono_to_f32(&raw, &mut expected);
+
+        let mut carry = None;
+        let mut streamed = Vec::new();
+        // Split at odd boundaries: [0..3], [3..4], [4..7], [7..8]
+        pcm16_mono_stream_to_f32(&raw[0..3], &mut carry, &mut streamed);
+        assert!(carry.is_some());
+        pcm16_mono_stream_to_f32(&raw[3..4], &mut carry, &mut streamed);
+        assert!(carry.is_none());
+        pcm16_mono_stream_to_f32(&raw[4..7], &mut carry, &mut streamed);
+        assert!(carry.is_some());
+        pcm16_mono_stream_to_f32(&raw[7..8], &mut carry, &mut streamed);
+        assert!(carry.is_none());
+        assert_eq!(streamed, expected);
     }
 
     #[test]

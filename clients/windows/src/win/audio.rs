@@ -49,9 +49,10 @@ use windows::core::{GUID, Interface, PCWSTR, PWSTR, Result as WinResult, impleme
 const SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x0000_0003_0000_0010_8000_00aa_0038_9b71);
 
 use crate::audio::{
-    AudioDeviceInfo, HighPassFilter, LinearResampler, LocalAec, Pcm20msPacketizer, PcmPacketizer, SampleFormat,
-    StreamFormat, TARGET_SAMPLE_RATE, match_device, max_render_pending_samples, mix_to_mono_f32, pcm16_mono_to_f32,
-    pop_playback_batch, push_render_pending, write_mono_f32_to_output,
+    AudioDeviceInfo, HighPassFilter, LinearResampler, LocalAec, MAX_PLAYBACK_QUEUE_SAMPLES, Pcm20msPacketizer,
+    PcmPacketizer, SampleFormat, StreamFormat, TARGET_SAMPLE_RATE, enqueue_playback_samples, match_device,
+    max_render_pending_samples, mix_to_mono_f32, pcm16_mono_stream_to_f32, pop_playback_batch, push_render_pending,
+    write_mono_f32_to_output,
 };
 
 /// Callback invoked for each legacy 24 kHz mono PCM16 wire packet (2732-char base64)
@@ -1438,8 +1439,6 @@ unsafe fn open_render_stream(enumerator: &IMMDeviceEnumerator, ready_event: HAND
     })
 }
 
-/// Cap queued downlink audio at 8 seconds @ 24 kHz mono to bound memory.
-const MAX_PLAYBACK_QUEUE_SAMPLES: usize = TARGET_SAMPLE_RATE as usize * 8;
 /// Release idle WASAPI render endpoint after 2 seconds of silence.
 const RENDER_IDLE_CLOSE: Duration = Duration::from_secs(2);
 
@@ -1463,8 +1462,16 @@ fn emergency_invalidates_pending_mic_start_without_opening_devices() {
 
 struct PlaybackState {
     queue: VecDeque<f32>,
+    odd_byte: Option<u8>,
     flush_epoch: u64,
     stopped: bool,
+}
+
+/// Numeric-only playback diagnostics (never stores speech content).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PlaybackDiag {
+    pub overflow_dropped_samples: u64,
+    pub render_underruns: u64,
 }
 
 /// In-process native Windows WASAPI streaming playback thread for downlink
@@ -1480,6 +1487,8 @@ struct PlaybackState {
 pub struct NativeVoicePlayer {
     state: Arc<(Mutex<PlaybackState>, Condvar)>,
     wake_event: Arc<EventHandle>,
+    overflow_dropped_samples: Arc<AtomicU64>,
+    render_underruns: Arc<AtomicU64>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -1494,6 +1503,7 @@ impl NativeVoicePlayer {
         let state = Arc::new((
             Mutex::new(PlaybackState {
                 queue: VecDeque::with_capacity(TARGET_SAMPLE_RATE as usize),
+                odd_byte: None,
                 flush_epoch: 0,
                 stopped: false,
             }),
@@ -1501,44 +1511,59 @@ impl NativeVoicePlayer {
         ));
         let wake_event = Arc::new(EventHandle::create(false).expect("wasapi: create playback wake event"));
         let render_dirty = Arc::new(AtomicBool::new(false));
+        let overflow_dropped_samples = Arc::new(AtomicU64::new(0));
+        let render_underruns = Arc::new(AtomicU64::new(0));
         let st_worker = Arc::clone(&state);
         let wake_worker = Arc::clone(&wake_event);
         let dirty_worker = Arc::clone(&render_dirty);
+        let underruns_worker = Arc::clone(&render_underruns);
         let handle = thread::Builder::new()
             .name("stardive-wasapi-render".into())
-            .spawn(move || run_render_worker(st_worker, wake_worker, dirty_worker))
+            .spawn(move || run_render_worker(st_worker, wake_worker, dirty_worker, underruns_worker))
             .ok();
         Self {
             state,
             wake_event,
+            overflow_dropped_samples,
+            render_underruns,
             worker: Mutex::new(handle),
         }
     }
 
     /// Enqueue a 24 kHz mono PCM16LE chunk for immediate streaming playback.
     pub fn push_pcm16(&self, pcm: &[u8]) {
-        if pcm.len() < 2 {
+        if pcm.is_empty() {
             return;
         }
-        let mut mono = Vec::with_capacity(pcm.len() / 2);
-        pcm16_mono_to_f32(pcm, &mut mono);
-        if mono.is_empty() {
-            return;
-        }
+        let mut mono = Vec::with_capacity(pcm.len() / 2 + 1);
         let (lock, cv) = &*self.state;
+        let mut queued_any = false;
         if let Ok(mut guard) = lock.lock() {
             if guard.stopped || super::interrupt::check().is_err() {
                 return;
             }
-            for s in mono {
-                if guard.queue.len() >= MAX_PLAYBACK_QUEUE_SAMPLES {
-                    guard.queue.pop_front();
+            pcm16_mono_stream_to_f32(pcm, &mut guard.odd_byte, &mut mono);
+            if !mono.is_empty() {
+                let dropped = enqueue_playback_samples(&mut guard.queue, &mono, MAX_PLAYBACK_QUEUE_SAMPLES);
+                if dropped > 0 {
+                    self.overflow_dropped_samples
+                        .fetch_add(dropped as u64, Ordering::Relaxed);
                 }
-                guard.queue.push_back(s);
+                queued_any = true;
+                cv.notify_all();
             }
-            cv.notify_all();
         }
-        self.wake_event.signal();
+        if queued_any {
+            self.wake_event.signal();
+        }
+    }
+
+    /// Read and reset numeric playback anomaly counters (overflow drops & render underruns).
+    pub fn take_diag(&self) -> PlaybackDiag {
+        PlaybackDiag {
+            overflow_dropped_samples: self.overflow_dropped_samples.swap(0, Ordering::Relaxed),
+            render_underruns: self.render_underruns.swap(0, Ordering::Relaxed),
+        }
     }
 
     /// Immediately clear queued samples and reset the WASAPI hardware buffer
@@ -1550,6 +1575,7 @@ impl NativeVoicePlayer {
                 *s = 0.0;
             }
             guard.queue.clear();
+            guard.odd_byte = None;
             guard.flush_epoch = guard.flush_epoch.wrapping_add(1);
             cv.notify_all();
         }
@@ -1570,6 +1596,7 @@ impl NativeVoicePlayer {
                 *s = 0.0;
             }
             guard.queue.clear();
+            guard.odd_byte = None;
             cv.notify_all();
         }
         self.wake_event.signal();
@@ -1618,6 +1645,7 @@ fn run_render_worker(
     state: Arc<(Mutex<PlaybackState>, Condvar)>,
     wake_event: Arc<EventHandle>,
     render_dirty: Arc<AtomicBool>,
+    render_underruns: Arc<AtomicU64>,
 ) {
     let _com = ComGuard::init();
     let enumerator: Option<IMMDeviceEnumerator> =
@@ -1640,14 +1668,16 @@ fn run_render_worker(
 
     let mut current: Option<OpenedRender> = None;
     let mut resampler = LinearResampler::new(TARGET_SAMPLE_RATE, TARGET_SAMPLE_RATE);
-    let mut pending_out: VecDeque<f32> = VecDeque::with_capacity(48_000);
-    let mut in_scratch: Vec<f32> = Vec::with_capacity(2048);
-    let mut resampled: Vec<f32> = Vec::with_capacity(4096);
+    let mut pending_out: VecDeque<f32> = VecDeque::with_capacity(28_000);
+    let mut in_scratch: Vec<f32> = Vec::with_capacity(4096);
+    let mut resampled: Vec<f32> = Vec::with_capacity(8192);
     let mut write_mono: Vec<f32> = Vec::with_capacity(4096);
     let mut seen_flush = 0u64;
     let mut idle_since: Option<std::time::Instant> = None;
+    let mut had_active_write = false;
 
-    let close_stream = |cur: &mut Option<OpenedRender>| {
+    let close_stream = |cur: &mut Option<OpenedRender>, active_write: &mut bool| {
+        *active_write = false;
         if let Some(old) = cur.take() {
             unsafe {
                 let _ = old.client.Stop();
@@ -1657,11 +1687,10 @@ fn run_render_worker(
     };
 
     loop {
-        let pending_out_cap = current.as_ref().map_or(MAX_PLAYBACK_QUEUE_SAMPLES, |s| {
-            max_render_pending_samples(s.format.sample_rate)
-        });
+        let hw_rate = current.as_ref().map_or(TARGET_SAMPLE_RATE, |s| s.format.sample_rate);
+        let pending_out_target = max_render_pending_samples(hw_rate);
 
-        // 1. Check stop / flush / drain incoming 24 kHz samples.
+        // 1. Check stop / flush / drain incoming 24 kHz samples paced to staging headroom.
         let (stopped, flushed, has_more) = {
             let (lock, cv) = &*state;
             let mut guard = match lock.lock() {
@@ -1676,14 +1705,16 @@ fn run_render_worker(
                 (true, false, false)
             } else {
                 // `pop_playback_batch` leaves post-flush samples intact in `guard.queue`
-                // and pauses draining when `pending_out` reaches its 8 s hardware cap.
+                // and paces pulls to the free staging space so `pending_out` never drops
+                // samples at the active playhead.
                 let st = &mut *guard;
                 let flushed = pop_playback_batch(
                     &mut st.queue,
                     st.flush_epoch,
                     &mut seen_flush,
                     pending_out.len(),
-                    pending_out_cap,
+                    pending_out_target,
+                    hw_rate,
                     4096,
                     &mut in_scratch,
                 );
@@ -1700,6 +1731,7 @@ fn run_render_worker(
             // post-flush samples already sitting in `guard.queue`.
             pending_out.clear();
             in_scratch.clear();
+            had_active_write = false;
             if let Some(ref stream) = current {
                 resampler.reset(TARGET_SAMPLE_RATE);
                 unsafe {
@@ -1713,7 +1745,7 @@ fn run_render_worker(
         }
 
         if render_dirty.swap(false, Ordering::AcqRel) {
-            close_stream(&mut current);
+            close_stream(&mut current, &mut had_active_write);
             pending_out.clear();
         }
 
@@ -1725,6 +1757,7 @@ fn run_render_worker(
                         resampler = LinearResampler::new(TARGET_SAMPLE_RATE, opened.format.sample_rate);
                         current = Some(opened);
                         idle_since = None;
+                        had_active_write = false;
                     }
                     Err(_) => {
                         in_scratch.clear();
@@ -1744,10 +1777,7 @@ fn run_render_worker(
             idle_since = None;
             resampled.clear();
             resampler.process(&in_scratch, &mut resampled);
-            let cap = current.as_ref().map_or(MAX_PLAYBACK_QUEUE_SAMPLES, |s| {
-                max_render_pending_samples(s.format.sample_rate)
-            });
-            push_render_pending(&mut pending_out, &resampled, cap);
+            push_render_pending(&mut pending_out, &resampled);
         }
 
         let Some(ref stream) = current else {
@@ -1769,6 +1799,9 @@ fn run_render_worker(
 
         let avail = stream.buffer_frames.saturating_sub(padding) as usize;
         if avail > 0 && !pending_out.is_empty() {
+            if had_active_write && padding == 0 && idle_since.is_none() {
+                render_underruns.fetch_add(1, Ordering::Relaxed);
+            }
             idle_since = None;
             let frames = avail.min(pending_out.len());
             write_mono.clear();
@@ -1793,6 +1826,8 @@ fn run_render_worker(
                         if e.code() == AUDCLNT_E_DEVICE_INVALIDATED {
                             render_dirty.store(true, Ordering::Release);
                         }
+                    } else {
+                        had_active_write = true;
                     }
                 }
                 Ok(_) => {}
@@ -1811,7 +1846,7 @@ fn run_render_worker(
         if pending_out.is_empty() && !has_more {
             let started_idle = idle_since.get_or_insert_with(std::time::Instant::now);
             if padding == 0 && started_idle.elapsed() >= RENDER_IDLE_CLOSE {
-                close_stream(&mut current);
+                close_stream(&mut current, &mut had_active_write);
                 idle_since = None;
                 continue;
             }
@@ -1826,7 +1861,7 @@ fn run_render_worker(
         }
     }
 
-    close_stream(&mut current);
+    close_stream(&mut current, &mut had_active_write);
     pending_out.clear();
     if let (Some(en), Some(n)) = (enumerator, notifier) {
         unsafe {

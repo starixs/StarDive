@@ -486,3 +486,57 @@ def test_dual_channel_privacy_redacts_typed_text_and_trace_allowlist():
         assert f"voice_src={src}" in line
         assert "in_tok=760" in line
         assert "out_tok=42" in line
+
+
+def test_dual_channel_carries_odd_pcm_byte_across_audio_deltas():
+    class _OddChunkVoiceSocket(_FakeVoiceSocket):
+        async def _emit_response(self, seq: int, prompt: str) -> None:
+            out_id = f"a_{seq}"
+            self._incoming.put_nowait(json.dumps({"type": "response.output_item.added", "item": {"id": out_id}}))
+            # Split 6 bytes (3 PCM16 samples) across two odd-length deltas (3 + 3 bytes).
+            for chunk in (b"\x10\x20\x30", b"\x40\x50\x60"):
+                self._incoming.put_nowait(
+                    json.dumps(
+                        {
+                            "type": "response.audio.delta",
+                            "delta": base64.b64encode(chunk).decode("ascii"),
+                        }
+                    )
+                )
+            self._incoming.put_nowait(
+                json.dumps(
+                    {
+                        "type": "response.done",
+                        "response": {
+                            "status": "completed",
+                            "output": [{"id": out_id}],
+                            "usage": {
+                                "input_tokens": 760,
+                                "output_tokens": 12,
+                                "input_tokens_details": {"text_tokens": 760, "cached_tokens": 0},
+                                "output_tokens_details": {"text_tokens": 2, "audio_tokens": 10},
+                            },
+                        },
+                    }
+                )
+            )
+
+    async def run():
+        fake_ws = _OddChunkVoiceSocket()
+        emitted: list[bytes] = []
+
+        async def _emit(pcm: bytes) -> None:
+            emitted.append(pcm)
+
+        vc = QwenVoiceChannel(ws_factory=lambda: asyncio.sleep(0, result=fake_ws), on_audio_delta=_emit)
+        await vc.prewarm()
+        vc.begin_turn(1, goal_hint="测试")
+        vc.speak_reply(1, "测试内容", kind="qa", is_action_task=False)
+        await vc.wait_idle(timeout=3.0)
+        await vc.close()
+
+        assert emitted, "expected aligned PCM chunks"
+        assert all(len(c) % 2 == 0 for c in emitted), f"odd-length PCM chunk emitted: {[len(c) for c in emitted]}"
+        assert b"".join(emitted) == b"\x10\x20\x30\x40\x50\x60"
+
+    asyncio.run(run())

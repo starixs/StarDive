@@ -453,6 +453,7 @@ class QwenVoiceChannel:
         first_audio_ms: float | None = None
         frames = 0
         audio_bytes = 0
+        pcm_carry = b""
         spoken_parts: list[str] = []
         in_tok = 0
         out_tok = 0
@@ -511,6 +512,12 @@ class QwenVoiceChannel:
                         b64 = ev.get("delta") or ""
                         if b64:
                             pcm = base64.b64decode(b64)
+                            if pcm_carry:
+                                pcm = pcm_carry + pcm
+                                pcm_carry = b""
+                            if len(pcm) & 1:
+                                pcm_carry = pcm[-1:]
+                                pcm = pcm[:-1]
                             if pcm:
                                 if first_audio_ms is None:
                                     first_audio_ms = (time.monotonic() - t0) * 1000.0
