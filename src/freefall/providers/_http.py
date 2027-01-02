@@ -501,8 +501,12 @@ class _StreamEnd:
                 raise ProviderError(f"invalid event before {self.field}")
             return
         chat = self.field == "finish_reason"
-        for part in event.get("choices" if chat else "candidates") or ():
-            # We request one result. A different candidate cannot finish it.
+        parts = event.get("choices" if chat else "candidates", [])
+        # A usage-only event can be empty. Two candidates may both omit
+        # their index and must not be joined into one streamed answer.
+        if not isinstance(parts, list) or len(parts) > 1:
+            raise ProviderError(f"invalid candidate list for {self.field}")
+        for part in parts:
             if not isinstance(part, dict):
                 raise ProviderError(f"invalid candidate for {self.field}")
             index = part.get("index", 0)

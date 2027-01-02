@@ -155,6 +155,62 @@ def test_another_request_cannot_finish_a_cut_stream(monkeypatch, name):
 
 
 @pytest.mark.parametrize("name", CHAT)
+def test_stream_boundary_ignores_bytes_after_done(monkeypatch, name):
+    async def go():
+        body = event(name, "first") + b"data: [DONE]\n\n" + event(name, "late", "stop")
+        async with responses(monkeypatch, body):
+            assert "".join([s async for s in adapter(name).stream(MESSAGES)]) == "first"
+
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("name", TEXT)
+@pytest.mark.parametrize("explicit_index", [False, True])
+def test_stream_boundary_single_candidate_per_event(monkeypatch, name, explicit_index):
+    async def go():
+        key = "choices" if name in CHAT else "candidates"
+        end = "stop" if name in CHAT else "STOP"
+        parts = []
+        for i in range(2):
+            part = json.loads(event(name, f"answer{i}", end if i else None).removeprefix(b"data: "))[key][0]
+            if not explicit_index:
+                part.pop("index")
+            parts.append(part)
+        async with responses(monkeypatch, data({key: parts})):
+            with pytest.raises(ProviderError, match="candidate"):
+                await anext(adapter(name).stream(MESSAGES))
+
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("name", TEXT)
+def test_stream_boundary_malformed_candidate_collection(monkeypatch, name):
+    async def go():
+        key = "choices" if name in CHAT else "candidates"
+        async with responses(monkeypatch, data({key: 1})):
+            with pytest.raises(ProviderError, match="candidate"):
+                await anext(adapter(name).stream(MESSAGES))
+
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("name", CHAT)
+def test_usage_footer_before_stream_boundary_stays_valid(monkeypatch, name):
+    async def go():
+        body = (
+            event(name, "first", "stop")
+            + data({"choices": [], "usage": {"completion_tokens": 3}})
+            + b"data: [DONE]\n\n"
+        )
+        provider = adapter(name)
+        async with responses(monkeypatch, body):
+            assert "".join([s async for s in provider.stream(MESSAGES)]) == "first"
+            assert provider.timing.output_tokens == 3
+
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize("name", CHAT)
 def test_max_tokens_is_an_output_limit(monkeypatch, name):
     provider = adapter(name)
 
