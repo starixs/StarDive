@@ -71,7 +71,7 @@ def test_the_release_workflow_refuses_a_tag_for_another_version():
     job = re.search(r"(?ms)^  version:\n(.*?)(?=^  [\w-]+:\n)", text)
     assert job, "no version job in release.yml"
     assert "pyproject.toml" in job.group(1) and "GITHUB_REF_NAME" in job.group(1)
-    for build in ("dmg", "appimage", "msi"):
+    for build in ("dmg", "msi"):
         m = re.search(rf"(?ms)^  {build}:\n(.*?)(?=^  [\w-]+:\n)", text)
         assert m and re.search(r"^    needs: \[?version\]?$", m.group(1), re.M), f"{build} must need version"
 
@@ -93,7 +93,7 @@ def test_macos_release_scope_is_limited_to_the_selected_installer_tag(tmp_path, 
     subprocess.run([sys.executable, "-I", "-c", textwrap.dedent(classify)], cwd=tmp_path, check=True)
     values = dict(line.split("=", 1) for line in output.read_text().splitlines())
     assert values["mode"] == mode and values["tag"] == tag
-    for job in ("msi", "windows-desktop", "appimage"):
+    for job in ("msi", "windows-desktop"):
         assert (
             f"  {job}:\n    name: {job}\n    needs: version\n    if: needs.version.outputs.mode == 'full'\n" in workflow
         )

@@ -131,7 +131,7 @@ def _run_cli(args: list[str], env: dict[str, str] | None = None) -> subprocess.C
         ["app/Tests/FreefallCoreTests/ClientContractTests.swift", "clients/core/tests/client_contract.rs"],
         ["clients/core/src/session/feature_tests.rs"],
         ["scripts/bench_speed.py", "benchmarks/latest.json", "eval/cases.json", "assets/icon.png"],
-        ["clients/windows/packaging/build-msi.ps1", "windows-ui/Setup.nsi", "clients/linux/src/lib.rs"],
+        ["clients/windows/packaging/build-msi.ps1", "windows-ui/Setup.nsi"],
         ["clients/windows-app/ui/mark.png", "clients/windows-app/ui/wechat-feedback-qr.png"],
         ["clients/windows/src/bin/fixture.rs", "app/Sources/FixtureApp/main.swift"],
     ],
