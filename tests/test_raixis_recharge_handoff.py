@@ -165,6 +165,12 @@ def test_windows_bridge_recharge_opens_handoff_url_and_rejects_untrusted_host(mo
     assert opened == []
 
     monkeypatch.setenv("STARDIVE_EDITION", "official")
+    with monkeypatch.context() as legacy:
+        legacy.delattr(raixis_auth, "request_recharge_url")
+        assert bridge.run({"op": "recharge"}) == {}
+        assert opened == [raixis_auth.RECHARGE_URL]
+    opened.clear()
+
     assert bridge.run({"op": "recharge"}) == {}
     assert opened[-1] == handoff
 

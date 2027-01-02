@@ -222,6 +222,52 @@ private func raixisTestState(
 }
 
 @MainActor
+@Test(arguments: ["duringCancel", "signedOut", "reopened"])
+func cancelledRechargeCannotOpenAPageOrClearTheNextRequest(_ when: String) throws {
+    let suite = "com.starixs.StarDive.recharge-cancel.\(UUID().uuidString)"
+    let (state, store) = raixisTestState(suite: suite)
+    defer { store.removePersistentDomain(forName: suite) }
+    state.brainIsRunning = { false }
+    state.dismissIsland = {}
+    state.raixisStatus = .signedIn(.init(email: "", displayName: "Sample", credits: 0))
+    let fallback = RaixisAccount.defaultRechargeURL(testGateway: false)
+    var opened: [URL] = []
+    state.openExternalURL = { opened.append($0); return true }
+    var requests: [(Int32?, Data, Data, Bool) -> Void] = []
+    var cancelled = 0
+    state.runRaixisCLI = { args, _, done in
+        if args.first == "logout" {
+            done(0, Data(#"{"ok":true,"logged_out":true}"#.utf8), Data(), false)
+            return {}
+        }
+        #expect(args.first == "recharge-url")
+        requests.append(done)
+        return {
+            cancelled += 1
+            if when == "duringCancel" { done(1, Data(), Data(), false) }
+        }
+    }
+
+    state.openRaixisRecharge(fallback: fallback)
+    let late = try #require(requests.first)
+    state.signOutRaixis()
+    #expect(cancelled == 1 && state.raixisStatus == .signedOut && !state.openingRaixisRecharge)
+    if when == "reopened" {
+        state.raixisStatus = .signedIn(.init(email: "", displayName: "Sample", credits: 0))
+        state.openRaixisRecharge(fallback: fallback)
+    }
+    if when != "duringCancel" { late(1, Data(), Data(), false) }
+    #expect(opened.isEmpty)
+    #expect(state.openingRaixisRecharge == (when == "reopened"))
+    if when == "reopened" {
+        state.openRaixisRecharge(fallback: fallback)
+        try #require(requests.count == 2)
+        requests[1](nil, Data(), Data(), true)
+        #expect(opened == [fallback] && !state.openingRaixisRecharge)
+    }
+}
+
+@MainActor
 @Test func raixisRefreshAndSignOutBehavior() {
     let (state, store) = raixisTestState(suite: "com.starixs.StarDive.raixis-signout")
     defer { store.removePersistentDomain(forName: "com.starixs.StarDive.raixis-signout") }

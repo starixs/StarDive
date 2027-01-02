@@ -917,7 +917,9 @@ def run(req, extra=b""):
         # Do not accept a URL from the WebView. Request a short-lived single-use
         # handoff URL from Raixis (with silent fallback to the standard recharge page)
         # and enforce the HTTPS Raixis host restriction before opening the browser.
-        url = raixis_auth.request_recharge_url()
+        # A compatible Python update can predate the bridge's new helper.
+        request_url = getattr(raixis_auth, "request_recharge_url", None)
+        url = request_url() if request_url is not None else raixis_auth.RECHARGE_URL
         if not isinstance(url, str) or not re.fullmatch(
             r"https://(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)*raixis\.com(?:\:443)?(?:/[^\s\\]*)?", url, re.I | re.ASCII
         ):
