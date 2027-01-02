@@ -77,6 +77,28 @@ def test_audio_only_model_context():
     assert all(value not in snapshot for value in (case.case_id, case.utterance, case.title))
 
 
+@pytest.mark.parametrize("calibrate", [False, True])
+def test_eval_reports_calibration_per_model(tmp_path, monkeypatch, calibrate):
+    class GalleryProbe(Probe):
+        async def stream_turn(self, **kwargs):
+            # A06: just outside photo 3. Only the configured snap reaches it.
+            yield "click 670 460\ndone ok\n"
+
+    labels = ("C_deepseek_flash_asr", "unprofiled")
+    monkeypatch.setattr(runner, "build_orthogonal_adapters", lambda _: [(k, GalleryProbe()) for k in labels])
+    monkeypatch.setattr(runner, "synthesize_mandarin_pcm", lambda _: bytes(640))
+    monkeypatch.delenv("STARDIVE_AUDIO_CACHE", raising=False)
+    out = tmp_path / "report.json"
+    args = ["eval", "--allow-paid", "--suite", "betatest", "--out", str(out)]
+    if calibrate:
+        args.append("--calibrate")
+    assert cli.main(args) == 0
+    report = json.loads(out.read_text(encoding="utf-8"))
+    expected = {labels[0]: calibrate, labels[1]: False}
+    assert {s["adapter"]: s["calibrated"] for s in report["summaries"]} == expected
+    assert {r["adapter"]: r["passed"] for r in report["cases"] if r["case_id"] == "BETA_A06_CORRECTION"} == expected
+
+
 def test_wav_dir_delivers_full_selected_pcm_to_model(tmp_path, probe):
     clips = []
     for i, case in enumerate(build_eval_cases("betatest")):

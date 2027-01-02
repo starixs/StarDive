@@ -236,6 +236,7 @@ async def run_eval_cli(args) -> int:
 
     for label, adapter in adapters:
         print(f"\n================ {label} ({adapter.arch} / {adapter.model}) ================")
+        calibration = cal_map.get(label)
         rows: list[dict[str, Any]] = []
         try:
             for c in cases:
@@ -244,7 +245,7 @@ async def run_eval_cli(args) -> int:
                     adapter,
                     c,
                     audio_map[c.case_id],
-                    calibration=cal_map.get(label),
+                    calibration=calibration,
                     synthetic=source == "synthetic",
                 )
                 rows.append(row)
@@ -273,7 +274,7 @@ async def run_eval_cli(args) -> int:
             "adapter_name": adapter.name,
             "arch": adapter.arch,
             "model": adapter.model,
-            "calibrated": bool(args.calibrate),
+            "calibrated": calibration is not None,
             "passed": passed_n,
             "total": len(rows),
             "pass_rate": round(passed_n / max(1, len(rows)), 3),
