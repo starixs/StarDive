@@ -585,6 +585,66 @@ def test_pointer_geometry_has_no_grace_period(size, meta):
         s.tasks.close()
 
 
+@pytest.mark.parametrize(
+    "change,expected",
+    [
+        ("same", None),
+        ("job", "stopped_before_send"),
+        ("voice_job", "stopped_before_send"),
+        ("voice", "stopped_before_send"),
+        ("pixels", "stale_target"),
+        ("display", "stale_target"),
+    ],
+)
+def test_windows_click_rechecks_job_and_frame_after_waiting_for_speech(change, expected):
+    async def run():
+        s = Session(Config(provider="fake", decider="fake"), ws=AsyncMock())
+        s.owner, s.platform, s.mode = True, "windows", "drive"
+        s.owner_proof = "verified"
+        s.modes, s.cmd_id = {"drive"}, "c_1"
+        s.request = AsyncMock(return_value={"ok": True})
+        waiting, resume = asyncio.Event(), asyncio.Event()
+
+        async def wait_for_speech():
+            waiting.set()
+            await resume.wait()
+
+        try:
+            s.media(frame(17))
+            original = s.ring.newest()
+            original.meta.update(display=7, scale=2)
+            s.live = SimpleNamespace(holding_input=lambda: not resume.is_set(), wait_for_speech=wait_for_speech)
+            click = WireSink(s).execute(parse_line("click 20 20"), original)
+            task = asyncio.create_task(click)
+            s.job = s.live.job = task
+            await asyncio.wait_for(waiting.wait(), 3)
+            s.request.assert_not_called()
+            if change == "job":
+                s.job = asyncio.current_task()
+            elif change == "voice_job":
+                s.live.job = asyncio.current_task()
+            elif change == "voice":
+                s.live = None
+            elif change in ("pixels", "display"):
+                s.media(frame(18, "red" if change == "pixels" else "white"))
+                s.ring.newest().meta.update(display=8 if change == "display" else 7, scale=2)
+            resume.set()
+            result = await task
+            assert result.error == expected
+            if expected is None:
+                s.request.assert_awaited_once()
+                (item,) = s.request.await_args.kwargs["cmds"]
+                assert (item["frame_seq"], item["target"]["display"], item["line"]) == (17, 7, "click 20 20")
+            else:
+                s.request.assert_not_called()
+        finally:
+            resume.set()
+            s.live = s.job = None
+            await s.close()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("pending", [17, 18])
 @pytest.mark.parametrize("outcome", ["same", "moved", "missing", "superseded"])
 def test_pointer_waits_for_matching_frame_metadata(pending, outcome):
