@@ -44,6 +44,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var shortcutActivationObserver: NSObjectProtocol?
     private var guideCloseObserver: NSObjectProtocol?
     private var indicatorObserver: AnyCancellable?
+    private var islandPhaseObserver: AnyCancellable?
+    private var lastIslandPhase: IslandPhase = .hidden
     private var sleepLockMonitor: SystemSleepLockMonitor?
     /// Built-in updates (design: src/freefall/update.py): nothing is asked until the user clicks
     /// tr("检查更新…", "Check for Updates…") or turns on the daily check.
@@ -150,6 +152,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         _ = islandPanel
         _ = pinnedSurfaces
+        islandPhaseObserver = island.$phase.sink { [weak self] next in
+            guard let self else { return }
+            let wasHidden = self.lastIslandPhase == .hidden || self.lastIslandPhase == .invitation
+            self.lastIslandPhase = next
+            let isOpened = next != .hidden && next != .invitation
+            if wasHidden && isOpened {
+                DispatchQueue.main.async { [weak self] in
+                    self?.updates?.islandOpened()
+                }
+            }
+        }
         state.overlay.islandMode = true
         state.overlay.model.visible = state.showBuddy
         state.overlay.model.followPointer = state.followCursor
@@ -301,16 +314,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !state.onboarded {
             show("onboarding")
         } else {
+            if updates?.focusActiveAlert() == true { return false }
             // AppKit may finish activation *after* this callback. Yield only
             // while we still own focus. Never pull it back from a third app.
             DispatchQueue.main.async { [weak self] in
                 guard sender.isActive, NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid(),
                       let previous = self?.previousApplication, previous.processIdentifier != getpid(),
-                      !previous.isTerminated, sender.modalWindow == nil else { return }
+                      !previous.isTerminated, sender.modalWindow == nil,
+                      self?.updates?.activeAlertWindow?.isVisible != true else { return }
                 sender.yieldActivation(to: previous)
                 previous.activate()
             }
             island.invite()
+            DispatchQueue.main.async { [weak self] in
+                self?.updates?.islandOpened()
+            }
         }
         return false
     }

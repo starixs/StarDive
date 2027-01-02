@@ -53,7 +53,7 @@
 .historySteps ol{margin:6px 0 0 18px;padding:0;display:grid;gap:3px}
 [hidden]{display:none!important}
 /* Theme.swift / Theme.Palette, default .paper variant. Keep the floating windows independent. */
-#settings,#answer{
+#settings,#answer,#updateWindow{
   --paper:#ffffff; --sunken:#f5f6f8; --card:#ffffff; --tray:#e8ebf1; --quiet:#eceef2;
   --ink:#111318; --note:#525866; --muted:#6b7280; --line:#e7e9ee; --strong:#d2d6df;
   --brand:#0066ff; --accent:#0055d4; --wash:#ebf3ff; --shadow-paper:rgb(17 19 24 / 6%);
@@ -63,7 +63,7 @@
   display:flex;height:100vh;overflow:hidden
 }
 @media(prefers-color-scheme:dark){
-  #settings,#answer{
+  #settings,#answer,#updateWindow{
     --paper:#16181d; --sunken:#1e2128; --card:#2b303b; --tray:#12141a; --quiet:#252932;
     --ink:#f5f6fa; --note:#b4bac6; --muted:#8c93a3; --line:#2a2e38; --strong:#3d4352;
     --brand:#0d62e6; --accent:#6ba6ff; --wash:#152b4d; --shadow-paper:rgb(0 0 0 / 24%);
@@ -242,15 +242,16 @@ kbd{border:1px solid var(--strong);border-radius:5px;padding:4px 7px;color:var(-
 .feedbackModalQrBox{padding:14px;border-radius:14px;border:1px solid var(--line);background:#ffffff;box-shadow:0 4px 16px var(--shadow-paper)}
 .feedbackModalQrBox img{width:220px;height:220px;display:block;border-radius:4px;object-fit:contain}
 .feedbackModalCaption{margin-top:12px;font-size:13px;color:var(--note);font-weight:500}
-.modalCard.updateModalCard{width:min(440px,100%)}
-.updateModalHead{display:inline-flex;align-items:center;gap:8px}
-.updateModalHead img{width:20px;height:20px;border-radius:5px}
-.updateModalHead strong{font-size:15px;color:var(--ink)}
-.updateModalBody{display:flex;flex-direction:column;gap:10px;padding:14px 0}
+#updateWindow{flex-direction:column;padding:18px 20px 16px}
+.updateWindowTop{display:flex;align-items:center;gap:10px;padding-bottom:12px;border-bottom:1px solid var(--line)}
+.updateWindowTop img{width:24px;height:24px;border-radius:6px;flex:none}
+.updateWindowTop strong{font-size:15px;font-weight:600;color:var(--ink);line-height:1.35}
+.updateWindowBody{flex:1;min-height:0;overflow-y:auto;display:flex;flex-direction:column;gap:9px;padding:13px 0}
 .updateModalMeta{margin:0;font-size:13px;font-weight:500;color:var(--ink)}
 .updateModalDesc{margin:0;font-size:13px;line-height:1.55;color:var(--note)}
 .updateModalStatus{margin:0;font-size:12.5px;line-height:1.5;color:var(--accent)}
-.updateModalFoot{justify-content:space-between;align-items:center}
+#updateWindow .progressRow{margin-top:2px}
+.updateWindowFoot{display:flex;justify-content:space-between;align-items:center;gap:8px;padding-top:12px;border-top:1px solid var(--line);flex-wrap:wrap}
 .updateModalActions{display:inline-flex;align-items:center;gap:8px;margin-left:auto}
 .mono{font-family:Consolas,monospace;font-size:12px;color:var(--note)}
 .progressRow{display:flex;align-items:center;gap:10px;margin-top:10px;font-size:12px;color:var(--note)}

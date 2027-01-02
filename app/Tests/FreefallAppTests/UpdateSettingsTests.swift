@@ -747,3 +747,111 @@ private func sampleUpdateOffer(version: String = "0.3.0", current: String = "0.2
     #expect(!panel.animatingIndeterminate)
     #expect(panel.indicator.doubleValue == 45)
 }
+
+@MainActor
+@Test func idleHandsFreeListeningAllowsAutomaticUpdatePromptWhileBlockingInstall() throws {
+    let suite = "com.starixs.StarDive.update-idle-live-prompt-tests"
+    let (state, u) = try #require(restingUpdate(suite))
+    defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+    state.onboarded = true
+    u.isOnboardingActive = { false }
+
+    var prompts: [(title: String, safeDefault: Int?)] = []
+    u.alertRunner = { title, _, _, safeDefault in
+        prompts.append((title, safeDefault))
+        return .alertSecondButtonReturn
+    }
+
+    // Idle hands-free listening (Agent Island open in live standby, no active task):
+    // install/restart gate still treats the open call as busy, but automatic update prompt IS allowed.
+    state.status = .connected
+    state.label = .listening
+    state.live = true
+    #expect(u.taskRunning)
+    #expect(!u.promptBusy)
+
+    let offer = sampleUpdateOffer(version: "0.3.0", current: "0.2.0")
+    u.handle(.available(offer), trigger: .launch)
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1))
+    #expect(prompts.count == 1)
+    #expect(prompts[0].safeDefault == 1)
+
+    // Real active work (single-shot recording, working task, confirmation) MUST still block promptBusy.
+    state.listening = true
+    #expect(u.promptBusy)
+    state.listening = false
+
+    state.label = .working
+    #expect(u.promptBusy)
+    state.label = .listening
+
+    state.overlay.model.requestConfirm(id: "c1", summary: "Delete file", countdown: 30)
+    #expect(u.promptBusy)
+    state.overlay.model.answerConfirm(false)
+    #expect(!u.promptBusy)
+}
+
+@MainActor
+@Test func islandOpenedSurfacesPendingUpdateAndRunsSkippedLaunchCheck() throws {
+    let suite = "com.starixs.StarDive.update-island-open-tests"
+    let (state, u) = try #require(restingUpdate(suite))
+    defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+    state.onboarded = true
+    u.isOnboardingActive = { false }
+
+    var prompts = 0
+    u.alertRunner = { _, _, _, _ in
+        prompts += 1
+        return .alertSecondButtonReturn
+    }
+
+    // 1) Launch check finds an offer while a task is actively working -> suppressed.
+    state.status = .connected
+    state.label = .working
+    let offer = sampleUpdateOffer(version: "0.3.2", current: "0.2.0")
+    u.handle(.available(offer), trigger: .launch)
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1))
+    #expect(prompts == 0)
+    #expect(u.dismissedPromptVersion == nil)
+
+    // Once task finishes and user opens Agent Island (even in idle live listening), the cached offer pops up.
+    state.label = .listening
+    state.live = true
+    u.islandOpened()
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1))
+    #expect(prompts == 1)
+    #expect(u.dismissedPromptVersion == "0.3.2")
+
+    // Re-opening Agent Island does not nag again for the same dismissed version during this run.
+    u.islandOpened()
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1))
+    #expect(prompts == 1)
+
+    // 2) If launchTick was skipped during onboarding, opening Agent Island after onboarding initiates launch check.
+    let suite2 = "com.starixs.StarDive.update-island-open-launch-tests"
+    let (state2, u2) = try #require(restingUpdate(suite2))
+    defer { UserDefaults(suiteName: suite2)?.removePersistentDomain(forName: suite2) }
+    state2.onboarded = true
+    u2.isOnboardingActive = { true }
+    u2.runnerFactory = { UpdateCheck.Runner(executable: "/bin/sh", prefix: ["-c", "sleep 0.5"]) }
+    u2.launchTick()
+    #expect(!u2.hasAttemptedLaunchCheck)
+    #expect(u2.phase == .idle)
+
+    u2.isOnboardingActive = { false }
+    u2.islandOpened()
+    #expect(u2.hasAttemptedLaunchCheck)
+    #expect(u2.phase == .checking)
+
+    // 3) Explicit opt-out keeps islandOpened completely quiet.
+    let suite3 = "com.starixs.StarDive.update-island-open-optout-tests"
+    let (state3, u3) = try #require(restingUpdate(suite3))
+    defer { UserDefaults(suiteName: suite3)?.removePersistentDomain(forName: suite3) }
+    state3.onboarded = true
+    state3.updateDaily = false
+    u3.isOnboardingActive = { false }
+    u3.runnerFactory = { UpdateCheck.Runner(executable: "/bin/sh", prefix: ["-c", "sleep 0.5"]) }
+    u3.islandOpened()
+    #expect(!u3.hasAttemptedLaunchCheck)
+    #expect(u3.phase == .idle)
+}

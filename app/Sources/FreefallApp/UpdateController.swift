@@ -43,6 +43,8 @@ final class UpdateController: NSObject {
     var isOnboardingActive: () -> Bool = { false }
     /// Version dismissed via "Later" / "Release notes" during this app run; reset on next launch.
     private(set) var dismissedPromptVersion: String?
+    /// Whether this process has already initiated its automatic launch update check.
+    private(set) var hasAttemptedLaunchCheck = false
     /// Currently visible update alert window, if any; clicking the menu item brings it back to front.
     weak var activeAlertWindow: NSWindow?
     /// Injectable modal runner for tests; production builds run a floating NSAlert on the main RunLoop.
@@ -142,9 +144,11 @@ final class UpdateController: NSObject {
     var lastCheck: Date? { state.defaults.object(forKey: "updateLastCheck") as? Date }
 
     func launchTick() {
-        guard phase == .idle,
+        guard !hasAttemptedLaunchCheck,
+              phase == .idle,
               !isOnboardingActive(),
               UpdateCheck.shouldCheck(.launch, dailyOptIn: state.updateDaily, lastCheck: lastCheck) else { return }
+        hasAttemptedLaunchCheck = true
         check(.launch)
     }
 
@@ -161,14 +165,56 @@ final class UpdateController: NSObject {
         check(.daily)
     }
 
+    /// Called when Agent Island opens from hidden/invitation or the app is reopened.
+    /// Surfaces an already-detected un-dismissed update immediately (even during idle hands-free listening),
+    /// or initiates the skipped launch check / overdue daily check without needing Settings.
+    func islandOpened() {
+        guard state.updateDaily,
+              !isOnboardingActive(),
+              !promptBusy,
+              activeAlertWindow?.isVisible != true else { return }
+        switch phase {
+        case .available(let offer):
+            guard canPresentAutomaticPrompt(for: offer) else { return }
+            askToDownload(offer, automatic: true)
+        case .idle:
+            if !hasAttemptedLaunchCheck {
+                guard UpdateCheck.shouldCheck(.launch, dailyOptIn: state.updateDaily, lastCheck: lastCheck) else { return }
+                hasAttemptedLaunchCheck = true
+                check(.launch)
+            } else if UpdateCheck.shouldCheck(.daily, dailyOptIn: state.updateDaily, lastCheck: lastCheck) {
+                check(.daily)
+            }
+        default:
+            break
+        }
+    }
+
     func canPresentAutomaticPrompt(for offer: UpdateCheck.Offer) -> Bool {
         guard case .available(let current) = phase, current.version == offer.version,
               state.updateDaily,
               !isOnboardingActive(),
-              !taskRunning,
+              !promptBusy,
               dismissedPromptVersion != offer.version,
               activeAlertWindow?.isVisible != true else { return false }
         return true
+    }
+
+    /// True while a real task, single-shot dictation, confirmation or queued input is active.
+    /// Idle hands-free listening (`state.live == true` with `label == .listening` and no active task)
+    /// does NOT suppress automatic update prompts so opening Agent Island can surface a pending update.
+    var promptBusy: Bool {
+        let activeTask = state.status == .connected && state.brainSession != nil
+            && TaskBook.activeIndex(session: state.brainSession, in: state.tasks) != nil
+        let activity = state.menuBarActivity
+        let activeLabel = activity.label == .thinking || activity.label == .working || activity.label == .waiting
+        return state.recordingOrSaving
+            || state.listening
+            || activeTask
+            || activeLabel
+            || state.overlay.model.confirm != nil
+            || !state.pendingText.isEmpty
+            || state.session?.inputUnfinished == true
     }
 
     /// Restart (an update or a rollback) waits while anything is under way.

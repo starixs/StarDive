@@ -572,7 +572,7 @@
       "id": "CAP-UX-08",
       "area": "ux",
       "rule": "R-PROD-22",
-      "summary": "Default-on startup automatic update check (2.5s settle delay, bypassing 24h periodic throttle on fresh launch while preserving 24h periodic checks and explicit opt-out) with silent up_to_date/no_key/error handling, onboarding/busy/per-run-Later suppression guards, foreground Update now / Later / Release notes prompt with safeDefault focus on Later, and live download progress preserving Ed25519/SHA-256/OS-signature and active-task install gates.",
+      "summary": "Default-on startup and Island-open automatic update check (2.5s settle delay, bypassing 24h periodic throttle on fresh launch while preserving 24h periodic checks and explicit opt-out) with silent up_to_date/no_key/error handling, idle-listening-tolerant active-task/onboarding/per-run-Later suppression guards, standalone small foreground Update now / Later / Release notes dialog (never revealing Settings) with safeDefault focus on Later, and live download progress preserving Ed25519/SHA-256/OS-signature and active-task/call install gates.",
       "macos": {
         "status": "implemented",
         "code": [
@@ -591,6 +591,8 @@
         "status": "implemented",
         "code": [
           "clients/windows-app/src-tauri/src/main.rs",
+          "clients/windows-app/ui/update.html",
+          "clients/windows-app/ui/update.js",
           "clients/windows-app/ui/app.js",
           "clients/windows-app/ui/index.html",
           "clients/windows-app/ui/style.css",
