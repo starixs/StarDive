@@ -329,6 +329,22 @@
       }
     },
     {
+      "id": "CAP-UX-12",
+      "area": "ux",
+      "rule": "R-PROD-05",
+      "summary": "Late balance lookups cannot overwrite a newer balance or a completed sign-in or sign-out.",
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallApp/AppState.swift"],
+        "tests": ["app/Tests/FreefallAppTests/RaixisAppTests.swift"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["clients/windows-app/src-tauri/src/main.rs", "clients/windows-app/src-tauri/src/session_host.rs", "clients/windows-app/ui/app.js"],
+        "tests": ["clients/windows-app/src-tauri/src/session_host.rs", "clients/windows-app/tests/compose.cjs", "clients/windows-app/tests/settings.cjs"]
+      }
+    },
+    {
       "id": "CAP-UX-01",
       "area": "ux",
       "rule": "R-PROD-12",

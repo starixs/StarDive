@@ -323,11 +323,9 @@ pub fn is_auth_or_billing_error(msg: &str) -> bool {
         || trimmed.contains("未登录")
 }
 
-fn mark_raixis_profile_stale(profile: &Arc<Mutex<Option<RaixisProfile>>>) {
-    if let Ok(mut guard) = profile.lock()
-        && let Some(p) = guard.as_mut()
-    {
-        p.stale = true;
+fn mark_raixis_profile_stale(profile: &Arc<Mutex<AccountState>>) {
+    if let Ok(mut state) = profile.lock() {
+        state.invalidate();
     }
 }
 
@@ -384,6 +382,18 @@ impl RaixisProfile {
         !self.signed || self.debt > 0.0 || self.credits <= 0.0 || self.is_stale(ttl)
     }
 
+    fn same_access(&self, other: &Self) -> bool {
+        self.signed == other.signed
+            && self.expired == other.expired
+            && self.realtime == other.realtime
+            && self.qwen_realtime == other.qwen_realtime
+            && self.can_spend() == other.can_spend()
+    }
+
+    fn can_spend(&self) -> bool {
+        self.credits > 0.0 && self.debt <= 0.0
+    }
+
     pub fn validate_for_run_code(&self) -> Result<(), (&'static str, String)> {
         if !self.signed {
             return Err((
@@ -403,6 +413,186 @@ impl RaixisProfile {
 
     pub fn validate_for_run(&self) -> Result<(), String> {
         self.validate_for_run_code().map_err(|(_, msg)| msg)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct AccountLookup {
+    revision: u64,
+    order: u64,
+}
+
+/// Login and logout invalidate old reads. Within a login, remember the newest successful request.
+#[derive(Default)]
+struct AccountState {
+    revision: u64,
+    issued: u64,
+    accepted: u64,
+    invalidated_through: u64,
+    waiting_displays: std::collections::BTreeMap<u64, Option<Arc<Value>>>,
+    profile: Option<RaixisProfile>,
+}
+
+impl AccountState {
+    fn begin(&mut self) -> AccountLookup {
+        self.issued += 1;
+        AccountLookup {
+            revision: self.revision,
+            order: self.issued,
+        }
+    }
+
+    fn lookup_for_recording(&mut self, expected: u64) -> Result<AccountLookup, String> {
+        // A hosted single transcription always checks the current account, even with a fresh cache.
+        self.check(expected)?;
+        Ok(self.begin())
+    }
+
+    fn lookup_for_run(&mut self, expected: u64) -> Result<Option<AccountLookup>, String> {
+        self.check(expected)?;
+        if self
+            .profile
+            .as_ref()
+            .is_some_and(|p| !p.needs_refresh(RAIXIS_PROFILE_TTL))
+        {
+            return Ok(None);
+        }
+        Ok(Some(self.begin()))
+    }
+
+    fn check(&self, expected: u64) -> Result<(), String> {
+        if self.revision != expected {
+            return Err("账号已更改，请重新开始。".into());
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, lookup: AccountLookup, profile: Option<RaixisProfile>) -> Result<(), String> {
+        self.check(lookup.revision)?;
+        let Some(incoming) = profile else {
+            return Ok(());
+        };
+        if lookup.order <= self.invalidated_through {
+            return Err("账号状态已更新，请重新检查。".into());
+        }
+        if lookup.order <= self.accepted {
+            // A concurrent page refresh must not reject a usable task just because its balance changed.
+            if self.profile.as_ref().is_some_and(|p| p.same_access(&incoming)) {
+                return Ok(());
+            }
+            return Err("账号状态已更新，请重新检查。".into());
+        }
+        self.accepted = lookup.order;
+        self.profile = Some(incoming);
+        Ok(())
+    }
+
+    fn begin_display(&mut self) -> AccountLookup {
+        let lookup = self.begin();
+        self.waiting_displays.insert(lookup.order, None);
+        lookup
+    }
+
+    // Only retain the balance breakdown for older settings reads still in flight.
+    // No names, identifiers or complete bridge replies are held here.
+    fn finish_response(
+        &mut self,
+        lookup: AccountLookup,
+        result: &Result<Value, String>,
+    ) -> Result<Option<Arc<Value>>, String> {
+        let newer = self.waiting_displays.remove(&lookup.order).flatten();
+        self.finish(lookup, result.as_ref().ok().map(RaixisProfile::from_bridge_value))?;
+        if lookup.order == self.accepted
+            && let Ok(value) = result
+        {
+            let mut waiting = self.waiting_displays.range_mut(..lookup.order).peekable();
+            if waiting.peek().is_some() {
+                let details = Arc::new(Self::display_details(value));
+                for (_, pending) in waiting {
+                    *pending = Some(Arc::clone(&details));
+                }
+            }
+        }
+        Ok(newer)
+    }
+
+    fn display_details(value: &Value) -> Value {
+        let mut details = json!({});
+        for key in ["timedCredits", "timedCreditsExpiresAt"] {
+            if let Some(field) = value.get(key) {
+                details[key] = field.clone();
+            }
+        }
+        if let Some(unlock) = value.get("onboardingUnlock") {
+            details["onboardingUnlock"] = if unlock.is_object() {
+                let mut visible = json!({});
+                for key in [
+                    "status",
+                    "remaining_credits",
+                    "unlocked_credits",
+                    "total_unlockable",
+                    "total_valid_calls",
+                    "next_stage",
+                    "next_reward_credits",
+                ] {
+                    if let Some(field) = unlock.get(key) {
+                        visible[key] = field.clone();
+                    }
+                }
+                visible
+            } else {
+                Value::Null
+            };
+        }
+        details
+    }
+
+    fn finish_display(&mut self, lookup: AccountLookup, result: Result<Value, String>) -> Result<Value, String> {
+        let newer = self.finish_response(lookup, &result)?;
+        let mut view = result?;
+        if lookup.order < self.accepted
+            && let Some(current) = self.profile.as_ref().filter(|p| p.signed)
+        {
+            let changed =
+                parse_amount(&view["credits"]) != current.credits || parse_amount(&view["debt"]) != current.debt;
+            let different_details = newer.as_deref().is_some_and(|d| *d != Self::display_details(&view));
+            if current.funnel_key != view["funnelKey"].as_str().unwrap_or_default()
+                || ((changed || different_details) && current.funnel_key.is_empty())
+            {
+                return Err("账号状态已更新，请重新检查。".into());
+            }
+            if !changed && !different_details {
+                return Ok(view);
+            }
+            view["credits"] = json!(current.credits);
+            view["debt"] = json!(current.debt);
+            if let Some(fields) = view.as_object_mut() {
+                for key in ["timedCredits", "timedCreditsExpiresAt", "onboardingUnlock"] {
+                    if let Some(value) = newer.as_ref().and_then(|d| d.get(key)) {
+                        fields.insert(key.to_owned(), value.clone());
+                    } else {
+                        fields.remove(key);
+                    }
+                }
+            }
+        }
+        Ok(view)
+    }
+
+    fn invalidate(&mut self) {
+        self.waiting_displays.clear();
+        // A balance read begun before this event cannot make the cache fresh.
+        // This does not change which login owns a reserved task.
+        self.invalidated_through = self.issued;
+        if let Some(p) = self.profile.as_mut() {
+            p.stale = true;
+        }
+    }
+
+    fn replace(&mut self, profile: Option<RaixisProfile>) {
+        self.waiting_displays.clear();
+        self.revision = self.revision.wrapping_add(1);
+        self.profile = profile;
     }
 }
 
@@ -675,6 +865,7 @@ fn prepare_cleanup(
 /// Reserved at IPC entry, before account lookup or connecting to the brain.
 /// Keep the next run out until the previous release thread has finished.
 pub(super) struct Reservation {
+    pub(super) account_revision: Option<u64>,
     active: Active,
     active_cleared: Arc<Condvar>,
     run: Arc<Run>,
@@ -1598,7 +1789,7 @@ pub struct SessionHost {
     live_audio: Arc<Mutex<Option<Arc<LiveAudioBridge>>>>,
     voice_player: Arc<NativeVoicePlayer>,
     voice_enabled: Arc<AtomicBool>,
-    raixis_profile: Arc<Mutex<Option<RaixisProfile>>>,
+    raixis_profile: Arc<Mutex<AccountState>>,
     screen_gate: Arc<ScreenAvailabilityGate>,
 }
 
@@ -1612,7 +1803,7 @@ impl SessionHost {
         let live_audio = Arc::new(Mutex::new(None));
         let voice_player = Arc::new(NativeVoicePlayer::new());
         let voice_enabled = Arc::new(AtomicBool::new(false));
-        let raixis_profile = Arc::new(Mutex::new(None));
+        let raixis_profile = Arc::new(Mutex::new(AccountState::default()));
         let screen_gate = Arc::new(ScreenAvailabilityGate::default());
 
         let (tx, rx) = mpsc::channel::<HostCmd>();
@@ -1684,10 +1875,12 @@ impl SessionHost {
         compute_task_executing(has_active, self.live_idle.load(Ordering::Acquire))
     }
 
-    pub fn update_raixis_profile(&self, profile: Option<RaixisProfile>) {
-        if let Ok(mut guard) = self.raixis_profile.lock() {
-            *guard = profile;
-        }
+    pub fn replace_account(&self, profile: Option<RaixisProfile>) -> Result<(), String> {
+        self.raixis_profile
+            .lock()
+            .map_err(|_| "账号状态暂时无法确认")?
+            .replace(profile);
+        Ok(())
     }
 
     pub fn invalidate_raixis_profile(&self) {
@@ -1695,10 +1888,49 @@ impl SessionHost {
     }
 
     pub fn cached_raixis_profile(&self) -> Option<RaixisProfile> {
-        self.raixis_profile.lock().ok().and_then(|g| g.clone())
+        self.raixis_profile.lock().ok().and_then(|g| g.profile.clone())
     }
 
-    pub(super) fn reserve(&self, app: AppHandle) -> Result<Reservation, String> {
+    pub fn begin_lookup(&self) -> Result<AccountLookup, String> {
+        Ok(self
+            .raixis_profile
+            .lock()
+            .map_err(|_| "账号状态暂时无法确认")?
+            .begin_display())
+    }
+
+    pub fn finish_lookup(&self, lookup: AccountLookup, result: &Result<Value, String>) -> Result<(), String> {
+        self.raixis_profile
+            .lock()
+            .map_err(|_| "账号状态暂时无法确认")?
+            .finish_response(lookup, result)
+            .map(|_| ())
+    }
+
+    pub fn finish_display_lookup(&self, lookup: AccountLookup, result: Result<Value, String>) -> Result<Value, String> {
+        self.raixis_profile
+            .lock()
+            .map_err(|_| "账号状态暂时无法确认")?
+            .finish_display(lookup, result)
+    }
+
+    pub fn lookup_for_run(&self, expected: u64, recording: bool) -> Result<Option<AccountLookup>, String> {
+        let mut state = self.raixis_profile.lock().map_err(|_| "账号状态暂时无法确认")?;
+        if recording {
+            state.lookup_for_recording(expected).map(Some)
+        } else {
+            state.lookup_for_run(expected)
+        }
+    }
+
+    pub fn check_account(&self, expected: u64) -> Result<(), String> {
+        self.raixis_profile
+            .lock()
+            .map_err(|_| "账号状态暂时无法确认")?
+            .check(expected)
+    }
+
+    pub(super) fn reserve(&self, app: AppHandle, raixis: bool) -> Result<Reservation, String> {
         let mut active = self.active.lock().map_err(|_| "会话状态异常")?;
         if self.shutdown_flag.load(Ordering::Acquire) {
             return Err("本机桌面会话已关闭。".into());
@@ -1723,6 +1955,12 @@ impl SessionHost {
         if active.is_some() {
             return Err("请先停止当前任务".into());
         }
+        // A login already in progress can finish before the blocking worker starts.
+        let account_revision = if raixis {
+            Some(self.raixis_profile.lock().map_err(|_| "账号状态暂时无法确认")?.revision)
+        } else {
+            None
+        };
         let (wake, rx) = mpsc::channel();
         let run = Arc::new(Run {
             desktop: Default::default(),
@@ -1751,6 +1989,7 @@ impl SessionHost {
         )?;
         *active = Some(run.clone());
         Ok(Reservation {
+            account_revision,
             active: self.active.clone(),
             active_cleared: self.active_cleared.clone(),
             run,
@@ -2186,6 +2425,7 @@ fn reserve_idle_ui(
     *slot = Some(run.clone());
     drop(slot);
     let reservation = Reservation {
+        account_revision: None,
         active: active.clone(),
         active_cleared: active_cleared.clone(),
         run,
@@ -2560,7 +2800,7 @@ fn run_session_worker(
     live_audio: Arc<Mutex<Option<Arc<LiveAudioBridge>>>>,
     voice_player: Arc<NativeVoicePlayer>,
     voice_enabled: Arc<AtomicBool>,
-    raixis_profile: Arc<Mutex<Option<RaixisProfile>>>,
+    raixis_profile: Arc<Mutex<AccountState>>,
 ) {
     let _com = freefall_windows::win::init().ok();
 
@@ -2797,7 +3037,7 @@ fn run_session_worker(
                         let model = recording_model(&req, official)?;
                         if model == "raixis" {
                             let p = raixis_profile.lock().map_err(|_| "账号状态异常")?;
-                            p.as_ref().ok_or("请先登录锐识账号。")?.validate_for_run()?;
+                            p.profile.as_ref().ok_or("请先登录锐识账号。")?.validate_for_run()?;
                         }
                         let pcm = req["pcm"]
                             .as_str()
@@ -2807,7 +3047,7 @@ fn run_session_worker(
                         let qwen = raixis_profile
                             .lock()
                             .ok()
-                            .and_then(|g| g.as_ref().map(|p| p.qwen_realtime))
+                            .and_then(|g| g.profile.as_ref().map(|p| p.qwen_realtime))
                             .unwrap_or(false);
                         let seed_direct = seed_direct_for(&service.provider, qwen);
                         let (s, _) = ensure_connected_session(
@@ -3973,7 +4213,7 @@ fn execute_task(
     shutdown_flag: &AtomicBool,
     voice_player: &Arc<NativeVoicePlayer>,
     voice_enabled: &Arc<AtomicBool>,
-    raixis_profile: &Arc<Mutex<Option<RaixisProfile>>>,
+    raixis_profile: &Arc<Mutex<AccountState>>,
     trace: &mut TaskTrace,
 ) -> Result<Value, String> {
     let text = req["text"]
@@ -3994,7 +4234,7 @@ fn execute_task(
         }
     };
     let profile = if service.provider == "raixis" {
-        let prof = raixis_profile.lock().ok().and_then(|g| g.clone());
+        let prof = raixis_profile.lock().ok().and_then(|g| g.profile.clone());
         if let Some(ref p) = prof
             && let Err((code, msg)) = p.validate_for_run_code()
         {
@@ -4596,7 +4836,7 @@ fn execute_live(
     live_audio: &Arc<Mutex<Option<Arc<LiveAudioBridge>>>>,
     voice_player: &Arc<NativeVoicePlayer>,
     voice_enabled: &Arc<AtomicBool>,
-    raixis_profile: &Arc<Mutex<Option<RaixisProfile>>>,
+    raixis_profile: &Arc<Mutex<AccountState>>,
 ) -> Result<Value, String> {
     let _live_idle_guard = LiveIdleReset(live_idle);
     let stream_id = req["stream"]
@@ -4631,7 +4871,7 @@ fn execute_live(
         }
     };
 
-    let profile = raixis_profile.lock().ok().and_then(|g| g.clone());
+    let profile = raixis_profile.lock().ok().and_then(|g| g.profile.clone());
     if let Some(ref p) = profile
         && let Err((code, msg)) = p.validate_for_run_code()
     {
@@ -7901,6 +8141,296 @@ mod tests {
     }
 
     #[test]
+    fn one_shot_transcription_rechecks_a_fresh_account_but_cannot_follow_a_login_change() {
+        let mut account = AccountState::default();
+        account.replace(Some(RaixisProfile {
+            signed: true,
+            credits: 7.0,
+            ..Default::default()
+        }));
+        let reserved = account.revision;
+        assert!(account.lookup_for_run(reserved).unwrap().is_none());
+        let recording = account.lookup_for_recording(reserved).unwrap();
+        assert_eq!(recording.revision, reserved);
+        assert!(account.waiting_displays.is_empty());
+        account.replace(None);
+        assert!(account.lookup_for_recording(reserved).is_err());
+        assert!(account.finish(recording, Some(RaixisProfile::default())).is_err());
+        assert!(account.profile.is_none());
+    }
+
+    #[test]
+    fn a_reserved_run_must_not_follow_a_login_while_waiting_for_the_worker() {
+        let mut account = AccountState::default();
+        let reserved = account.revision;
+        account.replace(Some(RaixisProfile {
+            signed: true,
+            credits: 7.0,
+            ..Default::default()
+        }));
+        assert!(account.lookup_for_run(reserved).is_err());
+        assert!(account.lookup_for_run(account.revision).unwrap().is_none());
+        let signed_in = account.revision;
+        account.replace(None);
+        assert!(account.lookup_for_run(signed_in).is_err());
+        assert!(account.lookup_for_run(account.revision).unwrap().is_some());
+    }
+
+    #[test]
+    fn an_old_account_reply_cannot_replace_a_login_or_restore_a_logout() {
+        for signed_in in [false, true] {
+            let mut account = AccountState::default();
+            let first = account.begin();
+            let old = account.begin();
+            let previous = RaixisProfile {
+                signed: true,
+                credits: 0.0,
+                ..Default::default()
+            };
+            account.finish(first, Some(previous.clone())).unwrap();
+            let next = signed_in.then(|| RaixisProfile {
+                signed: true,
+                credits: 1.0,
+                ..Default::default()
+            });
+            account.replace(next);
+            assert!(account.finish(old, Some(previous)).is_err());
+            assert!(account.check(old.revision).is_err());
+            assert_eq!(account.profile.as_ref().map(|p| p.credits), signed_in.then_some(1.0));
+
+            let current = account.begin();
+            account.finish(current, Some(RaixisProfile::default())).unwrap();
+            assert!(!account.profile.unwrap().signed);
+        }
+    }
+
+    #[test]
+    fn newer_failed_queries_do_not_cancel_a_pending_account_check() {
+        let mut account = AccountState::default();
+        let first = account.begin();
+        let second = account.begin();
+        account.finish(second, None).unwrap();
+        assert!(account.profile.is_none());
+        let ready = RaixisProfile {
+            signed: true,
+            credits: 8.0,
+            ..Default::default()
+        };
+        account.finish(first, Some(ready)).unwrap();
+        let third = account.begin();
+        account.finish(third, None).unwrap();
+        assert_eq!(account.profile.unwrap().credits, 8.0);
+    }
+
+    #[test]
+    fn a_late_lookup_can_agree_with_but_never_replace_a_newer_balance() {
+        let mut account = AccountState::default();
+        let old_denial = account.begin();
+        let old_balance = account.begin();
+        let newest = account.begin();
+        let profile = |credits| RaixisProfile {
+            signed: true,
+            credits,
+            ..Default::default()
+        };
+        account.finish(newest, Some(profile(7.0))).unwrap();
+        account.finish(old_balance, Some(profile(8.0))).unwrap();
+        assert!(account.finish(old_denial, Some(profile(0.0))).is_err());
+        assert_eq!(account.profile.as_ref().unwrap().credits, 7.0);
+
+        let old_success = account.begin();
+        let signed_out = account.begin();
+        account.finish(signed_out, Some(RaixisProfile::default())).unwrap();
+        assert!(account.finish(old_success, Some(profile(8.0))).is_err());
+        assert!(!account.profile.unwrap().signed);
+    }
+
+    #[test]
+    fn same_total_can_have_a_new_breakdown_while_the_screen_is_loading() {
+        for new_amount in [0.0, 2.75] {
+            let mut account = AccountState::default();
+            let display = account.begin_display();
+            let task = account.lookup_for_run(display.revision).unwrap().unwrap();
+            let old = json!({"signed":true,"funnelKey":"fixture","credits":18.0,"debt":0.0,"timedCredits":8});
+            let new = json!({"signed":true,"funnelKey":"fixture","credits":18.0,"debt":0.0,"timedCredits":new_amount});
+            account.finish_response(task, &Ok(new.clone())).unwrap();
+            assert_eq!(account.finish_display(display, Ok(old)).unwrap(), new);
+            assert!(account.waiting_displays.is_empty());
+        }
+    }
+
+    #[test]
+    fn settings_use_the_newer_preflight_balance_without_stale_details() {
+        for (before, after) in [(0.0, 0.0), (1.0, 0.25)] {
+            let mut account = AccountState::default();
+            let ui = account.begin_display();
+            let task = account.lookup_for_run(ui.revision).unwrap().unwrap();
+            let newer = json!({"signed":true,"funnelKey":"fixture","credits":5.25,"debt":after});
+            account.finish_response(task, &Ok(newer.clone())).unwrap();
+            let old = json!({"signed":true,"funnelKey":"fixture","credits":18,"debt":before,"timedCredits":8,
+                "timedCreditsExpiresAt":"old","onboardingUnlock":{"status":"active"}});
+            let shown = account.finish_display(ui, Ok(old)).unwrap();
+            assert_eq!(shown, newer);
+            assert_eq!(account.profile.unwrap().credits, 5.25);
+        }
+    }
+
+    #[test]
+    fn a_changed_balance_needs_a_known_matching_account() {
+        let mut account = AccountState::default();
+        let old = account.begin_display();
+        let other = account.begin();
+        let newer = json!({"signed":true,"name":"B","credits":5.25});
+        account
+            .finish(other, Some(RaixisProfile::from_bridge_value(&newer)))
+            .unwrap();
+        let previous = json!({"signed":true,"name":"A","credits":18});
+        assert!(account.finish_display(old, Ok(previous)).is_err());
+        assert_eq!(account.profile.unwrap().credits, 5.25);
+    }
+
+    #[test]
+    fn an_unchanged_balance_keeps_the_original_details() {
+        let mut account = AccountState::default();
+        let old = account.begin_display();
+        let other = account.begin();
+        let status = json!({"signed":true,"credits":18,"timedCredits":4});
+        account
+            .finish(other, Some(RaixisProfile::from_bridge_value(&status)))
+            .unwrap();
+        assert_eq!(account.finish_display(old, Ok(status.clone())).unwrap(), status);
+    }
+
+    #[test]
+    fn settings_keep_current_details_and_reject_outdated_logins() {
+        let mut account = AccountState::default();
+        let ui = account.begin_display();
+        let fresh = json!({"signed":true,"funnelKey":"fixture","credits":5.25,"debt":0,"timedCredits":1.25});
+        assert_eq!(account.finish_display(ui, Ok(fresh.clone())).unwrap(), fresh);
+        let late = account.begin_display();
+        account.replace(None);
+        assert!(account.finish_display(late, Ok(fresh)).is_err());
+        assert!(account.profile.is_none());
+    }
+
+    #[test]
+    fn late_display_keeps_the_onboarding_call_count_even_when_credits_match() {
+        let mut account = AccountState::default();
+        let display = account.begin_display();
+        let task = account.lookup_for_run(display.revision).unwrap().unwrap();
+        let old = json!({"signed":true,"funnelKey":"fixture","credits":18.0,"debt":0.0,
+            "onboardingUnlock":{"status":"active","total_valid_calls":2}});
+        let mut newer = old.clone();
+        newer["onboardingUnlock"]["total_valid_calls"] = json!(3);
+        account.finish_response(task, &Ok(newer.clone())).unwrap();
+        assert_eq!(account.finish_display(display, Ok(old)).unwrap(), newer);
+    }
+
+    #[test]
+    fn late_display_keeps_the_next_reward_hint_for_the_current_stage() {
+        let mut account = AccountState::default();
+        let display = account.begin_display();
+        let task = account.lookup_for_run(display.revision).unwrap().unwrap();
+        let old = json!({"signed":true,"funnelKey":"fixture","credits":18.0,"debt":0.0,
+            "onboardingUnlock":{"status":"active","total_unlockable":8,"next_stage":1,"next_reward_credits":2}});
+        let mut newer = old.clone();
+        newer["onboardingUnlock"]["next_stage"] = json!(2);
+        newer["onboardingUnlock"]["next_reward_credits"] = json!(4);
+        account.finish_response(task, &Ok(newer.clone())).unwrap();
+        assert_eq!(account.finish_display(display, Ok(old)).unwrap(), newer);
+    }
+
+    #[test]
+    fn overlapping_settings_reads_keep_the_latest_details_until_the_last_reply() {
+        for fail_last in [false, true] {
+            let mut account = AccountState::default();
+            let first = account.begin_display();
+            let second = account.begin_display();
+            let task = account.lookup_for_run(first.revision).unwrap().unwrap();
+            let old = json!({"signed":true,"funnelKey":"fixture","credits":18.0,"debt":0.0,
+                "timedCredits":2.75,"timedCreditsExpiresAt":"2026-12-01","onboardingUnlock":{"status":"active",
+                "remaining_credits":4,"unlocked_credits":2,"total_unlockable":6}});
+            let mut newer = old.clone();
+            newer["timedCreditsExpiresAt"] = json!("2026-12-02");
+            newer["onboardingUnlock"]["remaining_credits"] = json!(2);
+            newer["onboardingUnlock"]["unlocked_credits"] = json!(4);
+            account.finish_response(task, &Ok(newer.clone())).unwrap();
+            let held = Arc::downgrade(account.waiting_displays[&first.order].as_ref().unwrap());
+            assert_eq!(account.finish_display(first, Ok(old.clone())).unwrap(), newer);
+            assert_eq!(account.waiting_displays.len(), 1);
+            assert!(held.upgrade().is_some());
+            if fail_last {
+                assert!(account.finish_display(second, Err("offline".into())).is_err());
+            } else {
+                assert_eq!(account.finish_display(second, Ok(old)).unwrap(), newer);
+            }
+            assert!(account.waiting_displays.is_empty());
+            assert!(held.upgrade().is_none());
+        }
+    }
+
+    #[test]
+    fn invalidation_and_sign_out_drop_pending_balance_details_before_late_replies() {
+        for sign_out in [false, true] {
+            let mut account = AccountState::default();
+            let old = account.begin_display();
+            let task = account.lookup_for_run(old.revision).unwrap().unwrap();
+            let view = json!({"signed":true,"funnelKey":"fixture","credits":18.0,"timedCredits":2.75});
+            account.finish_response(task, &Ok(view.clone())).unwrap();
+            let held = Arc::downgrade(account.waiting_displays[&old.order].as_ref().unwrap());
+            if sign_out {
+                account.replace(None);
+            } else {
+                account.invalidate();
+            }
+            assert!(account.waiting_displays.is_empty());
+            assert!(held.upgrade().is_none());
+            let next = account.begin_display();
+            assert!(account.finish_display(old, Ok(view)).is_err());
+            let fresh = json!({"signed":true,"funnelKey":"fixture","credits":18.0,"timedCredits":0.0});
+            assert_eq!(account.finish_display(next, Ok(fresh.clone())).unwrap(), fresh);
+            assert!(account.waiting_displays.is_empty());
+        }
+    }
+
+    #[test]
+    fn invalidation_cannot_be_undone_by_an_older_balance_read() {
+        for cached in [false, true] {
+            let current = RaixisProfile {
+                signed: true,
+                credits: 1.25,
+                ..Default::default()
+            };
+            let mut account = AccountState {
+                profile: cached.then(|| current.clone()),
+                ..Default::default()
+            };
+            let login = account.revision;
+            let before = account.begin();
+            let later = account.begin();
+            account.invalidate();
+            assert!(account.finish(before, Some(current.clone())).is_err());
+            let fresh = account.lookup_for_run(login).unwrap().unwrap();
+            account.finish(fresh, Some(current.clone())).unwrap();
+            assert!(account.finish(later, Some(current)).is_err());
+            assert!(account.lookup_for_run(login).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn cached_balance_refreshes_after_the_ttl_even_while_signed_in() {
+        let mut account = AccountState::default();
+        account.replace(Some(RaixisProfile {
+            signed: true,
+            credits: 1.25,
+            fetched_at: Instant::now() - RAIXIS_PROFILE_TTL,
+            ..Default::default()
+        }));
+        let login = account.revision;
+        assert!(account.lookup_for_run(login).unwrap().is_some());
+    }
+
+    #[test]
     fn ws_uplink_rejects_muted_stale_and_partial_audio_without_advancing_sequence() {
         use freefall_client_core::media::{self, MediaKind};
         use freefall_client_core::transport::{Incoming, Transport, mem_pair};
@@ -8558,9 +9088,12 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
         assert!(bad_str.validate_for_run().is_err());
         assert!(bad_str.needs_refresh(Duration::from_secs(60)));
 
-        let slot = Arc::new(Mutex::new(Some(frac)));
+        let slot = Arc::new(Mutex::new(AccountState {
+            profile: Some(frac),
+            ..Default::default()
+        }));
         mark_raixis_profile_stale(&slot);
-        let invalidated = slot.lock().unwrap().clone().unwrap();
+        let invalidated = slot.lock().unwrap().profile.clone().unwrap();
         assert!(invalidated.is_stale(Duration::from_secs(60)));
         assert!(invalidated.needs_refresh(Duration::from_secs(60)));
 

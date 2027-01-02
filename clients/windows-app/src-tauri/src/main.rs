@@ -1859,77 +1859,65 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
     {
         return Err("开源自编译版仅支持自有密钥或本地模型，不提供锐识账号服务。".into());
     }
-    if op == "voice" {
-        if app.state::<Running>().0.lock().is_ok_and(|l| l.is_some()) {
-            return Err("请先停止当前任务".into());
-        }
+    if op == "voice" && req["speech"] == "raixis" && !official_build() {
+        return Err("开源自编译版不提供锐识云端语音，请使用本机转写或本机 Whisper。".into());
+    }
+    if op == "live" && !official_build() {
+        return Err("开源自编译版不提供锐识连续语音，请使用本机单次语音或打字。".into());
+    }
+    if matches!(op, "task" | "voice" | "live") {
+        let reservation = reservation.ok_or("会话不可用")?;
         let host = app.state::<session_host::SessionHost>();
-        if req["speech"] == "raixis" {
-            if !official_build() {
-                return Err("开源自编译版不提供锐识云端语音，请使用本机转写或本机 Whisper。".into());
+        let running = app.state::<Running>();
+        if running.0.lock().map_err(|_| "任务状态异常")?.is_some() {
+            return Err("请先停止当前任务".into());
+        }
+        if let Some(revision) = reservation.account_revision
+            && let Some(lookup) = host.lookup_for_run(revision, op == "voice")?
+        {
+            let result = read_account(app.clone());
+            host.finish_lookup(lookup, &result)?;
+            if matches!(op, "voice" | "live") {
+                result?;
             }
-            let val = execute(app.clone(), json!({"op": "whoami"}), None)?;
-            let profile = session_host::RaixisProfile::from_bridge_value(&val);
-            host.update_raixis_profile(Some(profile));
         }
-        return host.run(reservation.ok_or("会话不可用")?, app.clone(), req);
-    }
-    if op == "task" {
-        if app.state::<Running>().0.lock().is_ok_and(|l| l.is_some()) {
-            return Err("请先停止当前任务".into());
-        }
-        if official_build()
-            && req["provider"].as_str().unwrap_or("raixis") == "raixis"
-            && app
-                .state::<session_host::SessionHost>()
-                .cached_raixis_profile()
-                .is_none_or(|p| p.needs_refresh(session_host::RAIXIS_PROFILE_TTL))
-            && let Ok(val) = execute(app.clone(), json!({"op": "whoami"}), None)
+        // The IPC reservation already excludes new bridge jobs. Recheck the
+        // occupied slot and the original login before handing work to the worker.
         {
-            app.state::<session_host::SessionHost>()
-                .update_raixis_profile(Some(session_host::RaixisProfile::from_bridge_value(&val)));
+            let guard = running.0.lock().map_err(|_| "任务状态异常")?;
+            if guard.is_some() {
+                return Err("请先停止当前任务".into());
+            }
+            if let Some(expected) = reservation.account_revision {
+                host.check_account(expected)?;
+            }
         }
-        // Re-check after `whoami` to close the TOCTOU window with a concurrent settings operation.
-        if app.state::<Running>().0.lock().is_ok_and(|l| l.is_some()) {
-            return Err("请先停止当前任务".into());
-        }
-        let res = app
-            .state::<session_host::SessionHost>()
-            .run(reservation.ok_or("会话不可用")?, app.clone(), req);
-        if res.as_ref().is_err_and(|e| session_host::is_auth_or_billing_error(e)) {
-            app.state::<session_host::SessionHost>().invalidate_raixis_profile();
-        }
-        return res;
-    }
-    if op == "live" {
-        if !official_build() {
-            return Err("开源自编译版不提供锐识连续语音，请使用本机单次语音或打字。".into());
-        }
-        if app.state::<Running>().0.lock().is_ok_and(|l| l.is_some()) {
-            return Err("请先停止当前任务".into());
-        }
-        if req["provider"].as_str().unwrap_or("raixis") == "raixis"
-            && app
-                .state::<session_host::SessionHost>()
-                .cached_raixis_profile()
-                .is_none_or(|p| p.needs_refresh(session_host::RAIXIS_PROFILE_TTL))
+        let result = host.run(reservation, app.clone(), req);
+        if result
+            .as_ref()
+            .is_err_and(|e| session_host::is_auth_or_billing_error(e))
         {
-            let val = execute(app.clone(), json!({"op": "whoami"}), None)?;
-            app.state::<session_host::SessionHost>()
-                .update_raixis_profile(Some(session_host::RaixisProfile::from_bridge_value(&val)));
+            host.invalidate_raixis_profile();
         }
-        // Re-check after `whoami` to close the TOCTOU window with a concurrent settings operation.
-        if app.state::<Running>().0.lock().is_ok_and(|l| l.is_some()) {
-            return Err("请先停止当前任务".into());
-        }
-        let res = app
-            .state::<session_host::SessionHost>()
-            .run(reservation.ok_or("会话不可用")?, app.clone(), req);
-        if res.as_ref().is_err_and(|e| session_host::is_auth_or_billing_error(e)) {
-            app.state::<session_host::SessionHost>().invalidate_raixis_profile();
-        }
-        return res;
+        return result;
     }
+    if op == "whoami" {
+        let host = app.state::<session_host::SessionHost>();
+        let lookup = host.begin_lookup()?;
+        return host.finish_display_lookup(lookup, read_account(app.clone()));
+    }
+    execute_bridge(app, req, op)
+}
+
+fn read_account(app: AppHandle) -> Result<Value, String> {
+    let value = execute_bridge(app, json!({"op": "whoami"}), "whoami")?;
+    if value["signed"].as_bool().is_none() {
+        return Err("账号状态暂时无法确认".into());
+    }
+    Ok(value)
+}
+
+fn execute_bridge(app: AppHandle, req: Value, op: &str) -> Result<Value, String> {
     let key_op = key_operation(op);
     let _download = if op == "asr_model" && req["action"] == "install" {
         Some(ASR_INSTALL.try_lock().map_err(|_| "已有模型正在下载")?)
@@ -2104,10 +2092,21 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
     if status != Some(0) || result.is_err() {
         log_bridge_note("WARNING", "bridge_exit", Some(op), None, status.map(i64::from));
     }
-    drop(_running_guard);
+    // Publish a successful account change before allowing another job to start.
+    if matches!(op, "login" | "logout")
+        && let Ok(ref val) = result
+    {
+        let profile = (op == "login").then(|| session_host::RaixisProfile::from_bridge_value(val));
+        let host = app.state::<session_host::SessionHost>();
+        let updated = host.replace_account(profile);
+        host.disconnect();
+        app.state::<brain_manager::BrainManager>().stop_resident();
+        updated?;
+    }
     if op == "recharge" && result.is_ok() {
         app.state::<session_host::SessionHost>().invalidate_raixis_profile();
     }
+    drop(_running_guard);
     if op == "memory"
         && !read_memory
         && let Ok(ref snapshot) = result
@@ -2117,21 +2116,8 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
         app.state::<session_host::SessionHost>()
             .sync_memory(provider, text, enabled, req["action"] == "clear");
     }
-    if matches!(op, "whoami" | "login")
-        && let Ok(ref val) = result
-    {
-        app.state::<session_host::SessionHost>()
-            .update_raixis_profile(Some(session_host::RaixisProfile::from_bridge_value(val)));
-        if op == "login" {
-            app.state::<session_host::SessionHost>().disconnect();
-            app.state::<brain_manager::BrainManager>().stop_resident();
-            bring_main_to_front_after_login(&app);
-        }
-    }
-    if op == "logout" && result.is_ok() {
-        app.state::<session_host::SessionHost>().update_raixis_profile(None);
-        app.state::<session_host::SessionHost>().disconnect();
-        app.state::<brain_manager::BrainManager>().stop_resident();
+    if op == "login" && result.is_ok() {
+        bring_main_to_front_after_login(&app);
     }
     if is_key_mutation_op(op) && result.is_ok() {
         app.state::<session_host::SessionHost>().disconnect();
@@ -3005,7 +2991,13 @@ async fn request(app: AppHandle, window: WebviewWindow, req: Value) -> Result<Va
         return Ok(Value::Null);
     }
     let reservation = if matches!(req["op"].as_str(), Some("task" | "voice" | "live")) {
-        Some(app.state::<session_host::SessionHost>().reserve(app.clone())?)
+        let raixis = official_build()
+            && if req["op"] == "voice" {
+                req["speech"] == "raixis"
+            } else {
+                req["provider"].as_str().unwrap_or("raixis") == "raixis"
+            };
+        Some(app.state::<session_host::SessionHost>().reserve(app.clone(), raixis)?)
     } else {
         None
     };
