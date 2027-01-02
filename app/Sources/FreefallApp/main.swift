@@ -44,6 +44,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var shortcutActivationObserver: NSObjectProtocol?
     private var guideCloseObserver: NSObjectProtocol?
     private var indicatorObserver: AnyCancellable?
+    private var islandPhaseObserver: AnyCancellable?
+    private var lastIslandPhase: IslandPhase = .hidden
     private var sleepLockMonitor: SystemSleepLockMonitor?
     /// Built-in updates (design: src/freefall/update.py): nothing is asked until the user clicks
     /// tr("检查更新…", "Check for Updates…") or turns on the daily check.
@@ -112,6 +114,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         PeriodSubstitutionGuard.shared.recoverIfNeeded()
         let u = UpdateController(state: state)
         u.changed = { [weak self] in self?.refreshUpdateItem() }
+        u.isOnboardingActive = { [weak self] in
+            guard let self else { return false }
+            let guideVisible = Thread.isMainThread
+                ? MainActor.assumeIsolated { self.permissionGuide?.isVisible == true }
+                : false
+            return !self.state.onboarded
+                || self.windows["onboarding"]?.isVisible == true
+                || self.windows["disclosure"]?.isVisible == true
+                || guideVisible
+        }
         state.openUpdate = { [weak self, weak u] in
             self?.island.send(.dismiss)
             u?.menuAction()
@@ -140,6 +152,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         _ = islandPanel
         _ = pinnedSurfaces
+        islandPhaseObserver = island.$phase.sink { [weak self] next in
+            guard let self else { return }
+            let wasHidden = self.lastIslandPhase == .hidden || self.lastIslandPhase == .invitation
+            self.lastIslandPhase = next
+            let isOpened = next != .hidden && next != .invitation
+            if wasHidden && isOpened {
+                DispatchQueue.main.async { [weak self] in
+                    self?.updates?.islandOpened()
+                }
+            }
+        }
         state.overlay.islandMode = true
         state.overlay.model.visible = state.showBuddy
         state.overlay.model.followPointer = state.followCursor
@@ -291,16 +314,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !state.onboarded {
             show("onboarding")
         } else {
-            // AppKit may finish activation *after* this callback. Yield only
-            // while we still own focus. Never pull it back from a third app.
+            if updates?.focusActiveAlert() == true { return false }
+            if updates?.returnFromReleaseNotes() == true { return false }
+            if updates?.hasActiveOrPendingAlert == true { return false }
+            island.invite()
+            // AppKit may finish activation *after* this callback. Surface any
+            // deferred update prompt before deciding whether to yield focus so
+            // a queued update alert is never raced by previous.activate().
             DispatchQueue.main.async { [weak self] in
+                self?.updates?.islandOpened()
                 guard sender.isActive, NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid(),
                       let previous = self?.previousApplication, previous.processIdentifier != getpid(),
-                      !previous.isTerminated, sender.modalWindow == nil else { return }
+                      !previous.isTerminated, sender.modalWindow == nil,
+                      self?.updates?.hasActiveOrPendingAlert != true,
+                      self?.updates?.hasPendingNotesReturn != true else { return }
                 sender.yieldActivation(to: previous)
                 previous.activate()
             }
-            island.invite()
         }
         return false
     }
