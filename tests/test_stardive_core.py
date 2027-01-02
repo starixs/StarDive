@@ -609,8 +609,16 @@ def test_receipt_latency_is_not_a_model_timeout(monkeypatch, provider):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("failure", ["session.created", "session.updated", "transcription"])
-def test_asr_rejected_stage_stops_uplink_without_echoing_payload(monkeypatch, failure):
+@pytest.mark.parametrize(
+    ("failure", "event"),
+    [
+        ("session.created", "error"),
+        ("session.updated", "error"),
+        ("transcription", "error"),
+        ("transcription", "conversation.item.input_audio_transcription.failed"),
+    ],
+)
+def test_asr_rejected_stage_stops_uplink_without_echoing_payload(monkeypatch, failure, event):
     import json
     from contextlib import asynccontextmanager
 
@@ -624,9 +632,10 @@ def test_asr_rejected_stage_stops_uplink_without_echoing_payload(monkeypatch, fa
             sent.append(json.loads(raw)["type"])
 
         async def recv(self):
+            assert stages, "a failed recognition must not wait for another message"
             stage = stages.pop(0)
             if stage == failure:
-                return '{"type":"error","error":{"message":"synthetic-detail"}}'
+                return json.dumps({"type": event, "error": {"message": "synthetic-detail"}})
             if stage == "transcription":
                 return '{"type":"conversation.item.input_audio_transcription.completed"}'
             return json.dumps({"type": stage})

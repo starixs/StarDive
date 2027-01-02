@@ -693,7 +693,7 @@ class QwenRealtimeASR:
                     elif et == "conversation.item.input_audio_transcription.completed":
                         transcript = (ev.get("transcript") or "").strip()
                         break
-                    elif et == "error":
+                    elif et in ("error", "conversation.item.input_audio_transcription.failed"):
                         raise RuntimeError("Qwen ASR transcription failed")
 
                 final_ms = (time.monotonic() - t0) * 1000.0
