@@ -110,11 +110,6 @@ AREAS = {
         "单独的帮助页与版本查询，保留程序输出和协议。",
         "跨目标编译、模拟客户端",
     ),
-    "Linux 安装与入口": (
-        "clients/linux/packaging/build-appimage.sh",
-        "桌面名称、中文说明、图标、入口和 portal 标识。",
-        "AppRun、信号、PipeWire 依赖",
-    ),
     "诊断与更新": (
         APP + "UpdateController.swift",
         "菜单状态、下载与重启确认、失败后回退。",
@@ -138,11 +133,6 @@ AREAS = {
         "帮助、诊断、绘制和更新测试",
     ),
     "历史实测": ("docs/seeddive/DEMO.md", "原始录像、截屏和测试数据作为历史记录保留。", "独立标注版本，不归入新界面"),
-    "Linux 命令行": (
-        "clients/linux/src/lib.rs",
-        "新可执行文件名、选项、终端授权和错误信息。",
-        "模拟请求、X11 和 AT-SPI 由 Linux CI 执行",
-    ),
 }
 # These lexical matches do not draw a view. Keep the original logic.
 RETAIN = {
