@@ -38,12 +38,18 @@ import Testing
     #expect(guide.shortcuts[1].detail.contains("Right Shift") || guide.shortcuts[1].detail.contains("右 Shift"))
     #expect(guide.shortcuts[2].keycaps == ["Esc", "Esc"])
     #expect(guide.shortcuts[2].spokenShortcut == tr("连按两次 Esc", "press Esc twice"))
+    let endTurn = guide.shortcuts[2].detail
+    #expect(endTurn.contains(tr("右键点按菜单栏中的 StarDive", "right-click StarDive in the menu bar")))
+    #expect(endTurn.contains(tr("「停止任务」", "Stop Task")))
+    #expect(endTurn.contains(tr("另选「静音麦克风」", "Mute microphone")))
     #expect(guide.shortcutsWarning == nil)
     #expect(guide.shortcuts.allSatisfy { $0.warning == nil })
 
     #expect(guide.tips.count == 2)
     #expect(guide.tips[0].text.contains(Shortcut.defaultVoiceToggle.display))
     #expect(guide.tips[1].text.contains(tr("确认", "confirm")))
+    #expect(guide.tips[1].text.contains(tr("右上角卡片", "card at the top right")))
+    #expect(guide.tips[1].text.contains(tr("操作和对象", "action and target")))
 }
 
 @Test func unifiedQuickGuideDeduplicatesSharedWarningsAndAdaptsClearedShortcuts() {
@@ -86,8 +92,58 @@ import Testing
     #expect(!distinct.shortcuts[1].detail.contains("右 Shift"))
 }
 
+@Test(arguments: ["voice", "task", "both"])
+func quickGuideKeepsUnavailableBindingsOnlyInTheShortcutList(_ failed: String) {
+    let voice = Shortcut.defaultVoiceToggle
+    let task = Shortcut.defaultTaskToggle
+    let input = QuickGuide.Input(
+        usesPushToTalk: false,
+        voiceToggle: voice,
+        taskToggle: task,
+        talk: .defaultTalk,
+        open: .defaultOpen,
+        idlePauseMinutes: 5,
+        voiceShortcutNote: failed == "task" ? nil : "Unavailable",
+        taskShortcutNote: failed == "voice" ? nil : "Unavailable",
+        openShortcutNote: nil
+    )
+    let guide = QuickGuide.build(input)
+    let voiceWorks = input.voiceShortcutNote == nil
+    let taskWorks = input.taskShortcutNote == nil
+    #expect(guide.habits[0].detail.contains(voice.display) == voiceWorks)
+    #expect(guide.habits[0].spokenDetail.contains(QuickGuide.spoken(voice)) == voiceWorks)
+    #expect(guide.tips[0].text.contains(voice.display) == voiceWorks)
+    #expect(guide.tips[0].spokenText.contains(QuickGuide.spoken(voice)) == voiceWorks)
+    #expect(guide.habits[1].detail.contains(task.display) == taskWorks)
+    #expect(guide.habits[1].spokenDetail.contains(QuickGuide.spoken(task)) == taskWorks)
+    #expect(guide.shortcuts[0].keycaps == [voice.display])
+    #expect(guide.shortcuts[1].keycaps == [task.display])
+    #expect(guide.shortcuts[0].emphasized == voiceWorks)
+    #expect(guide.shortcuts[0].spokenShortcut == QuickGuide.spoken(voice))
+    #expect(guide.shortcuts[1].spokenShortcut == QuickGuide.spoken(task))
+    if failed == "both" {
+        #expect(guide.shortcutsWarning == "Unavailable")
+    } else {
+        #expect(guide.shortcuts[0].warning == input.voiceShortcutNote)
+        #expect(guide.shortcuts[1].warning == input.taskShortcutNote)
+    }
+}
+
+@Test func quickGuideSpeaksTheWholeShortcutWhenOneKeyIsASuffix() {
+    let voice = Shortcut(keyCode: 40, modifiers: [.cmd])
+    let task = Shortcut(keyCode: 40, modifiers: [.shift, .cmd])
+    let guide = QuickGuide.build(.init(
+        usesPushToTalk: false, voiceToggle: voice, taskToggle: task,
+        talk: .defaultTalk, open: .defaultOpen, idlePauseMinutes: 5,
+        voiceShortcutNote: nil, taskShortcutNote: nil, openShortcutNote: nil
+    ))
+    #expect(guide.habits[1].detail.contains(task.display))
+    #expect(guide.habits[1].spokenDetail.contains(QuickGuide.spoken(task)))
+    #expect(guide.habits[0].spokenDetail.contains(QuickGuide.spoken(voice)))
+}
+
 @Test func pushToTalkAndSafetySettingsAdaptCopyAccurately() {
-    let localPtt = QuickGuide.build(QuickGuide.Input(
+    var input = QuickGuide.Input(
         usesPushToTalk: true,
         voiceToggle: .defaultVoiceToggle,
         taskToggle: .defaultTaskToggle,
@@ -101,17 +157,34 @@ import Testing
         confirmRisky: false,
         directRealtimeActions: false,
         supportsLiveVoice: false
-    ))
+    )
+    let localPtt = QuickGuide.build(input)
 
     #expect(localPtt.habits.count == 2)
     #expect(localPtt.habits[0].detail.contains(Shortcut.defaultTalk.display))
     #expect(!localPtt.habits[0].detail.contains(Shortcut.defaultVoiceToggle.display))
+    let emergency = localPtt.shortcuts[2].detail
+    #expect(emergency.contains(tr("右键点按菜单栏中的 StarDive", "right-click StarDive in the menu bar")))
+    #expect(emergency.contains(tr("「停止任务」", "Stop Task")))
+    #expect(!emergency.contains(tr("静音麦克风", "Mute microphone")))
+    #expect(!emergency.contains("anytime"))
     #expect(localPtt.shortcuts[0].keycaps == [Shortcut.defaultTalk.display])
     #expect(localPtt.shortcuts[0].warning == "Talk shortcut taken")
     #expect(localPtt.shortcuts[1].keycaps == [Shortcut.defaultOpen.display])
     #expect(localPtt.shortcuts[1].warning == "Open shortcut taken")
-    #expect(localPtt.tips[0].text.contains(Shortcut.defaultOpen.display))
+    #expect(!localPtt.tips[0].text.contains(Shortcut.defaultOpen.display))
+    #expect(!localPtt.tips[0].spokenText.contains(QuickGuide.spoken(.defaultOpen)))
+    #expect(localPtt.tips[0].text.contains(tr("菜单栏", "menu bar")))
     #expect(localPtt.tips[1].text.contains(tr("已关闭", "off")))
+
+    input.openShortcutNote = nil
+    input.confirmRisky = true
+    let restored = QuickGuide.build(input)
+    #expect(restored.tips[0].text.contains(Shortcut.defaultOpen.display))
+    #expect(restored.tips[0].spokenText.contains(QuickGuide.spoken(.defaultOpen)))
+    #expect(restored.tips[1].text.contains(tr("跳过", "skips")))
+    #expect(restored.tips[1].text.contains(tr("手动完成", "manually")))
+    #expect(restored.tips[1].spokenText == restored.tips[1].text)
 
     let direct = QuickGuide.build(QuickGuide.Input(
         usesPushToTalk: false,
@@ -127,5 +200,7 @@ import Testing
         directRealtimeActions: true
     ))
     #expect(direct.tips[1].text.contains("Esc"))
+    #expect(direct.tips[1].text.contains(tr("「停止任务」", "Stop Task")))
+    #expect(!direct.tips[1].text.contains("anytime"))
     #expect(!direct.tips[1].text.contains(tr("口头回答", "spoken confirmation")))
 }

@@ -354,7 +354,7 @@ public enum ShortcutRules {
     /// because Carbon cannot distinguish Left vs Right Shift.
     public static func conflict(_ s: Shortcut, other: Shortcut? = nil, allowLeftShiftOnly: Bool = false) -> Conflict? {
         if s.keyCode == Shortcut.escapeKeyCode {
-            return Conflict(message: tr("Esc 固定用于急停（连按两次停止任务）。", "Esc is kept for stopping: Esc twice always stops everything."), blocking: true)
+            return Conflict(message: tr("Esc 固定用于结束本轮。连按两次可停任务并关麦。", "Esc is reserved. Press Esc twice to stop the task and mute the mic."), blocking: true)
         }
         if let other, other == s {
             return Conflict(message: tr("说话和停止不能使用同一个快捷键。", "Talk and stop need different shortcuts."), blocking: true)

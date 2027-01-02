@@ -71,7 +71,10 @@ import Testing
 
     @Test func escapeAndPlainKeysAreRefused() {
         #expect(ShortcutRules.conflict(Shortcut("escape")!)?.blocking == true)
-        #expect(ShortcutRules.conflict(Shortcut("control+escape")!)?.message.contains(tr("连按两次", "Esc twice")) == true)
+        let stopMessage = ShortcutRules.conflict(Shortcut("control+escape")!)?.message
+        #expect(stopMessage?.contains(tr("连按两次", "Esc twice")) == true)
+        #expect(stopMessage?.contains(tr("停任务并关麦", "stop the task and mute the mic")) == true)
+        #expect(stopMessage?.contains("always") == false)
         #expect(ShortcutRules.conflict(Shortcut("k")!)?.blocking == true)
         #expect(ShortcutRules.conflict(Shortcut("shift+k")!)?.blocking == true)
         #expect(ShortcutRules.allowed(Shortcut(keyCode: 105, modifiers: [])))  // F13: function keys need no modifier
