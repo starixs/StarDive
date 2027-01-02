@@ -231,8 +231,8 @@ public enum DiagnosticReport {
         "turn", "step", "idx", "tiles", "roi", "downgraded", "wire_b", "zooms", "steps", "turns",
         "cruise", "inspect", "model_inspect", "auto_inspect", "hires_ok", "hires_miss",
         "cmds", "roi_blk", "barge", "ws_roll", "compactions",
-        "fseq", "cap_send_ms", "frame_age_ms", "prep_ms", "submit_tok_ms", "ttft_ms",
-        "tok_ready_ms", "disp_ack_ms", "send_inj_ms", "cap_inj_ms", "dur_ms",
+        "fseq", "cap_send_ms", "frame_age_ms", "prep_ms", "submit_tok_ms", "ttft_ms", "decode_ms",
+        "tok_ready_ms", "disp_ack_ms", "send_inj_ms", "cap_inj_ms", "dur_ms", "think_n",
         "in_tok", "out_tok", "img_tok", "cache_tok", "jpeg_q", "jpeg_sub",
         "code", "voiced_ms", "utterance_id",
     ]

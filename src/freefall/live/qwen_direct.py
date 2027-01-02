@@ -114,6 +114,7 @@ from freefall.stardive.dsl import (
     parse_dsl_preview,
     plain_reply,
     resolve_overlay_color,
+    strip_think_lines,
 )
 from ..stardive.fast_lane import match_fast_lane, plan_fast_lane
 from ..stardive.flywheel import FlywheelRecorder
@@ -5391,6 +5392,7 @@ class QwenDirectLiveAgent:
         self._roi_reobserved_target = None
         self._invalid_open_retries = 0
         self._empty_step_retries = 0
+        turn_empty_retries = 0
         self._cancel_idle_timer()
         turn_revoke_gen = self.context.revoke_generation
 
@@ -6607,6 +6609,7 @@ class QwenDirectLiveAgent:
                 if audio_only_confirm_step:
                     review = ""
                     step_hires = "none"
+                    step_raw_inspect_src = "none"
                     step_inspect_src = "none"
                     pending_click = None
                     step_crop_box = None
@@ -6733,7 +6736,9 @@ class QwenDirectLiveAgent:
                     step_t0 = time.monotonic()
                     step_session_t = self.s.clock.now()
                     frame_ts = step_t0
-                    # Trace v1 reserves "other" for sources outside INSPECT_SOURCES.
+                    # Preserve granular source for PrivateReplay while Trace v1 reserves "other"
+                    # for sources outside INSPECT_SOURCES.
+                    step_raw_inspect_src = next_inspect_src
                     step_inspect_src = (
                         "other"
                         if next_inspect_src
@@ -8738,21 +8743,26 @@ class QwenDirectLiveAgent:
                             self.flywheel.record_image("view", turn_rec.step_id, raw_frame.seq, scaled.jpeg)
                     self._trace("model_start", step=turn_rec.step_id, frame_seq=raw_frame.seq)
                     if self.replay:
-                        self.replay.detail(
-                            "context",
-                            mode=self.s.mode,
-                            tier=step_tier,
-                            width=scaled.width if scaled is not None else 0,
-                            height=scaled.height if scaled is not None else 0,
-                            source_width=raw_frame.width,
-                            source_height=raw_frame.height,
-                            display=raw_frame.meta.get("display"),
-                            cursor=cursor_norm,
-                            compactions=self.context.compactions,
-                            previous=last_receipt if not last_receipt.startswith("error:") else "error",
-                            prestreamed=step_prestreamed,
-                            has_voice=bool(step_pcm),
-                        )
+                        context_detail: dict[str, Any] = {
+                            "mode": self.s.mode,
+                            "tier": step_tier,
+                            "inspect_src": step_raw_inspect_src,
+                            "width": scaled.width if scaled is not None else 0,
+                            "height": scaled.height if scaled is not None else 0,
+                            "source_width": raw_frame.width,
+                            "source_height": raw_frame.height,
+                            "display": raw_frame.meta.get("display"),
+                            "cursor": cursor_norm,
+                            "compactions": self.context.compactions,
+                            "previous": last_receipt if not last_receipt.startswith("error:") else "error",
+                            "prestreamed": step_prestreamed,
+                            "has_voice": bool(step_pcm),
+                        }
+                        if step_crop_region is not None:
+                            context_detail["crop_region"] = [round(float(v), 2) for v in step_crop_region]
+                        if isinstance(self.adapter, QwenRealtimeAdapter):
+                            context_detail["ws_history"] = self.adapter.ws_history_summary()
+                        self.replay.detail("context", **context_detail)
                     started = time.monotonic()
                     step_clock_marks["submit"] = started
                     turn_ws = (
@@ -9401,21 +9411,49 @@ class QwenDirectLiveAgent:
                 terminal = control in ("done", "asked", "cancelled", "failed", "blocked")
 
                 tel = self.adapter.last_telemetry
+                step_ws_rolled_back_ids: list[str] = []
+                is_pre_click_roi_intercept = (
+                    not tel.error
+                    and not tel.cancelled
+                    and control == "inspect"
+                    and next_inspect_src == "pre_click_roi"
+                    and bool(executed)
+                    and all(
+                        entry.endswith(
+                            (
+                                "click->scheduled_inspect",
+                                "double_click->scheduled_inspect",
+                                "right_click->scheduled_inspect",
+                            )
+                        )
+                        for entry in executed
+                    )
+                )
+                if is_pre_click_roi_intercept and isinstance(self.adapter, QwenRealtimeAdapter):
+                    with suppress(Exception):
+                        step_ws_rolled_back_ids = await self.adapter.discard_last_output()
                 if self.replay:
-                    self.replay.detail(
-                        "model_end",
-                        output="".join(raw_chunks),
-                        error=tel.error
+                    model_end_detail: dict[str, Any] = {
+                        "output": "".join(raw_chunks),
+                        "error": tel.error
                         if tel.error
                         in ("realtime_timeout", "response_cancelled", "response_incomplete", "response_failed")
                         else ("provider_error" if tel.error else ""),
-                        input_tokens=tel.input_tokens,
-                        output_tokens=tel.output_tokens,
-                        audio_tokens=tel.audio_tokens,
-                        image_tokens=tel.image_tokens,
-                        cached_tokens=tel.cached_tokens,
-                        cancelled=tel.cancelled,
-                    )
+                        "ttft_ms": round(float(getattr(tel, "ttft_ms", 0.0) or 0.0), 1),
+                        "decode_ms": round(float(getattr(tel, "decode_ms", 0.0) or 0.0), 1),
+                        "total_ms": round(float(getattr(tel, "total_ms", 0.0) or 0.0), 1),
+                        "input_tokens": tel.input_tokens,
+                        "output_tokens": tel.output_tokens,
+                        "audio_tokens": tel.audio_tokens,
+                        "image_tokens": tel.image_tokens,
+                        "cached_tokens": tel.cached_tokens,
+                        "cancelled": tel.cancelled,
+                    }
+                    if parser.thoughts:
+                        model_end_detail["thoughts"] = list(parser.thoughts)
+                    if step_ws_rolled_back_ids:
+                        model_end_detail["ws_rollback_ids"] = list(step_ws_rolled_back_ids)
+                    self.replay.detail("model_end", **model_end_detail)
                 if (
                     (step_pcm or (text_input and index == 0))
                     and control != "failed"
@@ -9529,6 +9567,7 @@ class QwenDirectLiveAgent:
                         else:
                             await self.adapter.retire_socket(preserve_goal=True)
                 raw_text = "".join(raw_chunks)
+                no_command_retry_kind = ""
                 if not executed and not tel.error and not tel.cancelled and not self._cancel_event.is_set():
                     reply = plain_reply(raw_text)
                     turn_acted = (
@@ -9554,29 +9593,108 @@ class QwenDirectLiveAgent:
                         executed.append("empty->keep_self_quit_confirm")
                         control = "asked"
                         terminal = True
-                    elif not terminal and (bool(text_input) or bool(voice_goal) or bool(local_transcript) or index > 0):
-                        if self._empty_step_retries < 1 and (
-                            self.max_steps <= 0
-                            or (
-                                action_steps + 1 < self.max_steps
-                                and index + 1 < self.max_steps + self.max_observe_steps
+                    elif not terminal and (
+                        bool(text_input)
+                        or bool(voice_goal)
+                        or bool(local_transcript)
+                        or bool(
+                            (active_nv := (step_native_turn or (turn_native_ref if index == 0 else None))) is not None
+                            and (active_nv.transcript or active_nv.transcript_partial or "").strip()
+                        )
+                        or index > 0
+                        or (
+                            bool(step_pcm or step_native_turn is not None or (index == 0 and turn_native_ref is not None))
+                            and (
+                                bool(parser.thoughts)
+                                or "<tool_call" in raw_text.lower()
+                                or "<function" in raw_text.lower()
+                            )
+                        )
+                    ):
+                        if (
+                            self._empty_step_retries < 1
+                            and turn_empty_retries < 3
+                            and (
+                                self.max_steps <= 0
+                                or (
+                                    action_steps + 1 < self.max_steps
+                                    and index + 1 < self.max_steps + self.max_observe_steps
+                                )
                             )
                         ):
                             self._empty_step_retries += 1
+                            turn_empty_retries += 1
                             executed.append("no_command_retry")
-                            input_hint = (
-                                "上一轮未输出有效操作或总结，请结合最新画面直接输出单行操作指令，"
-                                "或用 ask / done 说明原因。"
-                            )
+                            raw_lower = raw_text.lower()
+                            if "<tool_call" in raw_lower or "<function" in raw_lower:
+                                no_command_retry_kind = "xml"
+                                input_hint = (
+                                    "上一轮输出了 XML 标签、未输出有效操作，系统不接受 XML！"
+                                    "本轮直接省略 think 和任何 XML 标签，单独输出一行原始纯文本命令"
+                                    "（如 click X Y、type 文字、key 快捷键、open 应用名、inspect、ask 或 done）。"
+                                )
+                            elif parser.thoughts:
+                                no_command_retry_kind = "think_only"
+                                input_hint = (
+                                    "上一轮仅输出了 think 思考行、未输出有效操作！"
+                                    "本轮直接省略 think，单独输出一行有效纯文本命令"
+                                    "（如 click X Y、type 文字、key 快捷键、open 应用名、inspect、ask 或 done），"
+                                    "严禁只输出 think 或 XML。"
+                                )
+                            else:
+                                no_command_retry_kind = "other"
+                                input_hint = (
+                                    "上一轮未输出有效操作或总结，请结合最新画面省略 think，直接输出单行纯文本命令，"
+                                    "或用 ask / done 说明原因。"
+                                )
+                            discard_fn = getattr(self.adapter, "discard_last_output", None)
+                            if callable(discard_fn):
+                                with suppress(Exception):
+                                    rb_ids = await discard_fn()
+                                    if rb_ids:
+                                        step_ws_rolled_back_ids.extend(rb_ids)
+                                        if self.replay:
+                                            self.replay.detail(
+                                                "ws_rollback",
+                                                reason=no_command_retry_kind,
+                                                ws_rollback_ids=list(rb_ids),
+                                            )
                             control = "observe"
                         else:
+                            discard_fn = getattr(self.adapter, "discard_last_output", None)
+                            if callable(discard_fn):
+                                with suppress(Exception):
+                                    rb_ids = await discard_fn()
+                                    if rb_ids:
+                                        step_ws_rolled_back_ids.extend(rb_ids)
+                                        if self.replay:
+                                            self.replay.detail(
+                                                "ws_rollback",
+                                                reason="no_command_fallback",
+                                                ws_rollback_ids=list(rb_ids),
+                                            )
                             await self._emit_reply(
                                 "未能识别有效操作，请查看当前画面或换种说法重试。", text_input=text_input
                             )
+                elif executed and not all(
+                    r == "no_command_retry" or r.endswith("->no_command_retry") for r in executed
+                ):
+                    self._empty_step_retries = 0
                 last_receipt = "; ".join(executed) or (f"error:{tel.error}" if tel.error else "no_command")
-                archived_reply = (
-                    "\n".join(step_remapped_lines) if (step_crop_active and step_remapped_lines) else raw_text
-                )
+                if is_pre_click_roi_intercept:
+                    archived_reply = "[pre_click_roi: 仅自动聚焦高清视图，未执行点击]"
+                elif no_command_retry_kind:
+                    archived_reply = f"[no_command_retry:{no_command_retry_kind}: 上一步未输出可执行命令，已撤回重试]"
+                else:
+                    clean_raw_reply = strip_think_lines(raw_text)
+                    if step_crop_active and step_remapped_lines:
+                        archived_reply = "\n".join(step_remapped_lines)
+                    elif clean_raw_reply:
+                        archived_reply = clean_raw_reply
+                    elif parser.thoughts:
+                        archived_reply = "[no_command: 仅输出内部思考，未执行操作]"
+                    else:
+                        archived_reply = raw_text
                 if check_voice and self._voice_question:
                     archived_reply = self._voice_question
                 self.context.queue_turn(turn_rec, archived_reply, last_receipt, generation=_turn_write_gen())
@@ -9621,8 +9739,13 @@ class QwenDirectLiveAgent:
                     step_trace_fields["downgraded"] = 1
                 if step_crop_active:
                     step_trace_fields["roi"] = 1
+                if parser.thoughts:
+                    step_trace_fields["think_n"] = len(parser.thoughts)
                 if tel.ttft_ms > 0:
                     step_trace_fields["ttft_ms"] = round(tel.ttft_ms)
+                tel_decode_ms = float(getattr(tel, "decode_ms", 0.0) or 0.0)
+                if tel_decode_ms > 0:
+                    step_trace_fields["decode_ms"] = round(tel_decode_ms)
                 if tel.input_tokens > 0:
                     step_trace_fields["in_tok"] = tel.input_tokens
                 if tel.output_tokens > 0:
@@ -9650,7 +9773,7 @@ class QwenDirectLiveAgent:
                     or (
                         control == "observe"
                         and bool(executed)
-                        and all(r.endswith("->no_command_retry") for r in executed)
+                        and all(r == "no_command_retry" or r.endswith("->no_command_retry") for r in executed)
                     )
                     or (control == "observe" and bool(step_verbs) and all(v in _VFS_READ_VERBS for v in step_verbs))
                 )
@@ -9777,6 +9900,27 @@ class QwenDirectLiveAgent:
                         sticky_roi_no_change_streak = 0
                         last_roi_region = None
                         last_mutating_point = None
+                    elif (
+                        no_command_retry_kind
+                        and native_roi_frame is not None
+                        and (step_crop_region is not None or step_requested_region is not None)
+                        and self._can_native_roi()
+                    ):
+                        # Keep the exact crisp ROI across a think-only / malformed no_command_retry
+                        # so the retried step does not get kicked back to blurry L0 fullscreen.
+                        retry_reg = (
+                            _freeze_crop_region(step_crop_region)
+                            if step_crop_region is not None
+                            else step_requested_region
+                        )
+                        next_tier = "inspect"
+                        next_inspect_src = "sticky_roi"
+                        next_inspect_roi = _InspectROIRequest(
+                            exact_region=retry_reg,
+                            sticky=True,
+                            funnel_level=max(1, len(viewport_stack)),
+                            window_snap=step_l1_window_snapped,
+                        )
                     elif (
                         step_transient_retry
                         and native_roi_frame is not None
