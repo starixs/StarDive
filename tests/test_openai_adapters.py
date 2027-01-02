@@ -321,6 +321,30 @@ class AdapterTests(IsolatedAsyncioTestCase):
             stream = OpenAIResponses(api_key="test").stream([Message("user", "Hi")])
             self.assertEqual([text async for text in stream], ["a\ufeffb"])
 
+    async def test_responses_empty_delta_does_not_start_first_token_timing(self):
+        provider = OpenAIResponses(api_key="test")
+        empty = b'data: {"type":"response.output_text.delta","delta":""}\n\n'
+        done = b'data: {"type":"response.completed","response":{}}\n\n'
+        with mock_http(lambda _: httpx.Response(200, content=empty + done)):
+            stream = provider.stream([Message("user", "Hi")])
+            self.assertEqual([text async for text in stream], [])
+            self.assertIsNone(provider.timing.first_token_at)
+            self.assertIsNotNone(provider.timing.done_at)
+
+        class Stream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield empty
+                assert provider.timing.first_token_at is None
+                yield b'data: {"type":"response.output_text.delta","delta":" "}\n\n'
+                assert provider.timing.first_token_at is not None
+                yield empty
+                yield b'data: {"type":"response.output_text.delta","delta":"OK"}\n\n'
+                yield done
+
+        with mock_http(lambda _: httpx.Response(200, stream=Stream())):
+            stream = provider.stream([Message("user", "Hi")])
+            self.assertEqual([text async for text in stream], [" ", "OK"])
+
     async def test_responses_incremental(self):
         class Stream(httpx.AsyncByteStream):
             async def __aiter__(self):

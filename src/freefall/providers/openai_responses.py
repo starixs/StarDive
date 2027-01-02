@@ -100,8 +100,9 @@ class OpenAIResponses:
                         delta = event.get("delta")
                         if not isinstance(delta, str):
                             raise ProviderError(f"{host} sent a text delta with no text")
-                        self.timing.mark_token()
-                        yield delta
+                        if delta:
+                            self.timing.mark_token()
+                            yield delta
                     elif kind == "response.completed":
                         self.timing.mark_done()
                         done = event.get("response")
