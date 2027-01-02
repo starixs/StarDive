@@ -12,7 +12,7 @@ import socket
 import sys
 import textwrap
 import time
-from contextlib import aclosing, suppress
+from contextlib import aclosing, nullcontext, suppress
 from pathlib import Path
 from statistics import median
 from typing import Any, TextIO
@@ -394,28 +394,48 @@ def _ping_specs(cfg: Config) -> list[str]:
     ]
 
 
+# Only cap startup. Allow two 15 s CLI checks and three 30 s requests
+# (initialize, account and one server-list page). More pages share this budget.
+PING_WARM_TIMEOUT_S = 120.0
+
+
 async def _ping(spec: str, cfg: Config) -> tuple[bool, str]:
     import httpx
 
     from .providers import get_provider
     from .providers._http import aclose_all
     from .providers.base import Message
+    from .redact import error_text
 
+    note = ""
     try:
-        p = get_provider(spec, cfg)
-        t0 = time.perf_counter()
-        first = None
-        text = ""
-        async for chunk in p.stream([Message("user", "Reply with the single word: ok")], max_tokens=20):
-            if first is None:
-                first = (time.perf_counter() - t0) * 1000
-            text += chunk
-        total = (time.perf_counter() - t0) * 1000
-        if not text.strip():
-            return False, "FAIL no text returned within the 20-token ping limit"
-        return True, f"ok  first token {first or 0:.0f} ms, total {total:.0f} ms, reply {text.strip()[:20]!r}"
+        provider = get_provider(spec, cfg)
+        scope = getattr(provider, "ping_scope", None)
+        async with scope() if callable(scope) else nullcontext(provider) as p:
+            warm = getattr(p, "warm", None)
+            started = ready = time.perf_counter()
+            if callable(warm):
+                try:
+                    async with asyncio.timeout(PING_WARM_TIMEOUT_S):
+                        await warm()
+                except TimeoutError:
+                    return False, "FAIL warm-up timed out"
+                except Exception as exc:
+                    return False, f"FAIL warm-up: {error_text(exc, limit=160)}"
+                ready = time.perf_counter()
+                note = f"warm-up {(ready - started) * 1000:.0f} ms\n    "
+            first = None
+            text = ""
+            async for chunk in p.stream([Message("user", "Reply with the single word: ok")], max_tokens=20):
+                if first is None:
+                    first = (time.perf_counter() - ready) * 1000
+                text += chunk
+            total = (time.perf_counter() - started) * 1000
+            if not text.strip():
+                return False, note + "FAIL no text returned within the 20-token ping limit"
+            return True, f"{note}ok  first token {first or 0:.0f} ms, total {total:.0f} ms, reply {text.strip()[:20]!r}"
     except Exception as exc:
-        return False, f"FAIL {type(exc).__name__}: {str(exc)[:160]}"
+        return False, f"{note}FAIL {error_text(exc, limit=160)}"
     finally:
         # Doctor and bench give each ping its own asyncio.run(). Close the
         # pool before that loop ends, without masking the result on disconnect.

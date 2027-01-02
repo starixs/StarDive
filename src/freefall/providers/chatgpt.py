@@ -680,6 +680,23 @@ class CodexClient:
             self._reader.cancel()
 
 
+def _new_client(
+    argv: list[str], cwd: str | None, transport_factory: Callable[[list[str], str | None], Transport] | None
+) -> CodexClient:
+    transport = transport_factory(argv, cwd) if transport_factory is not None else ProcessTransport(argv, cwd)
+    return CodexClient(transport)
+
+
+async def _start_client(client: CodexClient, argv: list[str]) -> None:
+    if hasattr(client.t, "start"):
+        await client.t.start()
+    await client.start()
+    await verify_no_mcp(client, disabled_mcp_servers(argv))
+    if not client.account:
+        # A signed-out server must not be reused after login (public #1533).
+        raise ProviderError(f"the Codex CLI is not signed in. {SIGN_IN_HINT}")
+
+
 # One app-server per command line, on the event loop that started it.
 _CLIENTS: dict[tuple[str, ...], CodexClient] = {}
 _LOCKS: dict[tuple[str, ...], tuple[asyncio.AbstractEventLoop, asyncio.Lock]] = {}
@@ -696,25 +713,12 @@ async def shared_client(
         client = _CLIENTS.get(key)
         if client is not None and not client.closed and client.loop is loop:
             return client
-        if transport_factory is not None:
-            transport = transport_factory(argv, cwd)
-        else:
-            transport = ProcessTransport(argv, cwd)
-        if hasattr(transport, "start"):
-            await transport.start()
-        client = CodexClient(transport)
+        client = _new_client(argv, cwd, transport_factory)
         try:
-            await client.start()
-            await verify_no_mcp(client, disabled_mcp_servers(argv))
+            await _start_client(client, argv)
         except BaseException:
             await client.close()
             raise
-        if not client.account:
-            # A signed-out app-server is never kept: it read the login once at
-            # start, so after `codex login` the next request must start a new
-            # one to see it (public #1533).
-            await client.close()
-            raise ProviderError(f"the Codex CLI is not signed in. {SIGN_IN_HINT}")
         _CLIENTS[key] = client
         return client
 
@@ -787,6 +791,7 @@ class ChatGPTProvider:
         self.effort = effort
         self._argv = argv
         self._factory = transport_factory
+        self._ping_connect = None
         self.turn_timeout_s = turn_timeout_s
         self.timing = StreamTiming()
 
@@ -801,7 +806,7 @@ class ChatGPTProvider:
         argv = await asyncio.to_thread(self._launch) if self._argv is None else self._argv
         if self.workdir:
             Path(self.workdir).mkdir(mode=0o700, parents=True, exist_ok=True)
-        client = await shared_client(argv, self.workdir, self._factory)
+        client = await (self._ping_connect or shared_client)(argv, self.workdir, self._factory)
         if not client.account:
             raise ProviderError(f"the Codex CLI is not signed in. {SIGN_IN_HINT}")
         return client
@@ -811,6 +816,31 @@ class ChatGPTProvider:
         about the screen), so the first request does not wait for it. A
         failure here changes nothing: the first request reports it as before."""
         await self._client()
+
+    @contextlib.asynccontextmanager
+    async def ping_scope(self):
+        """Only the probe's warm-up and stream share this private client."""
+        from copy import copy
+
+        from ._http import _finish_cleanup
+
+        probe = copy(self)
+        owned = None
+
+        async def connect(argv, cwd, factory):
+            nonlocal owned
+            if owned is None:
+                owned = _new_client(argv, cwd, factory)
+                await _start_client(owned, argv)
+            return owned
+
+        probe._ping_connect = connect
+        try:
+            yield probe
+        finally:
+            if owned is not None:
+                with contextlib.suppress(Exception):
+                    await _finish_cleanup(asyncio.create_task(owned.close()))
 
     def _thread_params(self, instructions: str) -> dict:
         p: dict[str, Any] = {
