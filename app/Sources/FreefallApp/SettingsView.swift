@@ -66,12 +66,9 @@ struct SettingsView: View {
     @ViewState var installStatus: AppInstallGuard.InstallStatus = .ok
     @ViewState var runningConflict: AppInstallGuard.RunningConflict = .none
     @ViewState var reportNote: String?
-    @ViewState var noteApp = ""
-    @ViewState var noteText = ""
-    @ViewState var editingNoteApp: String?
-    @ViewState var editingNoteIndex: Int?
-    @ViewState var editingNoteDraft = ""
-    @ViewState var removeNotesApp: String?
+    @ViewState var newNote = AppNoteDraft()
+    @ViewState var noteEdit = AppNoteEdit()
+    @ViewState var pendingNoteRemoval: AppNoteRemoval?
     @ViewState var keyDraft = KeychainDraft()
     @ViewState var keyAccount = Doubao.key
     @ViewState var keyCheckPhase: KeyCheckPhase = .idle

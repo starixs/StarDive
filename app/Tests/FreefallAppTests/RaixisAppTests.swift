@@ -917,6 +917,14 @@ private func collectAccessibilityText(_ view: NSView) -> [String] {
     island.send(.edit)
     #expect(island.phase == .typing)
     #expect(island.showsStarterRow)
+    #expect(island.canRunStarter)
+    state.draft = "Unsent draft"
+    #expect(!island.canRunStarter)
+    island.runStarter("Sample suggestion")
+    #expect(state.draft == "Unsent draft")
+    #expect(cliCalls.isEmpty)
+    state.draft = ""
+    #expect(island.canRunStarter)
     let expandedSize = island.size
     #expect(expandedSize.width >= 468)
     #expect(expandedSize.height >= IslandPhase.listening.size.height + 38)

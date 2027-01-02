@@ -8,6 +8,32 @@ const main=windows.find(w=>w.label==="main");
 assert.deepEqual([main.title,main.width,main.height],["StarDive",862,622]);
 for(const flag of ["decorations","minimizable","maximizable","closable","resizable"])assert.equal(main[flag],true);
 for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,false);
+async function checkInlineComposition(page,selector){
+  const field=page.locator(selector);
+  await field.fill("未选定的拼音 zhong");
+  const state=await field.evaluate(input=>{
+    const before=window.calls.length;
+    const keys=[{key:"Enter",isComposing:true},{key:"Enter",keyCode:229},{key:"Escape",isComposing:true}];
+    const allowed=keys.map(key=>input.dispatchEvent(new KeyboardEvent("keydown",{...key,bubbles:true,cancelable:true})));
+    return {allowed,standalone:!input.form,kept:input.isConnected,calls:window.calls.slice(before)};
+  });
+  assert.deepEqual(state,{allowed:[true,true,true],standalone:true,kept:true,calls:[]});
+  assert.equal(await field.inputValue(),"未选定的拼音 zhong");
+}
+async function saveInlineEdit(page,selector,op){
+  const field=page.locator(selector);
+  const before=await page.evaluate(op=>{
+    window.holdInlineEdit=op;
+    return calls.filter(x=>x===op).length;
+  },op);
+  await field.press("Enter");
+  await page.waitForFunction(()=>typeof window.finishInlineEdit==="function");
+  assert.equal(await field.isDisabled(),true);
+  await field.dispatchEvent("keydown",{key:"Enter",repeat:true});
+  assert.equal(await page.evaluate(op=>calls.filter(x=>x===op).length,op),before+1);
+  await page.evaluate(()=>{window.finishInlineEdit();delete window.finishInlineEdit;});
+  await field.waitFor({state:"detached"});
+}
 (async()=>{
  const browser=await chromium.launch({channel:process.platform==="win32"?"msedge":"chrome",headless:true});
  try {
@@ -231,6 +257,10 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
         return {...state,modelReady:window.modelReady};
       }
       if(window.denyStorage&&["memory","history"].includes(req.op))throw Error("没有权限访问");
+      if(window.holdInlineEdit&&req.op===window.holdInlineEdit){
+        delete window.holdInlineEdit;
+        await new Promise(resolve=>{window.finishInlineEdit=resolve;});
+      }
       if(req.op==="memory"){
         const memProviders=["raixis","ark","ollama","openai-compatible","deepseek","bailian","openai","anthropic","gemini","openrouter","chatgpt"];
         if(!memProviders.includes(req.provider)||(localStorage.edition!=="opensource"&&req.provider!=="raixis"))throw Error("当前模型服务没有本机记忆。");
@@ -252,6 +282,11 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
       }
       if(req.op==="notes"){
         const notes=window.notes??={};
+        const version=()=>String(window.noteRevision??0).padStart(64,"0");
+        if(["update","remove_line","remove"].includes(req.action)){
+          (window.noteWrites??=[]).push(JSON.parse(JSON.stringify(req)));
+          if(req.ifVersion!==version())return {conflict:true};
+        }
         if(req.action==="add")(notes[req.app]??=[]).push(req.text);
         if(req.action==="update"&&notes[req.app])notes[req.app][req.index]=req.text;
         if(req.action==="remove_line"&&notes[req.app]){
@@ -259,7 +294,8 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
           if(!notes[req.app].length)delete notes[req.app];
         }
         if(req.action==="remove")delete notes[req.app];
-        return {choices:["Sample"],notes};
+        if(req.action!=="read")window.noteRevision=(window.noteRevision??0)+1;
+        return {choices:["Sample"],notes:structuredClone(notes),versions:{Sample:version()}};
       }
       if(req.op==="funnel"){funnel.push(req);return {ok:true,stage:req.stage};}
       if(req.op==="recharge")return {};
@@ -857,8 +893,9 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.locator("#memoryOn").scrollIntoViewIfNeeded();
   await snap("memory");
   await page.click('#memoryList button[aria-label="编辑这条偏好"]');
+  await checkInlineComposition(page,"#memoryList .inlineEdit");
   await page.fill("#memoryList .inlineEdit","默认用简明中文回复");
-  await page.press("#memoryList .inlineEdit","Enter");
+  await saveInlineEdit(page,"#memoryList .inlineEdit","memory");
   assert.match(await page.innerText("#memoryList"),/默认用简明中文回复/);
   await page.click('#memoryList button[aria-label="删除这条偏好"]');
   assert.doesNotMatch(await page.innerText("#memoryList"),/默认用简明中文回复/);
@@ -1032,11 +1069,47 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.click("#noteAdd");
   assert.match(await page.innerText("#noteList"),/只在这个应用/);
   await page.click('#noteList button[aria-label="编辑这条备注"]');
+  await checkInlineComposition(page,"#noteList .inlineEdit");
   await page.fill("#noteList .inlineEdit","只在这个应用里改过一次");
-  await page.press("#noteList .inlineEdit","Enter");
+  await saveInlineEdit(page,"#noteList .inlineEdit","notes");
   assert.match(await page.innerText("#noteList"),/只在这个应用里改过一次/);
-  await page.click('#noteList button[aria-label="删除这条备注"]');
-  await page.click('#noteList button[aria-label="删除这条备注"]');
+  const removeNote='#noteList button[aria-label="删除这条备注"]';
+  await page.click('#noteList button[aria-label="编辑这条备注"]');
+  await page.fill("#noteList .inlineEdit","未保存的草稿");
+  await page.evaluate(()=>{window.notes.Sample[0]="其他窗口的新内容";window.noteRevision++;});
+  await page.press("#noteList .inlineEdit","Enter");
+  assert.match(await page.innerText("#noteStatus"),/刷新会丢弃.*未保存的编辑/);
+  assert.equal(await page.inputValue("#noteList .inlineEdit"),"未保存的草稿");
+  assert.equal(await page.isEditable("#noteList .inlineEdit"),true);
+  assert.equal(await page.evaluate(()=>window.noteWrites.length),2);
+  await page.click("#noteStatus button");
+  assert.match(await page.innerText("#noteList"),/其他窗口的新内容/);
+  await page.click(removeNote);
+  await page.evaluate(()=>{window.notes.Sample.push("另一条");window.noteRevision++;});
+  await page.click(removeNote);
+  assert.match(await page.innerText("#noteStatus"),/重新选择/);
+  const attempts=await page.evaluate(()=>window.noteWrites);
+  assert.equal(attempts.length,3);
+  assert.equal(attempts[2].action,"remove_line");
+  assert.equal(attempts[2].index,0);
+  assert.doesNotMatch(JSON.stringify(attempts),/其他窗口的新内容|另一条|只在这个应用里生效/);
+  await page.click("#noteStatus button");
+  assert.deepEqual(await page.evaluate(()=>window.notes.Sample),["其他窗口的新内容","另一条"]);
+  const removeAllNotes='#noteList button[aria-label="清空该应用全部备注"]';
+  await page.click(removeAllNotes);
+  assert.equal(await page.evaluate(()=>window.noteWrites.length),3);
+  await page.evaluate(()=>{window.notes.Sample[1]="其他窗口刚写入";window.noteRevision++;});
+  await page.click(removeAllNotes);
+  assert.match(await page.innerText("#noteStatus"),/重新选择/);
+  const clearAttempt=await page.evaluate(()=>window.noteWrites.at(-1));
+  assert.equal(clearAttempt.action,"remove");
+  assert.match(clearAttempt.ifVersion,/^[0-9a-f]{64}$/);
+  assert.equal(clearAttempt.index,undefined);
+  await page.click("#noteStatus button");
+  assert.deepEqual(await page.evaluate(()=>window.notes.Sample),["其他窗口的新内容","其他窗口刚写入"]);
+  await page.locator(removeNote).first().click();
+  await page.click(removeNote);
+  await page.click(removeNote);
   assert.equal(await page.innerText("#noteList"),"");
   await page.click('[data-page="1"]');
   // Open-source edition retains local ASR, Whisper, speech language, and spoken replies.

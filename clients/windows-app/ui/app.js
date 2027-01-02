@@ -1831,6 +1831,14 @@ function settings(){
     };
   }
   let noteVersion=0;
+  function inlineEditKeys(commit,cancel){
+    return ev=>{
+      if(ev.key==="Escape")ev.stopPropagation();
+      if(ev.currentTarget.disabled||ev.isComposing||ev.keyCode===229)return;
+      if(ev.key==="Enter"){ev.preventDefault();commit();}
+      else if(ev.key==="Escape"){ev.preventDefault();cancel();}
+    };
+  }
   function noteButton(){
     $("noteAdd").disabled=!$("noteApp").value||!$("noteText").value.trim()||$("noteApp").disabled;
   }
@@ -1842,16 +1850,39 @@ function settings(){
     $("noteApp").disabled=$("noteText").disabled=true;
     noteButton();
   }
-  async function notesAction(action,app,text,index){
+  async function notesAction(action,app,text,index,version){
     const n=++noteVersion,chosen=$("noteApp").value;
     $("noteApp").disabled=$("noteText").disabled=true;
     noteButton();
-    for(const b of $("noteList").querySelectorAll("button"))b.disabled=true;
+    for(const control of $("noteList").querySelectorAll("button,input"))control.disabled=true;
     try{
       const payload={action,app,text};
-      if(typeof index==="number")payload.index=index;
-      const {choices,notes}=await request("notes",payload);
+      if(["update","remove_line","remove"].includes(action)){
+        if(!version){
+          const missing="无法核对备注版本，请重新打开此页。";
+          throw Error(globalThis.StarDiveI18n?.t?.(missing,"Reopen this page to check the current notes.",p.uiLanguage)||missing);
+        }
+        if(typeof index==="number")payload.index=index;
+        payload.ifVersion=version;
+      }
+      const {choices,notes,versions,conflict}=await request("notes",payload);
       if(n!==noteVersion)return;
+      if(conflict){
+        const status=$("noteStatus"),reload=document.createElement("button");
+        const hint=document.createElement("span");
+        if($("noteList").querySelector(".inlineEdit")){
+          hint.textContent="备注已在别处更改。刷新会丢弃列表中未保存的编辑，请先复制草稿，再刷新并重新选择。";
+          hint.dataset.i18nEn="Notes changed elsewhere. Copy your unsaved edits before you refresh and select a note again.";
+        }else{
+          hint.textContent="备注已在别处更改，请刷新并重新选择。";
+          hint.dataset.i18nEn="Notes changed elsewhere. Refresh and select a note again.";
+        }
+        reload.type="button";reload.className="regular";reload.textContent="刷新备注";
+        reload.dataset.i18nEn="Refresh Notes";
+        reload.onclick=()=>notesAction("read");
+        status.replaceChildren(hint,reload);
+        return;
+      }
       $("noteStatus").textContent="";
       $("noteApp").replaceChildren(new Option("选择正在运行的应用",""));
       for(const name of choices)$("noteApp").add(new Option(name,name));
@@ -1859,6 +1890,7 @@ function settings(){
       if(action==="add")$("noteText").value="";
       $("noteList").replaceChildren();
       for(const [name,lines] of Object.entries(notes)){
+        const version=versions?.[name];
         lines.forEach((line,idx)=>{
           const row=document.createElement("div"),label=document.createElement("strong"),
             body=document.createElement("span"),edit=document.createElement("button"),
@@ -1877,10 +1909,10 @@ function settings(){
             const save=document.createElement("button"),cancel=document.createElement("button");
             save.type="button";save.textContent="保存";
             cancel.type="button";cancel.textContent="取消";
-            const commit=()=>{const next=input.value.trim();if(next)notesAction("update",name,next,idx);};
+            const commit=()=>{const next=input.value.trim();if(next&&!save.disabled)notesAction("update",name,next,idx,version);};
             save.onclick=commit;
             cancel.onclick=()=>notesAction("read");
-            input.onkeydown=ev=>{if(ev.key==="Enter"){ev.preventDefault();commit();}else if(ev.key==="Escape"){ev.preventDefault();ev.stopPropagation();notesAction("read");}};
+            input.onkeydown=inlineEditKeys(commit,cancel.onclick);
             row.replaceChildren(label,input,save,cancel);
             globalThis.StarDiveI18n?.applyDocument?.(document,p.uiLanguage);
             input.focus();
@@ -1889,12 +1921,13 @@ function settings(){
           remove.textContent="删除";
           remove.setAttribute("aria-label","删除这条备注");
           remove.onclick=()=>{
-            if(lines.length===1){
-              if(remove.textContent==="确认移除全部"||remove.dataset.confirm==="1")notesAction("remove",name);
-              else{remove.dataset.confirm="1";remove.textContent="确认移除全部";globalThis.StarDiveI18n?.applyDocument?.(document,p.uiLanguage);}
-            }else{
-              notesAction("remove_line",name,undefined,idx);
+            if(lines.length===1&&remove.dataset.confirm!=="1"){
+              remove.dataset.confirm="1";
+              remove.textContent="确认删除";
+              globalThis.StarDiveI18n?.applyDocument?.(document,p.uiLanguage);
+              return;
             }
+            notesAction("remove_line",name,undefined,idx,version);
           };
           remove.onblur=()=>{delete remove.dataset.confirm;remove.textContent="删除";globalThis.StarDiveI18n?.applyDocument?.(document,p.uiLanguage);};
           row.append(label,body,edit,remove);
@@ -1904,7 +1937,7 @@ function settings(){
             clearAll.textContent="清空全部";
             clearAll.setAttribute("aria-label","清空该应用全部备注");
             clearAll.onclick=()=>{
-              if(clearAll.textContent==="确认清空全部"||clearAll.dataset.confirm==="1")notesAction("remove",name);
+              if(clearAll.dataset.confirm==="1")notesAction("remove",name,undefined,undefined,version);
               else{clearAll.dataset.confirm="1";clearAll.textContent="确认清空全部";globalThis.StarDiveI18n?.applyDocument?.(document,p.uiLanguage);}
             };
             clearAll.onblur=()=>{delete clearAll.dataset.confirm;clearAll.textContent="清空全部";globalThis.StarDiveI18n?.applyDocument?.(document,p.uiLanguage);};
@@ -1918,7 +1951,7 @@ function settings(){
     }finally{
       if(n===noteVersion){
         $("noteApp").disabled=$("noteText").disabled=false;
-        for(const b of $("noteList").querySelectorAll("button"))b.disabled=false;
+        for(const control of $("noteList").querySelectorAll("button,input"))control.disabled=false;
         noteButton();
         globalThis.StarDiveI18n?.applyDocument?.(document,p.uiLanguage);
       }
@@ -1977,7 +2010,7 @@ function settings(){
             const commit=()=>{const next=input.value.trim();if(next)memoryAction("edit",{old_text:text,text:next});};
             save.onclick=commit;
             cancel.onclick=()=>{if(stored)showMemory(stored);};
-            input.onkeydown=ev=>{if(ev.key==="Enter"){ev.preventDefault();commit();}else if(ev.key==="Escape"&&stored){ev.preventDefault();ev.stopPropagation();showMemory(stored);}};
+            input.onkeydown=inlineEditKeys(commit,cancel.onclick);
             row.replaceChildren(tag,input,save,cancel);
             globalThis.StarDiveI18n?.applyDocument?.(document,p.uiLanguage);
             input.focus();
@@ -2003,7 +2036,7 @@ function settings(){
     $("memoryRetry").hidden=true;
     $("memoryNote").textContent=action==="read"?"正在读取…":"正在保存…";
     for(const id of ["memoryOn","memoryAdd","memoryText","memoryClear"])$(id).disabled=true;
-    for(const b of $("memoryList").querySelectorAll("button"))b.disabled=true;
+    for(const control of $("memoryList").querySelectorAll("button,input"))control.disabled=true;
     try{
       const value=await request("memory",{provider,action,...fields});
       if(n!==memoryVersion)return;
@@ -2014,7 +2047,6 @@ function settings(){
     }catch(e){
       if(n!==memoryVersion)return;
       if(stored)$("memoryOn").checked=stored.enabled;
-      $("memoryList").querySelectorAll("input").forEach(input=>input.disabled=true);
       if(!stored||!$("memoryList").children.length)$("memoryList").replaceChildren();
       $("memoryRetry").hidden=false;
       $("memoryNote").textContent=e?.message||String(e);

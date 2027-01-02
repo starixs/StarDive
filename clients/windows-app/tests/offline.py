@@ -208,6 +208,38 @@ def test_source_surface():
     print("PASS source DPAPI key storage round-trip without Raixis login")
 
 
+def test_note_versions():
+    from freefall.app_notes import AppNotes, notes_version
+
+    with (
+        tempfile.TemporaryDirectory() as home,
+        patch.object(Path, "home", return_value=Path(home)),
+        patch.object(bridge, "apps", return_value=[{"label": "Sample"}]),
+    ):
+        req = dict(op="notes", app="Sample")
+        other = AppNotes.in_data_dir(Path(home) / ".stardive")
+        bridge.run(dict(req, action="add", text="first"))
+        page = bridge.run(dict(req, action="add", text="second"))
+        version = page["versions"]["Sample"]
+        assert version == notes_version(["first", "second"])
+        other.remove_line("Sample", 0)
+        edit = dict(req, action="update", index=0, text="draft", ifVersion=version)
+        assert bridge.run(edit) == {"conflict": True}
+        assert other.all() == {"Sample": ["second"]}
+
+        version = bridge.run(dict(req, action="read"))["versions"]["Sample"]
+        other.add("Sample", "new")
+        delete = dict(req, action="remove_line", index=0, ifVersion=version)
+        assert bridge.run(delete) == {"conflict": True}
+        assert bridge.run(dict(req, action="remove", ifVersion=version)) == {"conflict": True}
+        assert other.all() == {"Sample": ["second", "new"]}
+
+        version = bridge.run(dict(req, action="read"))["versions"]["Sample"]
+        other.add("Other", "unrelated")
+        result = bridge.run(dict(delete, ifVersion=version))
+        assert result["notes"] == {"Sample": ["new"], "Other": ["unrelated"]}
+
+
 def test_transport(provider, success=False):
     """Exercise the real resident Brain WebSocket `/v1/session` + native `stardive-windows.exe`."""
     with socket.socket() as sock:
@@ -319,6 +351,7 @@ if __name__ == "__main__":
             memory_provider = "raixis"
         else:
             test_source_surface()
+            test_note_versions()
             for provider in ("ark", "deepseek"):
                 test_transport(provider)
                 test_transport(provider, success=True)

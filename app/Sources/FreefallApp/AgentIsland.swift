@@ -504,6 +504,7 @@ struct AgentIsland: View {
                         .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
+                .disabled(!session.canRunStarter)
                 .accessibilityHint(state.mode.note)
                 .help(item.prompt + "\n" + state.mode.note)
             }
