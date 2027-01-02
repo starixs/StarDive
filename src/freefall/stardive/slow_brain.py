@@ -61,22 +61,22 @@ SLOW_BRAIN_SYSTEM_PROMPT = """\
 
 # Spatial overlay annotation requests belong on the fast-brain overlay channel.
 _SPATIAL_ANNOTATION_RE = re.compile(
-    r"(?:指出|指一下|指出来|标出来|标一下|圈出来|圈一下|"
-    r"(?<!弹)(?<!对话|输入|搜索|确认|文本|密码|选择|提示|下拉)框出|框一下|"
-    r"(?:位置|按钮|图标|菜单|选项|输入框)在哪(?:里|儿)?|"
+    r"(?:指出|指一下|指出来|指出來|标出来|標出來|标一下|標一下|圈出来|圈出來|圈一下|"
+    r"(?<!弹)(?<!彈)(?<!对话|對話|输入|輸入|搜索|搜尋|确认|確認|文本|密码|密碼|选择|選擇|提示|下拉)框出|框一下|"
+    r"(?:位置|按钮|按鈕|图标|圖示|菜单|選單|选项|選項|输入框|輸入框)在哪(?:里|裡|儿|兒)?|"
     r"\b(?:point\s+(?:out|to)|highlight|circle|box\s+out|where\s+(?:is|are)\s+the\s+(?:button|icon|menu|field))\b)",
     re.I,
 )
 
 # Local UI widgets and VFS edit intents stay on fast-brain.
 _FAST_ONLY_TOOL_RE = re.compile(
-    r"(?:倒计时|计时器|秒表|待办清单|便签|草稿笔记|vfs_patch|countdown|timer|stopwatch|checklist)",
+    r"(?:倒计时|倒計時|计时器|計時器|秒表|秒錶|待办清单|待辦清單|便签|便箋|草稿笔记|草稿筆記|vfs_patch|countdown|timer|stopwatch|checklist)",
     re.I,
 )
 
 # Explicit word/character count or length cues (e.g. "600字", "500 字左右", "千字", "600-word").
 _WORD_COUNT_RE = re.compile(
-    r"(?:(?:\d{2,4}|[两二三四五六七八九十百千万]+)\s*(?:个)?\s*字(?:左右|以上|以内|左右)?|"
+    r"(?:(?:\d{2,4}|[两兩二三四五六七八九十百千万萬]+)\s*(?:个|個)?\s*字(?:左右|以上|以[内內]|左右)?|"
     r"\b\d{2,4}\s*[- ]?words?\b|\blong[- ]?form\b)",
     re.I,
 )
@@ -84,10 +84,10 @@ _WORD_COUNT_RE = re.compile(
 # Narrow long-form writing, drafting, formal summary, and deep analysis intents.
 # Everyday short questions ("这是什么意思", "为什么报错", "屏幕上有什么", "翻译成英文") intentionally stay on Qwen realtime.
 _LONG_FORM_INTENT_RE = re.compile(
-    r"(?:写一[篇封份个段]|起草|草拟|撰写|帮我写.{0,12}(?:总结|周报|日报|月报|报告|方案|邮件|文章|稿子|文档|纪要|介绍|复盘|回复|文案|大纲|心得)|"
-    r"(?:深度|详细|全面|系统|完整)(?:总结|概括|梳理|分析|拆解|复盘|解读|对比|评估|写一下)|"
-    r"(?:做|出|整理)一[份个篇].{0,10}(?:总结|周报|报告|方案|会议纪要|复盘|分析|大纲)|"
-    r"扩写|长文(?:总结|分析)?|"
+    r"(?:[写寫]一[篇封份个個段]|起草|草[拟擬]|撰[写寫]|(?:帮|幫)我[写寫].{0,12}(?:总结|總結|周报|週報|日报|日報|月报|月報|报告|報告|方案|邮件|郵件|文章|稿子|文档|文檔|纪要|紀要|介绍|介紹|复盘|復盤|回复|回覆|文案|大纲|大綱|心得)|"
+    r"(?:深度|详细|詳細|全面|系统|系統|完整)(?:总结|總結|概括|梳理|分析|拆解|复盘|復盤|解读|解讀|对比|對比|评估|評估|[写寫]一下)|"
+    r"(?:做|出|整理)一[份个個篇].{0,10}(?:总结|總結|周报|週報|报告|報告|方案|会议纪要|會議紀要|复盘|復盤|分析|大纲|大綱)|"
+    r"[扩擴][写寫]|(?:长文|長文)(?:总结|總結|分析)?|"
     r"\b(?:write\s+(?:a|an)\s+(?:detailed|long|comprehensive|full|\d+[- ]?word)?\s*(?:summary|report|essay|article|email|proposal|post|doc|outline|review)|"
     r"draft\s+(?:a|an)\s+(?:email|reply|report|proposal|memo|doc)|"
     r"detailed\s+(?:summary|analysis|breakdown)|"
@@ -97,42 +97,43 @@ _LONG_FORM_INTENT_RE = re.compile(
 
 # Structured itinerary / plan / guide creation requests (e.g. "制定一个5天4晚的北京去成都的行程").
 _STRUCTURED_PLANNING_RE = re.compile(
-    r"(?:(?:制定|规划|设计|拟定|编写|编排|做|出|写|整理|列|排)(?:一?[份个篇套张条]|点)?.{0,24}"
-    r"(?:行程|攻略|路线|旅游计划|旅行计划|出游计划|出行方案|学习计划|健身计划|训练计划|工作计划|项目计划|行动计划|策划(?:案|方案)?|提案|指南|食谱|预算方案)|"
+    r"(?:(?:制定|规划|規劃|设计|設計|拟定|擬定|编写|編寫|编排|編排|做|出|[写寫]|整理|列|排)(?:一?[份个個篇套张張条條]|点|點)?.{0,24}"
+    r"(?:行程|攻略|路线|路線|旅游计划|旅遊計劃|旅行计划|旅行計劃|出游计划|出遊計劃|出行方案|学习计划|學習計劃|健身计划|健身計劃|训练计划|訓練計劃|工作计划|工作計劃|项目计划|項目計劃|行动计划|行動計劃|策划(?:案|方案)?|策劃(?:案|方案)?|提案|指南|食谱|食譜|预算方案|預算方案)|"
     r"\b(?:plan|design|create|make)\s+(?:a|an)\s+(?:\d+[- ]?day\s+)?(?:[\w-]+\s+){0,4}"
     r"(?:trip|itinerary|travel\s+plan|study\s+plan|roadmap|proposal|guide)\b)",
     re.I,
 )
 _MULTI_DAY_ITINERARY_CUE_RE = re.compile(
-    r"(?:行程|攻略|旅游|旅行|出游|路线|\d+\s*天\s*\d*\s*晚?|\b(?:itinerary|trip|travel\s+plan)\b)",
+    r"(?:行程|攻略|旅游|旅遊|旅行|出游|出遊|路线|路線|\d+\s*天\s*\d*\s*晚?|\b(?:itinerary|trip|travel\s+plan)\b)",
     re.I,
 )
 _LIVE_LOOKUP_OR_BOOKING_RE = re.compile(
-    r"(?:订机票|订酒店|订票|预订|预定|买票|下单|抢票|"
-    r"(?:上网|帮我|给我)?查(?:一下|一查|询).{0,16}(?:机票|航班|火车|高铁|车次|酒店|票价|价格|余票|天气)|"
+    r"(?:订机票|訂機票|订酒店|訂酒店|订票|訂票|预订|預訂|预定|預定|买票|買票|下单|下單|抢票|搶票|"
+    r"(?:上网|上網|帮我|幫我|给我|給我)?查(?:一下|一查|询|詢).{0,16}(?:机票|機票|航班|火车|火車|高铁|高鐵|车次|車次|酒店|票价|票價|价格|價格|余票|餘票|天气|天氣)|"
     r"\b(?:book\s+(?:a\s+)?(?:flight|hotel|ticket|train)|check\s+(?:live\s+)?(?:flight|train|hotel)\s+prices?)\b)",
     re.I,
 )
 # Single-event calendar/reminder scheduling stays on the fast desktop-control path (never collides with "会议纪要").
 _CALENDAR_EVENT_SCHEDULE_RE = re.compile(
-    r"(?:日程|日历|提醒|闹钟|预约|排期|"
-    r"(?:明天|后天|今天|下周[一二三四五六日天]?|\d+月\d+[日号])\s*(?:上午|下午|晚上|中午)?\s*\d{1,2}\s*(?:点|时|:|：)|"
+    r"(?:日程|日历|日曆|提醒|闹钟|鬧鐘|预约|預約|排期|"
+    r"(?:明天|后天|後天|今天|下周[一二三四五六日天]?|下週[一二三四五六日天]?|\d+月\d+[日号號])\s*(?:上午|下午|晚上|中午)?\s*\d{1,2}\s*(?:点|點|时|時|:|：)|"
     r"\b(?:calendar|reminder|alarm|appointment|schedule\s+(?:a|an)\s+(?:meeting|call|event))\b)",
     re.I,
 )
 
 # Explicit screen-inspection or summary cue: grab a fresh high-res frame before writing.
 _SCREEN_OR_SUMMARY_REF_RE = re.compile(
-    r"(?:屏幕|画面|页面|网页|窗口|界面|上面|这里|这段|这个|这张|这份|报错|错误|代码|日志|表格|文档|邮件|消息|图表|"
-    r"数字|条款|截图|图里|图上|看着|看到|总结|概括|纪要|周报|汇报|复盘|分析|拆解|提炼|"
+    r"(?:屏幕|螢幕|画面|畫面|页面|頁面|网页|網頁|窗口|視窗|界面|介面|上面|这里|這裡|这段|這段|这个|這個|这张|這張|这份|這份|"
+    r"报错|報錯|错误|錯誤|代码|代碼|程式碼|日志|日誌|表格|文档|文檔|邮件|郵件|消息|訊息|图表|圖表|"
+    r"数字|數字|条款|條款|截图|截圖|图里|圖裡|图上|圖上|看着|看著|看到|总结|總結|概括|纪要|紀要|周报|週報|汇报|彙報|复盘|復盤|分析|拆解|提炼|提煉|"
     r"\b(?:screen|page|window|this|that|above|here|error|code|log|table|doc|email|message|chart|image|"
     r"summari[sz]e|summary|review|analy[sz]e|report)\b)",
     re.I,
 )
 
 _SHORT_CONFIRM_OR_CONTROL_RE = re.compile(
-    r"^(?:允许本次|允许|同意|确认|取消|拒绝|停止|暂停|继续|好的?|可以|行|算了|不要|不用了?|"
-    r"第[一二三四1234]个?|选第?[一二三四1234]个?|"
+    r"^(?:允许本次|允許本次|允许|允許|同意|确认|確認|取消|拒绝|拒絕|停止|暂停|暫停|继续|繼續|好的?|可以|行|算了|不要|不用了?|"
+    r"第[一二三四1234](?:个|個)?|选第?[一二三四1234](?:个|個)?|選第?[一二三四1234](?:个|個)?|"
     r"ok|okay|yes|no|cancel|stop|continue|resume|confirm|allow|deny)[。！!.,，\s]*$",
     re.I,
 )
@@ -152,28 +153,41 @@ def slow_brain_effort() -> str:
 # Known chat / document / editor apps where a user asking to write a summary/draft
 # expects the finished text to be filled into the active input box (without auto-sending).
 _WRITABLE_APP_RE = re.compile(
-    r"(?:feishu|lark|飞书|wechat|微信|wecom|企业微信|dingtalk|钉钉|slack|messages|信息|"
-    r"mail|邮件|notes|备忘录|textedit|文本编辑|word|wps|pages|notion|obsidian|typora|"
+    r"(?:feishu|lark|飞书|飛書|wechat|微信|wecom|企业微信|企業微信|dingtalk|钉钉|釘釘|slack|messages|信息|訊息|"
+    r"mail|邮件|郵件|notes|备忘录|備忘錄|textedit|文本编辑|文字編輯|word|wps|pages|notion|obsidian|typora|"
     r"bear|craft|telegram|discord|qq|cursor|visual studio code|vscode)",
     re.I,
 )
 _EXPLICIT_INSERT_TARGET_RE = re.compile(
-    r"(?:写[进入到]|填[写入到进]|输入到|放到(?:输入框|聊天框|文档)|"
+    r"(?:[写寫][进進入到]|填[写寫进進入到]|输入到|輸入到|放到(?:输入框|輸入框|聊天框|文档|文檔)|"
     r"\b(?:type\s+into|fill\s+in|insert\s+into|put\s+in\s+the\s+(?:box|chat|doc))\b)",
     re.I,
 )
 # Requests targeting a named recipient or asking to send inside a messaging app require
 # real desktop navigation & contact verification on Qwen realtime — never hijack into slow-brain.
 _SEND_TO_RECIPIENT_OR_APP_RE = re.compile(
-    r"(?:(?<!帮)(?<!替)(?:给|向)(?!我|自己)[\u4e00-\u9fffA-Za-z0-9_·]{1,12}(?:发(?:送|消息|微信|飞书|钉钉|邮件|一[个条段份封]|个|条|段|份|封|\d)|私信)|"
-    r"在(?:飞书|微信|企业微信|钉钉|邮件|信息|slack|feishu|lark|wechat|wecom|dingtalk|teams|mail).{0,20}(?:发(?:送|一[个条段份封]|个|条|\d)|给)|"
-    r"发给|发送给|发送(?!按钮|键|框|栏|区|失败|错误|记录|日志|设置|状态)|"
+    r"(?:(?<!帮)(?<!幫)(?<!替)(?:给|給|向)(?!我|自己)[\u4e00-\u9fffA-Za-z0-9_·]{1,12}(?:[发發](?:送|消息|微信|飞书|飛書|钉钉|釘釘|邮件|郵件|一[个個条條段份封]|个|個|条|條|段|份|封|\d)|私信)|"
+    r"在(?:飞书|飛書|微信|企业微信|企業微信|钉钉|釘釘|邮件|郵件|信息|訊息|slack|feishu|lark|wechat|wecom|dingtalk|teams|mail).{0,20}(?:[发發](?:送|一[个個条條段份封]|个|個|条|條|\d)|给|給)|"
+    r"[发發][给給]|[发發]送[给給]|[发發]送(?!按钮|按鈕|键|鍵|框|栏|欄|区|區|失败|失敗|错误|錯誤|记录|記錄|日志|日誌|设置|設置|状态|狀態)|"
     r"\b(?:send(?:\s+(?:it|this|that|a|an|the))?\s+(?:to|in|on|via)|dm\s+\w+|message\s+\w+)\b)",
     re.I,
 )
 _NAV_ACTION_RE = re.compile(
-    r"(?:打开|启动|切换到?|点击?|单击|双击|右击|滚动|拖[动拽]|搜索|删除|删掉|关闭|关掉|"
+    r"(?:打开|打開|開啟|启动|啟動|切换到?|切換到?|点击?|點擊?|单击|單擊|双击|雙擊|右击|右擊|滚动|滾動|拖[动動拽]|"
+    r"搜索|搜尋|删除|刪除|删掉|刪掉|关闭|關閉|关掉|關掉|"
     r"\b(?:open|launch|switch\s+to|click|scroll|drag|search|delete|close)\b)",
+    re.I,
+)
+# Traditional imperative verbs equivalent to intent._WRITE_INTENT for the guard below
+# (kept local so Traditional routing does not depend on Simplified-only intent regexes).
+_TRADITIONAL_WRITE_INTENT_RE = re.compile(
+    r"(?:點擊|單擊|雙擊|右擊|點一下|點兩下|點開|點進|點選|(?:幫我|替我|直接|然後|再去?)點(?!評|讚)|"
+    r"點(?:這個|那個|這裡|那裡|左邊|右邊|中間|第|確定|確認|取消|保存|發送|提交|登入|下一步|繼續|重試|關閉|按鈕)|"
+    r"打開|開啟|啟動|切換到?|寫[進進入到]|填[寫進進入到]|打[進到字]|粘貼|貼上|輸入|"
+    r"複製|匯出|選擇|換成|改成|改一下|刪掉|選(?:第|這個|那個)|按下|按回車|按一下|滾動|拖[動拽]|移動鼠標|"
+    r"發給|發送(?!(?:確認)?(?:按鈕|按鍵|鍵|框|欄|區|項|窗|彈窗|對話框|提示|選單|圖示|選項|狀態|失敗|錯誤|無效|不了|沒反應|記錄|日誌|"
+    r"人(?:$|\W|列表|頭像|暱稱|姓名|名稱|分[別開])))|"
+    r"保存|儲存|提交|刪除|關閉|關掉|新建)",
     re.I,
 )
 _MD_HEADING_PREFIX_RE = re.compile(r"^\s{0,3}#{1,6}\s+", re.M)
@@ -208,9 +222,11 @@ def is_slow_brain_qa_intent(text: str | None) -> bool:
         or _STRUCTURED_PLANNING_RE.search(cleaned)
     ):
         return False
-    # Allow explicit write-into-box long-form requests (Option 2 auto-insert without auto-send),
-    # while keeping other desktop mutations on Qwen realtime.
-    if _WRITE_INTENT.search(remaining) and not _EXPLICIT_INSERT_TARGET_RE.search(remaining):
+    # Allow explicit write-into-box / draft-for-person long-form requests (Option 2 auto-insert
+    # without auto-send), while keeping other desktop mutations on Qwen realtime.
+    if (
+        _WRITE_INTENT.search(remaining) or _TRADITIONAL_WRITE_INTENT_RE.search(remaining)
+    ) and not _EXPLICIT_INSERT_TARGET_RE.search(remaining):
         return False
     return True
 
@@ -245,7 +261,21 @@ def should_auto_insert_slow_reply(
     for turn in reversed(list(dialogue_history)[-2:]):
         if turn.user_text and _WRITABLE_APP_RE.search(turn.user_text):
             return True
-        if turn.user_text and any(k in turn.user_text for k in ("聊天窗口", "对话框", "输入框", "文档", "备忘录")):
+        if turn.user_text and any(
+            k in turn.user_text
+            for k in (
+                "聊天窗口",
+                "聊天視窗",
+                "对话框",
+                "對話框",
+                "输入框",
+                "輸入框",
+                "文档",
+                "文檔",
+                "备忘录",
+                "備忘錄",
+            )
+        ):
             return True
         if any(_WRITABLE_APP_RE.search(act) for act in turn.actions):
             return True
