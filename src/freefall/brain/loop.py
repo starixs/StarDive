@@ -428,6 +428,64 @@ class CommandSink(Protocol):
     def release_all(self) -> list[OSEvent]: ...
 
 
+def _same_capture(frame: Frame, ref: Frame) -> bool:
+    return (
+        (frame.width, frame.height) == (ref.width, ref.height)
+        and frame.display == ref.display
+        and all(frame.meta.get(k) == ref.meta.get(k) for k in ("display", "scale", "region", "windows"))
+    )
+
+
+def _make_rgb_decoder():
+    from io import BytesIO
+
+    from PIL import Image
+
+    cache: dict[int, Image.Image] = {}
+
+    def decode(frame: Frame):
+        key = id(frame)
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+        with Image.open(BytesIO(frame.jpeg)) as img:
+            rgb = img.convert("RGB")
+        cache[key] = rgb
+        return rgb
+
+    return decode
+
+
+def _frame_diff_mask(a, b):
+    from PIL import ImageChops
+
+    if a.size != b.size:
+        raise ValueError("frame size")
+    r, g, blue = ImageChops.difference(a, b).split()
+    level = ImageChops.lighter(ImageChops.lighter(r, g), blue)
+    pixels = level.point(lambda v: 255 if v > REPEAT_CHANGE_LEVEL else 0)
+    box = pixels.getbbox()
+    return (box, pixels.crop(box)) if box else None
+
+
+def _dilate_mask(mask, slack: int):
+    from PIL import ImageFilter, ImageOps
+
+    allowed = ImageOps.expand(mask, border=slack)
+    for radius in ((slack, 0), (0, slack)):
+        allowed = allowed.filter(ImageFilter.BoxBlur(radius)).point(lambda v: 255 if v else 0)
+    return allowed
+
+
+def _mask_covered(pixels, x: int, y: int, allowed) -> bool:
+    from PIL import ImageChops
+
+    if x < 0 or y < 0 or x + pixels.width > allowed.width or y + pixels.height > allowed.height:
+        return False
+    patch = allowed.crop((x, y, x + pixels.width, y + pixels.height))
+    return not ImageChops.subtract(pixels, patch).getbbox()
+
+
 class Brain:
     # A mutating line, or a line a `point` returns, that is denied, declined
     # or fails stops the run (public #296): the lines after it were planned
@@ -2548,7 +2606,13 @@ class Brain:
         self._watch_turn()
         return self._repeat_streak >= 1 and self._turn_actions == self._prev_actions[: i + 1]
 
-    def _after_repeat(self, changes0: int | None, result: RunResult) -> bool:
+    def _after_repeat(
+        self,
+        changes0: int | None,
+        result: RunResult,
+        *,
+        changed_only_elsewhere: bool | None = None,
+    ) -> bool:
         """After a turn: update the repeat streak, warn on the first repeat.
         True when the turn only tried to repeat itself again (every action
         was skipped): the run is stuck. A repeat counts only when the screen
@@ -2611,8 +2675,10 @@ class Brain:
                 "If you expected movement, avoid repeating those directions on this screen. "
                 "Check for a different direction that fits the request, or stop and explain the obstacle."
             )
-        if moved and acts == self._prev_actions and self._changed_only_elsewhere():
-            moved = False
+        if moved and acts == self._prev_actions:
+            elsewhere = self._changed_only_elsewhere() if changed_only_elsewhere is None else changed_only_elsewhere
+            if elsewhere:
+                moved = False
         if acts == self._prev_actions and not moved:
             self._repeat_streak += 1
         else:
@@ -2629,6 +2695,19 @@ class Brain:
                 "skipped."
             )
         return False
+
+    async def _after_repeat_async(self, changes0: int | None, result: RunResult) -> bool:
+        if "_after_repeat" in self.__dict__ or type(self)._after_repeat is not Brain._after_repeat:
+            return self._after_repeat(changes0, result)
+        acts = self._turn_actions
+        moved = changes0 is not None and getattr(self.ring, "changes", changes0) > changes0
+        elsewhere: bool | None = None
+        if acts and moved and acts == self._prev_actions:
+            elsewhere = await self._changed_only_elsewhere_async()
+            if self.killswitch.stopped:
+                result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
+                return True
+        return self._after_repeat(changes0, result, changed_only_elsewhere=elsewhere)
 
     def _watch_turn(self) -> None:
         """Keep the frames the ring kept since the last look. The first look,
@@ -2663,78 +2742,33 @@ class Brain:
                     -REPEAT_QUIET_TURNS:
                 ]
 
-    def _changed_only_elsewhere(self) -> bool:
-        """True when this turn's actions were all clicks at known points and
-        every frame kept after the first of them changed, from the frame the
-        click acted on, only where the screen was also seen changing on its own
-        (between a turn's start and its first action, in this turn or a recent
-        one), away from the clicks, in an area too small to be the page moving
-        on: an unrelated clock, spinner or badge (public #95). A wizard's Next
-        that changes a step counter, the page around it or a large area, a
-        button that acknowledges the click, even for a moment, a target that
-        changed before the click (a new item to act on) and a page that moved
-        on before the click (a load that finished late) stay progress. False whenever it cannot tell:
-        nothing seen changing on its own, an action without a point (typing, a
-        key, a scroll, an element), a kept frame it did not see, a frame that
-        does not decode, a window that opened or closed, a frame of another
-        size, or a capture that moved to another display, scale or region (the
-        same point lands elsewhere)."""
-        points = [p for p in self._turn_points if p is not None]
-        if not points or len(points) != len(self._turn_points):
-            return False
-        self._watch_turn()
-        frames = self._turn_frames
-        if self._turn_gap or not frames or len(frames) <= self._turn_acted:
-            return False
+    @staticmethod
+    def _compute_changed_only_elsewhere(
+        points: list[tuple[float, float]],
+        frames: tuple[Frame, ...],
+        quiet_looks: tuple[tuple[Frame, Frame], ...],
+        turn_acted: int,
+        replan_min_area: float,
+    ) -> bool:
         before = frames[0]
-
-        def same_capture(f: Frame) -> bool:
-            return (
-                (f.width, f.height) == (before.width, before.height)
-                and f.display == before.display
-                and all(f.meta.get(k) == before.meta.get(k) for k in ("display", "scale", "region", "windows"))
-            )
-
-        if not all(same_capture(f) for f in frames):
+        if not all(_same_capture(f, before) for f in frames):
             return False
-        looks = [(a, b) for a, b in self._quiet_looks if same_capture(a) and same_capture(b)]
+        looks = [(a, b) for a, b in quiet_looks if _same_capture(a, before) and _same_capture(b, before)]
         if not looks:
             return False
-        from io import BytesIO
-
-        from PIL import Image, ImageChops, ImageFilter, ImageOps
-
-        def decode(f: Frame):
-            with Image.open(BytesIO(f.jpeg)) as img:
-                return img.convert("RGB")
-
-        def changed(a: Image.Image, b: Image.Image) -> tuple[tuple[int, int, int, int], Image.Image] | None:
-            if a.size != b.size:
-                raise ValueError("frame size")
-            r, g, blue = ImageChops.difference(a, b).split()
-            level = ImageChops.lighter(ImageChops.lighter(r, g), blue)
-            pixels = level.point(lambda v: 255 if v > REPEAT_CHANGE_LEVEL else 0)
-            box = pixels.getbbox()
-            return (box, pixels.crop(box)) if box else None
-
-        def covered(pixels, x, y, allowed):
-            if x < 0 or y < 0 or x + pixels.width > allowed.width or y + pixels.height > allowed.height:
-                return False
-            patch = allowed.crop((x, y, x + pixels.width, y + pixels.height))
-            return not ImageChops.subtract(pixels, patch).getbbox()
-
+        decode = _make_rgb_decoder()
         try:
             base = decode(before)
-            limit = self.cfg.replan_min_area * base.width * base.height
+            limit = replan_min_area * base.width * base.height
             sx, sy = base.width / before.width, base.height / before.height
             slack = int(REPEAT_AREA_SLACK_PX * sx)
-            anchor = frames[self._turn_acted - 1]
+            anchor = frames[turn_acted - 1]
             pending = decode(anchor) if anchor is not before else base
-            initial = changed(base, pending) if pending is not base else None
+            initial = _frame_diff_mask(base, pending) if pending is not base else None
             first = initial[0] if initial else None
             own = []
             for a, b in looks:
-                delta = initial if a is before and b is anchor else changed(decode(a), decode(b))
+                delta = initial if a is before and b is anchor else _frame_diff_mask(decode(a), decode(b))
                 if delta is None:
                     continue
                 box, mask = delta
@@ -2742,19 +2776,16 @@ class Brain:
                     continue
                 # Two animated badges can enclose a step number. Apply the same
                 # slack to changed pixels, leaving the gap between them alone.
-                allowed = ImageOps.expand(mask, border=slack)
-                for radius in ((slack, 0), (0, slack)):
-                    allowed = allowed.filter(ImageFilter.BoxBlur(radius)).point(lambda v: 255 if v else 0)
-                own.append((box[0] - slack, box[1] - slack, allowed))
+                own.append((box[0] - slack, box[1] - slack, _dilate_mask(mask, slack)))
             if not own:
                 return False
             after = []
-            for frame in frames[self._turn_acted :]:
-                delta = changed(pending, decode(frame))
+            for frame in frames[turn_acted:]:
+                delta = _frame_diff_mask(pending, decode(frame))
                 if delta is None:
                     continue
                 box, mask = delta
-                if not any(covered(mask, box[0] - x, box[1] - y, allowed) for x, y, allowed in own):
+                if not any(_mask_covered(mask, box[0] - x, box[1] - y, allowed) for x, y, allowed in own):
                     return False
                 after.append(box)
         except Exception:
@@ -2779,6 +2810,35 @@ class Brain:
         left, top = min(b[0] for b in boxes), min(b[1] for b in boxes)
         right, bottom = max(b[2] for b in boxes), max(b[3] for b in boxes)
         return (right - left) * (bottom - top) < limit
+
+    def _changed_only_elsewhere_inputs(self):
+        points = [p for p in self._turn_points if p is not None]
+        if not points or len(points) != len(self._turn_points):
+            return None
+        self._watch_turn()
+        frames = self._turn_frames
+        if self._turn_gap or not frames or len(frames) <= self._turn_acted:
+            return None
+        return (points, tuple(frames), tuple(self._quiet_looks), self._turn_acted, self.cfg.replan_min_area)
+
+    def _changed_only_elsewhere(self) -> bool:
+        """True when this turn's actions were all clicks at known points and
+        every frame kept after the first of them changed only in an unrelated
+        small autonomous region (clock, spinner or badge; public #95)."""
+        inputs = self._changed_only_elsewhere_inputs()
+        return self._compute_changed_only_elsewhere(*inputs) if inputs is not None else False
+
+    async def _changed_only_elsewhere_async(self) -> bool:
+        """Offload full-resolution RGB diff + BoxBlur off the main asyncio event loop."""
+        if (
+            "_changed_only_elsewhere" in self.__dict__
+            or type(self)._changed_only_elsewhere is not Brain._changed_only_elsewhere
+        ):
+            return self._changed_only_elsewhere()
+        inputs = self._changed_only_elsewhere_inputs()
+        if inputs is None:
+            return False
+        return await asyncio.to_thread(self._compute_changed_only_elsewhere, *inputs)
 
     def _is_irreversible_action(self, cmd: Command, verdict: Verdict, frame: Frame) -> bool:
         """True when this executed mutating command may send, pay, delete, or
@@ -2838,9 +2898,18 @@ class Brain:
 
         try:
             with Image.open(BytesIO(frame.jpeg)) as img:
-                return img.convert("L").resize((32, 18)).tobytes()
+                drafted = img.draft("L", (32, 18))
+                box = drafted[1] if isinstance(drafted, tuple) and len(drafted) == 2 else None
+                return img.convert("L").resize((32, 18), box=box).tobytes()
         except Exception:
             return None
+
+    async def _thumb_bytes_async(self, frame: Frame | None) -> bytes | None:
+        if frame is None or not frame.jpeg:
+            return None
+        if "_thumb_bytes" in self.__dict__ or type(self)._thumb_bytes is not Brain._thumb_bytes:
+            return self._thumb_bytes(frame)
+        return await asyncio.to_thread(self._thumb_bytes, frame)
 
     def _element_signature(self, frame: Frame | None, table=None) -> tuple | None:
         if frame is None:
@@ -2910,46 +2979,18 @@ class Brain:
         replan_min_area: float,
     ) -> tuple[bool, str]:
         """Pure CPU-bound RGB diff + BoxBlur progress check safe to run off the event loop."""
-
-        def same_capture(f: Frame) -> bool:
-            return (
-                (f.width, f.height) == (frame_before.width, frame_before.height)
-                and f.display == frame_before.display
-                and all(f.meta.get(k) == frame_before.meta.get(k) for k in ("display", "scale", "region", "windows"))
-            )
-
-        from io import BytesIO
-
-        from PIL import Image, ImageChops, ImageFilter, ImageOps
-
-        def decode(f: Frame):
-            with Image.open(BytesIO(f.jpeg)) as img:
-                return img.convert("RGB")
-
-        def changed(a: Image.Image, b: Image.Image) -> tuple[tuple[int, int, int, int], Image.Image] | None:
-            if a.size != b.size:
-                raise ValueError("frame size")
-            r, g, blue = ImageChops.difference(a, b).split()
-            level = ImageChops.lighter(ImageChops.lighter(r, g), blue)
-            pixels = level.point(lambda v: 255 if v > REPEAT_CHANGE_LEVEL else 0)
-            box = pixels.getbbox()
-            return (box, pixels.crop(box)) if box else None
-
-        def covered(pixels, x, y, allowed):
-            if x < 0 or y < 0 or x + pixels.width > allowed.width or y + pixels.height > allowed.height:
-                return False
-            patch = allowed.crop((x, y, x + pixels.width, y + pixels.height))
-            return not ImageChops.subtract(pixels, patch).getbbox()
-
+        decode = _make_rgb_decoder()
         try:
             base = decode(frame_before)
             limit = replan_min_area * base.width * base.height
             sx = base.width / max(1, frame_before.width)
             slack = int(REPEAT_AREA_SLACK_PX * sx)
-            looks = [(a, b) for a, b in quiet_looks if same_capture(a) and same_capture(b)]
+            looks = [
+                (a, b) for a, b in quiet_looks if _same_capture(a, frame_before) and _same_capture(b, frame_before)
+            ]
             own = []
             for a, b in looks:
-                delta = changed(decode(a), decode(b))
+                delta = _frame_diff_mask(decode(a), decode(b))
                 if delta is None:
                     continue
                 box, mask = delta
@@ -2957,10 +2998,7 @@ class Brain:
                     # A large region is changing on its own (video, feed, logs).
                     # Without structural progress, never burn extra turns on it.
                     return False, "autonomous_large_change"
-                allowed = ImageOps.expand(mask, border=slack)
-                for radius in ((slack, 0), (0, slack)):
-                    allowed = allowed.filter(ImageFilter.BoxBlur(radius)).point(lambda v: 255 if v else 0)
-                own.append((box[0] - slack, box[1] - slack, allowed))
+                own.append((box[0] - slack, box[1] - slack, _dilate_mask(mask, slack)))
 
             anchor = frames[turn_acted - 1] if turn_acted > 0 and turn_acted <= len(frames) else frame_before
             pending = decode(anchor) if anchor is not frame_before else base
@@ -2969,14 +3007,14 @@ class Brain:
                 post.append(frame_after)
             saw_any_change = False
             for f in post:
-                if not same_capture(f):
+                if not _same_capture(f, frame_before):
                     return True, "visual_progress"
-                delta = changed(pending, decode(f))
+                delta = _frame_diff_mask(pending, decode(f))
                 if delta is None:
                     continue
                 saw_any_change = True
                 box, mask = delta
-                if not own or not any(covered(mask, box[0] - x, box[1] - y, allowed) for x, y, allowed in own):
+                if not own or not any(_mask_covered(mask, box[0] - x, box[1] - y, allowed) for x, y, allowed in own):
                     return True, "visual_progress"
             return False, ("unrelated_change_only" if saw_any_change and own else "no_progress")
         except Exception:
@@ -3798,7 +3836,7 @@ class Brain:
             initial_frame = self.ring.newest() or first
             self._state_history = [
                 (
-                    self._thumb_bytes(initial_frame),
+                    await self._thumb_bytes_async(initial_frame),
                     self._element_signature(initial_frame),
                     self._app_window_signature(initial_frame),
                 )
@@ -4070,7 +4108,7 @@ class Brain:
                         "effect. If the task was already complete before it, reply with done alone; "
                         "otherwise try another way."
                     )
-                    if self._after_repeat(changes0, result):
+                    if await self._after_repeat_async(changes0, result):
                         break
                     if turn < self._turn_budget:
                         self._done_summary = None
@@ -4108,7 +4146,7 @@ class Brain:
                         break
                     # Verification already waited for the screen. Count this
                     # attempt before a retry, including a skipped last turn.
-                    if self._after_repeat(changes0, result):
+                    if await self._after_repeat_async(changes0, result):
                         break
                     if turn < self._turn_budget:
                         self.print(f"not done yet: step_done p={p:.2f} < {self.cfg.done_threshold}, continuing")
@@ -4135,7 +4173,7 @@ class Brain:
                 else:
                     result.status, result.error = "unverified", "No new evidence of navigation while waiting."
                     break
-            if self._after_repeat(changes0, result):
+            if await self._after_repeat_async(changes0, result):
                 break
             frame_after = self.ring.newest() if track_state_history else None
             elem_after = None
@@ -4152,7 +4190,10 @@ class Brain:
                     break
                 elem_after = self._element_signature(frame_after, table=table_after)
                 app_after = self._app_window_signature(frame_after)
-                thumb_after = self._thumb_bytes(frame_after)
+                thumb_after = await self._thumb_bytes_async(frame_after)
+                if self.killswitch.stopped:
+                    result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
+                    break
             if early_osc_enabled and turn < self._turn_budget and self._turn_mutated:
                 if self._task_done_count > task_done_before:
                     self._oscillation_streak = 0
