@@ -19,6 +19,35 @@ def gate(**kw):
     return AudioGate(SileroDetector(probability=lambda x: 1), clock=lambda: 1, **kw)
 
 
+def test_deferred_detector_still_processes_audio_and_strict_checks_are_eager(monkeypatch):
+    from unittest.mock import Mock, call
+
+    detector = Mock(available=True, backend="firered")
+    detector.feed.return_value = 0.0
+    create = Mock(return_value=detector)
+    monkeypatch.setattr(f"{AudioGate.__module__}.SileroDetector", create)
+
+    deferred = AudioGate(defer_detector=True)
+    deferred.reset()
+    create.assert_not_called()
+    deferred.feed_packet(QUIET)
+    deferred.feed_packet(QUIET)
+    create.assert_called_once_with(require_firered=False)
+    assert detector.method_calls == [call.reset(), call.feed(QUIET), call.feed(QUIET)]
+
+    create.reset_mock()
+    assert AudioGate().detector is detector
+    create.assert_called_once_with(require_firered=False)
+    create.reset_mock()
+    assert AudioGate(detector=detector, defer_detector=True).detector is detector
+    create.assert_not_called()
+    detector.available = False
+    detector.reason = "unavailable"
+    with pytest.raises(RuntimeError, match="FireRedVAD required"):
+        AudioGate(allow_fallback=False, defer_detector=True)
+    create.assert_called_once_with(require_firered=True)
+
+
 @pytest.mark.parametrize("age", [499, 500, 501])
 def test_age(age):
     g = gate(clock_offset_s=-1)

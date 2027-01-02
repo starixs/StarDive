@@ -3110,6 +3110,7 @@ class Session:
 
     async def start_qwen_text(self, text: str, spec: str, *, pointer=None):
         """Run a typed instruction on QwenDirectLiveAgent without opening the microphone."""
+        from ..live.qwen_duplex import default_audio_gate
         from ..live.qwen_direct import QwenDirectLiveAgent
         from ..stardive.adapters.qwen_realtime import hosted_error
 
@@ -3140,6 +3141,9 @@ class Session:
             self._qwen_text_agent = QwenDirectLiveAgent(
                 self,
                 spec,
+                # Voice starts a separate agent. Typing needs the duplex transport but no VAD model.
+                audio_gate=default_audio_gate(defer_detector=True),
+                text_only=True,
                 speak=False,
                 stream_audio_live=False,
                 initial_epoch=self._stardive_text_epoch,

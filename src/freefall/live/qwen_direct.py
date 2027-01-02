@@ -1730,6 +1730,7 @@ class QwenDirectLiveAgent:
         speaker_lock: SpeakerExecutionLock | None = None,
         audio_eval: AudioEvalLog | None = None,
         audio_gate: AudioGate | None = None,
+        text_only: bool = False,
         local_transcriber: local_speech.LocalTranscription | None = None,
         eou_default_silence_ms: int = 600,
         eou_speculate_without_probe: bool = False,
@@ -1911,7 +1912,8 @@ class QwenDirectLiveAgent:
             )
         self.onset_gate = SpeechOnsetGate(rms_threshold=300.0, onset_chunks=5)
         self.vad = SpectralSileroVAD(
-            silence_ms=max(650, min(1500, getattr(session.cfg, "live_silence_ms", 650) or 650))
+            silence_ms=max(650, min(1500, getattr(session.cfg, "live_silence_ms", 650) or 650)),
+            load_silero=not text_only,
         )
         self.diff_detector = TileDiffDetector(settle_ms=150.0)
         self.pixel_diff = PixelDiffTracker()

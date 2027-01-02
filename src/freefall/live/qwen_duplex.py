@@ -149,6 +149,10 @@ async def _await_probe_bounded(task, timeout_s: float):
             _consume_task_result(task)
 
 
+def default_audio_gate(*, defer_detector: bool = False) -> AudioGate:
+    return AudioGate(max_utterance_ms=DEFAULT_PRODUCTION_MAX_UTTERANCE_MS, defer_detector=defer_detector)
+
+
 class QwenDuplex:
     def __init__(
         self,
@@ -169,7 +173,7 @@ class QwenDuplex:
         # A custom stream_turn owns the complete request, including its audio.
         self.native_stream = type(agent.adapter).stream_turn is QwenRealtimeAdapter.stream_turn
         self.speaker = speaker
-        self.gate = gate or AudioGate(max_utterance_ms=DEFAULT_PRODUCTION_MAX_UTTERANCE_MS)
+        self.gate = gate or default_audio_gate()
         self.calibrate = True
         self.recognizer = recognizer
         self.arbiter = BargeInArbiter()

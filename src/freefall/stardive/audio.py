@@ -121,6 +121,7 @@ class SpectralSileroVAD:
         silence_ms: int = 650,
         max_speech_ms: int = 20_000,
         onnx_path: str | Path | None = None,
+        load_silero: bool = True,
     ) -> None:
         self.sample_rate = sample_rate
         self.chunk_ms = chunk_ms
@@ -132,7 +133,8 @@ class SpectralSileroVAD:
         self.backend = "spectral"
         self._ort_session = None
         self._silero_state = None
-        self._try_load_silero(onnx_path)
+        if load_silero:
+            self._try_load_silero(onnx_path)
 
         self._active = False
         self._voiced_run = 0

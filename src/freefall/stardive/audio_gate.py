@@ -65,8 +65,12 @@ class AudioGate:
         max_pending_bytes: int | None = None,
         max_utterance_ms: int | None = None,
         allow_fallback: bool = True,
+        defer_detector: bool = False,
     ):
-        self.detector = detector if detector is not None else SileroDetector(require_firered=not allow_fallback)
+        # A required voice gate must report a missing detector at startup.
+        self._detector = detector
+        if detector is None and (not defer_detector or not allow_fallback):
+            self._detector = SileroDetector(require_firered=not allow_fallback)
         self.allow_fallback = allow_fallback
         if not self.allow_fallback and (
             not self.detector.available or self.detector.backend not in ("firered", "injected")
@@ -93,6 +97,19 @@ class AudioGate:
         self.state: GateState = "closed"
         self.shadow_open = False
         self.reset()
+
+    @property
+    def detector(self) -> SileroDetector:
+        if self._detector is None:
+            # Match an eager gate's initial reset before processing its first packet.
+            detector = SileroDetector(require_firered=not self.allow_fallback)
+            detector.reset()
+            self._detector = detector
+        return self._detector
+
+    @detector.setter
+    def detector(self, detector: SileroDetector) -> None:
+        self._detector = detector
 
     def reset(self):
         self._warming = False
@@ -133,7 +150,8 @@ class AudioGate:
         self._hits = self._silent = 0
         self._escaped = False
         self._speech_ts = None
-        self.detector.reset()
+        if self._detector is not None:
+            self._detector.reset()
 
     def _event(self, kind, pcm=b"", reason="", *, end=None):
         end = self.sample_pos if end is None else end
