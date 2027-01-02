@@ -267,6 +267,10 @@ def _screen_changed(
         return True
     la = _resolve_luma(before_jpeg, before_luma)
     lb = _resolve_luma(after_jpeg, after_luma)
+    return _luma_changed(before_jpeg, after_jpeg, la, lb)
+
+
+def _luma_changed(before_jpeg: bytes | None, after_jpeg: bytes | None, la: bytes | None, lb: bytes | None) -> bool:
     if la is not None and lb is not None:
         if la == lb:
             return False
@@ -1082,14 +1086,20 @@ class TaskProgress:
             self.stall_reason = ""
             progressed = True
         else:
-            coarse_changed = _screen_changed(
-                before_jpeg,
-                after_jpeg,
-                before_luma=before_luma,
-                after_luma=resolved_after_luma,
-                before_rgb=before_rgb,
-                after_rgb=after_rgb,
-            )
+            if before_luma is None and after_luma is None and before_rgb is None and resolved_after_luma is not None:
+                # Reuse the JPEG grids for the local-change check below. A client grid
+                # on just one side cannot replace that comparison of two JPEGs.
+                before_luma = resolved_after_luma if before_jpeg == after_jpeg else _resolve_luma(before_jpeg, None)
+                coarse_changed = _luma_changed(before_jpeg, after_jpeg, before_luma, resolved_after_luma)
+            else:
+                coarse_changed = _screen_changed(
+                    before_jpeg,
+                    after_jpeg,
+                    before_luma=before_luma,
+                    after_luma=resolved_after_luma,
+                    before_rgb=before_rgb,
+                    after_rgb=after_rgb,
+                )
             # An unrelated repaint can precede dispatch. Only independent evidence can
             # establish progress when the client acknowledged delivery without an effect.
             background_animation = coarse_changed and no_visual_change

@@ -220,3 +220,66 @@ def test_legacy_client_without_tile_grid_falls_back_to_pil():
     assert c1 and not s1
     assert c2 and r2 >= 0.15 and not s2
     assert det.frame_change_ratio(f1, f2) >= 0.15
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_progress_decodes_each_distinct_fallback_frame_once(changed):
+    before = _jpeg(320, 200)
+    after = _jpeg(320, 200, (20, 40, 80)) if changed else before
+    progress = TaskProgress()
+    with patch("freefall.stardive.vision.Image.open", wraps=Image.open) as opened:
+        verdict = progress.evaluate_step(verbs=["press"], before_jpeg=before, after_jpeg=after)
+    assert verdict.progressed is changed
+    assert opened.call_count == (2 if changed else 1)
+
+
+def test_progress_does_not_mix_a_client_grid_with_a_decoded_grid_for_click_cycles():
+    before = _jpeg(320, 200)
+    # A few changed tiles suggest a small edit, but the JPEG pair differs across
+    # the screen. The prior view has no client grid, so compare like with like.
+    progress = TaskProgress()
+    for count in (8, 16, 24):
+        after = _jpeg(320, 200, (count, 40, 80))
+        supplied = bytes(count) + bytes([240]) * (TILE_GRID_LUMA_BYTES - count)
+        verdict = progress.evaluate_step(
+            verbs=["click"],
+            before_jpeg=before,
+            after_jpeg=after,
+            after_luma=supplied,
+            verified_pixel_change=True,
+            click_points=[(500, 500)],
+        )
+        assert verdict.progressed and not verdict.is_cycle
+
+
+def test_progress_keeps_rgb_shortcut_decode_errors_visible():
+    before = _jpeg(320, 200)
+    after = _jpeg(320, 200, (20, 40, 80))
+    decode = TileDiffDetector._luma_grid
+    failed = False
+
+    def fail_once(detector, raw):
+        nonlocal failed
+        if raw is before and not failed:
+            failed = True
+            raise OSError("cannot decode prior image")
+        return decode(detector, raw)
+
+    def compare(changed_tiles):
+        changed = bytes([88]) * (3 * changed_tiles)
+        return TaskProgress().evaluate_step(
+            verbs=["click"],
+            before_jpeg=before,
+            after_jpeg=after,
+            before_rgb=bytes(TILE_GRID_RGB_BYTES),
+            after_rgb=changed.ljust(TILE_GRID_RGB_BYTES, b"\0"),
+        )
+
+    with patch.object(TileDiffDetector, "_luma_grid", fail_once):
+        # A broad RGB change now resolves both progress checks without the prior JPEG.
+        assert compare(TILE_GRID_LUMA_BYTES).progressed
+        assert not failed
+        # Eight tiles trigger the RGB shortcut but still need the local-change check.
+        with pytest.raises(OSError, match="prior image"):
+            compare(8)
+        assert failed
