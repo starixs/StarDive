@@ -148,12 +148,12 @@ impl FrameGate {
         if max_c < 0 || max_r < 0 {
             return None;
         }
-        let cw = f64::from(width) / cols as f64;
-        let rh = f64::from(height) / rows as f64;
-        let x = (min_c as f64 * cw) as i64;
-        let y = (min_r as f64 * rh) as i64;
-        let right = ((max_c as usize + 1) as f64 * cw) as i64;
-        let bottom = ((max_r as usize + 1) as f64 * rh) as i64;
+        // The right/bottom edges are exclusive. Round outwards so fractional
+        // cells always include the pixel sampled by sample_bgra_region.
+        let x = (min_c as u64 * u64::from(width) / cols as u64) as i64;
+        let y = (min_r as u64 * u64::from(height) / rows as u64) as i64;
+        let right = ((max_c as u64 + 1) * u64::from(width)).div_ceil(cols as u64) as i64;
+        let bottom = ((max_r as u64 + 1) * u64::from(height)).div_ceil(rows as u64) as i64;
         Some([x, y, (right - x).max(1), (bottom - y).max(1)])
     }
 
@@ -632,6 +632,23 @@ mod tests {
             gate.diff(&FrameGate::sample_bgra(&green_patch, w, h), w, h).is_some(),
             "3-plane grid must catch isoluminant red->green flip"
         );
+    }
+
+    #[test]
+    fn diff_bounds_contain_changed_sample_in_fractional_cells() {
+        let (w, h) = (320, 200);
+        let mut gate = FrameGate::default();
+        let base = solid_bgra(w, h, 0, 0, 0);
+        gate.commit(FrameGate::sample_bgra(&base, w, h));
+        for (px, py) in [(3, 3), (13, 3), (3, 13), (319, 199)] {
+            let mut changed = base.clone();
+            paint_patch(&mut changed, w, [px, py, 1, 1], [255, 0, 0]);
+            let grid = FrameGate::sample_bgra(&changed, w, h);
+            let [x, y, width, height] = gate.diff(&grid, w, h).unwrap();
+            assert!((x..x + width).contains(&i64::from(px)));
+            assert!((y..y + height).contains(&i64::from(py)));
+            assert!(x + width <= i64::from(w) && y + height <= i64::from(h));
+        }
     }
 
     #[test]
