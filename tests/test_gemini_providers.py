@@ -17,6 +17,8 @@ import pytest
 from websockets.exceptions import ConnectionClosedOK
 from websockets.frames import Close
 
+from freefall.act.events import HeldState, plan_events
+from freefall.act.keys import KEY_CODES
 from freefall.commands import Command, parse_line
 from freefall.config import Config
 from freefall.providers import _http
@@ -388,6 +390,38 @@ def test_safety_decision_handling():
         require_confirmation_blocks=False,
     )
     assert allowed == ["click 640 400"]
+
+
+@pytest.mark.parametrize("raw", [",", "comma"])
+@pytest.mark.parametrize(("action", "verb"), [("press_key", "press"), ("key_down", "hold"), ("key_up", "release")])
+def test_gemini_comma_keeps_its_key_through_event_planning(raw, action, verb):
+    assert normalize_gemini_key(raw) == ","
+    (line,) = action_to_lines(action, {"key": raw}, width=1280, height=800)
+    command = parse_line(line)
+    assert isinstance(command, Command) and command.verb == verb
+    held = HeldState(keys=[","] if verb == "release" else [])
+    events = plan_events(command, None, held)
+    expected = ["key_down", "key_up"] if verb == "press" else [action]
+    assert [(e.kind, e.key, e.keycode) for e in events] == [(kind, ",", KEY_CODES[","]) for kind in expected]
+    assert held.keys == ([","] if verb == "hold" else [])
+
+
+@pytest.mark.parametrize(
+    ("action", "keys", "expected"),
+    [
+        ("hotkey", ["Meta", ","], ["cmd", ","]),
+        ("key_combination", "Control_L + Shift + comma", ["control", "shift", ","]),
+        ("hotkey", [","], [","]),
+        ("key_combination", "comma", [","]),
+        ("hotkey", ["Meta", "+"], ["cmd", "+"]),
+        ("key_combination", "Control_L+plus", ["control", "+"]),
+    ],
+)
+def test_gemini_punctuation_in_hotkeys(action, keys, expected):
+    (line,) = action_to_lines(action, {"keys": keys}, width=1280, height=800)
+    command = parse_line(line)
+    assert isinstance(command, Command) and command.verb == "press"
+    assert command.args["keys"] == expected
 
 
 def test_normalize_gemini_key_aliases():

@@ -157,6 +157,14 @@ def normalize_gemini_key(raw: str, *, platform: str | None = None) -> str | None
     return "backspace" if _is_windows_platform(platform) and key == "delete" else key
 
 
+def _line_key(raw: object, platform: str | None) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    key = normalize_gemini_key(raw, platform=platform)
+    # A bare comma separates arguments. Its named alias survives the line parser.
+    return "comma" if key == "," else key
+
+
 def _extract_xy(
     args: Mapping[str, Any], width: int, height: int, x_key: str = "x", y_key: str = "y"
 ) -> tuple[int, int] | None:
@@ -322,7 +330,7 @@ def action_to_lines(
 
     if action == "press_key":
         raw_key = data.get("key")
-        norm = normalize_gemini_key(raw_key, platform=platform) if isinstance(raw_key, str) else None
+        norm = _line_key(raw_key, platform)
         if norm is None:
             return [_unsupported_say(action, data, f"unknown key {raw_key!r}")]
         return [f"press {norm}"]
@@ -339,7 +347,7 @@ def action_to_lines(
             return [_unsupported_say(action, data, "missing keys")]
         normalized: list[str] = []
         for p in parts:
-            norm = normalize_gemini_key(p, platform=platform)
+            norm = _line_key(p, platform)
             if norm is None:
                 return [_unsupported_say(action, data, f"unknown key {p!r} in {raw_keys!r}")]
             normalized.append(norm)
@@ -347,14 +355,14 @@ def action_to_lines(
 
     if action == "key_down":
         raw_key = data.get("key")
-        norm = normalize_gemini_key(raw_key, platform=platform) if isinstance(raw_key, str) else None
+        norm = _line_key(raw_key, platform)
         if norm is None:
             return [_unsupported_say(action, data, f"unknown key {raw_key!r}")]
         return [f"hold {norm}"]
 
     if action == "key_up":
         raw_key = data.get("key")
-        norm = normalize_gemini_key(raw_key, platform=platform) if isinstance(raw_key, str) else None
+        norm = _line_key(raw_key, platform)
         if norm is None:
             return [_unsupported_say(action, data, f"unknown key {raw_key!r}")]
         return [f"release {norm}"]
