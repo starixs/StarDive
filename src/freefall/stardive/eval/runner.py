@@ -11,8 +11,11 @@ import wave
 from pathlib import Path
 from typing import Any
 
+from ...audio.stt import make_stt
+from ...config import Config
 from ..adapters import (
     ArkSeedAdapter,
+    DeepSeekStreamASR,
     DeepSeekVLMAdapter,
     DoubaoSeedRealtimeAdapter,
     ModelSessionAdapter,
@@ -61,6 +64,19 @@ def build_orthogonal_adapters(selection: str = "all") -> list[tuple[str, ModelSe
         )
     if ds_key and asr:
         specs.append(("C_deepseek_flash_asr", DeepSeekVLMAdapter(ds_key, model="deepseek-flash", asr=asr)))
+    if ds_key:
+        # DeepSeek model + DeepSeek ASR runs with only a DeepSeek key; the label is
+        # distinct from C_deepseek_flash_asr, which keeps its Qwen recognizer.
+        specs.append(
+            (
+                "C_deepseek_flash_ds_asr",
+                DeepSeekVLMAdapter(
+                    ds_key,
+                    model="deepseek-flash",
+                    asr=DeepSeekStreamASR(make_stt("deepseek:asr", Config())),  # type: ignore[arg-type]
+                ),
+            )
+        )
     if qwen_key:
         specs.append(
             (
