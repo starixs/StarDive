@@ -6609,6 +6609,7 @@ class QwenDirectLiveAgent:
                 if audio_only_confirm_step:
                     review = ""
                     step_hires = "none"
+                    step_raw_inspect_src = "none"
                     step_inspect_src = "none"
                     pending_click = None
                     step_crop_box = None
@@ -6735,7 +6736,9 @@ class QwenDirectLiveAgent:
                     step_t0 = time.monotonic()
                     step_session_t = self.s.clock.now()
                     frame_ts = step_t0
-                    # Trace v1 reserves "other" for sources outside INSPECT_SOURCES.
+                    # Preserve granular source for PrivateReplay while Trace v1 reserves "other"
+                    # for sources outside INSPECT_SOURCES.
+                    step_raw_inspect_src = next_inspect_src
                     step_inspect_src = (
                         "other"
                         if next_inspect_src
@@ -8743,7 +8746,7 @@ class QwenDirectLiveAgent:
                         context_detail: dict[str, Any] = {
                             "mode": self.s.mode,
                             "tier": step_tier,
-                            "inspect_src": step_inspect_src,
+                            "inspect_src": step_raw_inspect_src,
                             "width": scaled.width if scaled is not None else 0,
                             "height": scaled.height if scaled is not None else 0,
                             "source_width": raw_frame.width,
@@ -9590,7 +9593,24 @@ class QwenDirectLiveAgent:
                         executed.append("empty->keep_self_quit_confirm")
                         control = "asked"
                         terminal = True
-                    elif not terminal and (bool(text_input) or bool(voice_goal) or bool(local_transcript) or index > 0):
+                    elif not terminal and (
+                        bool(text_input)
+                        or bool(voice_goal)
+                        or bool(local_transcript)
+                        or bool(
+                            step_native_turn is not None
+                            and (step_native_turn.transcript or step_native_turn.transcript_partial or "").strip()
+                        )
+                        or index > 0
+                        or (
+                            bool(step_pcm or step_native_turn is not None)
+                            and (
+                                bool(parser.thoughts)
+                                or "<tool_call" in raw_text.lower()
+                                or "<function" in raw_text.lower()
+                            )
+                        )
+                    ):
                         if (
                             self._empty_step_retries < 1
                             and turn_empty_retries < 3

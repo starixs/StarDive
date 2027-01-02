@@ -289,6 +289,87 @@ def test_read_native_vad_turn_no_item_id_does_not_delete_previous_turn() -> None
     asyncio.run(_run())
 
 
+def test_discard_native_output_partial_failure_retire_pending_and_bounded_deleted_ids() -> None:
+    """Regression (P1-4, P2-5):
+    1) Partial failure inside discard_native_output must still prune already-sent IDs.
+    2) retire_pending_items must clear _last_output_item_ids and track retired deletions.
+    3) Early stream_turn prefix error must clear _last_output_item_ids before raising.
+    4) _pending_deleted_ids must remain bounded (<= 256) on long-lived sockets.
+    """
+
+    async def _run() -> None:
+        class _FailSecondDeleteWs(_ScriptedDashScopeWs):
+            def __init__(self, batches: list[list[dict[str, Any]]]) -> None:
+                super().__init__(batches)
+                self.fail_on_delete_id: str | None = None
+
+            async def send(self, raw: str | bytes) -> None:
+                msg = json.loads(raw if isinstance(raw, str) else raw.decode("utf-8"))
+                if msg.get("type") == "conversation.item.delete" and msg.get("item_id") == self.fail_on_delete_id:
+                    raise RuntimeError("transient send failure")
+                await super().send(raw)
+
+        ws = _FailSecondDeleteWs(
+            [
+                [
+                    {"type": "conversation.item.created", "item": {"id": "item_u1", "role": "user", "content": []}},
+                    {"type": "response.output_item.added", "item": {"id": "item_out_1", "role": "assistant"}},
+                    {"type": "response.output_item.added", "item": {"id": "item_out_2", "role": "assistant"}},
+                    {"type": "response.text.delta", "delta": "click 100 100\n"},
+                    {
+                        "type": "response.done",
+                        "response": {
+                            "status": "completed",
+                            "output": [{"id": "item_out_1"}, {"id": "item_out_2"}],
+                        },
+                    },
+                ]
+            ]
+        )
+        adapter = QwenRealtimeAdapter(api_key="test-key", model="qwen3.8-omni-flash-realtime", max_hot_ws_turns=8)
+        adapter._ws = ws
+        adapter._system_prompt = "sys"
+        adapter._acked_system_prompt = "sys"
+        ctx = ContextManager(system_prompt="sys")
+
+        _ = "".join([d async for d in adapter.stream_turn(context=ctx, user_text="step1", frame=None)])
+        assert adapter.ws_history_summary()["last_output_item_ids"] == ["item_out_1", "item_out_2"]
+
+        # 1) Partial delete failure on item_out_2 still prunes item_out_1 from local state.
+        ws.fail_on_delete_id = "item_out_2"
+        with pytest.raises(RuntimeError, match="transient send failure"):
+            await adapter.discard_last_output()
+        assert adapter.ws_history_summary()["last_output_item_ids"] == ["item_out_2"]
+        assert adapter._ws_turn_items[0].output_item_ids == ["item_out_2"]
+        assert "item_out_1" in adapter._pending_deleted_ids
+
+        # 2) retire_pending_items clears _last_output_item_ids and records pending deletions.
+        ws.fail_on_delete_id = None
+        ctx.retire_previous_items = True
+        await adapter.retire_pending_items(ctx)
+        assert adapter.ws_history_summary()["turn_count"] == 0
+        assert adapter.ws_history_summary()["last_output_item_ids"] == []
+        assert "item_out_2" in adapter._pending_deleted_ids
+
+        # 3) Early stream_turn error clears _last_output_item_ids before raising.
+        adapter._last_output_item_ids = ["stale_out"]
+        with pytest.raises(ConnectionError, match="audio prefix retired"):
+            async for _ in adapter.stream_turn(
+                context=ctx, user_text="step2", frame=None, required_prefix_bytes=999
+            ):
+                pass
+        assert adapter.ws_history_summary()["last_output_item_ids"] == []
+
+        # 4) _pending_deleted_ids stays bounded at 256 entries.
+        for i in range(300):
+            adapter._remember_pending_deleted(f"del_{i}")
+        assert len(adapter._pending_deleted_ids) == 256
+        assert "del_0" not in adapter._pending_deleted_ids
+        assert "del_299" in adapter._pending_deleted_ids
+
+    asyncio.run(_run())
+
+
 class _RetinaClientBridgeWS:
     def __init__(self, holder: list[Session | None]) -> None:
         self._holder = holder
@@ -306,6 +387,12 @@ class _RetinaClientBridgeWS:
             seq = self._seq
             ts = s.clock.now() + 0.01
             img = _jpeg(992, 640, color=(210, 220, 230))
+            req_crop = msg["data"].get("region")
+            crop_region = (
+                [float(v) for v in req_crop]
+                if isinstance(req_crop, (list, tuple)) and len(req_crop) == 4
+                else [400.0, 200.0, 500.0, 500.0]
+            )
             meta: dict[str, Any] = {
                 "seq": seq,
                 "width": 992,
@@ -313,7 +400,7 @@ class _RetinaClientBridgeWS:
                 "display": 1,
                 "scale": 2,
                 "region": [0, 0, 1470, 956],
-                "crop_region": [400.0, 200.0, 500.0, 500.0],
+                "crop_region": crop_region,
             }
             if msg["data"].get("inspect_id") is not None:
                 meta["inspect_id"] = msg["data"]["inspect_id"]
@@ -332,7 +419,14 @@ class _RetinaClientBridgeWS:
             self._seq += 1
             seq = self._seq
             ts = s.clock.now() + 0.02
-            s.media(HEADER.pack(1, ts, seq) + _jpeg(1120, 728, color=(140, 160, 180)))
+            from io import BytesIO
+            from PIL import Image, ImageDraw
+
+            im = Image.new("RGB", (1120, 728), (230, 230, 230))
+            ImageDraw.Draw(im).rectangle((680, 240, 780, 320), fill=(30, 140, 220))
+            b = BytesIO()
+            im.save(b, format="JPEG", quality=80)
+            s.media(HEADER.pack(1, ts, seq) + b.getvalue())
             await s.receive(
                 json.dumps(
                     {
@@ -340,7 +434,14 @@ class _RetinaClientBridgeWS:
                         "id": f"m_{seq}",
                         "session": s.id,
                         "ts": ts,
-                        "data": {"seq": seq, "width": 1120, "height": 728, "display": 1, "scale": 2},
+                        "data": {
+                            "seq": seq,
+                            "width": 1120,
+                            "height": 728,
+                            "display": 1,
+                            "scale": 2,
+                            "region": [0, 0, 1470, 956],
+                        },
                     }
                 )
             )
@@ -438,7 +539,14 @@ def test_pre_click_roi_rolls_back_intercepted_assistant_output_and_keeps_proacti
                     "id": "m_1",
                     "session": session.id,
                     "ts": 0.1,
-                    "data": {"seq": 1, "width": 1120, "height": 728, "display": 1, "scale": 2},
+                    "data": {
+                        "seq": 1,
+                        "width": 1120,
+                        "height": 728,
+                        "display": 1,
+                        "scale": 2,
+                        "region": [0, 0, 1470, 956],
+                    },
                 }
             )
         )
@@ -457,7 +565,8 @@ def test_pre_click_roi_rolls_back_intercepted_assistant_output_and_keeps_proacti
         assert resp_create_indices[0] < delete_indices[0][0] < resp_create_indices[1]
 
         snap = agent.context.live_snapshot(include_compacted=True, include_history_index=True)
-        assert "click 650 550" not in snap
+        assert "[step 1]" not in snap
+        assert "[step 2] click 650 550 -> dispatched_check_new_frame" in snap
 
         index_files = list(tmp_path.rglob("index.html"))
         assert index_files
@@ -467,6 +576,8 @@ def test_pre_click_roi_rolls_back_intercepted_assistant_output_and_keeps_proacti
         end_rows = [r for r in rows if r.get("kind") == "model_end"]
         ctx_rows = [r for r in rows if r.get("kind") == "context"]
         assert end_rows[0].get("ws_rollback_ids") == ["item_asst_s1"]
+        assert ctx_rows[1]["inspect_src"] == "pre_click_roi"
+        assert ctx_rows[2]["inspect_src"] == "sticky_roi"
         assert ctx_rows[1]["ws_history"]["assistant_output_items"] == 0
         assert ctx_rows[1]["ws_history"]["last_output_item_ids"] == []
 
@@ -548,7 +659,14 @@ def test_proactive_model_inspect_is_not_rolled_back(tmp_path: Path, monkeypatch:
                     "id": "m_1",
                     "session": session.id,
                     "ts": 0.1,
-                    "data": {"seq": 1, "width": 1120, "height": 728, "display": 1, "scale": 2},
+                    "data": {
+                        "seq": 1,
+                        "width": 1120,
+                        "height": 728,
+                        "display": 1,
+                        "scale": 2,
+                        "region": [0, 0, 1470, 956],
+                    },
                 }
             )
         )

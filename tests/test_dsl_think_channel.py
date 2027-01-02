@@ -162,7 +162,12 @@ def test_plain_reply_blocks_think_leak_and_preserves_reply_lists() -> None:
     assert plain_reply(xml_md) == xml_md
     assert plain_reply("Think about how photosynthesis works.") == "Think about how photosynthesis works."
 
-    # Regression (#1081 review): reply lists & prose labels must NEVER be swallowed!
+    # Regression (#1081 review): reply lists & prose labels must NEVER be swallowed,
+    # while trailing internal `think` lines after a reply ARE stripped!
+    assert (
+        plain_reply("think 见15×18=270\n结果如下：\n- 15×18 = 270\nthink 核对完成")
+        == "结果如下：\n- 15×18 = 270"
+    )
     preserved_replies = [
         "1. 思考：先理清目标\n2. 执行：分步推进",
         "- Think: check the root cause\n- Fix: write a failing test",
@@ -224,6 +229,20 @@ def test_extract_multiline_terminal_text_preserves_reply_lists_and_strips_traili
         assert c is not None
         actual = extract_multiline_terminal_text(raw_text, c)
         assert actual == expected, f"Truncated multiline reply: {actual!r} != {expected!r}"
+
+    # Regression (P1-3): multiline <think>...</think> blocks before `done` must neither truncate
+    # lines 2..N nor match a `done` line inside <think> and leak `</think>`.
+    raw_close_done = "<think>\n先核对数据\n</think> done 总结如下：\n- 第一点\n- 第二点\n"
+    p_cd = DSLStreamParser()
+    evs_cd = p_cd.feed(raw_close_done) + p_cd.finish()
+    cmd_cd = next(e.command for e in evs_cd if e.kind == "ready" and e.command is not None)
+    assert extract_multiline_terminal_text(raw_close_done, cmd_cd) == "总结如下：\n- 第一点\n- 第二点"
+
+    raw_dup_done = "<think>\ndone OK\n</think>\ndone OK\n- details\n"
+    p_dd = DSLStreamParser()
+    evs_dd = p_dd.feed(raw_dup_done) + p_dd.finish()
+    cmd_dd = next(e.command for e in evs_dd if e.kind == "ready" and e.command is not None)
+    assert extract_multiline_terminal_text(raw_dup_done, cmd_dd) == "OK\n- details"
 
 
 def test_think_parser_overhead_is_sub_millisecond() -> None:
@@ -327,6 +346,17 @@ def test_think_layer_handles_xml_think_tags_multiline_and_no_streaming_leak() ->
     assert evs3 == []
     assert p3.thoughts == ["只思考未闭合"]
 
+    # Multiple inline <think> tags on the same line (P2-3)
+    p4 = DSLStreamParser()
+    evs4 = p4.feed("<think>a</think> <think>b</think> click 500 500\n") + p4.finish()
+    assert p4.thoughts == ["a", "b"]
+    ready4 = [e.command for e in evs4 if e.kind == "ready" and e.command is not None]
+    assert len(ready4) == 1 and ready4[0].verb == "click" and ready4[0].args == {"x": 500, "y": 500}
+
+    # Inline <think> immediately preceding a code fence must not invert fence state (P2-3)
+    fenced = "<think>核对中</think> ```python\nprint(1)\n```\n普通说明"
+    assert strip_think_lines(fenced) == "```python\nprint(1)\n```\n普通说明"
+
 
 def test_think_layer_embedded_actions_and_english_tc_negation_guards() -> None:
     cases = [
@@ -342,6 +372,8 @@ def test_think_layer_embedded_actions_and_english_tc_negation_guards() -> None:
         ("think 输入祝福 | type 祝你新年快乐\n", ["输入祝福"], "type", {"text": "祝你新年快乐"}),
         ("think 聚窗口 -> inspect 500 500\n", ["聚窗口"], "inspect", {"x": 500, "y": 500}),
         ("think 点发送；click 910 920\n", ["点发送"], "click", {"x": 910, "y": 920}),
+        ("think 按回车 key enter\n", ["按回车"], "key", {"combo": "enter"}),
+        ("think focus -> key cmd+k\n", ["focus"], "key", {"combo": "cmd+k"}),
     ]
     for raw, exp_th, exp_verb, exp_args in cases:
         p = DSLStreamParser()
@@ -403,6 +435,49 @@ def test_think_layer_embedded_actions_and_english_tc_negation_guards() -> None:
         "think look at the key return",
         "think open settings next",
         "think type password later",
+        # Round 1 P1-1: English key/inspect/wait prose must NEVER mis-execute
+        "think focus on key details",
+        "think check key metrics",
+        "think review key points.",
+        "think find key a",
+        "think need key space",
+        "think nothing to inspect",
+        "think need to inspect",
+        "think hard to inspect",
+        "think page says wait 30",
+        "think focus -> key details",
+        # Round 1 P1-2: broader Chinese/English negations, uncertainty, deferred, descriptive thoughts
+        "think 不 click 500 500",
+        "think 不点 click 500 500",
+        "think 不需要 click 500 500",
+        "think 不需要 open Safari",
+        "think 不想 click 500 500",
+        "think 不会 click 500 500",
+        "think 不确定 click 500 500",
+        "think 没有 click 500 500",
+        "think 没有 done",
+        "think 无法 click 500 500",
+        "think 放弃 click 500 500",
+        "think 取消 click 500 500",
+        "think 误触 click 500 500",
+        "think 可能 click 500 500",
+        "think 暂时不 click 500 500",
+        "think 稍后 click 500 500",
+        "think 界面显示 done 状态",
+        "think 提示语是 type 密码",
+        "think 按钮写着 clear",
+        "think 菜单显示 open 文件",
+        "think nothing -> click 500 500",
+        "think cancel click 500 500",
+        "think abort click 500 500",
+        "think dangerous to click 500 500",
+        "think might click 500 500",
+        "think could click 500 500",
+        "think probably click 500 500",
+        "think wait until loaded -> click 500 500",
+        "think after login click 500 500",
+        "think log says: click 500 500",
+        'think 按钮写着"click 500 500"',
     ):
         p = DSLStreamParser()
         evs = p.feed(dangerous + "\n") + p.finish()
@@ -415,6 +490,10 @@ def test_think_layer_micro_syntax_tolerance_parens_and_period() -> None:
         ("click[500, 500]", "click", {"x": 500, "y": 500}),
         ("inspect(500, 500)", "inspect", {"x": 500, "y": 500}),
         ("inspect[100, 200, 300, 400]", "inspect", {"x": 100, "y": 200, "w": 300, "h": 400}),
+        ("drag(100, 200, 300, 400)", "drag", {"x1": 100, "y1": 200, "x2": 300, "y2": 400}),
+        ("drag [100, 200, 300, 400]", "drag", {"x1": 100, "y1": 200, "x2": 300, "y2": 400}),
+        ("scroll(500, 500, 0, -300)", "scroll", {"x": 500, "y": 500, "dx": 0, "dy": -300}),
+        ("scroll 500 500 0 -300.", "scroll", {"x": 500, "y": 500, "dx": 0, "dy": -300}),
         ("click 500 500.", "click", {"x": 500, "y": 500}),
         ("type hello.", "type", {"text": "hello."}),
     ):

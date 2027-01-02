@@ -544,7 +544,6 @@ def test_agent_trace_allows_decode_ms_and_think_n_and_rejects_tampered_values() 
         step=2,
         idx=1,
         ev="step",
-        in_kind="text",
         mode="drive",
         tier="cruise",
         verbs=["click"],
@@ -554,7 +553,9 @@ def test_agent_trace_allows_decode_ms_and_think_n_and_rejects_tampered_values() 
         decode_ms=42,
         dur_ms=120,
         think_n=1,
+        **{"in": "text"},
     )
+    assert "in=text" in line
     assert "decode_ms=42" in line
     assert "think_n=1" in line
     assert sanitize_agent_trace_line(line) == line
@@ -566,4 +567,3 @@ def test_agent_trace_allows_decode_ms_and_think_n_and_rejects_tampered_values() 
         "agent.trace ts=2027-01-02T06:00:00Z agent=stardive ev=step think_n=secret",
     ):
         assert sanitize_agent_trace_line(bad) is None, bad
-

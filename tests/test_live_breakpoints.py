@@ -251,7 +251,9 @@ def test_no_command_retry_rolls_back_ws_resets_after_progress_and_logs_think_n(m
             async def send(self, raw) -> None:
                 if isinstance(raw, str):
                     msg = json.loads(raw)
-                    if msg.get("type") == "say":
+                    if msg.get("type") == "say" or (
+                        msg.get("type") == "live.transcript" and (msg.get("data") or {}).get("role") == "agent"
+                    ):
                         self.says.append((msg.get("data") or {}).get("text", ""))
 
         buf = BytesIO()
@@ -514,5 +516,135 @@ def test_qwen_direct_handles_stub_telemetry_without_decode_ms_attribute(
         rows = json.loads(raw)["events"]
         end_row = next(r for r in rows if r.get("kind") == "model_end")
         assert end_row["decode_ms"] == 0.0
+
+    asyncio.run(_run())
+
+
+def test_native_vad_step0_think_only_retries_and_rolls_back_ws(monkeypatch) -> None:
+    """Regression (P1-5): on native-VAD step 0, if the model emits `think` alone (no executable command),
+    the agent must roll back the broken WS output and retry instead of silently dropping the voice turn,
+    while truly silent empty responses with no transcript remain quiet."""
+
+    async def _run() -> None:
+        from freefall.config import Config
+        from freefall.live.qwen_direct import QwenDirectLiveAgent
+        from freefall.live.qwen_native_vad import NativeVoiceTurn
+        from freefall.server.session import Session
+        from freefall.stardive.adapters.base import ModelSessionAdapter, TurnTelemetry
+        from freefall.types import Frame
+
+        class _NativeStep0Adapter(ModelSessionAdapter):
+            arch = "realtime_ws"
+            model = "qwen3.8-omni-flash-realtime"
+            name = "stub:native-step0"
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.discard_calls = 0
+                self.stream_calls = 0
+
+            async def discard_last_output(self) -> list[str]:
+                self.discard_calls += 1
+                return [f"vad_bad_{self.discard_calls}"]
+
+            async def stream_turn(self, *, context, frame, user_text, audio_pcm=None, audio_wav=None, cancel_event=None):
+                self.stream_calls += 1
+                txt = "done 已打开计算器。\n"
+                self.last_telemetry = TurnTelemetry(
+                    model=self.model, arch=self.arch, audio_mode="text_only", raw_text=txt
+                )
+                yield txt
+
+        class _RecordingWS:
+            def __init__(self) -> None:
+                self.says: list[str] = []
+
+            async def send(self, raw) -> None:
+                if isinstance(raw, str):
+                    msg = json.loads(raw)
+                    if msg.get("type") == "say" or (
+                        msg.get("type") == "live.transcript" and (msg.get("data") or {}).get("role") == "agent"
+                    ):
+                        self.says.append((msg.get("data") or {}).get("text", ""))
+
+        buf = BytesIO()
+        Image.new("RGB", (640, 400), (24, 28, 36)).save(buf, format="JPEG", quality=80)
+        ws = _RecordingWS()
+        session = Session(Config(stt="none", provider="fake:scripted", decider="local"), ws)
+        session.mode = "drive"
+        session.modes.add("drive")
+        session.capabilities = {"live"}
+
+        adapter = _NativeStep0Adapter()
+        agent = QwenDirectLiveAgent(session, "qwen-direct:qwen3.8-omni-flash-realtime", adapter=adapter, max_steps=4)
+        session.live = agent
+        await agent.start()
+
+        cruise = Frame(
+            jpeg=buf.getvalue(),
+            width=640,
+            height=400,
+            seq=1,
+            t=1.0,
+            meta={"display": 1, "region": [0, 0, 640, 400], "scale": 1.0, "meta_received": True},
+        )
+        session.ring.push(cruise)
+        agent._latest_frame = cruise
+
+        nv_turn = NativeVoiceTurn(
+            authority=agent._capture_authority(),
+            key=(1, "test"),
+            onset_ts=1.0,
+            barge_in=False,
+            raw_frame=cruise,
+            transcript="打开计算器",
+            telemetry=TurnTelemetry(
+                model=adapter.model,
+                arch=adapter.arch,
+                audio_mode="native_semantic_vad_ec",
+                raw_text="think 找计算器\n",
+            ),
+        )
+        nv_turn.delta_queue.put_nowait("think 找计算器\n")
+        nv_turn.delta_queue.put_nowait(None)
+        nv_turn.response_ready.set()
+
+        await agent._run_utterance(
+            audio_pcm=None,
+            text_input=False,
+            native_vad_turn=nv_turn,
+        )
+        assert adapter.discard_calls == 1, "Step-0 native-VAD think-only output must be rolled back via WS"
+        assert adapter.stream_calls == 1, "Step-0 native-VAD think-only output must trigger retry step"
+        assert any("已打开计算器" in s for s in ws.says), ws.says
+
+        # Negative control: empty native-VAD turn with no transcript and no think/XML must stay silent.
+        ws.says.clear()
+        silent_turn = NativeVoiceTurn(
+            authority=agent._capture_authority(),
+            key=(2, "test"),
+            onset_ts=2.0,
+            barge_in=False,
+            raw_frame=cruise,
+            transcript="",
+            telemetry=TurnTelemetry(
+                model=adapter.model,
+                arch=adapter.arch,
+                audio_mode="native_semantic_vad_ec",
+                raw_text="",
+            ),
+        )
+        silent_turn.delta_queue.put_nowait(None)
+        silent_turn.response_ready.set()
+        await agent._run_utterance(
+            audio_pcm=None,
+            text_input=False,
+            native_vad_turn=silent_turn,
+        )
+        await agent.close()
+
+        assert adapter.discard_calls == 1
+        assert adapter.stream_calls == 1
+        assert ws.says == []
 
     asyncio.run(_run())

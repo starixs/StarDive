@@ -397,31 +397,34 @@ _XML_THINK_INLINE_RE = re.compile(r"^\s*`?\s*<think>(.*?)</think>\s*(.*?)\s*`?\s
 _XML_THINK_OPEN_RE = re.compile(r"^\s*`?\s*<think>(.*)$", re.I)
 _XML_THINK_CLOSE_RE = re.compile(r"^(.*?)</think>\s*(.*?)\s*`?\s*$", re.I)
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_THINK_PREFIX_BAD_END_RE = re.compile(r"[:：\"'「『“”’]\s*$")
 _THINK_NEGATION_RE = re.compile(
     r"(?:"
-    r"不要|别|別|勿|切勿|禁止|不能|不可|不得|不许|不許|不用|无需|無需|无须|無須|不必|不该|不該|不应|不應|"
-    r"不是|并非|並非|没必要|沒必要|先不|暂不|暫不|还不|還不|还没|還沒|尚未|避免|防止|而不是|而非|"
-    r"千万不|千萬不|绝不|絕不|"
-    r"是否|能否|会不会|會不會|要不要|该不该|該不該|是不是|吗|嗎|？|"
+    r"不(?:要|用|能|可|得|许|許|必|该|該|应|應|是|需|需要|点|點|按|输|輸|打|开|開|做|去|想|会|會|"
+    r"打算|建议|建議|确定|確定|敢|直接|一定|行|妥|对|對|再|复|復|宜|准|準|算|\s|$)|"
+    r"别|別|勿|切勿|禁止|无需|無需|无须|無須|并非|並非|"
+    r"没(?:有|点|點|用|法|必要|反应|反應|成功|生效|\s|$)|"
+    r"沒(?:有|點|用|法|必要|反應|成功|生效|\s|$)|"
+    r"先不|暂不|暫不|暂时不|暫時不|还不|還不|还没|還沒|尚未|避免|防止|而不是|而非|"
+    r"千万不|千萬不|绝不|絕不|无法|無法|放弃|放棄|取消|跳过|跳過|停止|误触|誤觸|错点|錯點|点错|點錯|"
+    r"是否|能否|会不会|會不會|要不要|该不该|該不該|是不是|可能|也许|也許|或许|或許|大概|"
+    r"稍后|稍後|等会|等會|之后再|之後再|吗|嗎|？|"
     r"如果|假如|倘若|要是|万一|萬一|"
-    r"刚才|剛才|刚点|剛點|已经|已經|已点|已點|试过|試過|上次|上一步|之前|失败|失敗|无效|無效|没反应|沒反應|"
-    r"\b(?:not|no|never|none|neither|nor|"
+    r"刚才|剛才|刚点|剛點|已经|已經|已点|已點|试过|試過|上次|上一步|之前|失败|失敗|无效|無效|"
+    r"显示|顯示|写着|寫著|提示|日志|日誌|示例|例子|标签|標籤|文本|按钮是|按鈕是|意思是|含义|含義|输出了|輸出了|"
+    r"\b(?:not|no|never|none|neither|nor|nothing|nobody|nowhere|"
     r"don['’]?t|doesn['’]?t|didn['’]?t|won['’]?t|wouldn['’]?t|shouldn['’]?t|couldn['’]?t|"
     r"can['’]?t|cannot|mustn['’]?t|needn['’]?t|isn['’]?t|aren['’]?t|wasn['’]?t|weren['’]?t|ain['’]?t|"
     r"avoid|avoiding|refuse|refusing|refrain|forbid|forbidden|prohibit|prohibited|"
+    r"cancel|canceled|cancelled|canceling|cancelling|abort|reject|deny|disallow|ignore|undo|suppress|"
     r"block|prevent|stop|skip|skipping|without|instead|except|unless|"
-    r"rather\s+than|hold\s+off|wrong|mistake|accidentally|unintended|"
-    r"whether|maybe|perhaps|unsure|uncertain|if|"
+    r"rather\s+than|hold\s+off|wrong|mistake|accidentally|unintended|dangerous|unsafe|risky|bad\s+idea|"
+    r"whether|maybe|perhaps|unsure|uncertain|if|might|could|would|probably|possibly|unlikely|doubtful|hesitate|"
     r"should\s+i|could\s+i|can\s+i|would\s+i|do\s+i|"
-    r"already|previously|earlier|before|tried|failed|missed|last\s+time)\b|"
+    r"already|previously|earlier|before|until|after|later|afterwards|eventually|"
+    r"tried|failed|missed|last\s+time|says?|quoted?|example|logs?)\b|"
     r"\?"
     r")",
-    re.I,
-)
-_EN_KEY_NOUN_PREFIX_RE = re.compile(
-    r"(?:^|\s)(?:the|a|an|this|that|my|your|our|their|any|one|each|every|same|other|"
-    r"wrong|right|next|previous|primary|foreign|api|ssh|secret|public|private|access|"
-    r"license|product|encryption|signing|master|hot|shortcut|modifier|arrow|function)\s*$",
     re.I,
 )
 _NEVER_SPLIT_THINK_VERBS = frozenset({"confirm_allow", "confirm_deny", "quit_self"})
@@ -453,6 +456,18 @@ def parse_think_line(line: str) -> tuple[bool, str]:
     return True, m.group(1).strip()
 
 
+def _is_valid_embedded_think_cmd(parsed: ActionCommand | None) -> bool:
+    if parsed is None or parsed.verb in _NEVER_SPLIT_THINK_VERBS:
+        return False
+    if parsed.verb == "key":
+        return parse_combo(str(parsed.args.get("combo", ""))) is not None
+    return True
+
+
+def _prefix_blocks_embedded_split(prefix: str) -> bool:
+    return bool(_THINK_NEGATION_RE.search(prefix) or _THINK_PREFIX_BAD_END_RE.search(prefix))
+
+
 def _split_embedded_think_action(thought: str) -> tuple[str, str | None]:
     """If a model omitted the newline after `think ...` and appended a valid DSL action, split it cleanly."""
     if not thought:
@@ -461,30 +476,31 @@ def _split_embedded_think_action(thought: str) -> tuple[str, str | None]:
     for dm in _EMBEDDED_DELIM_RE.finditer(thought):
         prefix = thought[: dm.start()].strip()
         tail = thought[dm.end() :].strip()
-        if not prefix or not tail or _THINK_NEGATION_RE.search(prefix):
+        if not prefix or not tail or _prefix_blocks_embedded_split(prefix):
             continue
         parsed = parse_dsl_line(tail)
-        if parsed is not None and parsed.verb not in _NEVER_SPLIT_THINK_VERBS:
+        if _is_valid_embedded_think_cmd(parsed):
             return prefix, tail
 
     m = _EMBEDDED_ACTION_AFTER_THINK_RE.search(thought)
     if m:
         tail = m.group(1).strip()
         prefix = thought[: m.start()].strip()
-        if tail and not _THINK_NEGATION_RE.search(prefix):
+        if tail and not _prefix_blocks_embedded_split(prefix):
             parsed = parse_dsl_line(tail)
-            if parsed is not None and parsed.verb not in _NEVER_SPLIT_THINK_VERBS:
-                if parsed.verb == "key" and _EN_KEY_NOUN_PREFIX_RE.search(prefix):
-                    return thought, None
-                return prefix, tail
+            if _is_valid_embedded_think_cmd(parsed):
+                assert parsed is not None
+                needs_cjk_prefix = parsed.verb in ("key", "wait") or (parsed.verb == "inspect" and not parsed.args)
+                if not needs_cjk_prefix or (prefix and len(prefix) <= 20 and _CJK_RE.search(prefix)):
+                    return prefix, tail
 
     m_txt = _EMBEDDED_CJK_TEXT_ACTION_RE.match(thought)
     if m_txt:
         prefix = m_txt.group(1).strip()
         tail = m_txt.group(2).strip()
-        if prefix and len(prefix) <= 20 and _CJK_RE.search(prefix) and not _THINK_NEGATION_RE.search(prefix):
+        if prefix and len(prefix) <= 20 and _CJK_RE.search(prefix) and not _prefix_blocks_embedded_split(prefix):
             parsed = parse_dsl_line(tail)
-            if parsed is not None and parsed.verb not in _NEVER_SPLIT_THINK_VERBS:
+            if _is_valid_embedded_think_cmd(parsed):
                 return prefix, tail
 
     return thought, None
@@ -523,14 +539,23 @@ def strip_think_lines(text: str, *, leading_only: bool = False) -> str:
                 stripped = line.strip()
             else:
                 continue
-        if im := _XML_THINK_INLINE_RE.match(line):
+        while im := _XML_THINK_INLINE_RE.match(line):
             tail = im.group(2).strip()
             if not tail:
-                continue
+                line = ""
+                stripped = ""
+                break
             line = tail
             stripped = line.strip()
-        elif _XML_THINK_OPEN_RE.match(line):
+        if not stripped and not line:
+            continue
+        if _XML_THINK_OPEN_RE.match(line):
             in_think_tag = True
+            continue
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            seen_content = True
+            kept.append(line)
             continue
         if not leading_only or not seen_content:
             is_think, thought = parse_think_line(line)
@@ -549,6 +574,22 @@ def strip_think_lines(text: str, *, leading_only: bool = False) -> str:
 def plain_reply(text: str) -> str:
     """Accept a text-only reply (including structured Markdown), never an action, comment, or tool call fragment."""
     cleaned = strip_think_lines(text, leading_only=True)
+    if not cleaned:
+        return ""
+    cleaned_lines = cleaned.splitlines()
+    in_fence_trim = False
+    trim_at: int | None = None
+    for idx, ln in enumerate(cleaned_lines):
+        st = ln.strip()
+        if st.startswith("```"):
+            in_fence_trim = not in_fence_trim
+            continue
+        if not in_fence_trim and st and not ln[:1].isspace() and parse_think_line(st)[0]:
+            if _remaining_lines_are_non_prose_tail(cleaned_lines[idx + 1 :]):
+                trim_at = idx
+                break
+    if trim_at is not None:
+        cleaned = "\n".join(cleaned_lines[:trim_at]).strip()
     if not cleaned:
         return ""
     in_fence = False
@@ -621,13 +662,17 @@ def _remaining_lines_are_non_prose_tail(lines: list[str]) -> bool:
                 line = tail
             else:
                 continue
-        if im := _XML_THINK_INLINE_RE.match(line):
+        while im := _XML_THINK_INLINE_RE.match(line):
             tail = im.group(2).strip()
             if not tail:
-                continue
+                line = ""
+                stripped = ""
+                break
             stripped = tail
             line = tail
-        elif _XML_THINK_OPEN_RE.match(line):
+        if not stripped:
+            continue
+        if _XML_THINK_OPEN_RE.match(line):
             in_think = True
             continue
         if parse_think_line(stripped)[0]:
@@ -658,8 +703,32 @@ def extract_multiline_terminal_text(raw_text: str, cmd: ActionCommand) -> str:
     lines = raw_text.splitlines()
     target = cmd.raw.strip()
     start_idx: int | None = None
+    scan_in_think = False
+    scan_in_fence = False
     for idx, line in enumerate(lines):
-        if line.strip() == target or strip_think_lines(line).strip() == target:
+        stripped = line.strip()
+        if not scan_in_think and stripped.startswith("```"):
+            scan_in_fence = not scan_in_fence
+            continue
+        if scan_in_fence:
+            continue
+        candidate = line
+        if scan_in_think:
+            cm = _XML_THINK_CLOSE_RE.match(candidate)
+            if not cm:
+                continue
+            scan_in_think = False
+            candidate = cm.group(2).strip()
+            if not candidate:
+                continue
+        while im := _XML_THINK_INLINE_RE.match(candidate):
+            candidate = im.group(2).strip()
+        if not candidate:
+            continue
+        if _XML_THINK_OPEN_RE.match(candidate):
+            scan_in_think = True
+            continue
+        if candidate.strip() == target or strip_think_lines(candidate).strip() == target:
             start_idx = idx
             break
     if start_idx is None:
@@ -723,7 +792,7 @@ def parse_dsl_line(line: str) -> ActionCommand | None:
         return None
 
     if verb == "drag":
-        fields = [f for f in _SEPARATOR.split(rest) if f]
+        fields = [f for f in _SEPARATOR.split(_unwrap_coord_brackets(rest)) if f]
         if len(fields) < 4 or len(fields) % 2 != 0 or len(fields) > 80:
             return None
         nums = _coordinates(fields, len(fields))
@@ -742,7 +811,7 @@ def parse_dsl_line(line: str) -> ActionCommand | None:
         return ActionCommand(verb, dict(zip(keys, nums, strict=True)), raw=raw)
 
     if verb == "scroll":
-        fields = _SEPARATOR.split(rest)
+        fields = _SEPARATOR.split(_unwrap_coord_brackets(rest))
         if len(fields) == 2:
             fields = ["500", "500", *fields]
         coords = _coordinates(fields[:-2], 2)
@@ -1163,7 +1232,7 @@ class DSLStreamParser:
             self._unclosed_quote = _scan_quote_state(line, self._unclosed_quote)
             return events
 
-        if im := _XML_THINK_INLINE_RE.match(line):
+        while im := _XML_THINK_INLINE_RE.match(line):
             inner = im.group(1).strip()
             if inner:
                 self.thoughts.append(inner)
@@ -1171,7 +1240,7 @@ class DSLStreamParser:
             if not tail:
                 return events
             line = tail
-        elif om := _XML_THINK_OPEN_RE.match(line):
+        if om := _XML_THINK_OPEN_RE.match(line):
             self._in_think_tag = True
             inner = om.group(1).strip()
             if inner:

@@ -720,7 +720,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         self._sent_any_audio = False
         self._ws_turn_items: list[_WsTurn] = []
         self._last_output_item_ids: list[str] = []
-        self._pending_deleted_ids: set[str] = set()
+        self._pending_deleted_ids: dict[str, None] = {}
         self._ws_seen_item_ids: set[str] = set()
         self._goal_item_id: str | None = None
         self._pinned_audio_item_id: str | None = None
@@ -1399,6 +1399,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         if ws is None:
             context.retire_previous_items = False
             self._ws_turn_items.clear()
+            self._last_output_item_ids.clear()
             self._ws_base_compactions = None
             self._stale_pinned_ids.clear()
             return
@@ -1415,6 +1416,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     if stale_id not in deleting:
                         await self._ws_send(ws, json.dumps({"type": "conversation.item.delete", "item_id": stale_id}))
                         self._ws_pruned_items += 1
+                        self._remember_pending_deleted(stale_id)
                         deleting.add(stale_id)
                 self._stale_pinned_ids.clear()
         except Exception:
@@ -1425,6 +1427,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         if not getattr(context, "retire_previous_items", False):
             return
         context.retire_previous_items = False
+        self._last_output_item_ids.clear()
         for turn in self._ws_turn_items:
             for iid in turn.item_ids:
                 if (
@@ -1434,6 +1437,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 ):
                     await self._ws_send(ws, json.dumps({"type": "conversation.item.delete", "item_id": iid}))
                     self._ws_pruned_items += 1
+                    self._remember_pending_deleted(iid)
                     deleting.add(iid)
         self._ws_turn_items.clear()
         self._ws_base_compactions = context.compactions
@@ -1697,6 +1701,14 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 raise refusal from None
             raise
 
+    def _remember_pending_deleted(self, iid: str) -> None:
+        if not iid:
+            return
+        self._pending_deleted_ids.pop(iid, None)
+        self._pending_deleted_ids[iid] = None
+        while len(self._pending_deleted_ids) > 256:
+            self._pending_deleted_ids.pop(next(iter(self._pending_deleted_ids)))
+
     def _protected_ws_item_ids(self) -> set[str]:
         protected = {x for x in (self._goal_item_id, self._pinned_audio_item_id) if x}
         for turn in self._ws_turn_items:
@@ -1718,17 +1730,23 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 target_ids.append(iid)
         if not target_ids:
             return
-        for iid in target_ids:
-            await self._ws_send(ws, json.dumps({"type": "conversation.item.delete", "item_id": iid}))
-            self._ws_pruned_items += 1
-            self._pending_deleted_ids.add(iid)
-        removed = set(target_ids)
-        for turn in self._ws_turn_items:
-            if any(iid in removed for iid in turn.item_ids) or any(iid in removed for iid in turn.output_item_ids):
-                turn.item_ids = [iid for iid in turn.item_ids if iid not in removed]
-                turn.output_item_ids = [iid for iid in turn.output_item_ids if iid not in removed]
-        if self._last_output_item_ids:
-            self._last_output_item_ids = [iid for iid in self._last_output_item_ids if iid not in removed]
+        deleted: set[str] = set()
+        try:
+            for iid in target_ids:
+                await self._ws_send(ws, json.dumps({"type": "conversation.item.delete", "item_id": iid}))
+                self._ws_pruned_items += 1
+                self._remember_pending_deleted(iid)
+                deleted.add(iid)
+        finally:
+            if deleted:
+                for turn in self._ws_turn_items:
+                    if any(iid in deleted for iid in turn.item_ids) or any(
+                        iid in deleted for iid in turn.output_item_ids
+                    ):
+                        turn.item_ids = [iid for iid in turn.item_ids if iid not in deleted]
+                        turn.output_item_ids = [iid for iid in turn.output_item_ids if iid not in deleted]
+                if self._last_output_item_ids:
+                    self._last_output_item_ids = [iid for iid in self._last_output_item_ids if iid not in deleted]
 
     async def discard_last_output(self) -> list[str]:
         """Delete only the most recent turn's assistant output item(s), preserving user/audio items.
@@ -2020,7 +2038,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     tel.cached_tokens = int(in_det.get("cached_tokens") or 0)
                     break
                 elif et == "conversation.item.deleted":
-                    self._pending_deleted_ids.discard(str(ev.get("item_id") or ""))
+                    self._pending_deleted_ids.pop(str(ev.get("item_id") or ""), None)
                 elif et == "error":
                     raw_err = ev.get("error")
                     if self.hosted_session is not None:
@@ -2029,7 +2047,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                         missing = raw_err.get("item_id")
                         if isinstance(missing, str) and (missing in deleting or missing in self._pending_deleted_ids):
                             deleting.discard(missing)
-                            self._pending_deleted_ids.discard(missing)
+                            self._pending_deleted_ids.pop(missing, None)
                             continue
                     tel.error = _extract_error_code(raw_err)
                     break
@@ -2186,6 +2204,8 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         recalled_frame: ScaledFrame | None = None,
         required_prefix_bytes: int | None = None,
     ) -> AsyncIterator[str]:
+        # Clear immediately so an early pre-stream error never leaves a prior turn's output IDs armed.
+        self._last_output_item_ids.clear()
         if required_prefix_bytes is not None:
             if self._ws is None or len(self._prestreamed) != required_prefix_bytes:
                 raise ConnectionError("audio prefix retired")
@@ -2320,6 +2340,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             audio_mode="pcm_live_prestream" if has_prestreamed else ("pcm_stream" if has_audio else "text"),
         )
         self.last_telemetry = tel
+        self._last_output_item_ids.clear()
 
         window_enabled = self.max_hot_ws_turns is not None and self.max_hot_ws_turns > 0
         ctx_step = int(getattr(context, "step_count", 0))
@@ -2889,7 +2910,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 tel.cached_tokens = int(in_det.get("cached_tokens") or 0)
                 break
             elif et == "conversation.item.deleted":
-                self._pending_deleted_ids.discard(str(ev.get("item_id") or ""))
+                self._pending_deleted_ids.pop(str(ev.get("item_id") or ""), None)
             elif et == "error":
                 raw_err = ev.get("error")
                 if self.hosted_session is not None:
@@ -2900,7 +2921,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     missing = raw_err.get("item_id")
                     if isinstance(missing, str) and (missing in deleting or missing in self._pending_deleted_ids):
                         deleting.discard(missing)
-                        self._pending_deleted_ids.discard(missing)
+                        self._pending_deleted_ids.pop(missing, None)
                         continue
                 tel.error = _extract_error_code(raw_err)
                 break
