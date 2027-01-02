@@ -166,6 +166,14 @@ class EarlyTranscriber:
         self._valid = True
         self.stats.started += 1
         self._task = loop.create_task(self.stt.transcribe(pcm, self.rate))
+        self._task.add_done_callback(self._observe_result)
+
+    @staticmethod
+    def _observe_result(task: asyncio.Task) -> None:
+        # A second pause can replace the task, or STT can fail while being
+        # cancelled. Retrieving the exception still lets take() await it.
+        if not task.cancelled():
+            task.exception()
 
     async def take(self) -> str | None:
         """The early transcript when it covers everything that was said, else None.
@@ -200,9 +208,5 @@ class EarlyTranscriber:
         """Drop any early run (the recording was discarded)."""
         task = self._task
         if task is not None:
-            if task.done():
-                if not task.cancelled():
-                    task.exception()  # retrieved: no "never retrieved" warning for a failed run
-            else:
-                task.cancel()
+            task.cancel()
         self._task, self._valid, self._snap_len = None, False, None

@@ -165,6 +165,43 @@ def test_a_second_pause_starts_a_new_early_run():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("discard", ["replace", "cancel"])
+def test_discarded_early_failures_are_retrieved(discard):
+    async def run():
+        loop = asyncio.get_running_loop()
+        failures = []
+        loop.set_exception_handler(lambda _, ctx: failures.append(ctx["message"]))
+        started = asyncio.Event()
+        finished = asyncio.Event()
+
+        class Recognizer:
+            async def transcribe(self, pcm, rate):
+                if started.is_set():
+                    return "second pause"
+                started.set()
+                try:
+                    if discard == "cancel":
+                        await asyncio.Future()
+                except asyncio.CancelledError:
+                    pass
+                finished.set()
+                raise RuntimeError("discarded transcript")
+
+        early = EarlyTranscriber(Recognizer(), RATE)
+        feed_all(early, voiced(500), quiet(300))
+        await asyncio.wait_for(started.wait(), 1)
+        if discard == "cancel":
+            early.cancel()
+            await asyncio.wait_for(finished.wait(), 1)
+            assert await early.take() is None
+        else:
+            feed_all(early, voiced(400), quiet(300))
+            assert await early.take() == "second pause"
+        assert failures == []
+
+    asyncio.run(run())
+
+
 def test_silence_alone_never_starts_a_transcription():
     async def run():
         stt = CountingSTT()
