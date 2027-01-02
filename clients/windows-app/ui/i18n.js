@@ -523,8 +523,15 @@
     "尚未保存密钥。": "No key saved yet.",
     "正在读取本机设置…": "Loading local settings…",
     "等待确认并查询模型列表…": "Awaiting confirmation to check model list…",
-    "密钥有效，模型列表中可见当前模型。尚未验证推理权限。": "Key valid and model found in catalog. Inference not yet tested.",
-    "连接可用，列表中未找到当前模型。请核对模型 ID 与权限。": "Connection works, but the model ID was not found. Check ID and permissions.",
+    "本次查询使用已保存的密钥。": "This query used the saved key.",
+    "本次查询未携带密钥。": "This query used no key.",
+    "模型列表中可见当前模型。尚未验证推理权限。": "Model found in the catalog. Inference access has not been tested.",
+    "列表中未找到当前模型。请核对模型 ID 与权限。": "Model not found in the catalog. Check the model ID and permissions.",
+    "已获取模型列表。未填写模型 ID，未核对具体模型。": "Catalog retrieved. No model ID was entered, so no specific model was checked.",
+    "已输入新密钥，请先保存后再验证。": "Save the new key before verifying.",
+    "请填写接口地址后再验证。": "Enter an endpoint URL before verifying.",
+    "请先保存密钥后再验证。": "Save a key before verifying.",
+    "连接设置已更改，请重新验证。": "Connection settings changed. Verify again.",
     "与「停止当前任务」快捷键冲突": "Conflicts with the Stop Current Task shortcut",
     "与「连续语音开关」快捷键冲突": "Conflicts with the Continuous Voice shortcut",
     "准备本机模型": "Prepare Local Models",
@@ -605,6 +612,13 @@
   }
 
   const EN_PATTERNS = [
+    [/^(本次查询使用已保存的密钥。|本次查询未携带密钥。)(.+)$/, (_, auth, detail) => {
+      const failed = detail.match(/^模型列表查询失败(?:（HTTP (\d{3})）)?，请检查密钥、接口地址和账号权限。$/);
+      const result = failed
+        ? "Catalog query failed" + (failed[1] ? " (HTTP " + failed[1] + ")" : "") + ". Check the key, endpoint URL and account permissions."
+        : ZH_TO_EN[detail] || detail;
+      return ZH_TO_EN[auth] + " " + result;
+    }],
     [/^(\d+)\s*秒$/, (_, n) => `${n} s`],
     [/^左 Shift(.*)$/, (_, rest) => `Left Shift${rest}`],
     [/^版本\s*(.+)$/, (_, v) => `Version ${v}`],
