@@ -6,7 +6,7 @@ import json
 import os
 import re
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 from ..dsl import VERBS
@@ -87,11 +87,11 @@ def _pair_acks(commands: list[dict], turn_acks: list[dict], unassigned: dict[str
             by_id[cid].append(ack)
     ack_ok, flags, seen = 0, set(), set()
     for cmd in commands:
-        if not (cid := _str(cmd.get("cmd_id"))):
+        if not (cid := _str(cmd.get("cmd_id"))) or cid in seen:
             flags.add("no_ack")
             continue
         seen.add(cid)
-        matched = by_id.get(cid) or unassigned.get(cid) or []
+        matched = by_id.get(cid, []) + unassigned.get(cid, [])
         if any(a.get("ok") is False for a in matched):
             flags.add("rejected")
         elif not matched or any(a.get("status") == "no_ack" or a.get("ok") is not True for a in matched):
@@ -195,6 +195,9 @@ def extract_cases(events: list[dict]) -> list[dict]:
                 turn_steps[tid].append(step)
 
     turn_rows, step_rows, unassigned = defaultdict(list), defaultdict(list), defaultdict(list)
+    # A late acknowledgement without a turn or step is only attributable
+    # when exactly one command in this replay owns that id.
+    command_counts = Counter(_str(e.get("cmd_id")) for e in valid if e.get("kind") == "command")
     # A volume can close before VAD produces a turn. Only the next commit on
     # that same socket owns the saved fragments, and a clear discards them.
     fragments: set[int] = set()
@@ -222,7 +225,8 @@ def extract_cases(events: list[dict]) -> list[dict]:
             if step is not None and step_turn.get(step) == tid:
                 step_rows[step].append(e)
         elif kind == "client_ack" and (cid := _str(e.get("cmd_id"))):
-            unassigned[cid].append(e)
+            if command_counts[cid] == 1:
+                unassigned[cid].append(e)
 
     return [
         dict(

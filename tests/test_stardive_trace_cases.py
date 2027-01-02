@@ -295,6 +295,43 @@ def test_out_of_order_local_text_and_voice_turn_never_guess_ownership():
     assert "PRIVATE_SPEECH" not in json.dumps(cases)
 
 
+def _replay_turn(turn):
+    return [
+        {"kind": "voice", "speech": turn},
+        {"kind": "utterance", "turn": turn, "speech": turn},
+        {"kind": "command", "turn": turn, "cmd_id": "shared", "line": "move 10 10"},
+        {"kind": "evidence", "turn": turn},
+        {"kind": "turn_end", "turn": turn, "status": "done"},
+    ]
+
+
+def test_one_ack_is_not_counted_for_two_commands_in_one_turn():
+    rows = _replay_turn(1)
+    rows.insert(3, rows[2].copy())
+    rows.append({"kind": "client_ack", "turn": 1, "cmd_id": "shared", "ok": True})
+    (case,) = extract_cases(rows)
+    assert (case["commands"], case["ack_ok"]) == (2, 1)
+    assert (case["status"], case["issue"]) == ("unknown", "no_ack")
+
+
+def test_unassigned_ack_cannot_be_shared_across_turns():
+    rows = _replay_turn(1) + _replay_turn(2)
+    rows.append({"kind": "client_ack", "turn": 0, "cmd_id": "shared", "ok": True})
+    assert [(c["ack_ok"], c["issue"]) for c in extract_cases(rows)] == [(0, "no_ack"), (0, "no_ack")]
+    # An explicitly attributed acknowledgement is still usable.
+    rows.append({"kind": "client_ack", "turn": 2, "cmd_id": "shared", "ok": True})
+    assert [(c["ack_ok"], c["issue"]) for c in extract_cases(rows)] == [(0, "no_ack"), (1, "none")]
+
+
+@pytest.mark.parametrize("late_ok", [False, True])
+def test_conflicting_late_ack_for_a_unique_command_cannot_be_done(late_ok):
+    rows = _replay_turn(1)
+    rows.append({"kind": "client_ack", "turn": 1, "cmd_id": "shared", "ok": not late_ok})
+    rows.append({"kind": "client_ack", "turn": 0, "cmd_id": "shared", "ok": late_ok})
+    (case,) = extract_cases(rows)
+    assert (case["ack_ok"], case["status"], case["issue"]) == (0, "failed", "rejected")
+
+
 def test_mixed_receipts_any_failure_or_missing_ack_cannot_be_done():
     # Case 1: two commands, first ok=True, second ok=False, even if turn_end claims "done".
     # Case 2: two commands, first ok=True, second has no matching client_ack (wrong cmd_id).
