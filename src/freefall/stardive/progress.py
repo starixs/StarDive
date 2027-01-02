@@ -792,6 +792,7 @@ class TaskProgress:
                 "done_needs_hires_verify",
                 "focus_in_recipient_field",
                 "focus_in_subject_field",
+                "focus_mismatch_app",
                 "no_change_done_retry",
                 "pre_click_not_executed",
                 "roi_coord_frame_mismatch",

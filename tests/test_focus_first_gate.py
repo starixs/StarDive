@@ -6,7 +6,6 @@ from __future__ import annotations
 import asyncio
 
 import brain_host
-import pytest
 
 from freefall.config import Config
 from freefall.live.qwen_direct import QwenDirectLiveAgent
@@ -397,351 +396,361 @@ def test_evaluate_focus_gate_blocks_wrong_app_and_allows_valid() -> None:
     ).allowed is False
 
 
-@pytest.mark.asyncio
-async def test_qwen_direct_blocks_wrong_app_shortcut_and_preserves_kv_cache(monkeypatch) -> None:
-    from test_qwen_direct_session import _FakeWS, _StubAdapter, _jpeg
+def test_qwen_direct_blocks_wrong_app_shortcut_and_preserves_kv_cache(monkeypatch) -> None:
+    async def _run() -> None:
+        from test_qwen_direct_session import _FakeWS, _StubAdapter, _jpeg
 
-    brain_host.as_brain_host(monkeypatch, "macos")
-    holder: list[Session | None] = [None]
+        brain_host.as_brain_host(monkeypatch, "macos")
+        holder: list[Session | None] = [None]
 
-    class _AppSwitchWS(_FakeWS):
-        async def send(self, raw) -> None:
-            import json
+        class _AppSwitchWS(_FakeWS):
+            async def send(self, raw) -> None:
+                import json
 
-            msg = json.loads(raw) if isinstance(raw, str) else {"binary": len(raw)}
-            self.messages.append(msg)
-            s = self._session_holder[0]
-            if s is None or msg.get("type") != "computer.commands":
-                return
-            for item in (msg.get("data") or {}).get("cmds") or []:
-                line = str(item.get("line") or "")
-                if line.startswith("open "):
-                    s.state = {
-                        "frontmost_app": "Lark",
-                        "frontmost_bundle": "com.electron.lark",
-                    }
-                    s.state_seq = getattr(s, "state_seq", 0) + 1
-                    s.resolve(
-                        item["cmd_id"],
-                        {
-                            "ok": True,
-                            "observed": {
-                                "via": "workspace",
-                                "open": "app",
-                                "opened_app": "飞书",
-                                "opened_bundle": "com.electron.lark",
-                            },
-                        },
-                    )
-                else:
-                    s.resolve(
-                        item["cmd_id"],
-                        {"ok": True, "observed": {"via": "hid-events", "posted": "1"}},
-                    )
-                seq = s.ring.seq + 1
-                image = _jpeg(color=(seq * 30 % 255, 60, 120))
-                asyncio.get_running_loop().call_soon(s.media, HEADER.pack(1, float(seq), seq) + image)
-
-    ws = _AppSwitchWS(holder)
-    cfg = Config(stt="none", provider="fake:scripted", decider="local")
-    session = Session(cfg, ws)
-    holder[0] = session
-    session.mode = "drive"
-    session.modes.add("drive")
-    session.platform = "macos"
-    session.owner = True
-    session.owner_proof = True
-    session.capabilities.update({"input.open_app", "ax.controls"})
-    session.state = {
-        "frontmost_app": "计算器",
-        "frontmost_bundle": "com.apple.calculator",
-    }
-
-    captured_prompts: list[str] = []
-    captured_sys_prompts: list[str] = []
-
-    class _CapturingAdapter(_StubAdapter):
-        async def stream_turn(self, **kwargs):
-            captured_prompts.append(str(kwargs.get("user_text") or ""))
-            captured_sys_prompts.append(str(kwargs["context"].system_prompt))
-            async for chunk in super().stream_turn(**kwargs):
-                yield chunk
-
-    adapter = _CapturingAdapter(
-        [
-            "key cmd+m\n",       # Step 1: WRONG APP (Calculator is frontmost!) -> MUST BE BLOCKED!
-            "open 飞书\n",        # Step 2: Switch focus to Feishu
-            "key cmd+q\n",       # Step 3: Now Feishu is frontmost -> ALLOWED!
-            "done 已关闭飞书。\n",
-        ]
-    )
-    agent = QwenDirectLiveAgent(
-        session,
-        "qwen-direct:qwen3.8-omni-flash-realtime",
-        adapter=adapter,
-        max_steps=6,
-    )
-    session.live = agent
-    await agent.start()
-    session.media(HEADER.pack(1, 0.1, 1) + _jpeg(1280, 800))
-
-    await agent.run_text_once("关闭飞书")
-
-    # 1. Verify zero wrong-app shortcut ever reached the client!
-    dispatched_lines = [
-        c["line"]
-        for m in ws.messages
-        if m.get("type") == "computer.commands"
-        for c in (m.get("data") or {}).get("cmds", [])
-    ]
-    assert "press cmd+m" not in dispatched_lines, f"Wrong-app cmd+m leaked to client: {dispatched_lines}"
-    assert dispatched_lines == ['open "飞书"', "press cmd+q"], f"Unexpected dispatch sequence: {dispatched_lines}"
-
-    # 2. Dynamic focus context appeared in user turn text, NOT in frozen system prompt (KV-cache safe!)
-    assert len(captured_prompts) >= 3
-    assert 'app="计算器"' in captured_prompts[0]
-    assert "焦点先行拦截" in captured_prompts[1]
-    assert 'app="Lark"' in captured_prompts[2]
-    assert len(set(captured_sys_prompts)) == 1
-    assert "计算器" not in captured_sys_prompts[0]
-    assert "Lark" not in captured_sys_prompts[0]
-
-    await agent.close()
-
-
-@pytest.mark.asyncio
-async def test_qwen_direct_focus_mismatch_retry_cap_fails_cleanly_windows(monkeypatch) -> None:
-    from test_qwen_direct_session import _FakeWS, _StubAdapter, _jpeg
-
-    brain_host.as_brain_host(monkeypatch, "windows")
-    holder: list[Session | None] = [None]
-    ws = _FakeWS(holder)
-    cfg = Config(stt="none", provider="fake:scripted", decider="local")
-    session = Session(cfg, ws)
-    holder[0] = session
-    session.mode = "drive"
-    session.modes.add("drive")
-    session.platform = "windows"
-    session.state = {
-        "frontmost_app": "Calculator",
-        "frontmost_bundle": "Microsoft.WindowsCalculator",
-    }
-
-    adapter = _StubAdapter(["key alt+f4\n", "key alt+f4\n", "key alt+f4\n"])
-    agent = QwenDirectLiveAgent(
-        session,
-        "qwen-direct:qwen3.8-omni-flash-realtime",
-        adapter=adapter,
-        max_steps=5,
-    )
-    session.live = agent
-    await agent.start()
-    session.media(HEADER.pack(1, 0.1, 1) + _jpeg(1280, 800))
-
-    await agent.run_text_once("关闭飞书")
-
-    dispatched_lines = [
-        c["line"]
-        for m in ws.messages
-        if m.get("type") == "computer.commands"
-        for c in (m.get("data") or {}).get("cmds", [])
-    ]
-    assert dispatched_lines == [], f"Blocked Windows alt+f4 must dispatch 0 OS commands: {dispatched_lines}"
-    assert agent.stats["steps"] == 3
-    say_texts = [(m.get("data") or {}).get("text", "") for m in ws.messages if m.get("type") == "say"]
-    assert any("当前前台应用与目标应用不一致" in t for t in say_texts)
-    await agent.close()
-
-
-@pytest.mark.asyncio
-async def test_qwen_direct_blocks_held_modifier_type_and_confirm_replay_after_focus_drift(monkeypatch) -> None:
-    """Verify state['held'] + type q and confirm-replay after focus drift are both hard-blocked."""
-    from test_qwen_direct_session import _FakeWS, _StubAdapter, _jpeg
-
-    brain_host.as_brain_host(monkeypatch, "macos")
-    holder: list[Session | None] = [None]
-    sent_cmds: list[dict] = []
-
-    class _ConfirmWS(_FakeWS):
-        async def send(self, raw) -> None:
-            import json
-
-            msg = json.loads(raw) if isinstance(raw, str) else {"binary": len(raw)}
-            self.messages.append(msg)
-            s = self._session_holder[0]
-            if s is None or msg.get("type") != "computer.commands":
-                return
-            for item in (msg.get("data") or {}).get("cmds") or []:
-                sent_cmds.append(dict(item))
-                if item.get("confirm_handoff") and not item.get("confirm_token"):
-                    s.resolve(
-                        item["cmd_id"],
-                        {
-                            "ok": False,
-                            "error": "local_ax_guard_confirm",
-                            "observed": {
-                                "via": "none",
-                                "posted": "0",
-                                "confirm_token": "cfm_quit_1",
-                                "confirm_summary": "退出飞书",
-                            },
-                        },
-                    )
+                msg = json.loads(raw) if isinstance(raw, str) else {"binary": len(raw)}
+                self.messages.append(msg)
+                s = self._session_holder[0]
+                if s is None or msg.get("type") != "computer.commands":
                     return
-                s.resolve(item["cmd_id"], {"ok": True, "observed": {"via": "hid-events", "posted": "1"}})
+                for item in (msg.get("data") or {}).get("cmds") or []:
+                    line = str(item.get("line") or "")
+                    if line.startswith("open "):
+                        s.state = {
+                            "frontmost_app": "Lark",
+                            "frontmost_bundle": "com.electron.lark",
+                        }
+                        s.state_seq = getattr(s, "state_seq", 0) + 1
+                        s.resolve(
+                            item["cmd_id"],
+                            {
+                                "ok": True,
+                                "observed": {
+                                    "via": "workspace",
+                                    "open": "app",
+                                    "opened_app": "飞书",
+                                    "opened_bundle": "com.electron.lark",
+                                },
+                            },
+                        )
+                    else:
+                        s.resolve(
+                            item["cmd_id"],
+                            {"ok": True, "observed": {"via": "hid-events", "posted": "1"}},
+                        )
+                    seq = s.ring.seq + 1
+                    image = _jpeg(color=(seq * 30 % 255, 60, 120))
+                    asyncio.get_running_loop().call_soon(s.media, HEADER.pack(1, float(seq), seq) + image)
 
-    ws = _ConfirmWS(holder)
-    cfg = Config(stt="none", provider="fake:scripted", decider="local")
-    session = Session(cfg, ws)
-    holder[0] = session
-    session.mode = "drive"
-    session.modes.add("drive")
-    session.platform = "macos"
-    session.owner = True
-    session.owner_proof = True
-    session.capabilities.update({"ax.controls", "input.local_confirm"})
-    monkeypatch.setattr(Session, "direct_live_client", property(lambda self: True))
+        ws = _AppSwitchWS(holder)
+        cfg = Config(stt="none", provider="fake:scripted", decider="local")
+        session = Session(cfg, ws)
+        holder[0] = session
+        session.mode = "drive"
+        session.modes.add("drive")
+        session.platform = "macos"
+        session.owner = True
+        session.owner_proof = True
+        session.capabilities.update({"input.open_app", "ax.controls"})
+        session.state = {
+            "frontmost_app": "计算器",
+            "frontmost_bundle": "com.apple.calculator",
+        }
 
-    # Part A: state['held'] = ['cmd'] + `type q` while Calculator is frontmost -> MUST BE BLOCKED!
-    session.state = {
-        "frontmost_app": "Calculator",
-        "frontmost_bundle": "com.apple.calculator",
-        "held": ["cmd"],
-    }
-    adapter = _StubAdapter(["type q\n", "done 已停止。\n"])
-    agent = QwenDirectLiveAgent(session, "qwen-direct:qwen3.8-omni-flash-realtime", adapter=adapter, max_steps=4)
-    session.live = agent
-    await agent.start()
-    session.media(HEADER.pack(1, 0.1, 1) + _jpeg(1280, 800))
-    await agent.run_text_once("关闭飞书")
-    assert sent_cmds == [], f"Held cmd + type q must never dispatch to Calculator: {sent_cmds}"
+        captured_prompts: list[str] = []
+        captured_sys_prompts: list[str] = []
 
-    # Part B: Confirm handoff on Feishu, then focus drifts to Calculator before user confirms -> MUST BLOCK REPLAY!
-    session.state = {"frontmost_app": "Lark", "frontmost_bundle": "com.electron.lark"}
-    adapter._replies = ["key cmd+q\n"]
-    await agent.run_text_once("关闭飞书")
-    assert agent._pending_confirm is not None
-    assert agent._pending_confirm.goal_text == "关闭飞书"
-    assert len(sent_cmds) == 1
+        class _CapturingAdapter(_StubAdapter):
+            async def stream_turn(self, **kwargs):
+                captured_prompts.append(str(kwargs.get("user_text") or ""))
+                captured_sys_prompts.append(str(kwargs["context"].system_prompt))
+                async for chunk in super().stream_turn(**kwargs):
+                    yield chunk
 
-    # Focus drifts to Calculator while awaiting confirmation!
-    session.state = {"frontmost_app": "Calculator", "frontmost_bundle": "com.apple.calculator"}
-    await agent.run_text_once("确认")
-    assert len(sent_cmds) == 1, f"Confirmed cmd+q replay leaked to Calculator after focus drift: {sent_cmds}"
-    await agent.close()
+        adapter = _CapturingAdapter(
+            [
+                "key cmd+m\n",       # Step 1: WRONG APP (Calculator is frontmost!) -> MUST BE BLOCKED!
+                "open 飞书\n",        # Step 2: Switch focus to Feishu
+                "key cmd+q\n",       # Step 3: Now Feishu is frontmost -> ALLOWED!
+                "done 已关闭飞书。\n",
+            ]
+        )
+        agent = QwenDirectLiveAgent(
+            session,
+            "qwen-direct:qwen3.8-omni-flash-realtime",
+            adapter=adapter,
+            max_steps=6,
+        )
+        session.live = agent
+        await agent.start()
+        session.media(HEADER.pack(1, 0.1, 1) + _jpeg(1280, 800))
+
+        await agent.run_text_once("关闭飞书")
+
+        # 1. Verify zero wrong-app shortcut ever reached the client!
+        dispatched_lines = [
+            c["line"]
+            for m in ws.messages
+            if m.get("type") == "computer.commands"
+            for c in (m.get("data") or {}).get("cmds", [])
+        ]
+        assert "press cmd+m" not in dispatched_lines, f"Wrong-app cmd+m leaked to client: {dispatched_lines}"
+        assert dispatched_lines == ['open "飞书"', "press cmd+q"], f"Unexpected dispatch sequence: {dispatched_lines}"
+
+        # 2. Dynamic focus context appeared in user turn text, NOT in frozen system prompt (KV-cache safe!)
+        assert len(captured_prompts) >= 3
+        assert 'app="计算器"' in captured_prompts[0]
+        assert "焦点先行拦截" in captured_prompts[1]
+        assert 'app="Lark"' in captured_prompts[2]
+        assert len(set(captured_sys_prompts)) == 1
+        assert "计算器" not in captured_sys_prompts[0]
+        assert "Lark" not in captured_sys_prompts[0]
+
+        await agent.close()
+
+    asyncio.run(_run())
 
 
-@pytest.mark.asyncio
-async def test_qwen_direct_native_vad_late_transcript_and_steering_no_stale_goal(monkeypatch) -> None:
+def test_qwen_direct_focus_mismatch_retry_cap_fails_cleanly_windows(monkeypatch) -> None:
+    async def _run() -> None:
+        from test_qwen_direct_session import _FakeWS, _StubAdapter, _jpeg
+
+        brain_host.as_brain_host(monkeypatch, "windows")
+        holder: list[Session | None] = [None]
+        ws = _FakeWS(holder)
+        cfg = Config(stt="none", provider="fake:scripted", decider="local")
+        session = Session(cfg, ws)
+        holder[0] = session
+        session.mode = "drive"
+        session.modes.add("drive")
+        session.platform = "windows"
+        session.state = {
+            "frontmost_app": "Calculator",
+            "frontmost_bundle": "Microsoft.WindowsCalculator",
+        }
+
+        adapter = _StubAdapter(["key alt+f4\n", "key alt+f4\n", "key alt+f4\n"])
+        agent = QwenDirectLiveAgent(
+            session,
+            "qwen-direct:qwen3.8-omni-flash-realtime",
+            adapter=adapter,
+            max_steps=5,
+        )
+        session.live = agent
+        await agent.start()
+        session.media(HEADER.pack(1, 0.1, 1) + _jpeg(1280, 800))
+
+        await agent.run_text_once("关闭飞书")
+
+        dispatched_lines = [
+            c["line"]
+            for m in ws.messages
+            if m.get("type") == "computer.commands"
+            for c in (m.get("data") or {}).get("cmds", [])
+        ]
+        assert dispatched_lines == [], f"Blocked Windows alt+f4 must dispatch 0 OS commands: {dispatched_lines}"
+        assert agent.stats["steps"] == 3
+        say_texts = [(m.get("data") or {}).get("text", "") for m in ws.messages if m.get("type") == "say"]
+        assert any("当前前台应用与目标应用不一致" in t for t in say_texts)
+        await agent.close()
+
+    asyncio.run(_run())
+
+
+def test_qwen_direct_blocks_held_modifier_type_and_confirm_replay_after_focus_drift(monkeypatch) -> None:
+    """Verify state['held'] + type q and confirm-replay after focus drift are both hard-blocked."""
+
+    async def _run() -> None:
+        from test_qwen_direct_session import _FakeWS, _StubAdapter, _jpeg
+
+        brain_host.as_brain_host(monkeypatch, "macos")
+        holder: list[Session | None] = [None]
+        sent_cmds: list[dict] = []
+
+        class _ConfirmWS(_FakeWS):
+            async def send(self, raw) -> None:
+                import json
+
+                msg = json.loads(raw) if isinstance(raw, str) else {"binary": len(raw)}
+                self.messages.append(msg)
+                s = self._session_holder[0]
+                if s is None or msg.get("type") != "computer.commands":
+                    return
+                for item in (msg.get("data") or {}).get("cmds") or []:
+                    sent_cmds.append(dict(item))
+                    if item.get("confirm_handoff") and not item.get("confirm_token"):
+                        s.resolve(
+                            item["cmd_id"],
+                            {
+                                "ok": False,
+                                "error": "local_ax_guard_confirm",
+                                "observed": {
+                                    "via": "none",
+                                    "posted": "0",
+                                    "confirm_token": "cfm_quit_1",
+                                    "confirm_summary": "退出飞书",
+                                },
+                            },
+                        )
+                        return
+                    s.resolve(item["cmd_id"], {"ok": True, "observed": {"via": "hid-events", "posted": "1"}})
+
+        ws = _ConfirmWS(holder)
+        cfg = Config(stt="none", provider="fake:scripted", decider="local")
+        session = Session(cfg, ws)
+        holder[0] = session
+        session.mode = "drive"
+        session.modes.add("drive")
+        session.platform = "macos"
+        session.owner = True
+        session.owner_proof = True
+        session.capabilities.update({"ax.controls", "input.local_confirm"})
+        monkeypatch.setattr(Session, "direct_live_client", property(lambda self: True))
+
+        # Part A: state['held'] = ['cmd'] + `type q` while Calculator is frontmost -> MUST BE BLOCKED!
+        session.state = {
+            "frontmost_app": "Calculator",
+            "frontmost_bundle": "com.apple.calculator",
+            "held": ["cmd"],
+        }
+        adapter = _StubAdapter(["type q\n", "done 已停止。\n"])
+        agent = QwenDirectLiveAgent(session, "qwen-direct:qwen3.8-omni-flash-realtime", adapter=adapter, max_steps=4)
+        session.live = agent
+        await agent.start()
+        session.media(HEADER.pack(1, 0.1, 1) + _jpeg(1280, 800))
+        await agent.run_text_once("关闭飞书")
+        assert sent_cmds == [], f"Held cmd + type q must never dispatch to Calculator: {sent_cmds}"
+
+        # Part B: Confirm handoff on Feishu, then focus drifts to Calculator before user confirms -> MUST BLOCK REPLAY!
+        session.state = {"frontmost_app": "Lark", "frontmost_bundle": "com.electron.lark"}
+        adapter._replies = ["key cmd+q\n"]
+        await agent.run_text_once("关闭飞书")
+        assert agent._pending_confirm is not None
+        assert agent._pending_confirm.goal_text == "关闭飞书"
+        assert len(sent_cmds) == 1
+
+        # Focus drifts to Calculator while awaiting confirmation!
+        session.state = {"frontmost_app": "Calculator", "frontmost_bundle": "com.apple.calculator"}
+        await agent.run_text_once("确认")
+        assert len(sent_cmds) == 1, f"Confirmed cmd+q replay leaked to Calculator after focus drift: {sent_cmds}"
+        await agent.close()
+
+    asyncio.run(_run())
+
+
+def test_qwen_direct_native_vad_late_transcript_and_steering_no_stale_goal(monkeypatch) -> None:
     """Verify: (1) Native VAD Step 0 with late-arriving transcript blocks wrong-app shortcut;
     (2) explicit empty goal_text='' on a steering voice turn does NOT fall back to stale active_primary_goal_text."""
-    from freefall.stardive.dsl import ActionCommand
-    from test_qwen_direct_session import _FakeWS, _StubAdapter, _jpeg
 
-    brain_host.as_brain_host(monkeypatch, "macos")
-    holder: list[Session | None] = [None]
-    sent_cmds: list[dict] = []
+    async def _run() -> None:
+        from freefall.stardive.dsl import ActionCommand
+        from test_qwen_direct_session import _FakeWS, _StubAdapter, _jpeg
 
-    class _SimpleWS(_FakeWS):
-        async def send(self, raw) -> None:
-            import json
+        brain_host.as_brain_host(monkeypatch, "macos")
+        holder: list[Session | None] = [None]
+        sent_cmds: list[dict] = []
 
-            msg = json.loads(raw) if isinstance(raw, str) else {"binary": len(raw)}
-            self.messages.append(msg)
-            s = self._session_holder[0]
-            if s is None or msg.get("type") != "computer.commands":
-                return
-            for item in (msg.get("data") or {}).get("cmds") or []:
-                sent_cmds.append(dict(item))
-                s.resolve(item["cmd_id"], {"ok": True, "observed": {"via": "hid-events", "posted": "1"}})
-                seq = s.ring.seq + 1
-                asyncio.get_running_loop().call_soon(
-                    s.media, HEADER.pack(1, float(seq), seq) + _jpeg(color=(seq * 20 % 255, 40, 80))
-                )
+        class _SimpleWS(_FakeWS):
+            async def send(self, raw) -> None:
+                import json
 
-    ws = _SimpleWS(holder)
-    cfg = Config(stt="none", provider="fake:scripted", decider="local")
-    session = Session(cfg, ws)
-    holder[0] = session
-    session.mode = "drive"
-    session.modes.add("drive")
-    session.platform = "macos"
-    session.owner = True
-    session.owner_proof = True
-    session.capabilities.add("ax.controls")
-    session.state = {"frontmost_app": "Calculator", "frontmost_bundle": "com.apple.calculator"}
+                msg = json.loads(raw) if isinstance(raw, str) else {"binary": len(raw)}
+                self.messages.append(msg)
+                s = self._session_holder[0]
+                if s is None or msg.get("type") != "computer.commands":
+                    return
+                for item in (msg.get("data") or {}).get("cmds") or []:
+                    sent_cmds.append(dict(item))
+                    s.resolve(item["cmd_id"], {"ok": True, "observed": {"via": "hid-events", "posted": "1"}})
+                    seq = s.ring.seq + 1
+                    asyncio.get_running_loop().call_soon(
+                        s.media, HEADER.pack(1, float(seq), seq) + _jpeg(color=(seq * 20 % 255, 40, 80))
+                    )
 
-    captured_prompts: list[str] = []
+        ws = _SimpleWS(holder)
+        cfg = Config(stt="none", provider="fake:scripted", decider="local")
+        session = Session(cfg, ws)
+        holder[0] = session
+        session.mode = "drive"
+        session.modes.add("drive")
+        session.platform = "macos"
+        session.owner = True
+        session.owner_proof = True
+        session.capabilities.add("ax.controls")
+        session.state = {"frontmost_app": "Calculator", "frontmost_bundle": "com.apple.calculator"}
 
-    class _CapturingAdapter(_StubAdapter):
-        async def stream_turn(self, **kwargs):
-            captured_prompts.append(str(kwargs.get("user_text") or ""))
-            async for chunk in super().stream_turn(**kwargs):
-                yield chunk
+        captured_prompts: list[str] = []
 
-    adapter = _CapturingAdapter([])
-    agent = QwenDirectLiveAgent(session, "qwen-direct:qwen3.8-omni-flash-realtime", adapter=adapter, max_steps=4)
-    session.live = agent
-    await agent.start()
-    session.media(HEADER.pack(1, 0.1, 1) + _jpeg(1280, 800))
-    frame = session.ring.newest()
+        class _CapturingAdapter(_StubAdapter):
+            async def stream_turn(self, **kwargs):
+                captured_prompts.append(str(kwargs.get("user_text") or ""))
+                async for chunk in super().stream_turn(**kwargs):
+                    yield chunk
 
-    # 1. Late-arriving voice transcript "关闭飞书" passed as goal_text blocks cmd+m on Calculator.
-    rcpt, ctrl = await agent._dispatch_dsl(
-        ActionCommand("key", {"combo": "cmd+m"}, raw="key cmd+m"),
-        frame,
-        0.1,
-        goal_text="关闭飞书",
-    )
-    assert (rcpt, ctrl) == ("focus_mismatch_app", "observe")
-    assert sent_cmds == []
+        adapter = _CapturingAdapter([])
+        agent = QwenDirectLiveAgent(session, "qwen-direct:qwen3.8-omni-flash-realtime", adapter=adapter, max_steps=4)
+        session.live = agent
+        await agent.start()
+        session.media(HEADER.pack(1, 0.1, 1) + _jpeg(1280, 800))
+        frame = session.ring.newest()
 
-    # 2. Stale active_primary_goal_text="关闭飞书", but steering voice turn explicitly passes goal_text="" ->
-    #    must NOT fall back to stale active_primary_goal_text and must allow closing Calculator!
-    agent.context.record_user_intent("关闭飞书", step_id=1)
-    assert agent.context.active_primary_goal_text == "关闭飞书"
-    rcpt2, ctrl2 = await agent._dispatch_dsl(
-        ActionCommand("key", {"combo": "cmd+m"}, raw="key cmd+m"),
-        frame,
-        0.1,
-        goal_text="",
-    )
-    assert rcpt2 != "focus_mismatch_app", f"Explicit empty steering goal_text fell back to stale goal: {rcpt2}"
-    assert [c["line"] for c in sent_cmds] == ["press cmd+m"]
+        # 1. Late-arriving voice transcript "关闭飞书" passed as goal_text blocks cmd+m on Calculator.
+        rcpt, ctrl = await agent._dispatch_dsl(
+            ActionCommand("key", {"combo": "cmd+m"}, raw="key cmd+m"),
+            frame,
+            0.1,
+            goal_text="关闭飞书",
+        )
+        assert (rcpt, ctrl) == ("focus_mismatch_app", "observe")
+        assert sent_cmds == []
 
-    # 3. Native VAD Step 0 with late-arriving transcript during stream_turn blocks cmd+m via consume()!
-    from freefall.live.qwen_native_vad import NativeVoiceTurn
+        # 2. Stale active_primary_goal_text="关闭飞书", but steering voice turn explicitly passes goal_text="" ->
+        #    must NOT fall back to stale active_primary_goal_text and must allow closing Calculator!
+        agent.context.record_user_intent("关闭飞书", step_id=1)
+        assert agent.context.active_primary_goal_text == "关闭飞书"
+        rcpt2, ctrl2 = await agent._dispatch_dsl(
+            ActionCommand("key", {"combo": "cmd+m"}, raw="key cmd+m"),
+            frame,
+            0.1,
+            goal_text="",
+        )
+        assert rcpt2 != "focus_mismatch_app", f"Explicit empty steering goal_text fell back to stale goal: {rcpt2}"
+        assert [c["line"] for c in sent_cmds] == ["press cmd+m"]
 
-    sent_cmds.clear()
+        # 3. Native VAD Step 0 with late-arriving transcript during stream_turn blocks cmd+m via consume()!
+        from freefall.live.qwen_native_vad import NativeVoiceTurn
 
-    class _FakeNativeTurn(NativeVoiceTurn):
-        def authorized(self) -> bool:
-            return True
+        sent_cmds.clear()
 
-        async def iter_deltas(self, *, cancel_event=None):
-            # Transcript arrives asynchronously mid-stream (was "" when step_goal_text was computed)!
-            self.transcript = "关闭飞书"
-            yield "key cmd+m\n"
+        class _FakeNativeTurn(NativeVoiceTurn):
+            def authorized(self) -> bool:
+                return True
 
-    native_turn = _FakeNativeTurn(
-        authority=agent._capture_authority(),
-        key=(1, "k1"),
-        onset_ts=0.1,
-        barge_in=False,
-        voiced_ms=800,
-    )
-    agent.context.clear_primary_goal()
-    adapter._replies = ["done 已拦截。\n"]
-    await agent._run_utterance(
-        None,
-        native_vad_turn=native_turn,
-        text_input=False,
-    )
-    assert sent_cmds == [], f"Native VAD late-transcript step 0 leaked cmd+m to Calculator: {sent_cmds}"
-    assert any("焦点先行拦截" in prompt for prompt in captured_prompts), (
-        f"Expected focus mismatch hint on follow-up step, got prompts={captured_prompts}"
-    )
-    await agent.close()
+            async def iter_deltas(self, *, cancel_event=None):
+                # Transcript arrives asynchronously mid-stream (was "" when step_goal_text was computed)!
+                self.transcript = "关闭飞书"
+                yield "key cmd+m\n"
+
+        native_turn = _FakeNativeTurn(
+            authority=agent._capture_authority(),
+            key=(1, "k1"),
+            onset_ts=0.1,
+            barge_in=False,
+            voiced_ms=800,
+        )
+        agent.context.clear_primary_goal()
+        adapter._replies = ["done 已拦截。\n"]
+        await agent._run_utterance(
+            None,
+            native_vad_turn=native_turn,
+            text_input=False,
+        )
+        assert sent_cmds == [], f"Native VAD late-transcript step 0 leaked cmd+m to Calculator: {sent_cmds}"
+        assert any("焦点先行拦截" in prompt for prompt in captured_prompts), (
+            f"Expected focus mismatch hint on follow-up step, got prompts={captured_prompts}"
+        )
+        await agent.close()
+
+    asyncio.run(_run())
 
 
 def test_matches_windows_uwp_aumid_and_hyphenated_bundle_ids() -> None:
@@ -756,87 +765,510 @@ def test_matches_windows_uwp_aumid_and_hyphenated_bundle_ids() -> None:
     assert extract_lifecycle_target_apps("关闭飞书和再打开计算器") == ("飞书",)
 
 
-@pytest.mark.asyncio
-async def test_steering_confirm_pending_does_not_capture_stale_primary_goal(monkeypatch) -> None:
+def test_steering_confirm_pending_does_not_capture_stale_primary_goal(monkeypatch) -> None:
     """When a steering voice turn (explicit goal_text='') triggers local_ax_guard_confirm while
     stale active_primary_goal_text='关闭飞书' exists, _PendingConfirm.goal_text must stay ''
     so subsequent confirmation replays cleanly on Calculator."""
-    from freefall.stardive.dsl import ActionCommand
-    from test_qwen_direct_session import _FakeWS, _StubAdapter, _jpeg
 
-    brain_host.as_brain_host(monkeypatch, "macos")
-    holder: list[Session | None] = [None]
-    sent_cmds: list[dict] = []
+    async def _run() -> None:
+        from freefall.stardive.dsl import ActionCommand
+        from test_qwen_direct_session import _FakeWS, _StubAdapter, _jpeg
 
-    class _ConfirmWS(_FakeWS):
-        async def send(self, raw) -> None:
-            import json
+        brain_host.as_brain_host(monkeypatch, "macos")
+        holder: list[Session | None] = [None]
+        sent_cmds: list[dict] = []
 
-            msg = json.loads(raw) if isinstance(raw, str) else {"binary": len(raw)}
-            self.messages.append(msg)
-            s = self._session_holder[0]
-            if s is None or msg.get("type") != "computer.commands":
-                return
-            for item in (msg.get("data") or {}).get("cmds") or []:
-                sent_cmds.append(dict(item))
-                if not item.get("confirm_token"):
-                    s.resolve(
-                        item["cmd_id"],
-                        {
-                            "ok": False,
-                            "error": "local_ax_guard_confirm",
-                            "observed": {
-                                "via": "none",
-                                "posted": "0",
-                                "confirm_token": "cfm_calc_1",
-                                "confirm_summary": "退出计算器",
-                            },
-                        },
-                    )
+        class _ConfirmWS(_FakeWS):
+            async def send(self, raw) -> None:
+                import json
+
+                msg = json.loads(raw) if isinstance(raw, str) else {"binary": len(raw)}
+                self.messages.append(msg)
+                s = self._session_holder[0]
+                if s is None or msg.get("type") != "computer.commands":
                     return
-                s.resolve(item["cmd_id"], {"ok": True, "observed": {"via": "hid-events", "posted": "1"}})
-                seq = s.ring.seq + 1
-                asyncio.get_running_loop().call_soon(
-                    s.media, HEADER.pack(1, float(seq), seq) + _jpeg(color=(seq * 20 % 255, 60, 100))
-                )
+                for item in (msg.get("data") or {}).get("cmds") or []:
+                    sent_cmds.append(dict(item))
+                    if not item.get("confirm_token"):
+                        s.resolve(
+                            item["cmd_id"],
+                            {
+                                "ok": False,
+                                "error": "local_ax_guard_confirm",
+                                "observed": {
+                                    "via": "none",
+                                    "posted": "0",
+                                    "confirm_token": "cfm_calc_1",
+                                    "confirm_summary": "退出计算器",
+                                },
+                            },
+                        )
+                        return
+                    s.resolve(item["cmd_id"], {"ok": True, "observed": {"via": "hid-events", "posted": "1"}})
+                    seq = s.ring.seq + 1
+                    asyncio.get_running_loop().call_soon(
+                        s.media, HEADER.pack(1, float(seq), seq) + _jpeg(color=(seq * 20 % 255, 60, 100))
+                    )
 
-    ws = _ConfirmWS(holder)
-    cfg = Config(stt="none", provider="fake:scripted", decider="local")
-    session = Session(cfg, ws)
-    holder[0] = session
-    session.mode = "drive"
-    session.modes.add("drive")
-    session.platform = "macos"
-    session.owner = True
-    session.owner_proof = True
-    session.capabilities.update({"ax.controls", "input.local_confirm"})
-    monkeypatch.setattr(Session, "direct_live_client", property(lambda self: True))
-    session.state = {"frontmost_app": "Calculator", "frontmost_bundle": "com.apple.calculator"}
+        ws = _ConfirmWS(holder)
+        cfg = Config(stt="none", provider="fake:scripted", decider="local")
+        session = Session(cfg, ws)
+        holder[0] = session
+        session.mode = "drive"
+        session.modes.add("drive")
+        session.platform = "macos"
+        session.owner = True
+        session.owner_proof = True
+        session.capabilities.update({"ax.controls", "input.local_confirm"})
+        monkeypatch.setattr(Session, "direct_live_client", property(lambda self: True))
+        session.state = {"frontmost_app": "Calculator", "frontmost_bundle": "com.apple.calculator"}
 
-    adapter = _StubAdapter([])
-    agent = QwenDirectLiveAgent(session, "qwen-direct:qwen3.8-omni-flash-realtime", adapter=adapter, max_steps=4)
-    session.live = agent
-    await agent.start()
-    session.media(HEADER.pack(1, 0.1, 1) + _jpeg(1280, 800))
-    frame = session.ring.newest()
+        adapter = _StubAdapter([])
+        agent = QwenDirectLiveAgent(session, "qwen-direct:qwen3.8-omni-flash-realtime", adapter=adapter, max_steps=4)
+        session.live = agent
+        await agent.start()
+        session.media(HEADER.pack(1, 0.1, 1) + _jpeg(1280, 800))
+        frame = session.ring.newest()
 
-    agent.context.record_user_intent("关闭飞书", step_id=1)
-    assert agent.context.active_primary_goal_text == "关闭飞书"
+        agent.context.record_user_intent("关闭飞书", step_id=1)
+        assert agent.context.active_primary_goal_text == "关闭飞书"
 
-    rcpt, ctrl = await agent._dispatch_dsl(
-        ActionCommand("key", {"combo": "cmd+q"}, raw="key cmd+q"),
-        frame,
-        0.1,
-        goal_text="",
+        rcpt, ctrl = await agent._dispatch_dsl(
+            ActionCommand("key", {"combo": "cmd+q"}, raw="key cmd+q"),
+            frame,
+            0.1,
+            goal_text="",
+        )
+        assert (rcpt, ctrl) == ("local_ax_guard_confirm", "confirm_handoff")
+        assert agent._pending_confirm is not None
+        assert agent._pending_confirm.goal_text == ""
+        assert len(sent_cmds) == 1
+
+        # Confirming now replays with confirm_token='cfm_calc_1' on Calculator without false focus block!
+        adapter._replies = ["done 已退出计算器。\n"]
+        await agent.run_text_once("确认")
+        assert len(sent_cmds) == 2
+        assert sent_cmds[1].get("confirm_token") == "cfm_calc_1"
+        await agent.close()
+
+    asyncio.run(_run())
+
+
+def test_non_app_nouns_and_browser_tab_never_deadlock() -> None:
+    """Review fix: small window / weekly report doc / Baidu Tieba / generic browser / unlisted web tabs
+    must never trigger false-block deadlocks, while real cross-app closes in a browser still block."""
+    for non_app_goal in (
+        "关闭小窗口",
+        "把小窗口关掉",
+        "把刚才那个小窗口关了",
+        "关闭浮窗",
+        "关闭新窗口",
+        "关闭子窗口",
+        "关闭登录窗口",
+        "关闭下载窗口",
+        "close the small window",
+        "close floating window",
+        "close new window",
+        "关闭周报文档",
+        "把周报文档关掉",
+        "关闭项目报告",
+        "关闭财务表格",
+        "关闭演示文稿",
+        "关闭季度总结文件",
+        "close the weekly report",
+        "close budget spreadsheet",
+        "关闭百度贴吧",
+        "把百度贴吧关掉",
+        "关掉知乎",
+        "关闭淘宝",
+        "关闭 GitHub",
+        "关闭官网",
+        "关闭浏览器",
+        "把浏览器关掉",
+        "退出浏览器",
+        "close the browser",
+        "quit browser",
+    ):
+        assert extract_lifecycle_target_app(non_app_goal) is None, f"Must treat as non-app: {non_app_goal!r}"
+        dec = evaluate_focus_gate(
+            "cmd+w",
+            goal_text=non_app_goal,
+            state={"frontmost_app": "Google Chrome", "frontmost_bundle": "com.google.Chrome"},
+            platform="macos",
+            mode="drive",
+        )
+        assert dec.allowed is True, f"Deadlocked on non-app goal {non_app_goal!r}: {dec}"
+
+    # Unlisted arbitrary site/tab name closed via Cmd+W / Ctrl+W inside a browser must NOT deadlock.
+    assert evaluate_focus_gate(
+        "cmd+w",
+        goal_text="关闭星潜内部审批页",
+        state={"frontmost_app": "Google Chrome", "frontmost_bundle": "com.google.Chrome"},
+        platform="macos",
+        mode="drive",
+    ).allowed is True
+    assert evaluate_focus_gate(
+        "ctrl+w",
+        goal_text="关闭公司OA系统",
+        state={"frontmost_app": "Microsoft Edge", "frontmost_bundle": "msedge.exe"},
+        platform="windows",
+        mode="drive",
+    ).allowed is True
+
+    # Known non-browser desktop app MUST STILL BE BLOCKED when a browser is frontmost!
+    assert evaluate_focus_gate(
+        "cmd+w",
+        goal_text="关闭微信",
+        state={"frontmost_app": "Google Chrome", "frontmost_bundle": "com.google.Chrome"},
+        platform="macos",
+        mode="drive",
+    ).allowed is False
+    assert evaluate_focus_gate(
+        "cmd+q",
+        goal_text="退出飞书",
+        state={"frontmost_app": "Safari", "frontmost_bundle": "com.apple.Safari"},
+        platform="macos",
+        mode="drive",
+    ).allowed is False
+
+
+def test_multistep_goals_avoid_false_block_deadlock(monkeypatch) -> None:
+    """Review fix: multi-step goals must never leak verb fragments as fake app names, must allow
+    explicit generic window/tab close clauses without deadlocking, and must relax after a completed
+    step-1 close when the agent moves on to an opened workspace app (while single-step close stays strict)."""
+    # 1. Multi-step verb clauses must never capture verb spans as fake app names.
+    assert extract_lifecycle_target_apps("把计算器打开算完关掉") == ()
+    assert extract_lifecycle_target_apps("把周报写完保存并关闭") == ()
+    assert extract_lifecycle_target_apps("把邮件发给张三后关闭") == ()
+    assert extract_lifecycle_target_apps("把飞书打开再把微信关掉") == ("微信",)
+    assert extract_lifecycle_target_apps("关闭飞书去打开计算器") == ("飞书",)
+    assert extract_lifecycle_target_apps("关闭飞书顺便打开微信") == ("飞书",)
+    assert extract_lifecycle_target_apps("close Chrome to open Notes") == ("Chrome",)
+    assert extract_lifecycle_target_apps("quit Slack for now") == ("Slack",)
+    assert extract_lifecycle_target_apps("close Notes right away") == ("Notes",)
+    assert extract_lifecycle_target_apps("close Feishu & open Calculator") == ("Feishu",)
+
+    # 2. Mixed explicit-app + generic-UI close goal: allow Cmd+W (may close generic tab/popup/window),
+    #    while still blocking accidental Cmd+Q on an unrelated app!
+    for mixed_goal in (
+        "先关闭飞书，再把浏览器里的这个标签页关掉",
+        "关闭飞书，然后关掉小窗口",
+        "先关闭微信，再去把弹窗关了",
+        "close Feishu and close this tab",
+    ):
+        assert evaluate_focus_gate(
+            "cmd+w",
+            goal_text=mixed_goal,
+            state={"frontmost_app": "Safari", "frontmost_bundle": "com.apple.Safari"},
+            platform="macos",
+            mode="drive",
+        ).allowed is True, f"Mixed goal deadlocked on Cmd+W: {mixed_goal!r}"
+        assert evaluate_focus_gate(
+            "cmd+q",
+            goal_text=mixed_goal,
+            state={"frontmost_app": "Safari", "frontmost_bundle": "com.apple.Safari"},
+            platform="macos",
+            mode="drive",
+        ).allowed is False, f"Mixed goal should still protect Safari from Cmd+Q: {mixed_goal!r}"
+
+    # 3. Runtime multi-step completion: "先关闭飞书，再打开计算器" closes Feishu first, opens Calculator,
+    #    then Cmd+W in Calculator must NOT deadlock; contrast single-step "关闭飞书" still blocks stray Cmd+Q.
+    async def _run() -> None:
+        from test_qwen_direct_session import _FakeWS, _StubAdapter, _jpeg
+
+        brain_host.as_brain_host(monkeypatch, "macos")
+        holder: list[Session | None] = [None]
+        dispatched: list[str] = []
+
+        class _MultiStepWS(_FakeWS):
+            async def send(self, raw) -> None:
+                import json
+
+                msg = json.loads(raw) if isinstance(raw, str) else {"binary": len(raw)}
+                self.messages.append(msg)
+                s = self._session_holder[0]
+                if s is None or msg.get("type") != "computer.commands":
+                    return
+                for item in (msg.get("data") or {}).get("cmds") or []:
+                    line = str(item.get("line") or "")
+                    dispatched.append(line)
+                    if line == 'open "计算器"':
+                        s.state = {"frontmost_app": "Calculator", "frontmost_bundle": "com.apple.calculator"}
+                        s.resolve(
+                            item["cmd_id"],
+                            {
+                                "ok": True,
+                                "observed": {
+                                    "via": "workspace",
+                                    "open": "app",
+                                    "opened_app": "计算器",
+                                    "opened_bundle": "com.apple.calculator",
+                                },
+                            },
+                        )
+                    elif line == "press cmd+q":
+                        # Feishu exits -> Calculator comes to foreground
+                        s.state = {"frontmost_app": "Calculator", "frontmost_bundle": "com.apple.calculator"}
+                        s.resolve(item["cmd_id"], {"ok": True, "observed": {"via": "hid-events", "posted": "1"}})
+                    else:
+                        s.resolve(item["cmd_id"], {"ok": True, "observed": {"via": "hid-events", "posted": "1"}})
+                    seq = s.ring.seq + 1
+                    image = _jpeg(color=(seq * 35 % 255, 80, 140))
+                    asyncio.get_running_loop().call_soon(s.media, HEADER.pack(1, float(seq), seq) + image)
+
+        ws = _MultiStepWS(holder)
+        cfg = Config(stt="none", provider="fake:scripted", decider="local")
+        session = Session(cfg, ws)
+        holder[0] = session
+        session.mode = "drive"
+        session.modes.add("drive")
+        session.platform = "macos"
+        session.owner = True
+        session.owner_proof = True
+        session.capabilities.update({"input.open_app", "ax.controls"})
+        session.state = {"frontmost_app": "Lark", "frontmost_bundle": "com.electron.lark"}
+
+        adapter = _StubAdapter(
+            [
+                "key cmd+q\n",       # Step 1: Close Feishu on Lark (allowed, marks Feishu completed)
+                "open 计算器\n",      # Step 2: Open Calculator
+                "key cmd+w\n",       # Step 3: Close a sub-window/dialog in Calculator -> MUST NOT deadlock!
+                "done 已完成。\n",
+            ]
+        )
+        agent = QwenDirectLiveAgent(session, "qwen-direct:qwen3.8-omni-flash-realtime", adapter=adapter, max_steps=6)
+        session.live = agent
+        await agent.start()
+        session.media(HEADER.pack(1, 0.1, 1) + _jpeg(1280, 800))
+        await agent.run_text_once("先关闭飞书，再打开计算器")
+        assert dispatched == ["press cmd+q", 'open "计算器"', "press cmd+w"], (
+            f"Multi-step Cmd+W after completed step-1 close was deadlocked: {dispatched}"
+        )
+
+        # Contrast: single-step "关闭飞书" must STILL block a stray second cmd+q once Calculator comes to front!
+        dispatched.clear()
+        session.state = {"frontmost_app": "Lark", "frontmost_bundle": "com.electron.lark"}
+        adapter._replies = ["key cmd+q\n", "key cmd+q\n", "done 已关闭飞书。\n"]
+        await agent.run_text_once("关闭飞书")
+        assert dispatched == ["press cmd+q"], (
+            f"Single-step close leaked stray second cmd+q to Calculator: {dispatched}"
+        )
+        await agent.close()
+
+    asyncio.run(_run())
+
+
+def test_traditional_chinese_focus_gate_extraction_matching_and_guards() -> None:
+    """Review fix: full Traditional Chinese verb, app alias, non-app noun, and negation support."""
+    assert extract_lifecycle_target_app("關閉飛書") == "飛書"
+    assert extract_lifecycle_target_app("把計算機關掉") == "計算機"
+    assert extract_lifecycle_target_app("結束微信") == "微信"
+    assert extract_lifecycle_target_app("把行事曆縮到最小") == "行事曆"
+    assert extract_lifecycle_target_app("隱藏備忘錄") == "備忘錄"
+    assert extract_lifecycle_target_app("把系統設定關了") == "系統設定"
+    assert extract_lifecycle_target_app("關閉終端機") == "終端機"
+    assert extract_lifecycle_target_app("關閉檔案總管") == "檔案總管"
+
+    assert matches_frontmost_app("飛書", "Lark", "com.electron.lark")
+    assert matches_frontmost_app("計算機", "Calculator", "com.apple.calculator")
+    assert matches_frontmost_app("行事曆", "Calendar", "com.apple.iCal")
+    assert matches_frontmost_app("終端機", "Terminal", "com.apple.Terminal")
+    assert matches_frontmost_app("檔案總管", "File Explorer", "explorer.exe")
+    assert matches_frontmost_app("系統設定", "System Settings", "com.apple.systempreferences")
+    assert matches_frontmost_app("備忘錄", "Notes", "com.apple.Notes")
+
+    for generic_hant in (
+        "關閉這個視窗",
+        "關閉小視窗",
+        "關閉週報檔案",
+        "關閉瀏覽器",
+        "關閉百度貼吧",
+        "不要關閉飛書",
+        "別把微信關掉",
+        "關閉設定",
+    ):
+        assert extract_lifecycle_target_app(generic_hant) is None, f"Unexpected extract for {generic_hant!r}"
+
+    dec = evaluate_focus_gate(
+        "cmd+q",
+        goal_text="關閉飛書",
+        state={"frontmost_app": "計算機", "frontmost_bundle": "com.apple.calculator"},
+        platform="macos",
+        mode="drive",
     )
-    assert (rcpt, ctrl) == ("local_ax_guard_confirm", "confirm_handoff")
-    assert agent._pending_confirm is not None
-    assert agent._pending_confirm.goal_text == ""
-    assert len(sent_cmds) == 1
+    assert dec.allowed is False
+    assert dec.reason == "focus_mismatch_app"
 
-    # Confirming now replays with confirm_token='cfm_calc_1' on Calculator without false focus block!
-    adapter._replies = ["done 已退出计算器。\n"]
-    await agent.run_text_once("确认")
-    assert len(sent_cmds) == 2
-    assert sent_cmds[1].get("confirm_token") == "cfm_calc_1"
-    await agent.close()
+
+def test_self_quit_terms_including_seeddive_block_external_shortcuts_and_guide_quit_self(monkeypatch) -> None:
+    """Review fix: self-quit goals (including StarDive / SeedDive / 星潜 / 星潛 / 你自己)
+    must NOT pass through external quit/close shortcuts; block and guide the model to `quit_self`."""
+    for self_goal in (
+        "退出 StarDive",
+        "把 StarDive 关掉",
+        "退出 SeedDive",
+        "把 SeedDive 关掉",
+        "把 SeedDive 關掉",
+        "关闭 SeedDive",
+        "退出星潜",
+        "退出星潛",
+        "退出你自己",
+        "把你自己关掉",
+        "quit StarDive",
+        "quit SeedDive",
+        "close SeedDive",
+        "exit yourself",
+    ):
+        # Not an external app target, yet MUST block external quit/close shortcuts!
+        assert extract_lifecycle_target_app(self_goal) is None
+        dec_mac = evaluate_focus_gate(
+            "cmd+q",
+            goal_text=self_goal,
+            state={"frontmost_app": "Calculator", "frontmost_bundle": "com.apple.calculator"},
+            platform="macos",
+            mode="drive",
+        )
+        assert dec_mac.allowed is False, f"Self-quit goal leaked cmd+q to Calculator: {self_goal!r}"
+        assert dec_mac.reason == "focus_mismatch_app"
+        assert dec_mac.self_quit_redirect is True
+        hint = format_focus_mismatch_hint(dec_mac, "cmd+q", mode="drive")
+        assert "quit_self" in hint
+        assert "open StarDive" not in hint
+
+        dec_win = evaluate_focus_gate(
+            "alt+f4",
+            goal_text=self_goal,
+            state={"frontmost_app": "Calculator", "frontmost_bundle": "Microsoft.WindowsCalculator"},
+            platform="windows",
+            mode="drive",
+        )
+        assert dec_win.allowed is False and dec_win.self_quit_redirect is True
+
+    # Negated / account-signout / notification exclusions must NOT trigger self-quit block.
+    for safe_goal in (
+        "不要退出 StarDive",
+        "别把 SeedDive 关了",
+        "don't quit SeedDive",
+        "退出 StarDive 账号",
+        "退出 SeedDive 登录",
+        "关闭 StarDive 通知",
+    ):
+        assert evaluate_focus_gate(
+            "cmd+q",
+            goal_text=safe_goal,
+            state={"frontmost_app": "Calculator", "frontmost_bundle": "com.apple.calculator"},
+            platform="macos",
+            mode="drive",
+        ).allowed is True, f"False self-quit block on {safe_goal!r}"
+
+    # Mixed external + self-quit: allow closing Feishu while Lark is frontmost, block on Calculator.
+    assert evaluate_focus_gate(
+        "cmd+q",
+        goal_text="把飞书关掉，然后退出 SeedDive",
+        state={"frontmost_app": "Lark", "frontmost_bundle": "com.electron.lark"},
+        platform="macos",
+        mode="drive",
+    ).allowed is True
+    assert evaluate_focus_gate(
+        "cmd+q",
+        goal_text="把飞书关掉，然后退出 SeedDive",
+        state={"frontmost_app": "Calculator", "frontmost_bundle": "com.apple.calculator"},
+        platform="macos",
+        mode="drive",
+    ).allowed is False
+
+    # End-to-end QwenDirectLiveAgent check: "退出 SeedDive" blocks key cmd+q and injects quit_self hint.
+    async def _run() -> None:
+        from test_qwen_direct_session import _FakeWS, _StubAdapter, _jpeg
+
+        brain_host.as_brain_host(monkeypatch, "macos")
+        holder: list[Session | None] = [None]
+        ws = _FakeWS(holder)
+        cfg = Config(stt="none", provider="fake:scripted", decider="local")
+        session = Session(cfg, ws)
+        holder[0] = session
+        session.mode = "drive"
+        session.modes.add("drive")
+        session.platform = "macos"
+        session.owner = True
+        session.owner_proof = True
+        session.capabilities.add("ax.controls")
+        session.state = {"frontmost_app": "Calculator", "frontmost_bundle": "com.apple.calculator"}
+
+        captured_prompts: list[str] = []
+
+        class _CapturingAdapter(_StubAdapter):
+            async def stream_turn(self, **kwargs):
+                captured_prompts.append(str(kwargs.get("user_text") or ""))
+                async for chunk in super().stream_turn(**kwargs):
+                    yield chunk
+
+        adapter = _CapturingAdapter(["key cmd+q\n", "done 已改走 quit_self。\n"])
+        agent = QwenDirectLiveAgent(session, "qwen-direct:qwen3.8-omni-flash-realtime", adapter=adapter, max_steps=4)
+        session.live = agent
+        await agent.start()
+        session.media(HEADER.pack(1, 0.1, 1) + _jpeg(1280, 800))
+
+        await agent.run_text_once("退出 SeedDive")
+
+        dispatched_lines = [
+            c["line"]
+            for m in ws.messages
+            if m.get("type") == "computer.commands"
+            for c in (m.get("data") or {}).get("cmds", [])
+        ]
+        assert dispatched_lines == [], f"External cmd+q leaked during SeedDive self-quit: {dispatched_lines}"
+        assert any("quit_self" in p for p in captured_prompts), (
+            f"Expected quit_self guidance in follow-up prompt, got {captured_prompts}"
+        )
+        await agent.close()
+
+    asyncio.run(_run())
+
+
+def test_pure_voice_step0_does_not_force_user_text_from_frontmost_note(monkeypatch) -> None:
+    """Review fix: pure-voice step 0 (pending_pcm is not None) must NOT force turn_rec.user_text
+    onto the wire just because frontmost_note is non-empty; step 1+ (pending_pcm is None) still gets it."""
+
+    async def _run() -> None:
+        from test_qwen_direct_session import _FakeWS, _StubAdapter, _jpeg
+
+        brain_host.as_brain_host(monkeypatch, "macos")
+        holder: list[Session | None] = [None]
+        ws = _FakeWS(holder)
+        cfg = Config(stt="none", provider="fake:scripted", decider="local")
+        session = Session(cfg, ws)
+        holder[0] = session
+        session.mode = "drive"
+        session.modes.add("drive")
+        session.platform = "macos"
+        session.owner = True
+        session.owner_proof = True
+        session.state = {"frontmost_app": "Calculator", "frontmost_bundle": "com.apple.calculator"}
+
+        calls: list[tuple[bool, str]] = []
+
+        class _CapturingAdapter(_StubAdapter):
+            async def stream_turn(self, **kwargs):
+                calls.append((kwargs.get("audio_pcm") is not None, str(kwargs.get("user_text") or "")))
+                async for chunk in super().stream_turn(**kwargs):
+                    yield chunk
+
+        adapter = _CapturingAdapter(["wait 50\n", "done 好了。\n"])
+        agent = QwenDirectLiveAgent(session, "qwen-direct:qwen3.8-omni-flash-realtime", adapter=adapter, max_steps=4)
+        session.live = agent
+        await agent.start()
+        session.media(HEADER.pack(1, 0.1, 1) + _jpeg(1280, 800))
+
+        await agent._run_utterance(b"\x01\x00" * 1600, text_input=False)
+
+        assert len(calls) >= 2
+        has_pcm_0, text_0 = calls[0]
+        has_pcm_1, text_1 = calls[1]
+        assert has_pcm_0 is True
+        assert text_0 == "", f"Pure-voice step 0 forced user_text on wire: {text_0!r}"
+        assert has_pcm_1 is False
+        assert 'app="Calculator"' in text_1, f"Follow-up step missing frontmost_note: {text_1!r}"
+        await agent.close()
+
+    asyncio.run(_run())

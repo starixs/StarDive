@@ -1652,7 +1652,7 @@ class QwenNativeVadDuplex:
                 extra_parts.append(a._voice_question)
             a.context.begin_voice(continuing=continuing)
             state_dict = getattr(a.s, "state", None)
-            if not c.audio_only_confirm and a.s.mode in ("drive", "background"):
+            if not c.audio_only_confirm and a._pending_confirm is None and a.s.mode in ("drive", "background"):
                 from freefall.stardive.focus_policy import format_frontmost_app_note
 
                 frontmost_note = format_frontmost_app_note(

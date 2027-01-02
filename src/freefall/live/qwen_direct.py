@@ -1889,6 +1889,8 @@ class QwenDirectLiveAgent:
         self.context.system_prompt = self._effective_base_prompt()
         self._last_vfs_hint: str = ""
         self._last_focus_gate_decision: FocusGateDecision | None = None
+        self._turn_closed_lifecycle_apps: list[tuple[str, str]] = []
+        self._turn_opened_workspace_app: tuple[str, str] | None = None
         self.speaker_lock = speaker_lock or SpeakerExecutionLock(
             str(getattr(session, "voice_session_id", None) or uuid.uuid4()), None
         )
@@ -5519,6 +5521,8 @@ class QwenDirectLiveAgent:
         user_echo_type_guard_retries = 0
         calc_func_type_guard_retries = 0
         focus_mismatch_retries = 0
+        self._turn_closed_lifecycle_apps = []
+        self._turn_opened_workspace_app = None
         calc_guidance_injected = False
         schedule_guidance_injected = False
         audit_guidance_injected = False
@@ -7166,7 +7170,7 @@ class QwenDirectLiveAgent:
                         or step_review
                         or step_crop_active
                         or bool(crop_hint)
-                        or bool(frontmost_note)
+                        or (bool(frontmost_note) and pending_pcm is None)
                         or (bool(focus_note) and pending_pcm is None)
                         or bool(calc_note)
                         or bool(schedule_note)
@@ -11173,6 +11177,7 @@ class QwenDirectLiveAgent:
                         focus_combos.append([typed_key(ch)])
 
             self._last_focus_gate_decision = None
+            pre_dispatch_lifecycle_app: tuple[str, str] | None = None
             for combo_keys in focus_combos:
                 focus_dec = evaluate_focus_gate(
                     combo_keys,
@@ -11182,10 +11187,31 @@ class QwenDirectLiveAgent:
                     mode=mode,
                     held_keys=merged_held,
                     background_target=bg_target,
+                    completed_apps=self._turn_closed_lifecycle_apps,
+                    multi_step_active_app=self._turn_opened_workspace_app,
                 )
                 if not focus_dec.allowed:
                     self._last_focus_gate_decision = focus_dec
                     return "focus_mismatch_app", ("failed" if confirm_token is not None else "observe")
+                if focus_dec.shortcut_kind is not None and pre_dispatch_lifecycle_app is None:
+                    if mode == "background":
+                        bg_rec = (
+                            st_focus.get("background_target")
+                            if isinstance(st_focus, dict) and isinstance(st_focus.get("background_target"), dict)
+                            else (bg_target if isinstance(bg_target, dict) else None)
+                        )
+                        if isinstance(bg_rec, dict):
+                            pre_dispatch_lifecycle_app = (
+                                str(bg_rec.get("app") or ""),
+                                str(bg_rec.get("bundle") or ""),
+                            )
+                    elif isinstance(st_focus, dict):
+                        pre_dispatch_lifecycle_app = (
+                            str(st_focus.get("frontmost_app") or ""),
+                            str(st_focus.get("frontmost_bundle") or ""),
+                        )
+        else:
+            pre_dispatch_lifecycle_app = None
 
         # Only continuous animation at the reobserved target can proceed to native final review.
         if confirm_token is None and self.enable_roi_guard and is_click:
@@ -11397,6 +11423,9 @@ class QwenDirectLiveAgent:
                     name, bundle = step.opened
                     self._opened = (name or parsed.args["text"], bundle)
                     self._opened_windows_wire = None
+                    self._turn_opened_workspace_app = (name or parsed.args["text"], bundle or "")
+                elif pre_dispatch_lifecycle_app is not None and any(pre_dispatch_lifecycle_app):
+                    self._turn_closed_lifecycle_apps.append(pre_dispatch_lifecycle_app)
 
                 def record_barrier() -> None:
                     if barrier is None:
