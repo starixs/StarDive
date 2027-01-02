@@ -6,6 +6,7 @@ import asyncio
 import json
 
 import brain_host
+import pytest
 
 from freefall.live.qwen_direct import QwenDirectLiveAgent
 from tests.test_verification_lifecycle import (
@@ -123,8 +124,13 @@ def test_windows_drive_type_rejects_leaky_or_unverified_owner_payload(monkeypatc
     asyncio.run(run(False, {"via": "hid-events", "ax_result": "insertion_verified"}))
 
 
-def test_windows_drive_close_chord_effect_unknown_surfaces_error(monkeypatch, tmp_path):
-    """When Windows foreground Alt+F4 leaves the target open, client `effect_unknown` surfaces cleanly."""
+@pytest.mark.parametrize(
+    "current,decision",
+    [(1, None), (2, False), (2, True), (None, None)],
+    ids=["user-task", "other-task-declined", "other-task-approved", "live-without-task"],
+)
+def test_windows_drive_close_chord_effect_unknown_surfaces_error(monkeypatch, current, decision):
+    """A taskless Live turn skips the prompt, but Live never exempts another task. Unknown effects still fail."""
     import time
 
     from freefall.stardive.dsl import parse_dsl_line
@@ -150,27 +156,31 @@ def test_windows_drive_close_chord_effect_unknown_surfaces_error(monkeypatch, tm
             )
             loop.call_later(0.02, lambda: _push_frame(session, 2, 640, 400, dialog, ts=at + 0.02))
 
-        class _AutoApproveWS(_FakeMacWS):
+        class _ConfirmWS(_FakeMacWS):
             async def send(self, raw):
+                seen = len(self.confirm_requests)
                 await super().send(raw)
-                if not isinstance(raw, (bytes, bytearray)):
-                    env = json.loads(raw)
-                    if env.get("type") == "confirm.request":
-                        cid = (env.get("data") or {}).get("confirm_id")
-                        if cid:
-                            self.holder[0].resolve(cid, True)
+                if len(self.confirm_requests) > seen:
+                    assert not self.commands
+                    self.holder[0].resolve(self.confirm_requests[-1]["confirm_id"], decision)
 
         holder = []
-        ws = _AutoApproveWS(holder, on_command=on_command)
+        ws = _ConfirmWS(holder, on_command=on_command)
         session = _make_windows_session(ws)
+        session.user_tasks.add(1)
+        session.current = current
         holder.append(session)
         agent = session.live = QwenDirectLiveAgent(session, adapter=_ScriptedAdapter([]), heartbeat_s=0.5)
         try:
             raw = _push_frame(session, 1, 640, 400, base)
             result = await agent._dispatch_dsl(parse_dsl_line("press alt+f4"), raw, time.monotonic())
-            # Aligned with macOS #441 local approval policy: ordinary close chords do not prompt.
-            assert ws.confirm_requests == []
-            assert result[0] == "effect_unknown"
+            assert len(ws.confirm_requests) == (0 if decision is None else 1)
+            if decision is False:
+                assert not ws.commands
+                assert result == ("not_dispatched", "failed")
+            else:
+                assert len(ws.commands) == 1
+                assert result == ("effect_unknown", "failed")
         finally:
             await agent.close()
 
