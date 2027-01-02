@@ -659,3 +659,169 @@ def test_chinese_spatial_corner_groups_controls_on_the_same_row():
     assert found is not None and found.x == right["x"] + right["w"] // 2
     # Two rightmost controls on the same row remain ambiguous.
     assert match_ax("点击右上角的关闭按钮", [left, right, _control("AXButton", "关闭", 400, 32)]) is None
+
+
+def _english_corners():
+    return [
+        _control("AXButton", "Close", 40, 30),
+        _control("AXButton", "Close", 300, 30),
+        _control("AXButton", "Close", 40, 300),
+        _control("AXButton", "Close", 300, 300),
+    ]
+
+
+def _english_edges():
+    return [
+        _control("AXButton", "Close", 40, 60),
+        _control("AXButton", "Close", 200, 30),
+        _control("AXButton", "Close", 80, 300),
+        _control("AXButton", "Close", 320, 200),
+    ]
+
+
+@pytest.mark.parametrize(
+    "target, index",
+    [
+        ("top left Close button", 0),
+        ("top right Close button", 1),
+        ("bottom left Close button", 2),
+        ("bottom-right Close button", 3),
+        ("the upper-left Close button", 0),
+        ("click the top-right Close button", 1),
+        ("click on the top right close button", 1),
+        ("top right corner Close button", 1),
+        ("Close button at the bottom left", 2),
+        ("Close in the bottom-right corner", 3),
+        ("Close at the top right of the screen", 1),
+    ],
+)
+def test_english_spatial_qualifiers_pick_the_named_corner(target, index):
+    controls = _english_corners()
+    assert match_ax(target, controls)[0] is controls[index]
+    resolver = Resolver(AsyncMock(return_value=controls), None, lambda: None)
+    found = asyncio.run(resolver.lookup(target, wait_s=0))
+    assert found is not None and found.x == controls[index]["x"] + controls[index]["w"] // 2
+
+
+@pytest.mark.parametrize(
+    "target, index",
+    [
+        ("top Close button", 1),
+        ("bottom Close button", 2),
+        ("leftmost Close button", 0),
+        ("rightmost Close button", 3),
+        ("upper Close button", 1),
+        ("lower close", 2),
+        ("Close at the left", 0),
+        ("Close button on the right", 3),
+    ],
+)
+def test_english_spatial_qualifiers_pick_the_named_edge(target, index):
+    controls = _english_edges()
+    assert match_ax(target, controls)[0] is controls[index]
+
+
+def test_english_spatial_qualifiers_keep_equal_extremes_ambiguous():
+    controls = _english_corners()
+    for target in [
+        "top Close button",
+        "bottom Close button",
+        "left Close button",
+        "right Close button",
+        "leftmost Close button",
+        "rightmost Close button",
+        "top Close",
+        "Close on the left",
+    ]:
+        assert match_ax(target, controls) is None
+    assert match_ax("Close", controls) is None
+    assert match_ax("left Close button", controls[:2])[0] is controls[0]
+    assert match_ax("left Close button", [controls[0], controls[2]]) is None
+    # A single matching control still resolves regardless of the direction word.
+    assert match_ax("bottom right Close button", controls[:1])[0] is controls[0]
+
+
+def test_english_spatial_qualifier_still_prefers_exact_visible_name():
+    controls = [
+        _control("AXButton", "Save Draft", 40, 30),
+        _control("AXButton", "Save", 300, 30),
+        _control("AXButton", "Save", 40, 300),
+    ]
+    assert match_ax("top right Save button", controls)[0] is controls[1]
+    assert match_ax("bottom Save button", controls)[0] is controls[2]
+    assert match_ax("top left Save Draft button", controls)[0] is controls[0]
+
+
+def test_english_spatial_qualifier_does_not_override_ordinal_or_conflict_guards():
+    items = [row(i, "AXButton", f"{i + 1}. Item") for i in range(3)]
+    assert match_ax("top left second Item button", items)[0] is items[1]
+    saves = [
+        _control("AXButton", "Save", 40, 30),
+        _control("AXButton", "Save", 40, 300),
+        _control("AXButton", "Save", 40, 300, enabled=False),
+    ]
+    assert match_ax("top Save button", saves)[0] is saves[0]
+    # A disabled extreme control is skipped, matching ordinary point selection.
+    assert match_ax("bottom Save button", saves)[0] is saves[1]
+    # Equal extrema on distinct centers stay ambiguous rather than guessing.
+    assert (
+        match_ax(
+            "bottom Save button",
+            saves[:1] + [_control("AXButton", "Save", 40, 300), _control("AXButton", "Save", 200, 300)],
+        )
+        is None
+    )
+
+
+def test_english_spatial_qualifier_requires_the_exact_visible_name():
+    # "Download" must not select either "Cancel Download" link: a spatial retry
+    # must not turn a miss into the opposite action.
+    links = [
+        _control("AXLink", "Cancel Download", 40, 30),
+        _control("AXLink", "Cancel Download", 400, 30),
+    ]
+    for target in ["rightmost Download link", "Download link at the top right"]:
+        assert match_ax(target, links) is None
+        assert match_ax(target, links[::-1]) is None
+        resolver = Resolver(AsyncMock(return_value=links), None, lambda: None)
+        assert isinstance(asyncio.run(resolver.lookup(target, wait_s=0)), Ambiguous)
+    # The exact "Download" links win regardless of the farther "Cancel Download".
+    mixed = [
+        _control("AXLink", "Download", 40, 30),
+        _control("AXLink", "Cancel Download", 400, 30),
+        _control("AXLink", "Download", 200, 300),
+    ]
+    assert match_ax("rightmost Download link", mixed)[0] is mixed[2]
+    assert match_ax("rightmost Download link", mixed[::-1])[0] is mixed[2]
+
+
+def test_english_spatial_qualifier_narrows_the_spoken_role_before_ranking():
+    button = _control("AXButton", "Download", 40, 30)
+    link = _control("AXLink", "Download", 400, 30)
+    for controls in ([button, link], [link, button]):
+        assert match_ax("rightmost Download button", controls)[0] is button
+        resolver = Resolver(AsyncMock(return_value=controls), None, lambda: None)
+        found = asyncio.run(resolver.lookup("rightmost Download button", wait_s=0))
+        assert found is not None and found.x == button["x"] + button["w"] // 2
+    tab = _control("AXTab", "Download", 400, 30)
+    assert match_ax("rightmost Download button", [button, tab])[0] is button
+
+
+def test_english_spatial_corner_groups_controls_on_the_same_row():
+    left = _control("AXButton", "Close", 40, 30)
+    right = _control("AXButton", "Close", 400, 31)
+    # One pixel of vertical jitter must not outweigh the horizontal side.
+    assert match_ax("top right Close button", [left, right])[0] is right
+    assert match_ax("top right Close button", [right, left])[0] is right
+    resolver = Resolver(AsyncMock(return_value=[left, right]), None, lambda: None)
+    found = asyncio.run(resolver.lookup("top right Close button", wait_s=0))
+    assert found is not None and found.x == right["x"] + right["w"] // 2
+    # Two rightmost controls on the same row remain ambiguous.
+    assert match_ax("top right Close button", [left, right, _control("AXButton", "Close", 400, 32)]) is None
+
+
+def test_english_spatial_words_inside_a_label_are_not_rewritten():
+    # "Top Stories" is a visible label, not a spatial request for "Stories".
+    links = [_control("AXLink", "Top Stories", 40, 30), _control("AXLink", "Top Stories", 40, 300)]
+    assert match_ax("Top Stories", links) is None
+    assert match_ax("rightmost Top Stories link", links) is None
