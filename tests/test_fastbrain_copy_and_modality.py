@@ -122,7 +122,9 @@ def test_copy_view_changed_allows_static_inspect_to_cruise_and_rejects_scroll():
     assert _copy_view_changed(hires, moved_cruise) is True
 
 
-def test_fastbrain_copy_clipboard_verified_no_legacy_say_and_readonly_blocked(monkeypatch):
+def test_fastbrain_copy_clipboard_verified_no_legacy_say_and_readonly_blocked(monkeypatch, tmp_path):
+    from freefall.stardive.replay import replay
+
     brain_host.as_brain_host(monkeypatch, "macos")
 
     async def _run():
@@ -179,6 +181,7 @@ def test_fastbrain_copy_clipboard_verified_no_legacy_say_and_readonly_blocked(mo
             db_path=":memory:",
             speak=False,
             heartbeat_s=0.3,
+            flywheel_dir=tmp_path,
         )
         await agent.start()
         try:
@@ -202,12 +205,25 @@ def test_fastbrain_copy_clipboard_verified_no_legacy_say_and_readonly_blocked(mo
             assert ro_rcpt == "blocked_readonly" and ro_ctrl == "blocked"
             assert not any(e["type"] == "computer.commands" for e in events)
 
+            # Pin the input exactly as a model step would. Clipboard verification
+            # has no post-action frame to pin as visual evidence.
+            recorder = agent.flywheel
+            assert recorder is not None
+            turn = agent.context.start_turn(user_text="", frame=None)
+            recorder.record_image("view", turn.step_id, f_hires.seq, f_hires.jpeg)
+            agent._trace("model_start", step=turn.step_id, frame_seq=f_hires.seq)
+
             # Normal turn succeeds immediately via clipboard_verified without legacy English `say`
             rcpt, ctrl = await agent._dispatch_dsl(cmd, f_hires, time.monotonic(), readonly=False)
             assert rcpt == "clipboard_copied" and ctrl == "observe"
             assert not any(e["type"] == "say" and "clipboard" in e["data"].get("text", "").lower() for e in events)
         finally:
             await agent.close()
+
+        assert replay(recorder.dir) == 0
+        rows = [json.loads(row) for row in recorder.trajectory_path.read_text(encoding="utf-8").splitlines()]
+        receipts = [e["payload"] for e in rows if e["kind"] == "receipt"]
+        assert any(r["status"] == "verified" and "evidence_seq" not in r for r in receipts)
 
     asyncio.run(_run())
 

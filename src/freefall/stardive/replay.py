@@ -69,6 +69,8 @@ def _describe(kind: str, payload: dict) -> str:
     if kind not in _EVENTS:
         return kind if kind in {"dsl", "sei", "meta"} else "other"
     parts = [kind]
+    if kind == "model_start" and payload.get("audio_only") is True:
+        parts.append("audio_only")
     for key in _FIELDS:
         if payload.get(key) is None:
             continue
@@ -155,7 +157,11 @@ def replay(directory: Path) -> int:
                             raise ValueError
                         images[kind, step] = payload.get("frame_seq")
                     elif kind == "model_start":
-                        required.append(("view", step, payload.get("frame_seq")))
+                        if payload.get("audio_only") is True:
+                            if "frame_seq" in payload:
+                                raise ValueError
+                        else:
+                            required.append(("view", step, payload.get("frame_seq")))
                     elif kind == "receipt" and "evidence_seq" in payload:
                         required.append(("evidence", step, payload["evidence_seq"]))
                     label = _describe(kind, payload)

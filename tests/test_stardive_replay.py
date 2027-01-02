@@ -56,6 +56,19 @@ def test_replay(episode, capsys, monkeypatch):
     assert before == {p: p.read_bytes() for p in episode.rglob("*") if p.is_file()}
 
 
+@pytest.mark.parametrize("extra", [{}, {"audio_only": 1}, {"audio_only": True, "frame_seq": 2}])
+def test_missing_view_still_rejected_for_unmarked_or_inconsistent_steps(tmp_path, extra):
+    async def record():
+        rec = FlywheelRecorder(tmp_path)
+        rec.record_image("view", 1, 1, b"input")
+        rec.record_event("model_start", {"step": 1, "frame_seq": 1})
+        rec.record_event("model_start", {"step": 2, **extra})
+        await rec.close()
+        return rec.dir
+
+    assert cli.main(["replay", str(asyncio.run(record()))]) == 1
+
+
 @pytest.mark.parametrize("damage", ["duplicate", "wrong_seq", "redirect", "lost", "view", "audio", "symlink"])
 def test_replay_checks_pinned_evidence_before_reporting_success(tmp_path, capsys, monkeypatch, damage):
     async def record():

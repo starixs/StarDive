@@ -519,7 +519,9 @@ def test_synthesize_mandarin_pcm_posix_private_cache_dir_permissions_and_symlink
 
 
 # ------------------------------------------------------------------ [S-3] Pure-audio confirm_allow isolation
-def test_pure_audio_confirm_allow_isolates_screen_frame_and_blocks_blind_click(monkeypatch):
+def test_pure_audio_confirm_allow_isolates_screen_frame_and_blocks_blind_click(monkeypatch, tmp_path):
+    from freefall.stardive.replay import replay
+
     brain_host.as_brain_host(monkeypatch, "macos")
 
     async def run():
@@ -560,7 +562,9 @@ def test_pure_audio_confirm_allow_isolates_screen_frame_and_blocks_blind_click(m
                     yield delta
 
         adapter = _FrameSpyAdapter(["click 500 500", "confirm_allow", "done 已发送"])
-        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, max_steps=6, heartbeat_s=0.05, db_path=":memory:")
+        agent = s.live = QwenDirectLiveAgent(
+            s, adapter=adapter, max_steps=6, heartbeat_s=0.05, db_path=":memory:", flywheel_dir=tmp_path
+        )
         await agent.start()
         try:
             _push_frame(s, 1, 640, 400, _jpeg(640, 400, (20, 20, 20)))
@@ -576,6 +580,14 @@ def test_pure_audio_confirm_allow_isolates_screen_frame_and_blocks_blind_click(m
             assert ws.commands[-1].get("confirm_token") == token
         finally:
             await agent.close()
+
+        recorder = agent.flywheel
+        assert recorder is not None
+        assert replay(recorder.dir) == 0
+        rows = [json.loads(row) for row in recorder.trajectory_path.read_text(encoding="utf-8").splitlines()]
+        starts = [row["payload"] for row in rows if row["kind"] == "model_start"]
+        assert [row.get("audio_only", False) for row in starts] == [False, True, False]
+        assert "frame_seq" not in starts[1]
 
     asyncio.run(run())
 

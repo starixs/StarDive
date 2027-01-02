@@ -8736,7 +8736,10 @@ class QwenDirectLiveAgent:
                             self.flywheel.record_recall(turn_rec.step_id, step_recalled.seq, step_recalled.jpeg)
                         if scaled is not None:
                             self.flywheel.record_image("view", turn_rec.step_id, raw_frame.seq, scaled.jpeg)
-                    self._trace("model_start", step=turn_rec.step_id, frame_seq=raw_frame.seq)
+                    if audio_only_confirm_step:
+                        self._trace("model_start", step=turn_rec.step_id, audio_only=True)
+                    else:
+                        self._trace("model_start", step=turn_rec.step_id, frame_seq=raw_frame.seq)
                     if self.replay:
                         self.replay.detail(
                             "context",
@@ -11276,7 +11279,9 @@ class QwenDirectLiveAgent:
                     return "dispatched", "continue"
                 if parsed.verb == "copy" and step.clipboard_verified:
                     self._unconfirmed = ""
-                    self._trace("receipt", step=self.context.step_count, status="verified", evidence_seq=raw_frame.seq)
+                    # The clipboard acknowledgement verifies the copy. No
+                    # post-action image was captured for replay to reference.
+                    self._trace("receipt", step=self.context.step_count, status="verified")
                     return "clipboard_copied", "observe"
                 if parsed.verb == "open":
                     if not step.opened:
