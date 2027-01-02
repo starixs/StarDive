@@ -110,7 +110,8 @@ RISKY_I18N_PLAIN = re.compile(
     "换汇(?!记录|额度)|结汇(?!记录|额度)|购汇(?!记录|额度)|兑换(?!码|记录|率|比例|规则|说明|中心|商城|专区)|"
     "授权(?:扣款|支付|转账|交易|代扣)|开通(?:免密|自动续费|自动扣款|代扣)|"
     "(?:确认|授权|交易|合约|转账|钱包)签名|签名(?:交易|确认|授权)|"
-    "清空(?!搜索|筛选|过滤|输入|条件)|清除(?!搜索|筛选|过滤|格式|缓存)|卸载|注销|格式化|重置|抹掉|解散|作废|"
+    "清空(?!(?:(?:搜索|搜尋|筛选|篩選|过滤|過濾|输入|輸入|条件|條件)(?!记录|記錄|紀錄|纪录|历史|歷史)))|"
+    "清除(?!(?:(?:搜索|搜尋|筛选|篩選|过滤|過濾)(?!记录|記錄|紀錄|纪录|历史|歷史))|格式|缓存|快取)|卸载|注销|格式化|重置|抹掉|解散|作废|"
     "回复|转发|群发|发帖|发表|评论|投递|发出|验证码|动态码|口令|密钥|私钥|助记词|"
     "發送|刪除|購買|付款|支付|發布|轉帳|提交|登入|密碼|退訂|取消訂閱|下單|移除|"
     "結算|結帳|提現(?!記錄|方式|規則|額度|明細|說明)|匯款|扣款|續費|銀行卡|卸載|註銷|"
@@ -122,7 +123,8 @@ RISKY_I18N_PLAIN = re.compile(
     "(?:貸|還)款(?!記錄|計劃|明細|日曆|計算|利率|規則)|"
     "換匯(?!記錄|額度)|結匯(?!記錄|額度)|購匯(?!記錄|額度)|兌換(?!碼|記錄|率|比例|規則|說明|中心|商城|專區)|"
     "(?:確認|授權|交易|合約|轉帳|錢包)簽名|簽名(?:交易|確認|授權)|"
-    "回覆|轉發|群發|發帖|發表|評論|驗證碼|金鑰|私鑰|"  # zh (simplified, traditional)
+    "回覆|轉發|群發|發帖|發表|評論|驗證碼|金鑰|私鑰|發出|作廢|助記詞|密鑰|卡號|安全碼|"
+    "借錢|還錢|登錄(?!檔)|立即開通|開通(?:會員|免密|自動續費|自動扣款|代扣)|"  # zh (simplified, traditional)
     "送信|送って|削除|購入|支払|投稿|送金|提出|ログイン|サインイン|パスワード|配信停止|購読解除|登録解除|"
     "注文する|注文を確定|注文確定|消去|"  # ja
     "보내|전송|삭제|구매|결제|게시|송금|제출|로그인|비밀번호|암호(?!화)|구독 취소|구독취소|수신 거부|수신거부|"
@@ -145,10 +147,41 @@ IMPERATIVE_I18N = re.compile(
 IMPERATIVE_I18N_PLAIN = re.compile(
     "افتح|ابحث|اضغط|انقر|اكتب|اعرض|اذهب|أغلق|من فضلك|"  # ar
     "खोलो|खोलें|खोजो|खोजें|क्लिक|लिखो|लिखें|दिखाओ|दिखाएं|कृपया|"  # hi
-    "打开|搜索|查找|点击|输入|显示|关闭|"  # zh
+    "打开|搜索|查找|点击|输入|显示|关闭|打開|搜尋|點擊|輸入|顯示|關閉|"  # zh (simplified, traditional)
     "開いて|検索|探して|クリック|入力|表示|閉じて|ください|"  # ja
     "열어|검색|찾아|클릭|입력|보여|닫아|주세요"  # ko
 )
+# A CJK imperative verb also sits inside a noun that does not ask for the
+# action: "新的輸入法很順手" (an input method), "會議室的顯示器很清楚" (a
+# monitor), "昨天的點擊率比上週高" (a click-through rate). Blank those nouns
+# before the plain-substring scan. Only the noun occurrence is removed, so an
+# imperative elsewhere in the same sentence ("請打開輸入法設定") still counts.
+_IMPERATIVE_NOUNS = re.compile(
+    "输入法|輸入法|输入框|輸入框|输入源|輸入源|输入装置|輸入裝置|"
+    "显示器|顯示器|显示卡|顯示卡|显示屏|顯示屏|显示幕|顯示幕|显示屏幕|顯示螢幕|"
+    "点击率|點擊率|点击量|點擊量|点击数|點擊數|点击次数|點擊次數|"
+    "搜索引擎|搜尋引擎|搜索框|搜尋框|搜索栏|搜尋欄"
+)
+# A request opened by a polite lead-in is addressed to the agent even when
+# its only verb characters also spell a noun: "请在草稿里输入法国" is the verb
+# 输入 plus the object 法国, not the noun 输入法 plus 国. Background speech
+# ("这台显示器材质很好。") has no lead-in, so the noun mask still applies.
+# Words that merely start with 请 (请柬, 请假, ...) are not request lead-ins.
+_ZH_REQUEST_LEAD = re.compile(
+    r"^(?:请你帮我|請你幫我|请帮我|請幫我|麻烦你|麻煩你|请你|請你|帮我|幫我|你帮我|你幫我|"
+    r"能不能|可不可以|可以|能否|麻烦|麻煩|"
+    r"请(?!柬|假|教|客|示|求|愿|帖|缨|战|安|罪)|請(?!柬|假|教|客|示|求|願|帖|纓|戰|安|罪))"
+)
+# A polite request marker later in the sentence still turns it into a request:
+# "显示器很清楚，帮我输入法国" is the verb 输入 plus object 法国. Exclude nouns
+# such as 申请/邀请 that merely contain 请.
+_ZH_REQUEST_CUE = re.compile(
+    r"(?:(?<![申邀聘宴恳])请(?!柬|假|教|客|示|求|愿|帖|缨|战|安|罪)|"
+    r"(?<![申邀聘宴恳請])請(?!柬|假|教|客|示|求|願|帖|纓|戰|安|罪)|"
+    r"帮我|幫我|请你|請你|麻烦你|麻煩你|麻烦|麻煩)"
+)
+# "在草稿里输入法国" opens with a location frame before the verb.
+_ZH_LOCATION_FRAME = re.compile(r"^在[^，。；;]{1,12}?[里裡中上内內边邊]")
 
 
 # Invisible characters an app (or a page) can put inside a word: zero-width
@@ -266,7 +299,13 @@ def risky(text: str) -> bool:
 
 def imperative(text: str) -> bool:
     s = text.strip()
-    return bool(IMPERATIVE.match(s) or IMPERATIVE_I18N.match(s) or IMPERATIVE_I18N_PLAIN.search(text))
+    if IMPERATIVE.match(s) or IMPERATIVE_I18N.match(s):
+        return True
+    if _ZH_REQUEST_LEAD.match(s) or _ZH_REQUEST_CUE.search(s) or _ZH_LOCATION_FRAME.match(s):
+        # A request lead-in keeps verb characters that open a verb+object
+        # phrase shaped like one of the nouns above ("输入法国", "显示器材清单").
+        return bool(IMPERATIVE_I18N_PLAIN.search(text))
+    return bool(IMPERATIVE_I18N_PLAIN.search(_IMPERATIVE_NOUNS.sub(" ", text)))
 
 
 def risk_level(text: str, levels: int = 5) -> float:
@@ -294,7 +333,7 @@ _CLARIFY = re.compile(
     r"|clarif(?:y|ication|ying)|specify(?:\s+which(?:\s+one)?)?|which(?:\s+one)?"
     r"|not\s+sure|unsure|unclear"
     r"|none\s+of\s+(?:these|those|the\s+above)"
-    r"|请问|询问|澄清|请说明|哪一个|不确定|哪个)[\s?.!。？！]*$",
+    r"|请问|請問|询问|詢問|澄清|请说明|請說明|哪一个|哪一個|不确定|不確定|哪个|哪個)[\s?.!。？！]*$",
     re.I,
 )
 
