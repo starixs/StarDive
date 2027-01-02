@@ -1617,12 +1617,12 @@ class TaskProgress:
                 "action_failed": "连续操作未生效或被拒",
             }
             cause = cause_map.get(sub, "连续多步未见实质进展")
-            return f"检测到任务停滞（{cause}），已自动暂停{steps_note}，尚未确认任务完成。当前进度与笔记已保存，请指示下一步或说「继续」。"
+            return f"检测到任务停滞（{cause}），已自动暂停{steps_note}，尚未确认任务完成。请指示下一步或说「继续」。"
 
         if reason == "time_budget":
             mins = max(1, round(elapsed_s / 60.0)) if elapsed_s >= 60 else 0
             dur = f"{mins} 分钟" if mins else f"{round(elapsed_s)} 秒"
-            return f"本阶段已持续运行 {dur}{steps_note}，为避免超时失控已先保存阶段检查点并暂停，尚未确认任务完成。说「继续」即可从断点接着执行。"
+            return f"本阶段已持续运行 {dur}{steps_note}，为避免超时已暂停，尚未确认任务完成。说「继续」可接着执行。"
 
         if reason == "checkpoint_tokens":
             tok_note = f"（本阶段约 {total_tokens:,} tokens）" if total_tokens > 0 else ""
@@ -1635,7 +1635,7 @@ class TaskProgress:
 
         if reason == "token_budget":
             tok_note = f"（本阶段约 {total_tokens:,} tokens）" if total_tokens > 0 else ""
-            return f"本阶段已达到资源护栏{tok_note}{steps_note}，已保存当前进度与笔记并暂停，尚未确认任务完成。说「继续」即可从断点接着执行。"
+            return f"本阶段已达到资源护栏{tok_note}{steps_note}，已暂停，尚未确认任务完成。说「继续」可接着执行。"
 
         detail = ""
         if self.wait_source is not None:
@@ -1644,7 +1644,7 @@ class TaskProgress:
             detail = f"，最后连续滚动了 {self.scrolls} 次"
         elif self.stall_reason == "same_zone_click":
             detail = "，最后连续点击同一区域未见进展"
-        return f"本轮已到步数上限{detail}{steps_note}，尚未确认任务完成。当前进度与笔记已保存，说「继续」或告诉我接下来要做哪一步。"
+        return f"本轮已到步数上限{detail}{steps_note}，尚未确认任务完成。说「继续」或告诉我接下来要做哪一步。"
 
     def next_hint(self, jpeg: bytes, *, frame_luma: bytes | None = None) -> str:
         hints: list[str] = []

@@ -9366,7 +9366,7 @@ class QwenDirectLiveAgent:
                         self._checkpoint_paused = True
                         self._pending_ask_options = ["继续"]
                         self.context._queue_checkpoint(generation=_turn_write_gen())
-                        message += " 当前进度与笔记已保存，恢复后说「继续」可从断点接着执行。"
+                        message += " 本轮已暂停。连接恢复后，可在本次会话中说「继续」。"
                         await self._emit_reply(message, text_input=text_input, kind="question", options=["继续"])
                     elif text_input and is_hosted_error:
                         await self.s.emit(
@@ -9498,7 +9498,7 @@ class QwenDirectLiveAgent:
                             self._checkpoint_paused = True
                             self._pending_ask_options = ["继续"]
                             self.context._queue_checkpoint(generation=_turn_write_gen())
-                            err_msg += " 当前进度与笔记已保存，说「继续」可从断点接着执行。"
+                            err_msg += " 本轮已暂停。可在本次会话中说「继续」。"
                             await self._emit_reply(err_msg, text_input=text_input, kind="question", options=["继续"])
                         elif text_input and fatal_tel_status is not None:
                             await self.s.emit(
@@ -9874,7 +9874,7 @@ class QwenDirectLiveAgent:
                     await self.s.emit(
                         "live.transcript",
                         role="agent",
-                        text=f"进展同步：已持续推进 {action_steps} 步，阶段笔记已保存，继续执行中（双击 Esc 可暂停）。",
+                        text=f"进展同步 · 任务进行到第 {action_steps} 步。连按两次 Esc 可停止。",
                         final=False,
                     )
                 if (

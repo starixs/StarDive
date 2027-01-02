@@ -539,7 +539,7 @@ def test_mid_task_transient_ws_retry_and_checkpoint_fallback_vs_permanent_44xx(m
         finally:
             await agent.close()
 
-        # 2. Exhausted retries (3 drops) -> saves resumable checkpoint + emits options=["继续"]!
+        # 2. Exhausted retries keep the task resumable in this session without confirming a disk write.
         d1 = ConnectionClosedError(Close(1006, "blip1"), None, None)
         d2 = ConnectionClosedError(Close(1006, "blip2"), None, None)
         d3 = ConnectionClosedError(Close(1006, "blip3"), None, None)
@@ -571,7 +571,8 @@ def test_mid_task_transient_ws_retry_and_checkpoint_fallback_vs_permanent_44xx(m
             assert agent2._checkpoint_paused is True
             assert agent2._pending_ask_options == ["继续"]
             assert client2.says[-1].get("options") == ["继续"]
-            assert "当前进度与笔记已保存" in client2.says[-1]["text"]
+            assert "保存" not in client2.says[-1]["text"]
+            assert "本次会话中说「继续」" in client2.says[-1]["text"]
 
             # Resume after network recovers
             await agent2._run_utterance(None, "继续", text_input=True)
