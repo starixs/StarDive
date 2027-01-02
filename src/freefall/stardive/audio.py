@@ -26,6 +26,7 @@ import time
 import wave
 from collections import deque
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import AsyncIterator, Callable, Protocol
 
@@ -41,6 +42,20 @@ from freefall.providers._http import (
 SAMPLE_RATE = 16_000
 CHUNK_MS = 20
 CHUNK_BYTES = SAMPLE_RATE * 2 * CHUNK_MS // 1000  # 640 bytes per 20ms @ 16kHz PCM16 mono
+
+# `math.sumprod` (Python 3.12+) multiplies and adds whole integer tuples in C.
+# Python 3.11 keeps the generator sums, which give the same integer totals.
+_SUMPROD = getattr(math, "sumprod", None)
+
+# One sign bit per possible top byte of a little-endian PCM16 sample.
+_SIGN_BITS = bytes(1 if value & 0x80 else 0 for value in range(256))
+
+
+@lru_cache(maxsize=64)
+def _sign_mask(samples: int) -> int:
+    # Selects the low bit of every sign byte except the first, whose shifted
+    # neighbour is a zero fill rather than a sample.
+    return int.from_bytes(b"\x00" + b"\x01" * (samples - 1), "big")
 
 
 def pcm16_to_wav(pcm: bytes, *, sample_rate: int = SAMPLE_RATE, channels: int = 1) -> bytes:
@@ -71,8 +86,10 @@ def pcm_rms(chunk: bytes) -> float:
     if len(chunk) < 2:
         return 0.0
     n = len(chunk) // 2
-    samples = struct.unpack(f"<{n}h", chunk[: n * 2])
-    return math.sqrt(sum(s * s for s in samples) / n)
+    samples = struct.unpack_from(f"<{n}h", chunk)
+    if _SUMPROD is None:
+        return math.sqrt(sum(s * s for s in samples) / n)
+    return math.sqrt(_SUMPROD(samples, samples) / n)
 
 
 def pcm_zcr(chunk: bytes) -> float:
@@ -80,8 +97,11 @@ def pcm_zcr(chunk: bytes) -> float:
     if len(chunk) < 4:
         return 0.0
     n = len(chunk) // 2
-    samples = struct.unpack(f"<{n}h", chunk[: n * 2])
-    crossings = sum(1 for i in range(1, n) if (samples[i - 1] >= 0) != (samples[i] >= 0))
+    # A little-endian PCM16 sample is negative exactly when its second byte's
+    # top bit is set. Fold the signs into a big integer and XOR each byte with
+    # the previous one: the selected low bits count the sign changes in C.
+    signs = int.from_bytes(bytes(chunk[1 : n * 2 : 2]).translate(_SIGN_BITS), "big")
+    crossings = ((signs ^ (signs >> 8)) & _sign_mask(n)).bit_count()
     return crossings / max(1, n - 1)
 
 
@@ -90,12 +110,23 @@ def pcm_speech_band_ratio(chunk: bytes) -> float:
     if len(chunk) < 8:
         return 0.0
     n = len(chunk) // 2
-    samples = struct.unpack(f"<{n}h", chunk[: n * 2])
-    # First-order difference emphasizes high-frequency transient spikes (> 4 kHz).
-    total_e = sum(s * s for s in samples) / max(1, n)
-    if total_e <= 1e-6:
-        return 0.0
-    diff_e = sum((samples[i] - samples[i - 1]) ** 2 for i in range(1, n)) / max(1, n - 1)
+    samples = struct.unpack_from(f"<{n}h", chunk)
+    if _SUMPROD is None:
+        # First-order difference emphasizes high-frequency transient spikes (> 4 kHz).
+        total_e = sum(s * s for s in samples) / max(1, n)
+        if total_e <= 1e-6:
+            return 0.0
+        diff_e = sum((samples[i] - samples[i - 1]) ** 2 for i in range(1, n)) / max(1, n - 1)
+    else:
+        total_e = _SUMPROD(samples, samples) / max(1, n)
+        if total_e <= 1e-6:
+            return 0.0
+        previous, following = samples[:-1], samples[1:]
+        # sum((a - b)^2) = sum(a^2) + sum(b^2) - 2*sum(a*b) in exact integers.
+        squared_diffs = (
+            _SUMPROD(previous, previous) + _SUMPROD(following, following) - 2 * _SUMPROD(previous, following)
+        )
+        diff_e = squared_diffs / max(1, n - 1)
     # Human speech at 16 kHz has smooth vocal-tract correlation (diff_e / total_e < 1.8);
     # sharp mechanical taps / white noise have high diff_e / total_e.
     ratio = diff_e / total_e
