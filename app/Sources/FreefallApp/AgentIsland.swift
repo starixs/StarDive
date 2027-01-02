@@ -562,6 +562,16 @@ struct AgentIsland: View {
         .help(state.mode.note)
     }
 
+    // The input pill stays ready or listening while the answer is shown separately.
+    private var draftReplyRevision: UInt64? {
+        guard session.phase == .reply, let corner = session.corner, corner.phase == .reply,
+              corner.revision == state.answerRevision, !state.answerIsProblem,
+              state.surfaceStore.ephemeralSurface == nil, !state.waitingForDecision,
+              state.turnProgress != .question, state.questionOptions.isEmpty,
+              let answer = state.answer, !answer.isEmpty, corner.content == .text(answer) else { return nil }
+        return corner.revision
+    }
+
     var moreMenuSections: [SeedMenuSection] {
         let modeItems = InputMode.allCases.map { item -> SeedMenuItem in
             SeedMenuItem(
@@ -591,12 +601,18 @@ struct AgentIsland: View {
                 if state.live { session.toggleLive() }
             })
         }
-        if phase == .reply && !state.answerIsProblem {
+        if let revision = draftReplyRevision {
             actionItems.append(SeedMenuItem(id: "draft", title: tr("放入草稿", "Edit as a draft"), symbol: "square.and.pencil",
                                             isDisabled: !state.draft.isEmpty) {
+                // An open menu keeps its original actions until the user chooses one.
+                guard state.draft.isEmpty, state.answerRevision == revision else { return }
+                session.refresh()
+                guard draftReplyRevision == revision else { return }
                 state.useReplyAsDraft()
                 session.send(.edit)
             })
+        }
+        if phase == .reply && !state.answerIsProblem {
             actionItems.append(SeedMenuItem(id: "insert", title: tr("插入到先前的输入框", "Insert into previous field"),
                                             symbol: "text.insert", isDisabled: state.canStop) {
                 session.finishEditing()

@@ -98,6 +98,53 @@ func cornerOutputAcceptsAnotherSurfaceWithTheSameFallback(_ nextID: String) {
     #expect(island.isTimeoutSuppressed)
 }
 
+@MainActor @Test(arguments: [false, true])
+func cornerOutputCanMoveAnOrdinaryReplyToAnEmptyDraft(_ live: Bool) throws {
+    let state = onboardingState()
+    state.onboarded = true
+    state.status = .connected
+    state.live = live
+    let island = IslandSession(state: state)
+    let view = AgentIsland(session: island)
+    state.showAnswer("First line\nSecond line")
+    island.refresh()
+    let items = view.moreMenuSections.flatMap(\.items)
+    let draft = try #require(items.first { $0.id == "draft" })
+    #expect(!draft.isDisabled)
+    #expect(!items.contains { $0.id == "insert" })
+    draft.action()
+    #expect(island.phase == .typing && state.draft == "First line\nSecond line")
+    #expect(state.pendingText.isEmpty && state.live == live)
+}
+
+@MainActor @Test(arguments: ["dismiss", "replace", "repeat", "draft", "question", "surface", "error"])
+func cornerOutputDraftItemCannotOutliveItsReply(_ change: String) throws {
+    let state = onboardingState()
+    state.onboarded = true
+    state.status = .connected
+    let island = IslandSession(state: state)
+    let view = AgentIsland(session: island)
+    state.showAnswer("Original")
+    island.refresh()
+    let draft = try #require(view.moreMenuSections.flatMap(\.items).first { $0.id == "draft" })
+    switch change {
+    case "dismiss": island.closeCorner()
+    case "replace": state.showAnswer("New")
+    case "repeat": state.showAnswer("Original")
+    case "draft": state.draft = "Unsent"
+    case "question": state.showAnswer("Which one?", question: true)
+    case "surface": state.surfaceStore.apply(SurfaceAppTests.ephemeralCardWire())
+    default: state.showProblem("Unavailable")
+    }
+    draft.action()
+    island.refresh()
+    #expect(state.draft == (change == "draft" ? "Unsent" : ""))
+    #expect(island.phase != .typing && state.pendingText.isEmpty)
+    let current = view.moreMenuSections.flatMap(\.items).first { $0.id == "draft" }
+    if change == "draft" { #expect(current?.isDisabled == true) }
+    if ["dismiss", "question", "surface", "error"].contains(change) { #expect(current == nil) }
+}
+
 @MainActor @Test func cornerOutputNeverOverlapsPillEvenOnSmallDisplay() {
     for width: CGFloat in [720, 1280, 1920] {
         let display = NSRect(x: -width, y: 20, width: width, height: 560)
