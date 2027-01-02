@@ -1475,12 +1475,63 @@ def cmd_run(args) -> int:
 
 
 # ---------------------------------------------------------------------- replay
+def _list_runs(directory: Path) -> int:
+    import stat
+
+    from .telemetry import RunRecordError, run_outcomes
+
+    def report(name: str, result: str) -> None:
+        label = name if name.isprintable() else ascii(name)
+        emit(f"{label}  {result}")
+
+    # Do not open devices, pipes or symlink targets while enumerating a directory.
+    files = []
+    unreadable = []
+    for entry in directory.iterdir():
+        if not entry.match("*.jsonl"):
+            continue
+        try:
+            info = entry.lstat()
+        except OSError:
+            unreadable.append(entry.name)
+            continue
+        if stat.S_ISREG(info.st_mode):
+            files.append((info.st_mtime_ns, entry.name))
+    if not files and not unreadable:
+        emit(f"no runs in {directory}")
+        return 1
+
+    failed = bool(unreadable)
+    for _, name in sorted(files, reverse=True):
+        try:
+            result = run_outcomes(directory / name)
+        except RunRecordError as exc:
+            result = "incomplete" if exc.unterminated else "invalid"
+            failed = True
+        except OSError:
+            result = "unreadable"
+            failed = True
+        report(name, result)
+    for name in sorted(unreadable):
+        report(name, "unreadable")
+    return int(failed)
+
+
 def cmd_replay(args) -> int:
     from .brain import timing_table
     from .clock import ActionTiming
     from .telemetry import RunRecordError, iter_run
 
     path = Path(args.run)
+    if args.list_runs:
+        if not path.is_dir():
+            emit("replay --list needs a run directory", file=sys.stderr)
+            return 1
+        try:
+            return _list_runs(path)
+        except OSError as exc:
+            emit(f"cannot list {path}: {exc.strerror}", file=sys.stderr)
+            return 1
     if path.exists() and not path.is_dir() and not path.is_file():
         emit(f"cannot replay {path}: not a regular file", file=sys.stderr)
         return 1
@@ -1510,6 +1561,9 @@ def cmd_replay(args) -> int:
         )
     except OSError as exc:
         emit(f"cannot replay {path}: {exc.strerror}", file=sys.stderr)
+        return 1
+    if not events:
+        emit(f"cannot replay {path}: no events recorded. Use replay --list on the run directory.", file=sys.stderr)
         return 1
     timings = []
     emit(f"replay {path}")
@@ -1743,6 +1797,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     rp = sub.add_parser("replay", help="print a recorded run (JSONL) with its timing table")
     rp.add_argument("run", nargs="?", default="runs", help="run file or runs/ directory (latest)")
+    rp.add_argument(
+        "--list",
+        dest="list_runs",
+        action="store_true",
+        help="list filenames and run_done counts, newest first, without replaying log text",
+    )
     rp.set_defaults(func=cmd_replay)
 
     b = sub.add_parser("bench", help="measure capture and model latency, or Live mode vs the planner (bench live)")
