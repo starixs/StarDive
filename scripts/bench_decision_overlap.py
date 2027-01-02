@@ -20,7 +20,6 @@ from io import BytesIO
 from statistics import median
 from tempfile import TemporaryDirectory
 from time import perf_counter_ns
-from unittest.mock import patch
 
 from PIL import Image, ImageDraw
 
@@ -312,8 +311,19 @@ def main() -> int:
     except ValueError as exc:
         parser.error(str(exc))
     # A real Brain takes its normal acting lock, in this fixture's disposable home.
-    with TemporaryDirectory() as home, patch.dict(os.environ, HOME=home, USERPROFILE=home):
-        report = asyncio.run(benchmark(args.pairs, args.check_ms, args.prefill_ms))
+    with TemporaryDirectory() as home:
+        # Restore just these two keys. Clearing and re-adding unrelated keys
+        # can drop inherited empty values from the Windows child environment.
+        previous = {key: os.environ.get(key) for key in ("HOME", "USERPROFILE")}
+        try:
+            os.environ.update(HOME=home, USERPROFILE=home)
+            report = asyncio.run(benchmark(args.pairs, args.check_ms, args.prefill_ms))
+        finally:
+            for key, value in previous.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
     print(json.dumps(report, indent=2, allow_nan=False) if args.json else table(report))
     return 0 if report["ok"] else 1
 

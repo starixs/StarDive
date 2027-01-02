@@ -155,6 +155,35 @@ def test_matching_outcome_counts_cannot_mask_a_failed_trial(bench, samples, monk
         assert group["completed_pairs"] == 0 and group["median_delta_ms"] is None
 
 
+@pytest.mark.parametrize("failed", [False, True])
+def test_cli_restores_only_its_own_environment(bench, monkeypatch, failed):
+    class Environment(dict):
+        def clear(self):
+            # Rebuilding the entire process environment loses inherited empty
+            # values in Windows subprocesses, even when the Python dict matches.
+            pytest.fail("the benchmark must not clear unrelated environment entries")
+
+    env = Environment(HOME="original", UNRELATED="")
+    monkeypatch.setattr(bench.os, "environ", env)
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), "--json"])
+
+    async def run(*args):
+        assert env["HOME"] == env["USERPROFILE"] != "original"
+        assert Path(env["HOME"]).is_dir()
+        assert env["UNRELATED"] == ""
+        if failed:
+            raise RuntimeError("fixture failed")
+        return {"ok": True}
+
+    monkeypatch.setattr(bench, "benchmark", run)
+    if failed:
+        with pytest.raises(RuntimeError, match="fixture failed"):
+            bench.main()
+    else:
+        assert bench.main() == 0
+    assert env == {"HOME": "original", "UNRELATED": ""}
+
+
 def test_cli_json_reports_all_attempts_including_false_positives_and_cancellation(bench, capsys, monkeypatch):
     monkeypatch.setattr(sys, "argv", [str(SCRIPT), "--pairs", "1", "--check-ms", "2", "--prefill-ms", "3", "--json"])
     assert bench.main() == 0
