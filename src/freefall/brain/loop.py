@@ -3796,6 +3796,7 @@ class Brain:
         self._last_early_checked_turn = 0
         if track_state_history:
             initial_frame = self.ring.newest() or first
+            last_jpeg = initial_frame.jpeg
             self._state_history = [
                 (
                     self._thumb_bytes(initial_frame),
@@ -4142,17 +4143,26 @@ class Brain:
             app_after = None
             thumb_after = None
             if track_state_history:
-                table_after = (
-                    await self._wait_elements(frame_after, 0.2)
-                    if can_auto_extend and frame_after is not None and turn >= self._turn_budget
-                    else None
-                )
+                table_after = None
+                if can_auto_extend and frame_after is not None and turn >= self._turn_budget:
+                    # Do not retain the previous capture across the metadata wait.
+                    last_jpeg = None
+                    table_after = await self._wait_elements(frame_after, 0.2)
                 if self.killswitch.stopped:
                     result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
                     break
                 elem_after = self._element_signature(frame_after, table=table_after)
                 app_after = self._app_window_signature(frame_after)
-                thumb_after = self._thumb_bytes(frame_after)
+                if (
+                    frame_after is not None
+                    and type(frame_after.jpeg) is bytes
+                    and type(last_jpeg) is bytes
+                    and frame_after.jpeg == last_jpeg
+                ):
+                    thumb_after = self._state_history[-1][0]
+                last_jpeg = frame_after.jpeg if frame_after is not None else None
+                if thumb_after is None:
+                    thumb_after = self._thumb_bytes(frame_after)
             if early_osc_enabled and turn < self._turn_budget and self._turn_mutated:
                 if self._task_done_count > task_done_before:
                     self._oscillation_streak = 0

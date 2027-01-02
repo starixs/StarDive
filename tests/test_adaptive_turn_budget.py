@@ -330,6 +330,35 @@ def test_ab_oscillation_returning_to_earlier_screen_state_blocks_extension():
     assert _clicks(backend) == 4
 
 
+@pytest.mark.parametrize("fail_first", [False, True])
+def test_consecutive_heartbeat_frames_reuse_only_successful_thumbnails(monkeypatch, fail_first):
+    from freefall.brain import Brain
+
+    first, other = _jpeg(page=0), _jpeg(page=1)
+    calls = []
+    original = Brain._thumb_bytes
+
+    def decode(brain, frame):
+        calls.append(frame.jpeg)
+        if fail_first and len(calls) == 1:
+            return None
+        return original(brain, frame)
+
+    monkeypatch.setattr(Brain, "_thumb_bytes", decode)
+    pages = [first, first, other, first]
+    result, _, backend, _ = _run_with_frames(
+        ["wait 1\n"] * len(pages),
+        after_action=lambda _b, tick: first if tick == 0 else None,
+        during_plan=lambda brain, n: _push(brain, bytes(bytearray(pages[n - 1]))),
+        max_turns=len(pages),
+        max_turns_hard=len(pages) + 1,
+        early_done_threshold=None,
+    )
+    assert result.turns == len(pages) and result.stop_detail == "no_action"
+    assert not backend.posted
+    assert calls == [first] * (1 + int(fail_first)) + [other, first]
+
+
 def test_wait_only_turn_at_soft_limit_does_not_extend():
     script = ["click 200 200\n", "wait 10\n", "click 300 200\n"]
     result, _, backend, _ = _run_with_frames(
