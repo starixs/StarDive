@@ -314,15 +314,19 @@ public enum UpdateCheck {
     // MARK: - When to check and when to install
 
     public enum Trigger: Equatable, Sendable {
-        case user  // "Check for Updates..."
-        case daily  // Settings > Startup, off by default
+        case user    // "Check for Updates..."
+        case launch  // Automatic check on app open
+        case daily   // Periodic 24-hour background check while running
     }
 
-    /// Whether the daily check should ask GitHub now. Off (the default):
-    /// never. On: at most once a day. A user click always checks.
+    /// Whether an update check should run now.
+    /// - `.user`: always checks.
+    /// - `.launch`: checks once on each app open whenever auto-check is enabled.
+    /// - `.daily`: checks at most once every 24 hours while the app stays open.
     public static func shouldCheck(_ trigger: Trigger, dailyOptIn: Bool, lastCheck: Date?, now: Date = Date()) -> Bool {
         switch trigger {
         case .user: return true
+        case .launch: return dailyOptIn
         case .daily:
             guard dailyOptIn else { return false }
             guard let last = lastCheck else { return true }
@@ -330,11 +334,11 @@ public enum UpdateCheck {
         }
     }
 
-    /// What the app does with a check's answer. The daily check only tells
-    /// the user; it never downloads on its own.
+    /// What the app does with a check's answer. Automatic checks prompt the user
+    /// before downloading and never download on their own.
     public enum Next: Equatable, Sendable {
         case askToDownload
-        case notifyOnly
+        case promptUpdate
         case tellUser(String)
         case stayQuiet
     }
@@ -342,7 +346,7 @@ public enum UpdateCheck {
     public static func next(after outcome: Outcome, trigger: Trigger) -> Next {
         switch (outcome, trigger) {
         case (.available, .user): return .askToDownload
-        case (.available, .daily): return .notifyOnly
+        case (.available, .launch), (.available, .daily): return .promptUpdate
         case (.upToDate(let m), .user), (.noBuild(let m), .user), (.failed(let m, _), .user), (.noKey(let m, _), .user):
             return .tellUser(m)
         case (.downloaded, _): return .askToDownload

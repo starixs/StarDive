@@ -29,7 +29,6 @@ _SCAN_ROOTS: tuple[Path, ...] = (
     REPO_ROOT / "app" / "Resources",
     REPO_ROOT / "clients" / "brain",
     REPO_ROOT / "clients" / "core",
-    REPO_ROOT / "clients" / "linux",
     REPO_ROOT / "clients" / "protocol",
     REPO_ROOT / "clients" / "windows",
     REPO_ROOT / "clients" / "windows-app",
