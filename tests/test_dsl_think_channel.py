@@ -162,6 +162,16 @@ def test_plain_reply_blocks_think_leak_and_preserves_reply_lists() -> None:
     assert plain_reply(xml_md) == xml_md
     assert plain_reply("Think about how photosynthesis works.") == "Think about how photosynthesis works."
 
+    # Regression (Round 2 P0-1 / P1-1):
+    # - Multi-paragraph Markdown blank lines MUST be preserved intact.
+    # - Mixed prose + think + executable DSL action MUST be rejected as "".
+    rich_md = "## 诊断结论\n\n原因如下：\n1. 超时过短\n```python\nretry = 3\n```"
+    assert plain_reply(rich_md) == rich_md
+    assert strip_think_lines("Paragraph 1\n\nParagraph 2") == "Paragraph 1\n\nParagraph 2"
+    assert plain_reply("结果如下：\nthink 点这里\nclick 500 500") == ""
+    assert plain_reply("好的\nthink 核对\nopen Safari") == ""
+    assert plain_reply("结果如下：\nthink 点1 click 500 500") == ""
+
     # Regression (#1081 review): reply lists & prose labels must NEVER be swallowed,
     # while trailing internal `think` lines after a reply ARE stripped!
     assert (
@@ -243,6 +253,12 @@ def test_extract_multiline_terminal_text_preserves_reply_lists_and_strips_traili
     evs_dd = p_dd.feed(raw_dup_done) + p_dd.finish()
     cmd_dd = next(e.command for e in evs_dd if e.kind == "ready" and e.command is not None)
     assert extract_multiline_terminal_text(raw_dup_done, cmd_dd) == "OK\n- details"
+
+    # Regression (Round 2 P2-1): inline <think> followed by code fence must toggle scan_in_fence cleanly.
+    raw_fence_after_think = "<think>ok</think> ```\ndone inside fence\n```\ndone real\n- line 2\n"
+    cmd_real = parse_dsl_line("done real")
+    assert cmd_real is not None
+    assert extract_multiline_terminal_text(raw_fence_after_think, cmd_real) == "real\n- line 2"
 
 
 def test_think_parser_overhead_is_sub_millisecond() -> None:
@@ -353,9 +369,11 @@ def test_think_layer_handles_xml_think_tags_multiline_and_no_streaming_leak() ->
     ready4 = [e.command for e in evs4 if e.kind == "ready" and e.command is not None]
     assert len(ready4) == 1 and ready4[0].verb == "click" and ready4[0].args == {"x": 500, "y": 500}
 
-    # Inline <think> immediately preceding a code fence must not invert fence state (P2-3)
+    # Inline <think> immediately preceding a code fence (with or without language) must not invert fence state (P2-3)
     fenced = "<think>核对中</think> ```python\nprint(1)\n```\n普通说明"
     assert strip_think_lines(fenced) == "```python\nprint(1)\n```\n普通说明"
+    fenced_bare = "<think>核对中</think> ```\nprint(1)\n```\n普通说明"
+    assert strip_think_lines(fenced_bare) == "```\nprint(1)\n```\n普通说明"
 
 
 def test_think_layer_embedded_actions_and_english_tc_negation_guards() -> None:

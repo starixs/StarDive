@@ -9598,12 +9598,12 @@ class QwenDirectLiveAgent:
                         or bool(voice_goal)
                         or bool(local_transcript)
                         or bool(
-                            step_native_turn is not None
-                            and (step_native_turn.transcript or step_native_turn.transcript_partial or "").strip()
+                            (active_nv := (step_native_turn or (turn_native_ref if index == 0 else None))) is not None
+                            and (active_nv.transcript or active_nv.transcript_partial or "").strip()
                         )
                         or index > 0
                         or (
-                            bool(step_pcm or step_native_turn is not None)
+                            bool(step_pcm or step_native_turn is not None or (index == 0 and turn_native_ref is not None))
                             and (
                                 bool(parser.thoughts)
                                 or "<tool_call" in raw_text.lower()

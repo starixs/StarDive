@@ -393,9 +393,22 @@ def _command_parts(raw: str) -> tuple[str, str, str]:
 _MD_HEADING_RE = re.compile(r"^#{1,6}\s+\S")
 _FENCE_LANG_RE = re.compile(r"^```[A-Za-z0-9_.+-]{0,24}$")
 _THINK_LINE_RE = re.compile(r"^(?:think(?:\s*[:：]\s*|\s+|$)|THINK\s*[:：]\s*)(.*)$")
-_XML_THINK_INLINE_RE = re.compile(r"^\s*`?\s*<think>(.*?)</think>\s*(.*?)\s*`?\s*$", re.I)
-_XML_THINK_OPEN_RE = re.compile(r"^\s*`?\s*<think>(.*)$", re.I)
-_XML_THINK_CLOSE_RE = re.compile(r"^(.*?)</think>\s*(.*?)\s*`?\s*$", re.I)
+_XML_THINK_INLINE_RE = re.compile(r"^\s*<think>(.*?)</think>\s*(.*?)\s*$", re.I)
+_XML_THINK_OPEN_RE = re.compile(r"^\s*<think>(.*)$", re.I)
+_XML_THINK_CLOSE_RE = re.compile(r"^(.*?)</think>\s*(.*?)\s*$", re.I)
+
+
+def _unwrap_single_backtick_line(line: str) -> str:
+    """Strip one balanced single-backtick wrapper around a line without touching ``` code fences."""
+    s = line.strip()
+    if len(s) >= 2 and s.startswith("`") and not s.startswith("```") and s.endswith("`") and not s.endswith("```"):
+        return s[1:-1].strip()
+    return line
+
+
+def _clean_think_xml_tail(tail: str) -> str:
+    t = tail.strip()
+    return "" if t == "`" else t
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _THINK_PREFIX_BAD_END_RE = re.compile(r"[:：\"'「『“”’]\s*$")
 _THINK_NEGATION_RE = re.compile(
@@ -532,24 +545,29 @@ def strip_think_lines(text: str, *, leading_only: bool = False) -> str:
             cm = _XML_THINK_CLOSE_RE.match(line)
             if cm:
                 in_think_tag = False
-                tail = cm.group(2).strip()
+                tail = _clean_think_xml_tail(cm.group(2))
                 if not tail:
                     continue
                 line = tail
                 stripped = line.strip()
             else:
                 continue
-        while im := _XML_THINK_INLINE_RE.match(line):
-            tail = im.group(2).strip()
+        probe = _unwrap_single_backtick_line(line)
+        matched_inline = False
+        while im := _XML_THINK_INLINE_RE.match(probe):
+            matched_inline = True
+            tail = _clean_think_xml_tail(im.group(2))
             if not tail:
+                probe = ""
                 line = ""
                 stripped = ""
                 break
+            probe = tail
             line = tail
             stripped = line.strip()
-        if not stripped and not line:
+        if matched_inline and not line:
             continue
-        if _XML_THINK_OPEN_RE.match(line):
+        if _XML_THINK_OPEN_RE.match(probe):
             in_think_tag = True
             continue
         if stripped.startswith("```"):
@@ -584,8 +602,13 @@ def plain_reply(text: str) -> str:
         if st.startswith("```"):
             in_fence_trim = not in_fence_trim
             continue
-        if not in_fence_trim and st and not ln[:1].isspace() and parse_think_line(st)[0]:
-            if _remaining_lines_are_non_prose_tail(cleaned_lines[idx + 1 :]):
+        if not in_fence_trim and st and not ln[:1].isspace():
+            is_th, th_body = parse_think_line(st)
+            if (
+                is_th
+                and _split_embedded_think_action(th_body)[1] is None
+                and _remaining_lines_are_non_prose_tail(cleaned_lines[idx + 1 :], allow_actions=False)
+            ):
                 trim_at = idx
                 break
     if trim_at is not None:
@@ -608,8 +631,8 @@ def plain_reply(text: str) -> str:
                     and any(
                         _command_parts(fl)[0] in VERBS
                         or parse_think_line(fl)[0]
-                        or _XML_THINK_INLINE_RE.match(fl)
-                        or _XML_THINK_OPEN_RE.match(fl)
+                        or _XML_THINK_INLINE_RE.match(_unwrap_single_backtick_line(fl))
+                        or _XML_THINK_OPEN_RE.match(_unwrap_single_backtick_line(fl))
                         for fl in fence_lines
                     )
                 ):
@@ -638,14 +661,17 @@ def plain_reply(text: str) -> str:
             continue
         if _command_parts(raw)[0] in VERBS:
             return ""
+        is_th_line, th_body = parse_think_line(raw)
+        if is_th_line and _split_embedded_think_action(th_body)[1] is not None:
+            return ""
         has_prose_line = True
     if in_fence or not has_prose_line:
         return ""
     return cleaned
 
 
-def _remaining_lines_are_non_prose_tail(lines: list[str]) -> bool:
-    """Return True when every remaining non-blank line is an internal think block or executable DSL action."""
+def _remaining_lines_are_non_prose_tail(lines: list[str], *, allow_actions: bool = True) -> bool:
+    """Return True when every remaining non-blank line is an internal think block (or DSL action if allowed)."""
     in_think = False
     for line in lines:
         stripped = line.strip()
@@ -655,33 +681,42 @@ def _remaining_lines_are_non_prose_tail(lines: list[str]) -> bool:
             cm = _XML_THINK_CLOSE_RE.match(line)
             if cm:
                 in_think = False
-                tail = cm.group(2).strip()
+                tail = _clean_think_xml_tail(cm.group(2))
                 if not tail:
                     continue
                 stripped = tail
                 line = tail
             else:
                 continue
-        while im := _XML_THINK_INLINE_RE.match(line):
-            tail = im.group(2).strip()
+        probe = _unwrap_single_backtick_line(line)
+        matched_inline = False
+        while im := _XML_THINK_INLINE_RE.match(probe):
+            matched_inline = True
+            tail = _clean_think_xml_tail(im.group(2))
             if not tail:
+                probe = ""
                 line = ""
                 stripped = ""
                 break
+            probe = tail
             stripped = tail
             line = tail
-        if not stripped:
+        if matched_inline and not stripped:
             continue
-        if _XML_THINK_OPEN_RE.match(line):
+        if _XML_THINK_OPEN_RE.match(probe):
             in_think = True
             continue
-        if parse_think_line(stripped)[0]:
+        is_th, th_body = parse_think_line(stripped)
+        if is_th:
+            if not allow_actions and _split_embedded_think_action(th_body)[1] is not None:
+                return False
             continue
-        first_tok = stripped.split(None, 1)[0].lower()
-        if first_tok in VERBS and first_tok not in ("done", "answer"):
-            parsed = parse_dsl_line(line)
-            if parsed is not None and parsed.verb not in ("done", "answer"):
-                continue
+        if allow_actions:
+            first_tok = stripped.split(None, 1)[0].lower()
+            if first_tok in VERBS and first_tok not in ("done", "answer"):
+                parsed = parse_dsl_line(line)
+                if parsed is not None and parsed.verb not in ("done", "answer"):
+                    continue
         return False
     return True
 
@@ -718,15 +753,20 @@ def extract_multiline_terminal_text(raw_text: str, cmd: ActionCommand) -> str:
             if not cm:
                 continue
             scan_in_think = False
-            candidate = cm.group(2).strip()
+            candidate = _clean_think_xml_tail(cm.group(2))
             if not candidate:
                 continue
-        while im := _XML_THINK_INLINE_RE.match(candidate):
-            candidate = im.group(2).strip()
+        probe = _unwrap_single_backtick_line(candidate)
+        while im := _XML_THINK_INLINE_RE.match(probe):
+            probe = _clean_think_xml_tail(im.group(2))
+            candidate = probe
         if not candidate:
             continue
-        if _XML_THINK_OPEN_RE.match(candidate):
+        if _XML_THINK_OPEN_RE.match(probe):
             scan_in_think = True
+            continue
+        if candidate.startswith("```"):
+            scan_in_fence = not scan_in_fence
             continue
         if candidate.strip() == target or strip_think_lines(candidate).strip() == target:
             start_idx = idx
@@ -744,7 +784,8 @@ def extract_multiline_terminal_text(raw_text: str, cmd: ActionCommand) -> str:
             tail.append(line)
             continue
         if not in_fence and stripped:
-            if _XML_THINK_INLINE_RE.match(stripped) or _XML_THINK_OPEN_RE.match(stripped):
+            unwrapped = _unwrap_single_backtick_line(stripped)
+            if _XML_THINK_INLINE_RE.match(unwrapped) or _XML_THINK_OPEN_RE.match(unwrapped):
                 break
             if (
                 not line[:1].isspace()
@@ -1218,7 +1259,7 @@ class DSLStreamParser:
                     self.thoughts.append(joined)
                 self._think_tag_buf.clear()
                 self._in_think_tag = False
-                tail = cm.group(2).strip()
+                tail = _clean_think_xml_tail(cm.group(2))
                 if not tail:
                     return events
                 line = tail
@@ -1232,15 +1273,17 @@ class DSLStreamParser:
             self._unclosed_quote = _scan_quote_state(line, self._unclosed_quote)
             return events
 
-        while im := _XML_THINK_INLINE_RE.match(line):
+        probe_line = _unwrap_single_backtick_line(line)
+        while im := _XML_THINK_INLINE_RE.match(probe_line):
             inner = im.group(1).strip()
             if inner:
                 self.thoughts.append(inner)
-            tail = im.group(2).strip()
+            tail = _clean_think_xml_tail(im.group(2))
             if not tail:
                 return events
+            probe_line = tail
             line = tail
-        if om := _XML_THINK_OPEN_RE.match(line):
+        if om := _XML_THINK_OPEN_RE.match(probe_line):
             self._in_think_tag = True
             inner = om.group(1).strip()
             if inner:
