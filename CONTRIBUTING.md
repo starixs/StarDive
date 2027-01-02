@@ -152,13 +152,13 @@ spaces, a fixed-point negative control and the explicit request budget.
 
 Implement `decide/base.py`'s `Decider` protocol in `decide/<name>.py` with `create(spec_rest, config)`, register it in `decide/__init__.py`, and test it with a mocked transport.
 
-## Windows and Linux clients
+## Windows client
 
-The Windows and Linux clients are Rust, in `clients/` (shared core plus one
-crate per OS); every test runs on any OS with fake backends:
+The Windows client is Rust, in `clients/` (shared core plus Windows backend);
+every test runs on any OS with fake backends:
 `make test-clients`. The wire protocol is `protocol/freefall-protocol.v1.json`;
-change it first, then the brain and the clients (`make test-protocol`). Layout,
-technology choice and the first tasks per OS: `clients/MONOREPO.md`.
+change it first, then the brain and the clients (`make test-protocol`). Layout
+and technology choice: `clients/MONOREPO.md`.
 
 ## Style
 

@@ -28,7 +28,6 @@ def make(dist: Path, names: list[str], sums: dict[str, str] | None = None) -> Pa
 
 RELEASE = [
     "StarDive-macOS.dmg",
-    "StarDive-linux-x86_64.AppImage",
     "StarDive-windows-x64.msi",
     "stardive-sbom.spdx.json",
 ]
