@@ -317,9 +317,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if updates?.focusActiveAlert() == true { return false }
             if updates?.returnFromReleaseNotes() == true { return false }
             if updates?.hasActiveOrPendingAlert == true { return false }
-            // AppKit may finish activation *after* this callback. Yield only
-            // while we still own focus. Never pull it back from a third app.
+            island.invite()
+            // AppKit may finish activation *after* this callback. Surface any
+            // deferred update prompt before deciding whether to yield focus so
+            // a queued update alert is never raced by previous.activate().
             DispatchQueue.main.async { [weak self] in
+                self?.updates?.islandOpened()
                 guard sender.isActive, NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid(),
                       let previous = self?.previousApplication, previous.processIdentifier != getpid(),
                       !previous.isTerminated, sender.modalWindow == nil,
@@ -327,10 +330,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                       self?.updates?.hasPendingNotesReturn != true else { return }
                 sender.yieldActivation(to: previous)
                 previous.activate()
-            }
-            island.invite()
-            DispatchQueue.main.async { [weak self] in
-                self?.updates?.islandOpened()
             }
         }
         return false

@@ -100,6 +100,7 @@ struct TrayStore(Mutex<TrayState>);
 struct UpdatePromptState {
     payload: Option<Value>,
     creating: bool,
+    closing: bool,
 }
 
 #[derive(Default)]
@@ -2568,18 +2569,60 @@ fn update_prompt_title_for_state(state: Option<&Value>) -> &'static str {
     }
 }
 
+fn update_prompt_payload_seq(payload: Option<&Value>) -> u64 {
+    payload
+        .and_then(|v| v.get("seq"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+}
+
 fn try_close_update_prompt_store(state: &mut UpdatePromptState) -> Option<u64> {
     if is_update_prompt_locked(state.payload.as_ref()) {
         return None;
     }
-    let closed_seq = state
-        .payload
-        .as_ref()
-        .and_then(|v| v.get("seq"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    let closed_seq = update_prompt_payload_seq(state.payload.as_ref());
     state.payload = None;
+    state.closing = true;
     Some(closed_seq)
+}
+
+fn close_update_prompt_store(
+    state: &mut UpdatePromptState,
+    max_seq: Option<u64>,
+    has_window: bool,
+) -> bool {
+    let current_seq = update_prompt_payload_seq(state.payload.as_ref());
+    if let Some(limit) = max_seq
+        && current_seq > limit
+    {
+        return false;
+    }
+    state.payload = None;
+    if has_window {
+        state.closing = true;
+    }
+    true
+}
+
+fn on_update_prompt_destroyed(state: &mut UpdatePromptState) -> Option<u64> {
+    state.closing = false;
+    let residual = state.payload.take()?;
+    Some(update_prompt_payload_seq(Some(&residual)))
+}
+
+fn try_sync_update_prompt_store(
+    state: &mut UpdatePromptState,
+    next: Value,
+    has_window: bool,
+) -> bool {
+    if state.closing {
+        return false;
+    }
+    if has_window || (state.creating && state.payload.is_some()) {
+        state.payload = Some(next);
+        return true;
+    }
+    false
 }
 
 struct UpdatePromptCreatingGuard {
@@ -2594,11 +2637,7 @@ impl Drop for UpdatePromptCreatingGuard {
     }
 }
 
-#[tauri::command]
-fn update_prompt_busy(app: AppHandle, window: WebviewWindow) -> Result<bool, String> {
-    if window.label() != "main" {
-        return Err("拒绝请求".into());
-    }
+fn is_update_prompt_busy_now(app: &AppHandle) -> bool {
     let running = app
         .state::<Running>()
         .0
@@ -2612,7 +2651,15 @@ fn update_prompt_busy(app: AppHandle, window: WebviewWindow) -> Result<bool, Str
         .lock()
         .map(|t| t.busy)
         .unwrap_or(false);
-    Ok(is_update_prompt_busy(running, task_exec, tray_busy))
+    is_update_prompt_busy(running, task_exec, tray_busy)
+}
+
+#[tauri::command]
+fn update_prompt_busy(app: AppHandle, window: WebviewWindow) -> Result<bool, String> {
+    if window.label() != "main" {
+        return Err("拒绝请求".into());
+    }
+    Ok(is_update_prompt_busy_now(&app))
 }
 
 #[tauri::command]
@@ -2623,16 +2670,32 @@ async fn show_update_prompt(app: AppHandle, window: WebviewWindow, state: Value)
     if !can_open_update_prompt_window(is_shutting_down()) {
         return Ok(json!({ "shown": false }));
     }
+    let stage = state.get("stage").and_then(Value::as_str).unwrap_or("");
+    if matches!(stage, "offer" | "ready") && is_update_prompt_busy_now(&app) {
+        return Ok(json!({ "shown": false }));
+    }
     let title = update_prompt_title_for_state(Some(&state));
+    let incoming_seq = update_prompt_payload_seq(Some(&state));
     let existing = {
+        let win = app.get_webview_window("update");
         let store = app.state::<UpdatePromptStore>();
         let mut guard = store.0.lock().map_err(|_| "更新弹窗状态异常")?;
-        guard.payload = Some(state.clone());
-        if let Some(win) = app.get_webview_window("update") {
+        if guard.closing {
+            if win.is_some() {
+                // Previous window is mid-teardown (between CloseRequested/destroy and WM_DESTROY).
+                // Refuse to reuse the dying window so caller retries cleanly once Destroyed fires.
+                return Ok(json!({ "shown": false }));
+            }
+            guard.closing = false;
+        }
+        if let Some(win) = win {
+            guard.payload = Some(state.clone());
             Some(win)
         } else if guard.creating {
+            guard.payload = Some(state.clone());
             return Ok(json!({ "shown": true }));
         } else {
+            guard.payload = Some(state.clone());
             guard.creating = true;
             None
         }
@@ -2641,7 +2704,14 @@ async fn show_update_prompt(app: AppHandle, window: WebviewWindow, state: Value)
         let _ = win.set_title(title);
         let _ = app.emit_to("update", "update-prompt-sync", state);
         let _ = win.unminimize();
-        let _ = win.show();
+        if win.show().is_err() {
+            if let Ok(mut guard) = app.state::<UpdatePromptStore>().0.lock()
+                && update_prompt_payload_seq(guard.payload.as_ref()) == incoming_seq
+            {
+                guard.payload = None;
+            }
+            return Ok(json!({ "shown": false }));
+        }
         let _ = win.set_focus();
         return Ok(json!({ "shown": true }));
     }
@@ -2680,9 +2750,16 @@ async fn show_update_prompt(app: AppHandle, window: WebviewWindow, state: Value)
         .0
         .lock()
         .ok()
-        .and_then(|g| g.payload.clone());
+        .and_then(|g| if g.closing { None } else { g.payload.clone() });
     if is_shutting_down() || latest_payload.is_none() {
-        let _ = win.destroy();
+        if let Ok(mut guard) = app.state::<UpdatePromptStore>().0.lock() {
+            guard.closing = true;
+        }
+        if win.destroy().is_err()
+            && let Ok(mut guard) = app.state::<UpdatePromptStore>().0.lock()
+        {
+            guard.closing = false;
+        }
         return Ok(json!({ "shown": false }));
     }
     if let Some(latest) = latest_payload {
@@ -2698,29 +2775,44 @@ fn sync_update_prompt(app: AppHandle, window: WebviewWindow, state: Value) -> Re
         return Err("拒绝请求".into());
     }
     let title = update_prompt_title_for_state(Some(&state));
+    let win = app.get_webview_window("update");
     {
         let store = app.state::<UpdatePromptStore>();
         let mut guard = store.0.lock().map_err(|_| "更新弹窗状态异常")?;
-        guard.payload = Some(state.clone());
+        if !try_sync_update_prompt_store(&mut guard, state.clone(), win.is_some()) {
+            return Ok(false);
+        }
     }
-    if let Some(win) = app.get_webview_window("update") {
+    if let Some(win) = win {
         let _ = win.set_title(title);
         let _ = app.emit_to("update", "update-prompt-sync", state);
-        return Ok(true);
     }
-    Ok(false)
+    Ok(true)
 }
 
 #[tauri::command]
-fn close_update_prompt(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
+fn close_update_prompt(
+    app: AppHandle,
+    window: WebviewWindow,
+    max_seq: Option<u64>,
+) -> Result<(), String> {
     if window.label() != "main" {
         return Err("拒绝请求".into());
     }
-    if let Ok(mut guard) = app.state::<UpdatePromptStore>().0.lock() {
-        guard.payload = None;
-    }
-    if let Some(win) = app.get_webview_window("update") {
-        let _ = win.destroy();
+    let win_to_destroy = {
+        let win = app.get_webview_window("update");
+        let store = app.state::<UpdatePromptStore>();
+        let mut guard = store.0.lock().map_err(|_| "更新弹窗状态异常")?;
+        if !close_update_prompt_store(&mut guard, max_seq, win.is_some()) {
+            return Ok(());
+        }
+        win
+    };
+    if let Some(win) = win_to_destroy
+        && win.destroy().is_err()
+        && let Ok(mut guard) = app.state::<UpdatePromptStore>().0.lock()
+    {
+        guard.closing = false;
     }
     Ok(())
 }
@@ -3261,6 +3353,23 @@ fn main() {
                     _ => {}
                 }
             }
+            if let tauri::WindowEvent::Destroyed = event
+                && window.label() == "update"
+            {
+                let residual_seq = window
+                    .app_handle()
+                    .state::<UpdatePromptStore>()
+                    .0
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| on_update_prompt_destroyed(&mut guard));
+                if let Some(seq) = residual_seq {
+                    let _ = window
+                        .app_handle()
+                        .emit_to("main", "update-prompt-closed", json!({ "seq": seq }));
+                }
+                return;
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == "update" {
                     let closed_seq = window
@@ -3628,16 +3737,52 @@ mod shell_tests {
             "StarDive Update"
         );
 
-        // Single-lock CloseRequested state transition: locked stages preserve payload; unlocked stages clear and return seq.
+        // Single-lock CloseRequested / Destroyed / sequenced close / sync state transitions.
         let mut store = UpdatePromptState {
             payload: Some(json!({"seq": 7, "stage": "applying"})),
             creating: false,
+            closing: false,
         };
         assert_eq!(try_close_update_prompt_store(&mut store), None);
         assert!(store.payload.is_some());
+        assert!(!store.closing);
+
         store.payload = Some(json!({"seq": 8, "stage": "downloading"}));
         assert_eq!(try_close_update_prompt_store(&mut store), Some(8));
         assert!(store.payload.is_none());
+        assert!(store.closing);
+        // While closing, sync must refuse to resurrect payload; Destroyed clears closing without duplicate seq.
+        assert!(!try_sync_update_prompt_store(&mut store, json!({"seq": 9, "stage": "downloading"}), true));
+        assert!(store.payload.is_none());
+        assert_eq!(on_update_prompt_destroyed(&mut store), None);
+        assert!(!store.closing);
+
+        // Stale close_update_prompt(max_seq) must not clear a newer window; matching max_seq closes & marks closing.
+        store.payload = Some(json!({"seq": 12, "stage": "ready"}));
+        assert!(!close_update_prompt_store(&mut store, Some(10), true));
+        assert!(store.payload.is_some());
+        assert!(!store.closing);
+        assert!(close_update_prompt_store(&mut store, Some(12), true));
+        assert!(store.payload.is_none());
+        assert!(store.closing);
+        assert_eq!(on_update_prompt_destroyed(&mut store), None);
+        assert!(!store.closing);
+
+        // Unexpected Destroyed while payload is still present emits residual seq so main never wedges.
+        store.payload = Some(json!({"seq": 15, "stage": "ready"}));
+        assert_eq!(on_update_prompt_destroyed(&mut store), Some(15));
+        assert!(store.payload.is_none());
+        assert!(!store.closing);
+
+        // Sync while creating with cleared payload (aborted build) must not resurrect payload; active creating sync succeeds.
+        store.creating = true;
+        store.payload = None;
+        assert!(!try_sync_update_prompt_store(&mut store, json!({"seq": 16, "stage": "downloading"}), false));
+        assert!(store.payload.is_none());
+        store.payload = Some(json!({"seq": 16, "stage": "offer"}));
+        assert!(try_sync_update_prompt_store(&mut store, json!({"seq": 17, "stage": "downloading"}), false));
+        assert_eq!(update_prompt_payload_seq(store.payload.as_ref()), 17);
+        store.creating = false;
 
         // Standalone update window is created on demand (not pre-allocated in tauri.conf.json)
         // and scoped to its own minimal event capability.

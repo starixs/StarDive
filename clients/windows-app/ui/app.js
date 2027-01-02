@@ -2340,7 +2340,9 @@ function settings(){
   let updateBusy=false, pendingInstaller=null, downloadedInstaller=null, updateNotesUrl=null;
   let latestUpdateOffer=null, dismissedUpdatePromptVersion=null, updateNoteShowsOffer=false;
   let modalUpdateOffer=null, modalUpdateStage="offer", modalBackgroundDownloading=false;
-  let updatePromptOpen=false, updatePromptOpening=false, updatePromptSeq=0, updatePromptWindowSeq=0;
+  let updatePromptOpen=false, updatePromptOpening=false, updatePromptSeq=0;
+  let updatePromptOpenSeq=0, updatePromptLastSeq=0, updatePromptClosedSeq=0, modalUpdateActionSeq=0;
+  let updatePromptClosePromise=Promise.resolve();
   let modalUpdateProgress=null, modalUpdateStatus="", hasAttemptedLaunchUpdateCheck=false, pendingReadyPrompt=false;
   const LAUNCH_UPDATE_DELAY_MS=2500;
   function currentAppVersionClean(){
@@ -2405,8 +2407,9 @@ function settings(){
     modalUpdateStage=stage;
     if(statusText!==undefined)modalUpdateStatus=statusText;
     if(progress!==undefined)modalUpdateProgress=progress;
-    if(!updatePromptOpen)return Promise.resolve(false);
+    if(!updatePromptOpen&&!updatePromptOpening)return Promise.resolve(false);
     const state=buildUpdatePromptState(offer,stage,{statusText:modalUpdateStatus,progress:modalUpdateProgress});
+    if(state.seq>updatePromptLastSeq)updatePromptLastSeq=state.seq;
     return Promise.resolve(invoke("sync_update_prompt",{state})).then(ok=>ok===true).catch(()=>false);
   }
   function syncUpdatePromptLanguage(){
@@ -2421,39 +2424,85 @@ function settings(){
   }
   async function openUpdatePromptWindow(offer,stage="offer",{statusText="",progress=null}={}){
     if(!offer||updatePromptOpening)return false;
-    if(stage==="offer"&&(!p.dailyUpdates||isUpdatePromptBlockedByModal()||updateBusy||downloadedInstaller||(await isUpdatePromptBusy())))return false;
-    if(stage==="ready"&&(isUpdatePromptBlockedByModal()||updateBusy||(await isUpdatePromptBusy())))return false;
     updatePromptOpening=true;
-    const resolvedStatus=statusText||defaultStatusForStage(offer,stage);
-    const resolvedProgress=progress||(stage==="ready"?{percent:100,text:"100%"}:null);
-    const state=buildUpdatePromptState(offer,stage,{statusText:resolvedStatus,progress:resolvedProgress});
-    let shown=false;
+    const prev={
+      offer:modalUpdateOffer,
+      stage:modalUpdateStage,
+      status:modalUpdateStatus,
+      progress:modalUpdateProgress,
+      bg:modalBackgroundDownloading,
+      openSeq:updatePromptOpenSeq,
+      lastSeq:updatePromptLastSeq,
+    };
+    let openSeq=0;
     try{
-      const res=await Promise.resolve(invoke("show_update_prompt",{state})).catch(()=>null);
-      shown=res===true||res?.shown===true;
-      if(!shown)return false;
-      const aborted=(stage==="offer"&&(!p.dailyUpdates||isUpdatePromptBlockedByModal()||updateBusy||downloadedInstaller||(await isUpdatePromptBusy())))
-        ||(stage==="ready"&&(isUpdatePromptBlockedByModal()||updateBusy||(await isUpdatePromptBusy())));
-      if(aborted){
-        Promise.resolve(invoke("close_update_prompt")).catch(()=>{});
-        return false;
-      }
+      // Chain behind any in-flight close_update_prompt so an older close never races a newer show.
+      await updatePromptClosePromise;
+      if(stage==="offer"&&(!p.dailyUpdates||isUpdatePromptBlockedByModal()||updateBusy||downloadedInstaller||(await isUpdatePromptBusy())))return false;
+      if(stage==="ready"&&(isUpdatePromptBlockedByModal()||updateBusy||(await isUpdatePromptBusy())))return false;
+      const resolvedStatus=statusText||defaultStatusForStage(offer,stage);
+      const resolvedProgress=progress||(stage==="ready"?{percent:100,text:"100%"}:null);
+      const state=buildUpdatePromptState(offer,stage,{statusText:resolvedStatus,progress:resolvedProgress});
+      openSeq=state.seq;
+      // Populate modal state BEFORE show_update_prompt so fast user interactions while
+      // show_update_prompt resolves see the real offer, kind, stage, and window seq.
       modalUpdateOffer=offer;
       modalUpdateStage=stage;
       modalUpdateStatus=resolvedStatus;
       modalUpdateProgress=resolvedProgress;
       modalBackgroundDownloading=false;
+      updatePromptOpenSeq=openSeq;
+      updatePromptLastSeq=openSeq;
+      const res=await Promise.resolve(invoke("show_update_prompt",{state})).catch(()=>null);
+      const shown=res===true||res?.shown===true;
+      if(!shown){
+        if(updatePromptOpenSeq===openSeq&&updatePromptLastSeq===openSeq&&updatePromptClosedSeq<openSeq){
+          modalUpdateOffer=prev.offer;
+          modalUpdateStage=prev.stage;
+          modalUpdateStatus=prev.status;
+          modalUpdateProgress=prev.progress;
+          modalBackgroundDownloading=prev.bg;
+          updatePromptOpenSeq=prev.openSeq;
+          updatePromptLastSeq=prev.lastSeq;
+        }
+        return false;
+      }
+      // If the user closed/dismissed this window while show_update_prompt was resolving, do not wedge updatePromptOpen.
+      if(updatePromptClosedSeq>=openSeq)return false;
+      // If the user already clicked "Update now" while show_update_prompt was resolving
+      // (even while suspended inside await isUpdateInstallBusy() before stage changes),
+      // keep the window open instead of treating updateBusy as an external abort.
+      const modalStateChanged=modalUpdateStage!==stage||modalUpdateStatus!==resolvedStatus||updatePromptLastSeq>openSeq;
+      const userActedInFlight=modalUpdateActionSeq===openSeq||modalStateChanged;
+      if(!userActedInFlight){
+        const aborted=(stage==="offer"&&(!p.dailyUpdates||isUpdatePromptBlockedByModal()||updateBusy||downloadedInstaller))
+          ||(stage==="ready"&&(isUpdatePromptBlockedByModal()||updateBusy));
+        if(aborted){
+          updatePromptClosedSeq=Math.max(updatePromptClosedSeq,updatePromptLastSeq);
+          updatePromptClosePromise=Promise.resolve(invoke("close_update_prompt",{maxSeq:updatePromptLastSeq})).catch(()=>{});
+          modalUpdateOffer=prev.offer;
+          modalUpdateStage=prev.stage;
+          modalUpdateStatus=prev.status;
+          modalUpdateProgress=prev.progress;
+          modalBackgroundDownloading=prev.bg;
+          updatePromptOpenSeq=prev.openSeq;
+          updatePromptLastSeq=prev.lastSeq;
+          return false;
+        }
+      }
       updatePromptOpen=true;
-      updatePromptWindowSeq=state.seq;
       pendingReadyPrompt=false;
+      if(modalStateChanged)syncUpdatePromptWindow();
       return true;
     }finally{
       updatePromptOpening=false;
     }
   }
-  function dismissUpdatePrompt({closeWindow=true,markDismissed=true,force=false}={}){
-    if(!updatePromptOpen&&!closeWindow)return;
+  function dismissUpdatePrompt({closeWindow=true,markDismissed=true,force=false,closedSeq=0}={}){
+    if(!updatePromptOpen&&!updatePromptOpening&&!closeWindow)return;
     if(!force&&isUpdatePromptLocked())return;
+    const seq=closedSeq||updatePromptLastSeq||updatePromptOpenSeq;
+    if(seq>updatePromptClosedSeq)updatePromptClosedSeq=seq;
     const fromDownloading=modalUpdateStage==="downloading";
     const canMarkDismissed=modalUpdateStage==="offer"||modalUpdateStage==="ready";
     if(fromDownloading)modalBackgroundDownloading=true;
@@ -2464,7 +2513,11 @@ function settings(){
     updatePromptOpen=false;
     modalUpdateProgress=null;
     modalUpdateStatus="";
-    if(closeWindow)Promise.resolve(invoke("close_update_prompt")).catch(()=>{});
+    if(closeWindow){
+      const maxSeq=updatePromptLastSeq||updatePromptOpenSeq;
+      const closeArgs=maxSeq>0?{maxSeq}:{};
+      updatePromptClosePromise=Promise.resolve(invoke("close_update_prompt",closeArgs)).catch(()=>{});
+    }
   }
   async function canPresentAutoUpdatePrompt(offer){
     if(!p.dailyUpdates||!offer?.version||updateBusy||downloadedInstaller)return false;
@@ -2515,9 +2568,10 @@ function settings(){
       $("updateNote").textContent="正在检查更新…";
       syncUpdateNotesUI("正在检查更新…",true);
     }
+    let attemptedCheck=false;
     try{
+      attemptedCheck=true;
       const r=await request("update_check");
-      try{localStorage.setItem(UPDATE_LAST_CHECK_KEY,String(Date.now()));}catch{}
       if(r.status==="available"&&r.kind==="brain_patch"){
         pendingInstaller=null;
         downloadedInstaller=null;
@@ -2582,6 +2636,7 @@ function settings(){
       if(isSilent&&priorPendingInstaller)pendingInstaller=priorPendingInstaller;
       if(!isSilent){updateNoteShowsOffer=false;$("updateNote").textContent=String(e);syncUpdateNotesUI(String(e),false);}
     }finally{
+      if(attemptedCheck){try{localStorage.setItem(UPDATE_LAST_CHECK_KEY,String(Date.now()));}catch{}}
       updateBusy=false;
       if(!isSilent)$("checkUpdate").disabled=false;
       syncUpdateNotesUI($("startupUpdateNote")?.textContent||"",false);
@@ -2620,6 +2675,10 @@ function settings(){
     if(latestUpdateOffer){
       if(await canPresentAutoUpdatePrompt(latestUpdateOffer)){
         await openUpdatePromptWindow(latestUpdateOffer,"offer");
+        return;
+      }
+      if(dismissedUpdatePromptVersion===latestUpdateOffer.version&&shouldRunDailyUpdateCheck()){
+        runUpdateCheck({trigger:"daily"});
       }
       return;
     }
@@ -2717,7 +2776,7 @@ function settings(){
         const readyOffer={...modalUpdateOffer,version:r.version};
         modalUpdateOffer=readyOffer;
         modalUpdateStage="ready";
-        if(wasBg||!updatePromptOpen){
+        if(wasBg||(!updatePromptOpen&&!updatePromptOpening)){
           postModalAction={offer:readyOffer,stage:"ready",statusText:readyMsg,progress:{percent:100,text:"100%"}};
         }else{
           const synced=await syncUpdatePromptWindow({offer:readyOffer,stage:"ready",statusText:readyMsg,progress:{percent:100,text:"100%"}});
@@ -2737,7 +2796,7 @@ function settings(){
       if(fromModal&&modalUpdateOffer){
         dismissedUpdatePromptVersion=null;
         modalUpdateStage="offer";
-        if(wasBg||!updatePromptOpen){
+        if(wasBg||(!updatePromptOpen&&!updatePromptOpening)){
           postModalAction={offer:modalUpdateOffer,stage:"offer",statusText:msg,progress:null};
         }else{
           const synced=await syncUpdatePromptWindow({stage:"offer",statusText:msg,progress:null});
@@ -2803,6 +2862,7 @@ function settings(){
     if(action==="primary"){
       if(isUpdatePromptLocked()||modalUpdateStage==="downloading")return;
       if(modalUpdateStage==="done"){dismissUpdatePrompt({closeWindow:true,markDismissed:false});return;}
+      modalUpdateActionSeq=updatePromptOpenSeq;
       if(modalUpdateStage==="ready"){installDownloadedUpdate({fromModal:true});return;}
       if(modalUpdateOffer?.kind==="brain_patch"){applyHotfixUpdate({fromModal:true});return;}
       downloadInstallerUpdate({fromModal:true});
@@ -2810,8 +2870,8 @@ function settings(){
   });
   listen("update-prompt-closed",({payload})=>{
     const seq=Number(payload?.seq)||0;
-    if(seq>0&&seq<updatePromptWindowSeq)return;
-    dismissUpdatePrompt({closeWindow:false,markDismissed:true,force:true});
+    if(seq>0&&seq<updatePromptOpenSeq)return;
+    dismissUpdatePrompt({closeWindow:false,markDismissed:true,force:true,closedSeq:seq});
   });
   listen("island-opened",()=>{
     maybeRunIslandOpenUpdateCheck();

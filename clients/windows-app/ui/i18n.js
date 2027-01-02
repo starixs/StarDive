@@ -698,18 +698,10 @@
     return lang;
   }
 
-  function applyElement(el, pref) {
-    if (!el) return "zh-Hans";
-    const lang = resolveLang(pref);
-    applyNode(el, lang);
-    return lang;
-  }
-
   globalThis.StarDiveI18n = {
     ZH_TO_EN,
     resolveLang,
     translateText,
-    applyElement,
     applyDocument,
     t(zh, en, pref) {
       return resolveLang(pref) === "en" ? en : zh;

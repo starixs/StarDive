@@ -255,8 +255,13 @@ final class UpdateController: NSObject {
               !hasActiveOrPendingAlert else { return }
         switch phase {
         case .available(let offer):
-            guard canPresentAutomaticPrompt(for: offer) else { return }
-            askToDownload(offer, automatic: true)
+            if canPresentAutomaticPrompt(for: offer) {
+                askToDownload(offer, automatic: true)
+            } else if dismissedPromptVersion == offer.version,
+                      lastCheck != nil,
+                      UpdateCheck.shouldCheck(.daily, dailyOptIn: state.updateDaily, lastCheck: lastCheck) {
+                check(.daily)
+            }
         case .idle:
             if !hasAttemptedLaunchCheck {
                 guard UpdateCheck.shouldCheck(.launch, dailyOptIn: state.updateDaily, lastCheck: lastCheck) else { return }

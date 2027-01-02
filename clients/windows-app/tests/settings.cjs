@@ -44,7 +44,15 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
     window.__TAURI__={event:{listen(name,fn){window.handlers[name]=fn;if(name==="voice-model-progress")window.modelProgress=fn;}},core:{invoke:async(name,args={})=>{
       const {req}=args||{};
       if(name==="panel"&&args.action==="setup-complete"){window.setupWakes++;return;}
-      if(name==="island_activity")return window.islandActive===true||sessionStorage.getItem("islandActiveFixture")==="1";
+      if(name==="island_activity"){
+        if(window.deferIslandActivity){
+          return new Promise(resolve=>{
+            const waiters=(window.islandActivityWaiters??=[]);
+            waiters.push(resolve);
+          });
+        }
+        return window.islandActive===true||sessionStorage.getItem("islandActiveFixture")==="1";
+      }
       if(name==="official_build")return localStorage.edition!=="opensource";
       if(name==="panel"){
         const act=String(args.action??"");
@@ -72,7 +80,15 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
         return null;
       }
       if(name==="install_update"){(window.installCalls??=[]).push(args);return null;}
-      if(name==="update_prompt_busy")return window.updatePromptBusy===true||sessionStorage.getItem("updatePromptBusyFixture")==="1";
+      if(name==="update_prompt_busy"){
+        if(window.deferUpdatePromptBusy){
+          return new Promise(resolve=>{
+            const waiters=(window.updatePromptBusyWaiters??=[]);
+            waiters.push(resolve);
+          });
+        }
+        return window.updatePromptBusy===true||sessionStorage.getItem("updatePromptBusyFixture")==="1";
+      }
       if(name==="show_update_prompt"){
         window.updatePromptShows=(window.updatePromptShows||0)+1;
         if(sessionStorage.getItem("shuttingDownForUpdate")==="1"){
@@ -81,6 +97,11 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
         window.updatePromptVisible=true;
         window.updatePromptState=args.state||null;
         (window.updatePromptLog??=[]).push({op:"show",state:args.state||null});
+        if(window.deferShowUpdatePrompt||sessionStorage.getItem("deferShowUpdatePromptFixture")==="1"){
+          return new Promise(resolve=>{
+            window.pendingShowUpdatePromptResolve=()=>resolve({shown:true});
+          });
+        }
         return {shown:true};
       }
       if(name==="sync_update_prompt"){
@@ -90,9 +111,12 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
       }
       if(name==="close_update_prompt"){
         window.updatePromptCloses=(window.updatePromptCloses||0)+1;
+        const maxSeq=Number(args?.maxSeq)||0;
+        const currentSeq=Number(window.updatePromptState?.seq)||0;
+        (window.updatePromptLog??=[]).push({op:"close",maxSeq});
+        if(maxSeq>0&&currentSeq>maxSeq)return null;
         window.updatePromptVisible=false;
         window.updatePromptState=null;
-        (window.updatePromptLog??=[]).push({op:"close"});
         return null;
       }
       if(name==="verify_endpoints"){
@@ -250,6 +274,9 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
       if(req.op==="screens")return window.screens||[{key:"one",label:"显示器 1"}];
       if(req.op==="version_info")return window.versionInfo||{version:"0.0.25",bundled_version:"0.0.25",patch_version:null,patch_healthy:false};
       if(req.op==="update_check"){
+        if(sessionStorage.getItem("updateCheckRejectFixture")==="1"){
+          throw new Error("offline network timeout");
+        }
         if(window.updateCheckResp)return window.updateCheckResp;
         const raw=sessionStorage.getItem("updateCheckFixture");
         if(raw)return JSON.parse(raw);
@@ -1666,7 +1693,8 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   assert.equal(await page.evaluate(()=>window.updatePromptVisible===true),false);
   assert.equal(await page.evaluate(()=>calls.includes("update_check")),false,"explicit opt-out must skip launch and island-open update_check");
 
-  //    g) no_key stays completely silent on automatic launch check.
+  //    g) no_key AND offline/failed launch update_check stay completely silent and record updateLastCheck
+  //       so repeated island-opened events while offline do NOT spam update_check (parity with macOS).
   await page.click('[data-page="0"]');
   await page.check("#dailyUpdates");
   await page.evaluate(()=>{
@@ -1676,6 +1704,110 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.waitForFunction(()=>calls.includes("update_check"));
   await page.waitForTimeout(150);
   assert.equal(await page.evaluate(()=>window.updatePromptVisible===true),false,"no_key must stay silent on automatic launch check");
+  await page.evaluate(()=>{
+    sessionStorage.removeItem("updateCheckFixture");
+    localStorage.removeItem("updateLastCheck");
+    sessionStorage.setItem("updateCheckRejectFixture","1");
+  });
+  await page.reload();
+  await page.waitForFunction(()=>calls.filter(c=>c==="update_check").length===1);
+  await page.waitForTimeout(150);
+  assert.equal(await page.evaluate(()=>Number(localStorage.getItem("updateLastCheck")||0)>0),true,"offline/failed update_check must still stamp updateLastCheck");
+  await page.evaluate(()=>{
+    window.handlers["island-opened"]?.({payload:null});
+    window.handlers["island-opened"]?.({payload:null});
+  });
+  await page.waitForTimeout(150);
+  assert.equal(await page.evaluate(()=>calls.filter(c=>c==="update_check").length),1,"offline island-opened must not spam update_check");
+  await page.evaluate(()=>{sessionStorage.removeItem("updateCheckRejectFixture");});
+
+  //    g2) Mid-open native close (X) while show_update_prompt is still resolving must NOT wedge updatePromptOpen,
+  //        mid-open primary click on brain_patch must see real offer & transition to applying/done without self-closing,
+  //        and concurrent openUpdatePromptWindow calls during update_prompt_busy must invoke show_update_prompt only once.
+  await page.evaluate(()=>{
+    sessionStorage.setItem("deferShowUpdatePromptFixture","1");
+    sessionStorage.setItem("updateCheckFixture",JSON.stringify({
+      status:"available",kind:"installer",current:"0.0.29",version:"0.0.38",size:80*1048576
+    }));
+  });
+  await page.reload();
+  await page.waitForFunction(()=>typeof window.pendingShowUpdatePromptResolve==="function");
+  const midOpenSeq=await page.evaluate(()=>window.updatePromptState?.seq||0);
+  assert.ok(midOpenSeq>0,"open seq must be populated before show_update_prompt resolves");
+  await page.evaluate(seq=>{
+    window.updatePromptVisible=false;
+    window.handlers["update-prompt-closed"]?.({payload:{seq}});
+    window.pendingShowUpdatePromptResolve();
+  },midOpenSeq);
+  await page.waitForTimeout(100);
+  // After mid-open close, opening a newer offer via daily check must NOT be wedged by stale updatePromptOpen=true.
+  await page.evaluate(()=>{
+    sessionStorage.removeItem("deferShowUpdatePromptFixture");
+    localStorage.setItem("updateLastCheck",String(Date.now()-25*3600*1000));
+    window.updateCheckResp={status:"available",kind:"brain_patch",current:"0.0.29",version:"0.0.29.2",size:1048576};
+    window.deferShowUpdatePrompt=true;
+    window.deferUpdateApply=true;
+    window.handlers["island-opened"]?.({payload:null});
+  });
+  await page.waitForFunction(()=>window.updatePromptState?.version==="0.0.29.2"&&typeof window.pendingShowUpdatePromptResolve==="function");
+  // Click "Update now" while show_update_prompt AND island_activity are BOTH still pending;
+  // resolve show_update_prompt BEFORE island_activity finishes -> must NOT self-close the window!
+  await page.evaluate(()=>{
+    window.deferIslandActivity=true;
+    window.handlers["update-prompt-action"]?.({payload:{action:"primary"}});
+  });
+  await page.waitForFunction(()=>(window.islandActivityWaiters||[]).length>=1);
+  await page.evaluate(()=>{
+    window.deferShowUpdatePrompt=false;
+    window.pendingShowUpdatePromptResolve();
+  });
+  await page.waitForTimeout(80);
+  assert.equal(await page.evaluate(()=>window.updatePromptVisible),true,"mid-open primary click must not self-close while island_activity is still pending");
+  await page.evaluate(()=>{
+    window.deferIslandActivity=false;
+    for(const r of (window.islandActivityWaiters||[]))r(false);
+    window.islandActivityWaiters=[];
+  });
+  await page.waitForFunction(()=>typeof window.deferUpdateApply==="object"&&typeof window.deferUpdateApply.resolve==="function");
+  assert.equal(await page.evaluate(()=>window.updatePromptVisible),true,"mid-open primary click must keep update window open into applying");
+  assert.equal(await page.evaluate(()=>window.updatePromptState?.stage),"applying");
+  await page.evaluate(()=>{
+    window.versionInfo={version:"0.0.29.2",bundled_version:"0.0.29",patch_version:"0.0.29.2",patch_healthy:false};
+    window.deferUpdateApply.resolve({status:"applied",version:"0.0.29.2",current:"0.0.29",files:12});
+  });
+  await page.waitForFunction(()=>window.updatePromptState?.stage==="done");
+  await page.evaluate(()=>{
+    window.handlers["update-prompt-action"]?.({payload:{action:"primary"}});
+    delete window.updateCheckResp;
+    sessionStorage.removeItem("updateCheckFixture");
+  });
+  await page.waitForFunction(()=>window.updatePromptVisible===false);
+  // Concurrent island-opened calls while update_prompt_busy is pending must only open one update window.
+  await page.evaluate(()=>{
+    sessionStorage.setItem("updateCheckFixture",JSON.stringify({
+      status:"available",kind:"installer",current:"0.0.29",version:"0.0.39",size:80*1048576
+    }));
+    sessionStorage.setItem("updatePromptBusyFixture","1");
+  });
+  await page.reload();
+  await page.waitForFunction(()=>calls.includes("update_check"));
+  await page.waitForTimeout(120);
+  await page.evaluate(()=>{
+    sessionStorage.removeItem("updatePromptBusyFixture");
+    window.deferUpdatePromptBusy=true;
+    window.updatePromptShows=0;
+    window.handlers["island-opened"]?.({payload:null});
+    window.handlers["island-opened"]?.({payload:null});
+  });
+  await page.waitForFunction(()=>(window.updatePromptBusyWaiters||[]).length>=1);
+  await page.evaluate(()=>{
+    window.deferUpdatePromptBusy=false;
+    for(const r of (window.updatePromptBusyWaiters||[]))r(false);
+    window.updatePromptBusyWaiters=[];
+  });
+  await page.waitForFunction(()=>window.updatePromptVisible===true);
+  await page.waitForTimeout(100);
+  assert.equal(await page.evaluate(()=>window.updatePromptShows),1,"concurrent island-opened during update_prompt_busy must invoke show_update_prompt only once");
   await page.evaluate(()=>{sessionStorage.removeItem("updateCheckFixture");});
 
   //    h) Real standalone update.html + update.js page rendering, safeDefault focus, Escape lock, and English i18n.
