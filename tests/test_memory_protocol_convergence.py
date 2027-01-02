@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+
 from freefall.config import Config
 from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.server.session import Session
@@ -19,6 +21,226 @@ class _FakeWS:
     async def send(self, raw) -> None:
         if isinstance(raw, str):
             self.sent.append(raw)
+
+
+@pytest.mark.parametrize("writer", ["live", "text", "retiring"])
+def test_explicit_clear_retires_legacy_files_without_a_second_current_purge(tmp_path, writer):
+    async def run():
+        s = Session(Config(stt="none", provider="fake:scripted", decider="local", data_dir=str(tmp_path)), _FakeWS())
+        s.owner = True
+        s.set_memory("", enabled=True)
+        legacy = [tmp_path / f"fastbrain-memory.sqlite{suffix}" for suffix in ("", "-wal", "-shm")]
+        for path in legacy:
+            path.write_bytes(b"old")
+
+        class Writer:
+            _managed_disk_db = True
+            _writer_closing_store = False
+            revoked = 0
+
+            def revoke_memory(self):
+                self.revoked += 1
+
+        agent = Writer()
+        if writer == "retiring":
+            s._retiring_live_agents.add(agent)
+        elif writer == "live":
+            s.live = agent
+        else:
+            s._qwen_text_agent = agent
+        try:
+            # The writer still owns the purge of its own store.
+            s._pending_fastbrain_purge = True
+            generation = s._fastbrain_purge_gen
+            s.set_memory("", enabled=True, clear=True)
+            await asyncio.gather(*list(s._live_writes))
+            assert agent.revoked == 1
+            assert s._pending_fastbrain_purge and s._fastbrain_purge_gen == generation
+            assert not any(path.exists() for path in legacy)
+        finally:
+            s.live = s._qwen_text_agent = None
+            s._retiring_live_agents.discard(agent)
+            await s.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("busy", ["", "-wal", "-shm"])
+def test_legacy_clear_retries_only_on_an_explicit_clear(tmp_path, monkeypatch, busy):
+    from pathlib import Path
+
+    s = Session(Config(stt="none", provider="fake:scripted", decider="local", data_dir=str(tmp_path)), _FakeWS())
+    s.owner = True
+    files = {suffix: tmp_path / f"fastbrain-memory.sqlite{suffix}" for suffix in ("", "-wal", "-shm")}
+    for path in files.values():
+        path.write_bytes(b"old")
+    unlink = Path.unlink
+
+    def temporarily_busy(path, *args, **kwargs):
+        if path == files[busy]:
+            raise PermissionError("busy")
+        return unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "unlink", temporarily_busy)
+        s.set_memory("", enabled=True, clear=True)
+    assert files[busy].exists()
+    if not busy:
+        assert all(path.exists() for path in files.values())
+    else:
+        s.set_memory("", enabled=False)
+        assert files[busy].exists()
+    s.set_memory("", enabled=True)
+    assert files[busy].exists()
+    s.set_memory("", enabled=True, clear=True)
+    assert not any(path.exists() for path in files.values())
+
+
+@pytest.mark.parametrize("suffix", ["", "-wal", "-shm"])
+def test_legacy_stat_error_does_not_prevent_current_clear(tmp_path, monkeypatch, suffix):
+    from pathlib import Path
+
+    s = Session(Config(stt="none", provider="fake:scripted", decider="local", data_dir=str(tmp_path)), _FakeWS())
+    s.owner = True
+    s.set_memory("", enabled=True)
+    current = tmp_path / MANAGED_DB_FILENAME
+    previous = tmp_path / f"fastbrain-memory.sqlite{suffix}"
+    previous.write_bytes(b"old")
+    store = ColdMemoryStore(current, encrypt=False)
+    store.upsert_task("scope/voice_goal", "current", "active")
+    store.close()
+    stat = Path.stat
+
+    def unavailable(path, *args, **kwargs):
+        if path == previous:
+            raise PermissionError("metadata unavailable")
+        return stat(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "stat", unavailable)
+        s.set_memory("", enabled=False, clear=True)
+    assert not s.memory_on
+    assert previous.read_bytes() == b"old"
+    check = ColdMemoryStore(current, encrypt=False)
+    try:
+        assert not check.list_tasks(prefix="scope/")
+    finally:
+        check.close()
+
+    s.set_memory("", enabled=False, clear=True)
+    assert not previous.exists()
+
+
+def test_closing_session_does_not_remove_pre_rename_files(tmp_path):
+    from freefall.stardive.memory_policy import resolve_managed_memory_policy
+
+    old = tmp_path / "fastbrain-memory.sqlite"
+    old.write_bytes(b"previous")
+    cfg = Config(stt="none", provider="fake:scripted", decider="local", data_dir=str(tmp_path))
+    s = Session(cfg, _FakeWS())
+    s.owner = True
+    s.set_memory("", enabled=True)
+    asyncio.run(s.close())
+    assert old.read_bytes() == b"previous"
+    restarted = Session(cfg, _FakeWS())
+    restarted.owner = True
+    restarted.set_memory("", enabled=True)
+    assert resolve_managed_memory_policy(restarted).db_path == tmp_path / MANAGED_DB_FILENAME
+    asyncio.run(restarted.close())
+
+
+@pytest.mark.parametrize("suffix", ["", "-wal", "-shm"])
+def test_legacy_only_clear_leaves_new_store_available_after_reenable(tmp_path, suffix):
+    from freefall.stardive.memory_policy import resolve_managed_memory_policy
+
+    async def run():
+        s = Session(Config(stt="none", provider="fake:scripted", decider="local", data_dir=str(tmp_path)), _FakeWS())
+        s.owner = True
+        old = tmp_path / f"fastbrain-memory.sqlite{suffix}"
+        old.write_bytes(b"legacy")
+        current = tmp_path / MANAGED_DB_FILENAME
+        try:
+            generation = s._fastbrain_purge_gen
+            s.set_memory("", enabled=False, clear=True)
+            # Re-enable before the background cleanup can run.
+            s.set_memory("after clear", enabled=True)
+            assert not s._pending_fastbrain_purge and not s._fastbrain_purge_active
+            assert s._fastbrain_purge_gen == generation
+            assert resolve_managed_memory_policy(s).db_path == current
+            current.write_bytes(b"new task")
+            await asyncio.gather(*list(s._live_writes))
+            assert not old.exists()
+            assert current.read_bytes() == b"new task"
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("suffix", ["", "-wal"])
+def test_blocked_legacy_cleanup_cannot_delay_or_repeat_the_current_purge(tmp_path, monkeypatch, suffix):
+    import threading
+    from pathlib import Path
+
+    from freefall.stardive import context, memory_policy
+
+    async def run():
+        s = Session(Config(stt="none", provider="fake:scripted", decider="local", data_dir=str(tmp_path)), _FakeWS())
+        s.owner = True
+        current = tmp_path / MANAGED_DB_FILENAME
+        previous = tmp_path / f"fastbrain-memory.sqlite{suffix}"
+        current.write_bytes(b"before")
+        previous.write_bytes(b"old")
+        loop = asyncio.get_running_loop()
+        entered, release = asyncio.Event(), threading.Event()
+        purges = []
+
+        class Store:
+            def __init__(self, path, **kwargs):
+                assert path == current
+
+            def purge_scope(self, prefix, **kwargs):
+                purges.append(prefix)
+                current.write_bytes(b"")
+
+            def _checkpoint_and_vacuum(self, **kwargs):
+                pass
+
+            def close(self):
+                pass
+
+        unlink = Path.unlink
+
+        def delayed(path, *args, **kwargs):
+            if path == previous:
+                loop.call_soon_threadsafe(entered.set)
+                assert release.wait(3)
+            return unlink(path, *args, **kwargs)
+
+        monkeypatch.setattr(context, "ColdMemoryStore", Store)
+        monkeypatch.setattr(Path, "unlink", delayed)
+        s.set_memory("", enabled=False, clear=True)
+        pending = list(s._live_writes)
+        waiting = asyncio.create_task(entered.wait())
+        try:
+            await asyncio.wait([waiting, *pending], timeout=2, return_when=asyncio.FIRST_COMPLETED)
+            assert entered.is_set()
+            s.set_memory("after clear", enabled=True)
+            selected = memory_policy.resolve_managed_memory_policy(s).db_path
+            state = s._pending_fastbrain_purge, s._fastbrain_purge_active
+            # A reopened session can commit while the old file is busy.
+            current.write_bytes(b"new task")
+        finally:
+            release.set()
+            waiting.cancel()
+            await asyncio.gather(waiting, return_exceptions=True)
+            await asyncio.gather(*pending)
+            await s.close()
+        assert current.read_bytes() == b"new task" and purges == [""]
+        assert selected == current and state == (False, False)
+        assert not previous.exists()
+
+    asyncio.run(run())
 
 
 def test_memory_set_enabled_empty_preserves_disk_and_clear_wipes(tmp_path):

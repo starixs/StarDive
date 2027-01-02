@@ -943,6 +943,7 @@ class Session:
         self._stardive_start = None
         self._fastbrain_purge_lock = asyncio.Lock()
         self._fastbrain_purge_thread_lock = threading.Lock()
+        self._legacy_memory_clear_lock = threading.Lock()
         self._fastbrain_purge_gen = 0
         self._fastbrain_purge_active = False
         # Single-screen only: multi-display linked streaming and single-app
@@ -2819,7 +2820,7 @@ class Session:
             b.provider.use_session_hint(self._openrouter_reasoning)
         return b
 
-    def _purge_managed_fastbrain_db(self) -> None:
+    def _purge_managed_fastbrain_db(self, *, legacy_only: bool = False) -> None:
         """Purge the managed fast-brain SQLite store for an authenticated local owner.
 
         Serializes open + `purge_scope` + `VACUUM` off the event loop whenever a
@@ -2835,28 +2836,44 @@ class Session:
         from freefall.stardive.memory_policy import (
             MANAGED_DB_FILENAME,
             _PRE_STARDIVE_DB_FILENAME,
+            _clear_pre_stardive_store,
             _unlink_corrupt_sqlite_files,
-            clear_legacy_store,
             is_corrupt_sqlite_error,
         )
 
         base_dir = Path(data_dir).expanduser()
         db_path = base_dir / MANAGED_DB_FILENAME
         stale_db_path = base_dir / _PRE_STARDIVE_DB_FILENAME
-        has_db = db_path.exists() and not db_path.is_symlink()
-        has_stale = stale_db_path.exists() and not stale_db_path.is_symlink()
+        has_db = not legacy_only and db_path.exists() and not db_path.is_symlink()
+        try:
+            has_stale = not stale_db_path.is_symlink() and stale_db_path.is_file()
+            sidecars_only = not has_stale
+            if sidecars_only:
+                has_stale = any(Path(str(stale_db_path) + tail).is_file() for tail in ("-wal", "-shm"))
+        except OSError as exc:
+            # An inaccessible old name must not prevent clearing the current store.
+            has_stale = sidecars_only = False
+            log(f"memory.clear old store check failed, retry on next clear: {type(exc).__name__}")
         if not has_db and not has_stale:
-            self._pending_fastbrain_purge = False
+            if not legacy_only:
+                self._pending_fastbrain_purge = False
             return
         import sqlite3
         from freefall.stardive.context import ColdMemoryStore
 
-        self._fastbrain_purge_gen += 1
+        def _clear_previous() -> None:
+            try:
+                with self._legacy_memory_clear_lock:
+                    _clear_pre_stardive_store(stale_db_path, sidecars_only=sidecars_only)
+            except OSError as exc:
+                log(f"memory.clear old store failed, retry on next clear: {type(exc).__name__}")
+
+        if has_db:
+            self._fastbrain_purge_gen += 1
         gen = self._fastbrain_purge_gen
 
         def _purge_and_vacuum_sync() -> None:
             with self._fastbrain_purge_thread_lock:
-                clear_legacy_store(base_dir)
                 if not db_path.exists() or db_path.is_symlink():
                     return
                 try:
@@ -2877,15 +2894,19 @@ class Session:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             try:
-                _purge_and_vacuum_sync()
-                self._pending_fastbrain_purge = False
+                if has_db:
+                    _purge_and_vacuum_sync()
+                    self._pending_fastbrain_purge = False
             except Exception as exc:
                 self._pending_fastbrain_purge = True
                 log(f"memory.clear managed fastbrain store failed: {type(exc).__name__}: {exc}")
+            if has_stale:
+                _clear_previous()
             return
 
-        self._pending_fastbrain_purge = True
-        self._fastbrain_purge_active = True
+        if has_db:
+            self._pending_fastbrain_purge = True
+            self._fastbrain_purge_active = True
 
         async def _bg_purge() -> None:
             async with self._fastbrain_purge_lock:
@@ -2906,7 +2927,17 @@ class Session:
                     if not self._closed and self.memory_on:
                         self._refresh_memory_agents()
 
-        task = loop.create_task(_bg_purge(), name="fastbrain-db-purge")
+        # Retiring old files must not delay the current purge or affect a
+        # reopened store. An active writer handles its own current purge.
+        async def _clear_stores() -> None:
+            try:
+                if has_db:
+                    await _bg_purge()
+            finally:
+                if has_stale:
+                    await asyncio.to_thread(_clear_previous)
+
+        task = loop.create_task(_clear_stores(), name="fastbrain-db-purge")
         self._live_writes.add(task)
         task.add_done_callback(self._live_writes.discard)
 
@@ -2933,19 +2964,32 @@ class Session:
             self._conversation_tasks.clear()
             self._history.clear()
             revoked_disk = False
+            legacy_queued = False
             for agent in (self.live, self._qwen_text_agent, *self._retiring_live_agents):
                 if agent is None or not hasattr(agent, "revoke_memory"):
                     continue
                 if not purge and hasattr(agent, "suspend_memory"):
                     agent.suspend_memory()
                     continue
-                if getattr(agent, "_managed_disk_db", False) and not getattr(agent, "_writer_closing_store", False):
-                    revoked_disk = True
+                disk_writer = getattr(agent, "_managed_disk_db", False) and not getattr(
+                    agent, "_writer_closing_store", False
+                )
+                revoked_disk = revoked_disk or disk_writer
                 agent.revoke_memory()
                 if not memory_enabled and hasattr(agent, "_memory_suspended"):
                     agent._memory_suspended = True
-            if purge and not revoked_disk:
-                self._purge_managed_fastbrain_db()
+                # An active managed writer already retires the legacy store
+                # after its own purge. No second purge or cleanup is needed.
+                worker = getattr(agent, "_write_worker", None)
+                if (
+                    disk_writer
+                    and worker is not None
+                    and not worker.done()
+                    and getattr(getattr(agent, "context", None), "_purge_on_exit_prefix", None) is not None
+                ):
+                    legacy_queued = True
+            if purge and not legacy_queued:
+                self._purge_managed_fastbrain_db(legacy_only=revoked_disk)
         elif self.memory and changed:
             # Only rotate voice_session_id when previously stored entries were removed or
             # modified; appending a newly completed task to Recent tasks must keep the

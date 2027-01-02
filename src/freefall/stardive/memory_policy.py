@@ -27,6 +27,17 @@ def is_corrupt_sqlite_error(exc: sqlite3.DatabaseError) -> bool:
     return (getattr(exc, "sqlite_errorcode", 0) & 0xFF) in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
 
 
+def _clear_pre_stardive_store(disk_path: Path, *, sidecars_only: bool) -> None:
+    """Leave sidecars intact if a busy old store cannot be removed."""
+    if disk_path.is_symlink() or (sidecars_only and disk_path.exists()):
+        return
+    suffixes = ("-wal", "-shm") if sidecars_only else ("", "-wal", "-shm")
+    for suffix in suffixes:
+        candidate = Path(str(disk_path) + suffix)
+        if not candidate.is_symlink() and candidate.is_file():
+            _while_shared(candidate.unlink)
+
+
 def _unlink_corrupt_sqlite_files(disk_path: Path) -> None:
     """Remove a corrupt managed SQLite database and its WAL/SHM sidecars safely."""
     for suffix in ("", "-wal", "-shm"):
@@ -39,8 +50,10 @@ def _unlink_corrupt_sqlite_files(disk_path: Path) -> None:
 def clear_legacy_store(directory: Path) -> None:
     """Only on explicit clear, remove the pre-rename database and its sidecars."""
     legacy = directory / _PRE_STARDIVE_DB_FILENAME
-    if legacy.exists() and not legacy.is_symlink():
-        _unlink_corrupt_sqlite_files(legacy)
+    # The active writer has already cleared the current store. A busy
+    # legacy file must not turn that success into a pending current purge.
+    with suppress(OSError):
+        _clear_pre_stardive_store(legacy, sidecars_only=not legacy.is_file())
 
 
 def open_managed_cold_store(
