@@ -3659,7 +3659,12 @@ function island(){
   let answerRevision=0,lastOutput=null,dismissedOutput=null;
   const bumpAnswerRevision=()=>++answerRevision;
   function stripLegacyConfirmation(text,question=false,options=[]){
-    const opts=Array.isArray(options)?options.map(v=>String(v||"").trim()).filter(Boolean):[];
+    // The reading panel and the island must use the same indices. Rust limits
+    // each label to 64 Unicode scalar values, not 64 UTF-16 code units.
+    const opts=(Array.isArray(options)?options:[])
+      .map(v=>String(v||"").trim())
+      .filter(v=>v&&(v.length<=64||(v.length<=128&&Array.from(v).length<=64)))
+      .slice(0,4);
     const legacy=Boolean(question)&&opts.length===2&&opts[0]==="允许本次"&&opts[1]==="取消";
     let cleaned=String(text||"").trim();
     const legacyHint="可直接说「允许」或点击下方按钮确认。";
@@ -3922,12 +3927,8 @@ function island(){
     choicesActive=false;choiceHandler=null;
     choiceGeneration++;
   }
-  function showChoices(options,{liveStream=""}={}){
+  function showChoices(cleaned,{liveStream=""}={}){
     clearChoices();
-    const cleaned=(Array.isArray(options)?options:[])
-      .map(v=>String(v||"").trim())
-      .filter(v=>v&&v.length<=64)
-      .slice(0,4);
     if(cleaned.length===2&&cleaned[0]==="允许本次"&&cleaned[1]==="取消")return false;
     if(!cleaned.length)return false;
     const token=++choiceGeneration;

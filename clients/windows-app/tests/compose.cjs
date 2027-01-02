@@ -460,6 +460,24 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     await events.answer_action({payload:{id:clearCard2.id,action:"choose",data:0}});
     assert.equal(liveTexts.length,1,"cleared choice card must not submit after user_turn");
 
+    // Visible positions and callbacks agree for all four answers, including astral symbols.
+    const book="📘"+"章".repeat(63), moons="🌙".repeat(64);
+    events.live({payload:{stream:liveStream,kind:"transcript",role:"agent",final:true,text:"Which one?",question:true,
+      options:["Overview",book,moons,"Appendix"]}});
+    events.live({payload:{stream:liveStream,kind:"turn",state:"asked"}});
+    const bookCard=publishedCards.at(-1);
+    assert.deepEqual(Array.from(bookCard.options),["Overview",book,moons,"Appendix"]);
+    await events.answer_action({payload:{id:bookCard.id,action:"choose",data:1}});
+    assert.equal(liveTexts.at(-1).text,book);
+    events.live({payload:{stream:liveStream,kind:"transcript",role:"agent",final:true,text:"选哪项？",question:true,
+      options:["概览",book+"页",moons+"页","章".repeat(4096),"详情","附录","备注","其他"]}});
+    const nextCard=publishedCards.at(-1);
+    assert.deepEqual(Array.from(nextCard.options),["概览","详情","附录","备注"]);
+    await events.answer_action({payload:{id:bookCard.id,action:"choose",data:0}});
+    assert.equal(liveTexts.at(-1).text,book);
+    await events.answer_action({payload:{id:nextCard.id,action:"choose",data:1}});
+    assert.equal(liveTexts.at(-1).text,"详情");
+
     // Clicking mic during a connected live call mutes/unmutes hardware audio without calling panel("stop").
     assert.equal(ids.mic.disabled,false,"mic must stay clickable during connected live session to mute");
     assert.equal(ids.keyboard.disabled,false,"keyboard must stay enabled during idle connected live session");
