@@ -211,7 +211,11 @@ enum TaskBook {
     }
 }
 
-enum ConnectionStatus: Equatable { case off, connecting, connected, unreachable(String) }
+enum ConnectionStatus: Equatable {
+    case off, connecting, connected, unreachable(String), inputMonitoringUnavailable
+
+    static var monitoringLabel: String { tr("输入监控不可用", "Check Input Monitoring") }
+}
 
 /// The brain uses Listening between tasks even when the client microphone is closed.
 struct MenuBarActivity {
@@ -1387,7 +1391,7 @@ final class AppState: ObservableObject {
     var arkPermissionNote: String? { disclosureAccepted ? nil : tr("请先确认画面和语音的数据去向。", "Confirm who receives your screen and voice first.") }
     var offersReconnect: Bool {
         if case .unreachable = status { return true }
-        return status == .off || arkCaptureIssue != nil || screenFailureNotice
+        return status == .off || status == .inputMonitoringUnavailable || arkCaptureIssue != nil || screenFailureNotice
     }
 
     func retryArkAccess() {
@@ -2993,16 +2997,26 @@ final class AppState: ObservableObject {
             let lost = self.status == .connected || self.reconnectAttempt > 0
             self.retireCurrentSession()
             self.arkFrameReady = false
-            self.status = .unreachable(why)
-            self.failPending(why)
+            let refused = s.inputMonitoringStartFailed
+            self.status = refused ? .inputMonitoringUnavailable : .unreachable(why)
+            self.failPending(refused ? ConnectionStatus.monitoringLabel : why)
             self.cancelCaptureInput()
-            if s.inputMonitoringFailed {
+            if refused || s.inputMonitoringFailed {
                 // Do not let automatic reconnect restart a session without its kill switch.
                 self.reconnectWork?.cancel()
                 self.reconnectAttempt = 0
+                self.reconnectWork = nil
                 self.session = nil
-                self.status = .off
                 let control = ControlPermission.displayName()
+                if refused {
+                    self.notify(CompanionNotice(
+                        short: ConnectionStatus.monitoringLabel,
+                        full: tr("无法启动前台操作。请在系统设置中检查 StarDive 的「输入监控」和「\(control)」权限，然后重新连接。",
+                                 "Drive could not start. Check Input Monitoring and \(control) for StarDive in System Settings, then reconnect.")
+                    ), state: .error, pane: .privacy)
+                    return
+                }
+                self.status = .off
                 self.notify(CompanionNotice(
                     short: tr("输入监控中断，已停止操作", "Input monitoring lost. Task stopped."),
                     full: tr("已停止操作和收音。请在系统设置中检查 StarDive 的「输入监控」和「\(control)」权限，然后重新连接并发出指令。",

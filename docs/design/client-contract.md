@@ -179,6 +179,8 @@ Shared cases live in [`gate1_cases.json`](../../protocol/client-contract/gate1_c
 
 Shared cases live in [`arbiter_cases.json`](../../protocol/client-contract/arbiter_cases.json): self-event `0x05C7_D1FE` filtering, `1.0 s` double-Esc kill switch, busy takeover (`sensitive` 2/0.25s, `standard` 3/0.25s, `assistive` 3/0.50s >= 48 pt), exempt shortcuts (`LeftShift+Z`/`LeftShift+X`), and symmetric own-island drag exemption on both macOS and Windows.
 
+Drive requires a working local takeover monitor before the session opens. Windows checks its low-level hooks at startup. On macOS, a failed required event tap stops automatic retries and directs the user to Input Monitoring and control settings. Only the local tap installation result selects this notice. Transport error text cannot select it. Recording-only sessions do not require a tap.
+
 ---
 
 ## 5. Session Lifecycle, `client.state`, Pacing & Product UX (`R-SESS`, `R-STATE`, `R-TIME`, `R-PROD`)

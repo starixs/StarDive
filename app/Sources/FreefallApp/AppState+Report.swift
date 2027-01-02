@@ -24,6 +24,7 @@ extension AppState {
         case .off: "off"
         case .connecting: "connecting"
         case .connected: "connected"
+        case .inputMonitoringUnavailable: "unreachable (Drive requires Input Monitoring)"
         case .unreachable(let why): "unreachable (\(why))"
         }
         let last = tasks.first.map {

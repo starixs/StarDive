@@ -238,12 +238,13 @@ struct SettingsView: View {
         .background(P.surfaceSunken)
     }
 
-    var statusDot: some View {
+    var statusDot: StatusTag {
         let official = RaixisAccount.isRaixisOnly(edition: state.edition)
         let status: (String, Color, Color) = {
             switch state.status {
             case .connected: return (official ? tr("已就绪", "Ready") : tr("已连接", "Connected"), P.success, P.positive)
             case .connecting: return (tr("连接中", "Connecting"), P.hold, P.warning)
+            case .inputMonitoringUnavailable: return (ConnectionStatus.monitoringLabel, P.danger, P.negative)
             case .unreachable: return (tr("连接中断", "Unavailable"), P.danger, P.negative)
             case .off: return (tr("未连接", "Offline"), P.ink2, P.quiet)
             }
