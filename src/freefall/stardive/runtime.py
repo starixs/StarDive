@@ -196,6 +196,9 @@ class StarDiveRuntime:
                 if action_steps >= self.max_steps or step_idx >= self.max_steps + self.max_observe_steps:
                     result.final_status = "max_steps"
                     break
+                # finish_turn also updates the in-memory transcript. Join it before
+                # taking a fresh frame and compacting the next window, even with no settle delay.
+                await self.flush_writes()
                 if self._cancel_event.is_set():
                     result.final_status = "cancelled"
                     break
