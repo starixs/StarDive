@@ -227,9 +227,18 @@ class QwenOmniBackend:
         if not self.first_audio.is_set() or "crop" in frame.meta:
             return False
         generation = self._input_generation
+
+        def encode() -> bytes | None:
+            # The audio buffer can commit while this frame is queued behind other work.
+            if generation != self._input_generation:
+                return None
+            return _jpeg(frame)
+
         try:
-            data = await asyncio.to_thread(_jpeg, frame)
+            data = await asyncio.to_thread(encode)
         except (ValueError, OSError, Image.DecompressionBombError):
+            return False
+        if data is None:
             return False
         # A new audio append may already have followed a commit during
         # compression. Recheck ownership under the shared writer lock.

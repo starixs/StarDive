@@ -630,6 +630,55 @@ def test_a_commit_while_audio_drains_must_not_rearm_images(socket):
     asyncio.run(run())
 
 
+def test_committed_frame_skips_jpeg_when_still_queued(socket, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from unittest.mock import Mock
+
+    async def run():
+        backend = make_backend(SPEC, config())
+        backend._ws = socket
+        stream = backend.events()
+        audio = bytes(640)
+        await backend.send_audio(audio, 16000)
+        encode = Mock(wraps=qwen._jpeg)
+        monkeypatch.setattr(qwen, "_jpeg", encode)
+        loop = asyncio.get_running_loop()
+        pool = ThreadPoolExecutor(max_workers=1)
+        loop.set_default_executor(pool)
+        release, queued = threading.Event(), asyncio.Event()
+        busy = loop.run_in_executor(None, release.wait, 5)
+        submit = pool.submit
+
+        def observe(*args, **kwargs):
+            job = submit(*args, **kwargs)
+            queued.set()
+            return job
+
+        monkeypatch.setattr(pool, "submit", observe)
+        pending = asyncio.create_task(backend.send_frame(frame()))
+        try:
+            await asyncio.wait_for(queued.wait(), 2)
+            socket.push("input_audio_buffer.committed")
+            socket.push("response.text.delta", delta="next")
+            assert (await anext(stream)).text == "next"
+            await backend.send_audio(audio, 16000)
+            release.set()
+            assert not await pending
+            encode.assert_not_called()
+            assert backend.frames_sent == 0
+            fresh = frame()
+            assert await backend.send_frame(fresh)
+            encode.assert_called_once_with(fresh)
+            assert backend.frames_sent == 1
+        finally:
+            release.set()
+            await busy
+            await stream.aclose()
+
+    asyncio.run(run())
+
+
 def test_a_frame_being_encoded_cannot_cross_into_the_next_audio_buffer(socket, monkeypatch):
     import threading
 
