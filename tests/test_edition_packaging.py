@@ -42,6 +42,19 @@ def test_release_paths_always_select_official_even_when_unsigned():
         assert "stage_edition.py" in read(path), path
 
 
+def test_full_release_keeps_the_windows_desktop_version_separate():
+    workflow = read(".github/workflows/release.yml")
+    desktop = workflow.split("\n  windows-desktop:", 1)[1].split("\n  publish-oss:", 1)[0]
+    lines = [line.strip().split() for line in desktop.splitlines()]
+    (build,) = [line for line in lines if line[:1] == ["clients/windows-app/build.ps1"]]
+    (package,) = [line for line in lines if line[:1] == ["windows-ui/package.ps1"]]
+    # Use the checked desktop Cargo and NSIS defaults, not the mainline MSI version.
+    assert "-version" not in [arg.lower() for arg in build]
+    assert "-captionversion" not in [arg.lower() for arg in package]
+    assert package[package.index("-CaptionOutput") + 1] == "out/StarDive-windows-x64.exe"
+    assert "clients/windows/packaging/build-msi.ps1 -HostPython python -Version $version" in workflow
+
+
 def test_official_dmg_lock_and_smoke_strip_mlx_and_huggingface():
     from scripts import dmg_brain
 

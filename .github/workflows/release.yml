@@ -483,16 +483,14 @@ jobs:
           }
       - name: Build and verify Windows Tauri Desktop installer
         shell: pwsh
-        env:
-          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+        # The desktop EXE uses the independent Cargo.toml and Setup.nsi
+        # versions checked by the version job. The MSI follows the main tag.
         run: |
-          $version = $env:RELEASE_VERSION
-          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "version $version is not MAJOR.MINOR.PATCH" }
-          clients/windows-app/build.ps1 -Output clients/windows-app/out -Profile release -Version $version -HostPython python -CacheDir clients/windows-app/cache
+          clients/windows-app/build.ps1 -Output clients/windows-app/out -Profile release -HostPython python -CacheDir clients/windows-app/cache
           & "clients/windows-app/out/brain/python/python.exe" -I -B -X utf8 -u "clients/windows-app/tests/offline.py"
           if ($LASTEXITCODE -ne 0) { throw "Windows desktop offline verification failed" }
           New-Item -ItemType Directory -Force -Path out | Out-Null
-          windows-ui/package.ps1 -CaptionStage clients/windows-app/out -CaptionOutput out/StarDive-windows-x64.exe -CaptionVersion $version
+          windows-ui/package.ps1 -CaptionStage clients/windows-app/out -CaptionOutput out/StarDive-windows-x64.exe
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: release-windows-desktop
