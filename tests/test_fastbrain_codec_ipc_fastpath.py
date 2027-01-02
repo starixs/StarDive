@@ -61,6 +61,33 @@ def test_cruise_jpeg_passes_through_unchanged():
         assert result.jpeg is jpeg and result.jpeg_quality == 0 and result.tiles == 748
 
 
+@pytest.mark.parametrize("focus", [None, (0, 1000)])
+def test_rgb_jpeg_scaling_avoids_a_second_full_frame(monkeypatch, focus):
+    image = Image.new("RGB", (801, 451), "black")
+    image.paste((90, 150, 220), (60, 100, 600, 380))
+    raw = encode_jpeg(image)
+    options = dict(
+        frame_ts=3.5,
+        seq=7,
+        cursor_norm=(250, 500),
+        crop_focus_norm=focus,
+        max_bytes=REALTIME_MAX_IMAGE_BYTES,
+    )
+    with Image.open(BytesIO(raw)) as decoded:
+        expected = scale_frame(decoded, **options)
+
+    copied_sizes = []
+    copy_image = Image.Image.copy
+
+    def record_copy(source):
+        copied_sizes.append(source.size)
+        return copy_image(source)
+
+    monkeypatch.setattr(Image.Image, "copy", record_copy)
+    assert scale_frame(raw, **options) == expected
+    assert image.size not in copied_sizes
+
+
 @pytest.mark.parametrize(
     "region, scale, previous, inspect",
     [

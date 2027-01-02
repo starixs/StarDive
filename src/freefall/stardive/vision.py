@@ -1128,7 +1128,12 @@ def remap_dsl_command_from_crop(
     )
 
 
-def _encode_jpeg_bytes(img: Image.Image, quality: int, subsampling: int) -> bytes:
+@dataclass
+class _JPEGSearch:
+    used_fallback: bool = False
+
+
+def _encode_jpeg_bytes(img: Image.Image, quality: int, subsampling: int, *, search: _JPEGSearch | None = None) -> bytes:
     buf = BytesIO()
     needed_block = img.size[0] * img.size[1] * 3
     if ImageFile.MAXBLOCK < needed_block:
@@ -1136,6 +1141,8 @@ def _encode_jpeg_bytes(img: Image.Image, quality: int, subsampling: int) -> byte
     try:
         img.save(buf, format="JPEG", quality=quality, subsampling=subsampling, optimize=True)
     except OSError:
+        if search is not None:
+            search.used_fallback = True
         # Fallback if libjpeg's 2-pass Huffman optimizer still hits a buffer limit on adversarial input.
         buf = BytesIO()
         img.save(buf, format="JPEG", quality=quality, subsampling=subsampling, optimize=False)
@@ -1149,16 +1156,17 @@ def _bsearch_jpeg_quality(
     lo_q: int,
     hi_q: int,
     max_bytes: int,
+    search: _JPEGSearch | None = None,
 ) -> tuple[int, bytes] | None:
     """Binary-search the highest JPEG quality in `[lo_q, hi_q]` fitting `<= max_bytes`."""
     hi = max(1, min(95, hi_q))
     lo = max(1, min(hi, lo_q))
-    data_hi = _encode_jpeg_bytes(img, hi, subsampling)
+    data_hi = _encode_jpeg_bytes(img, hi, subsampling, search=search)
     if len(data_hi) <= max_bytes:
         return hi, data_hi
     if lo == hi:
         return None
-    data_lo = _encode_jpeg_bytes(img, lo, subsampling)
+    data_lo = _encode_jpeg_bytes(img, lo, subsampling, search=search)
     if len(data_lo) > max_bytes:
         return None
     best_q, best_data = lo, data_lo
@@ -1166,7 +1174,7 @@ def _bsearch_jpeg_quality(
     # Stop within a 2-point quality tolerance (~40% fewer encodes, visually identical).
     while right - left > 1:
         mid = (left + right) // 2
-        candidate = _encode_jpeg_bytes(img, mid, subsampling)
+        candidate = _encode_jpeg_bytes(img, mid, subsampling, search=search)
         if len(candidate) <= max_bytes:
             best_q, best_data = mid, candidate
             left = mid + 1
@@ -1190,10 +1198,17 @@ def _encode_under_byte_cap(
     ladder = [initial_budget] + [b for b in (1792, 1536, 1280, 1024, 768, 512, 384, 256) if b < initial_budget]
     hi_q = max(1, min(95, jpeg_quality))
 
+    last_failed: tuple[int, int, int] | None = None
     for idx, bgt in enumerate(ladder):
         dst_w, dst_h, tiles = (
             (init_w, init_h, init_tiles) if idx == 0 else compute_tile_dimensions(work_w, work_h, budget_tokens=bgt)
         )
+        is_last = idx == len(ladder) - 1
+        lo_q = 25 if is_last else (50 if bgt > 1280 else 58)
+        # Adjacent budgets can produce the same grid. A lower quality floor still needs its own search.
+        attempt = (dst_w, dst_h, lo_q)
+        if attempt == last_failed:
+            continue
         resized = (
             work_rgb.resize((dst_w, dst_h), Image.Resampling.LANCZOS)
             if (dst_w, dst_h) != (work_w, work_h)
@@ -1211,19 +1226,21 @@ def _encode_under_byte_cap(
                 q, data = res_444
                 return data, dst_w, dst_h, tiles, q, 0, False
 
-        is_last = idx == len(ladder) - 1
-        lo_q = 25 if is_last else (50 if bgt > 1280 else 58)
+        search = _JPEGSearch()
         res_420 = _bsearch_jpeg_quality(
             resized,
             subsampling=2,
             lo_q=lo_q,
             hi_q=hi_q,
             max_bytes=max_bytes,
+            search=search,
         )
         if res_420 is not None:
             q, data = res_420
             downgraded = tiles < init_tiles
             return data, dst_w, dst_h, tiles, q, 2, downgraded
+        # A one-off optimization failure can have produced a larger JPEG.
+        last_failed = None if search.used_fallback else attempt
 
     # Hard guarantee: shrink further for adversarial high-noise frames or tiny caller caps.
     for emergency_budget in (192, 128, 64, 32, 16):
@@ -1314,7 +1331,13 @@ def scale_frame(
                 )
                 if ready is not None:
                     return ready
-            rgb = im.convert("RGB")
+            if im.format == "JPEG" and im.mode == "RGB":
+                # Converting RGB to RGB copies the full frame. Load our own
+                # decoder's pixels before leaving the in-memory stream.
+                im.load()
+                rgb: Image.Image = im
+            else:
+                rgb = im.convert("RGB")
     else:
         rgb = image.convert("RGB")
         src_w, src_h = rgb.size

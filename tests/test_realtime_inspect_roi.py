@@ -91,6 +91,55 @@ def test_scale_frame_hard_cap_and_pillow_optimize_fallback_on_extreme_noise():
     assert scaled.subsampling in (0, 2)
 
 
+def test_same_grid_skips_duplicate_quality_search_but_keeps_last_resort(monkeypatch):
+    from freefall.stardive import vision
+
+    attempts = []
+
+    def search(image, *, subsampling, lo_q, hi_q, max_bytes, **kwargs):
+        attempts.append((image.size, subsampling, lo_q, hi_q))
+        return (25, b"fits") if lo_q == 25 else None
+
+    monkeypatch.setattr(vision, "_bsearch_jpeg_quality", search)
+    size = (640, 352)  # Every budget maps this frame to the same grid.
+    result = scale_frame(
+        Image.new("RGB", size),
+        frame_ts=1.0,
+        seq=1,
+        tier="inspect",
+        budget_tokens=vision.INSPECT_REALTIME_TOKEN_BUDGET,
+        max_bytes=REALTIME_MAX_IMAGE_BYTES,
+    )
+    assert attempts == [(size, 0, 78, 90), (size, 2, 58, 90), (size, 2, 25, 90)]
+    assert result.jpeg == b"fits" and result.jpeg_quality == 25
+
+
+def test_same_grid_retries_after_an_optimizer_error(monkeypatch):
+    from freefall.stardive import vision
+
+    size = (704, 448)
+    fallback = False
+
+    def save(image, stream, *, quality, subsampling, optimize, **kwargs):
+        nonlocal fallback
+        if image.size == size and subsampling == 2 and quality == 58 and optimize and not fallback:
+            fallback = True
+            raise OSError("simulated optimizer failure")
+        stream.write(b"x" * (quality + (40 if optimize else 70)))
+
+    monkeypatch.setattr(Image.Image, "save", save)
+    scaled = scale_frame(
+        Image.new("RGB", size),
+        frame_ts=1.0,
+        seq=1,
+        tier="inspect",
+        budget_tokens=vision.INSPECT_REALTIME_TOKEN_BUDGET,
+        max_bytes=100,
+    )
+    assert fallback and len(scaled.jpeg) <= 100
+    assert (scaled.width, scaled.height) == size and not scaled.downgraded
+
+
 def test_scale_frame_smooth_ladder_avoids_cliff_collapse_to_cruise():
     """High-entropy desktop must step down smoothly to intermediate tiles instead of collapsing to 768t."""
     bg = _noisy_rgb(2560, 1440, seed=777, scale=2)
