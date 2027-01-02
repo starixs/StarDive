@@ -32,7 +32,6 @@
 | [共享与授权](../../app/Sources/FreefallApp/ShareView.swift) | 64 | 用独立面板列出接收方、内容和共享范围。 | 范围切换、未确认禁止发送 |
 | [应用图标](../../app/scripts/make_icon.swift) | 41 | 原生路径与 Blender 渲染，生成 ICNS、ICO、SVG、BMP 和预览。 | 小尺寸、分辨率与文件头 |
 | [Rust 客户端](../../clients/core/src/runner.rs) | 36 | 单独的帮助页与版本查询，保留程序输出和协议。 | 跨目标编译、模拟客户端 |
-| [Linux 安装与入口](../../clients/linux/packaging/build-appimage.sh) | 36 | 桌面名称、中文说明、图标、入口和 portal 标识。 | AppRun、信号、PipeWire 依赖 |
 | [诊断与更新](../../app/Sources/FreefallApp/UpdateController.swift) | 19 | 菜单状态、下载与重启确认、失败后回退。 | 本地模拟发布与损坏包拒绝 |
 | [图形资产](../../app/Resources/StarDive/Orbit.png) | 18 | 替换首页及安装图形，移除旧版推广图。 | 检查图标与首页文件 |
 | [任务状态和提示](../../app/Sources/FreefallApp/AppState.swift) | 18 | 显示共享目标、收音与停止状态，按会话记录结果。 | 麦克风警示、语音中断、任务回执 |
@@ -40,7 +39,6 @@
 | [快捷键录制](../../app/Sources/FreefallApp/ShortcutRecorder.swift) | 13 | 录制态键帽、冲突反馈、取消和清除。 | 系统保留组合键和重复组合 |
 | [辅助命令行](../../app/Sources/stardive-client/main.swift) | 13 | 更新工具名称与命令行提示。 | 帮助、诊断、绘制和更新测试 |
 | [历史实测](../../docs/seeddive/DEMO.md) | 12 | 原始录像、截屏和测试数据作为历史记录保留。 | 独立标注版本，不归入新界面 |
-| [Linux 命令行](../../clients/linux/src/lib.rs) | 10 | 新可执行文件名、选项、终端授权和错误信息。 | 模拟请求、X11 和 AT-SPI 由 Linux CI 执行 |
 
 ## 组件对应关系
 
