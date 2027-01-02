@@ -27,6 +27,7 @@ from freefall.stardive.vision import (
     matches_capture_sizes,
     same_surface_geometry,
 )
+from freefall.types import Frame
 
 ROIMode = Literal["pre_click", "post_click"]
 
@@ -52,6 +53,31 @@ _CARET_MAX_WIDTH_PX = 4
 _CARET_MAX_CHANGED_PX = 72
 _SMALL_ICON_MIN_CHROMA_PX = 120
 _SMALL_ICON_MIN_CHANGED_PX = 220
+
+
+@dataclass(frozen=True)
+class ROIRecovery:
+    """One rejected crop. Only a later full view of this surface may replace it."""
+
+    source: Frame
+    rejected_at: float
+    page_key: tuple[str, str]
+
+    def accepts(self, frame: Frame) -> bool:
+        # A delayed JPEG can have a new sequence and an old capture. Older
+        # clients supply only the frame timestamp, also on the client clock.
+        before = self.source.meta.get("captured", self.source.meta.get("client_ts"))
+        after = frame.meta.get("captured", frame.meta.get("client_ts"))
+        return (
+            frame.seq > self.source.seq
+            and frame.t >= self.rejected_at
+            and frame.meta.get("meta_received") is True
+            and not frame.meta.get("discarded")
+            and not self.source.meta.get("discarded")
+            and frame.meta.get("crop_region") is None
+            and same_surface_geometry(self.source, frame)
+            and (after > before if before is not None and after is not None else frame.t > self.rejected_at)
+        )
 
 
 @dataclass(frozen=True)

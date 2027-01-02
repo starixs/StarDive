@@ -789,10 +789,11 @@
       "id": "CAP-AX-INSPECT-01",
       "area": "protocol",
       "rule": "R-AX-INSPECT-01",
-      "summary": "Bounded single-screen local AX structural summary piggybacked on existing ax.query -> ax.result during high-res inspect (shared-display clipping, unconditional password and text-input value redaction, symmetric enabled plus '0'/'1' toggle/tab checked state across macOS LiveSupport.swift and Windows win/ax.rs + uia.rs, ROI 0-1000 coordinate remapping, 12-item/900-char cap, 180 ms fail-open budget), paired with step timeline injection, non-stop full-duplex silent resume respecting explicit-stop finality, none/xlow/low dynamic reasoning effort, default raixis:qwen4-35b-a3b / advisor_provider Visual Strategy Advisor with automatic Doubao fallback (1200 max_tokens, 10 s timeout, leak-free task cleanup), Managed Raixis Web Search (POST /api/seeddive/v1/search read-only real-time lookup without hijacking desktop focus) & unlocked local Codex slow-brain web search, alternating toggle-button loop detection (toggle_loop + avoid_toggles_summary persistence across WS pruning/compaction), and dual-client Raixis disclosure parity (CWD_CONFIG_UNTRUSTED, official build validation).",
+      "summary": "Bounded single-screen local AX structural summary piggybacked on existing ax.query -> ax.result during high-res inspect (shared-display clipping, unconditional password and text-input value redaction, symmetric enabled plus '0'/'1' toggle/tab checked state across macOS LiveSupport.swift and Windows win/ax.rs + uia.rs, ROI 0-1000 coordinate remapping, immediate rejection of echoed screen coordinates and one fresh full-screen recovery within the existing budget, 12-item/900-char cap, 180 ms fail-open budget), paired with step timeline injection, non-stop full-duplex silent resume respecting explicit-stop finality, none/xlow/low dynamic reasoning effort, default raixis:qwen4-35b-a3b / advisor_provider Visual Strategy Advisor with automatic Doubao fallback (1200 max_tokens, 10 s timeout, leak-free task cleanup), Managed Raixis Web Search (POST /api/seeddive/v1/search read-only real-time lookup without hijacking desktop focus) & unlocked local Codex slow-brain web search, alternating toggle-button loop detection (toggle_loop + avoid_toggles_summary persistence across WS pruning/compaction), and dual-client Raixis disclosure parity (CWD_CONFIG_UNTRUSTED, official build validation).",
       "brain": {
         "code": [
           "src/freefall/stardive/ax_inspect.py",
+          "src/freefall/stardive/roi_guard.py",
           "src/freefall/live/qwen_direct.py",
           "src/freefall/stardive/slow_brain.py",
           "src/freefall/stardive/web_search.py",
@@ -811,6 +812,8 @@
           "tests/test_stardive_codex_engine.py",
           "tests/test_smart_memory_and_slowbrain.py",
           "tests/test_realtime_inspect_roi.py",
+          "tests/test_roi_coordinate_recovery.py",
+          "protocol/client-contract/roi_coordinate_cases.json",
           "tests/test_stardive_0998_general_fixes.py",
           "tests/test_client_contract.py"
         ]

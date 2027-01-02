@@ -2554,13 +2554,14 @@ def test_sanitize_snapshot_for_roi_scrubs_codex_current_task_header():
     assert _snapshot_memory_key(raw_snap).startswith("actions:")
 
 
-def test_roi_context_hygiene_no_duplicate_hints_no_after_click_compact_cursor_and_echo_guard(monkeypatch):
+@pytest.mark.parametrize("echo", [False, True])
+def test_roi_context_hygiene_no_duplicate_hints_no_after_click_compact_cursor_and_echo_guard(monkeypatch, echo):
     """#1/#2/#3:
     - ROI pre-click entry emits ONE concise hint (no 539-char duplicate _ROI_CROP_HINT + _ROI_PRE_CLICK_CONFIRM_HINT).
     - Ordinary click does not inject '工号是 A12' boilerplate.
     - Voice/text cursor emits compact cursor=(x,y) without 90-char repeated explanation boilerplate.
     - Echoing exact full-screen click coords (396 363) inside an offset ROI [231.3, 134.9, 443.5, 443.5]
-      is intercepted before OS dispatch and retried inside the same ROI.
+      is intercepted before OS dispatch and requires a fresh full-screen observation.
     """
     from freefall.live.qwen_direct import _is_roi_fullscreen_coord_echo
     from freefall.stardive.dsl import ActionCommand
@@ -2588,29 +2589,31 @@ def test_roi_context_hygiene_no_duplicate_hints_no_after_click_compact_cursor_an
             loop = asyncio.get_running_loop()
             if mtype == "frame.request":
                 self.requests.append(dict(msg.get("data") or {}))
-                img = Image.new("RGB", (992, 640), (70, 80, 95))
+                cropped = bool(self.requests[-1].get("region"))
+                img = Image.new("RGB", (992, 640) if cropped else (1376, 896), (70, 80, 95))
                 payload = _jpeg_bytes(img, quality=90)
 
-                async def _push_roi() -> None:
+                async def _push_inspect() -> None:
                     await asyncio.sleep(0.01)
                     nseq = max(s.ring.seq, s.roi_ring.seq) + 1
                     ts = s.clock.now() + 0.01
                     s.media(HEADER.pack(1, ts, nseq) + payload)
                     meta = {
                         "seq": nseq,
-                        "width": 992,
-                        "height": 640,
+                        "width": img.width,
+                        "height": img.height,
                         "display": 1,
                         "scale": 2,
-                        "crop_region": [231.3, 134.9, 443.5, 443.5],
                     }
+                    if cropped:
+                        meta["crop_region"] = [231.3, 134.9, 443.5, 443.5]
                     await s.receive(
                         json.dumps(
                             {"type": "media.frame.meta", "id": f"m_{nseq}", "session": s.id, "ts": ts, "data": meta}
                         )
                     )
 
-                loop.create_task(_push_roi())
+                loop.create_task(_push_inspect())
             elif mtype == "computer.commands":
                 for item in msg["data"]["cmds"]:
                     self.executed_lines.append(item["line"])
@@ -2664,15 +2667,9 @@ def test_roi_context_hygiene_no_duplicate_hints_no_after_click_compact_cursor_an
         s.capabilities.update({"frame.inspect", "frame.inspect.region"})
         s.displays = {1: {"id": 1, "width_pt": 1512, "height_pt": 982, "scale": 2, "origin": [0, 0]}}
         holder[0] = s
-        adapter = _RecordingRealtimeAdapter(
-            monkeypatch,
-            [
-                "click 396 363\n",  # step 0 (cruise): intercepted -> L1 ROI
-                "click 396 363\n",  # step 1 (ROI): model echoes full-screen coords -> blocked by echo guard!
-                "click 376 517\n",  # step 2 (ROI retry): proper local coords -> remapped & dispatched!
-                "done 已完成\n",  # step 3 (cruise after click): must have NO _AFTER_CLICK A12 boilerplate!
-            ],
-        )
+        click = "click 396 363\n"
+        replies = [click, click, click] if echo else [click, "click 376 517\n"]
+        adapter = _RecordingRealtimeAdapter(monkeypatch, [*replies, "done 已完成\n", "done 已完成\n"])
         agent = QwenDirectLiveAgent(
             s,
             "qwen-direct:qwen3.8-omni-flash-realtime",
@@ -2705,16 +2702,19 @@ def test_roi_context_hygiene_no_duplicate_hints_no_after_click_compact_cursor_an
     # #2 dedup: ROI prompt has only ONE [局部高清聚焦视图...] header and stays compact (< 260 chars total):
     assert adapter.texts[1].count("局部高清聚焦视图") == 1
     assert len(adapter.texts[1]) < 280
-    # #2 echo guard: step 1 echoed full-screen coords and did NOT dispatch wrong click; step 2 stayed in ROI & succeeded:
     assert adapter.frames[1].crop_region is not None
-    assert adapter.frames[2].crop_region is not None
-    assert "切勿照抄整屏坐标" in adapter.texts[2]
     assert len(ws.executed_lines) == 1
-    # Remapped click from local (376, 517) inside [231.3, 134.9, 443.5, 443.5] -> global ~(398, 364) -> px ~(408, 233):
     assert ws.executed_lines[0].startswith("click ")
     px_x, px_y = [int(v) for v in ws.executed_lines[0].split()[1:3]]
-    assert abs(px_x - round(0.398 * 1024)) <= 8
-    assert abs(px_y - round(0.364 * 640)) <= 8
+    assert not any("工号是 A12" in t for t in adapter.texts)
+    if echo:
+        assert adapter.frames[2].crop_region is None
+        assert "roi_coord_frame_mismatch" in adapter.texts[2]
+        assert (px_x, px_y) == (round(0.396 * 1376), round(0.363 * 896))
+    else:
+        # Local (376, 517) in [231.3, 134.9, 443.5, 443.5] maps to global ~(398, 364).
+        assert abs(px_x - round(0.398 * 1024)) <= 8
+        assert abs(px_y - round(0.364 * 640)) <= 8
 
 
 def test_l1_stays_across_consecutive_clicks_and_low_res_cruise_done_triggers_hires_verify(monkeypatch):
@@ -3190,8 +3190,9 @@ def test_p1_3_p1_4_p1_5_p2_3_and_nit1_review_regressions():
                 loop = asyncio.get_running_loop()
                 seq = max(s.ring.seq, s.roi_ring.seq) + 1
                 ts = s.clock.now() + 0.01
-                reg = [float(v) for v in msg["data"]["region"]]
-                img = _jpeg_bytes(_noisy_rgb(992, 640, seed=90 + seq, scale=2), quality=90, subsampling=0)
+                reg = msg["data"].get("region")
+                width, height = (992, 640) if reg else (1376, 896)
+                img = _jpeg_bytes(_noisy_rgb(width, height, seed=90 + seq, scale=2), quality=90, subsampling=0)
                 meta = json.dumps(
                     {
                         "type": "media.frame.meta",
@@ -3200,13 +3201,13 @@ def test_p1_3_p1_4_p1_5_p2_3_and_nit1_review_regressions():
                         "ts": ts,
                         "data": {
                             "seq": seq,
-                            "width": 992,
-                            "height": 640,
+                            "width": width,
+                            "height": height,
                             "display": 1,
                             "scale": 2,
                             "region": [0, 0, 1440, 900],
                             "captured": ts,
-                            "crop_region": reg,
+                            **({"crop_region": reg} if reg else {}),
                         },
                     }
                 )
