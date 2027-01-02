@@ -1679,8 +1679,12 @@ def test_model_grid_uses_current_shared_bounds_without_exposing_desktop_geometry
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("case", ["moved", "outside", "no_frame", "missing", "stale", "switched"])
-def test_audio_samples_shared_cursor_at_speech_end(case):
+@pytest.mark.parametrize("case", ["moved", "outside", "no_frame", "missing", "stale", "stationary", "switched"])
+def test_audio_samples_shared_cursor_at_speech_end(case, monkeypatch):
+    from types import SimpleNamespace
+
+    from freefall.server import session as session_module
+    from freefall.stardive import pointer_trail
     from freefall.stardive.audio import VADUtterance
 
     class Model(_StubAdapter):
@@ -1714,18 +1718,30 @@ def test_audio_samples_shared_cursor_at_speech_end(case):
 
         if case != "no_frame":
             shared_frame()
-        await report(0 if case == "outside" else -1200)
-        if case == "missing":
-            await report(None)
-        if case == "stale":
-            s.state_t -= 7
-        agent._enqueue_utterance(VADUtterance(bytes(640), 0, 20, 20), 1)
+        with monkeypatch.context() as mp:
+            now = 10.0
+            if case in ("stale", "stationary"):
+                # Keep both clocks local. Backdating a short-lived host's uptime can cross zero.
+                clock = SimpleNamespace(monotonic=lambda: now)
+                mp.setattr(session_module, "time", clock)
+                mp.setattr(pointer_trail, "time", clock)
+            await report(0 if case == "outside" else -1200)
+            if case == "missing":
+                await report(None)
+            if case == "stale":
+                s.state_t -= 7  # Old client state, recent pointer sample.
+            if case == "stationary":
+                now += 7
+                await report(-1200)  # A fresh heartbeat does not renew an unmoved pointer.
+            agent._enqueue_utterance(VADUtterance(bytes(640), 0, 20, 20), 1)
         if case == "no_frame":
             shared_frame()
         await report(-400)
         if case == "switched":
             client.frame(2)
             s.ring.newest().meta["display"] = 8
+            # Only this scenario adds a frame before the first command receipt.
+            monkeypatch.setattr(client, "frame", lambda seq: Client.frame(client, seq + 1))
         await agent.start()
         try:
             async with asyncio.timeout(3):
@@ -1733,6 +1749,8 @@ def test_audio_samples_shared_cursor_at_speech_end(case):
                     await asyncio.sleep(0)
                 await agent.turn
             assert not marked[0]
+            if case == "switched":
+                assert s.ring.seq == 2 + len(client.commands)
             if case == "moved":
                 assert not marked[1]
                 assert "cursor=(250,500)" in sent[0]
