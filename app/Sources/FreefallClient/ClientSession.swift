@@ -2172,6 +2172,7 @@ public final class ClientSession {
             readingAnswerID = nil
             if let t = try? env.payload(TaskUpdated.self) {
                 if t.state == "active" {
+                    questionStatusTaskID = nil
                     if t.task_id != activeTaskID {
                         screenDirectory = nil
                         directoryHint = nil
@@ -2179,12 +2180,25 @@ public final class ClientSession {
                     userDirectoryTask = t.startedByUser
                     activeTaskID = t.task_id
                 } else if activeTaskID == t.task_id {
+                    if t.state == "done", t.needs_input == true { questionStatusTaskID = t.task_id }
                     activeTaskID = nil
                     userDirectoryTask = false
                     screenDirectory = nil
                     directoryHint = nil
                 }
-                if t.state == "done", overlay?.model.state != .error { overlay?.model.set(state: .done) }
+                if t.task_id == questionStatusTaskID, t.state != "done" || t.needs_input != true {
+                    questionStatusTaskID = nil
+                }
+                // A matching task cleared activeTaskID above. Notes can replay a
+                // previous task's completion while a different task is still active.
+                if t.state == "done", activeTaskID == nil, let model = overlay?.model, model.state != .error {
+                    if t.needs_input == true {
+                        // Leaving the waiting state must still decline any pending confirmation.
+                        model.answerConfirm(false)
+                    } else if questionStatusTaskID == nil {
+                        model.set(state: .done)
+                    }
+                }
                 events.task(t)
             }
         case EventType.axQuery:
@@ -2687,6 +2701,8 @@ public final class ClientSession {
     }
 
     private var readingAnswerID: String?
+    // Presentation only. The answer may still be waiting after activeTaskID clears.
+    private var questionStatusTaskID: String?
 
     /// A draw line: place it, check it (drawing paused, password fields,
     /// limits), show it, then acknowledge. A refusal is an ordinary error

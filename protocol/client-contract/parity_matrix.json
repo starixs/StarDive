@@ -349,6 +349,22 @@
       }
     },
     {
+      "id": "CAP-UX-10",
+      "area": "ux",
+      "rule": "R-SESS-13",
+      "summary": "Keep a user task’s pending question distinct from completion. Retire its question and choices on a different user task and prevent stale replies from becoming new questions.",
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallClient/ClientSession.swift", "app/Sources/FreefallApp/AppState.swift"],
+        "tests": ["app/Tests/FreefallClientTests/RestingLabelTests.swift"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["clients/windows-app/src-tauri/src/session_host.rs", "clients/windows-app/ui/app.js"],
+        "tests": ["clients/windows-app/tests/answer.cjs", "clients/windows-app/src-tauri/src/session_host.rs"]
+      }
+    },
+    {
       "id": "CAP-UX-02",
       "area": "ux",
       "rule": "R-PROD-02",

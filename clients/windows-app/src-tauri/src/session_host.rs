@@ -5532,17 +5532,9 @@ fn execute_live(
                             if !task_active {
                                 busy_label = false;
                             }
-                            let _ = app.emit_to(
-                                "island",
-                                "live",
-                                json!({
-                                    "stream": stream_id,
-                                    "kind": "task",
-                                    "state": t.state,
-                                    "taskId": t.task_id,
-                                    "needs_input": t.needs_input == Some(true)
-                                }),
-                            );
+                            if let Some(notice) = live_task_notice(&stream_id, t) {
+                                let _ = app.emit_to("island", "live", notice);
+                            }
                         }
                         BrainEvent::Label(l) => {
                             let next_busy = matches!(l.label.as_str(), "Thinking" | "Working" | "Waiting for you");
@@ -7367,6 +7359,23 @@ fn strip_legacy_confirmation(text: &str, question: bool, options: Vec<String>) -
     }
 }
 
+// The island already matches terminal events against taskId. Model bookkeeping
+// must not replace the user task it is currently tracking.
+fn live_task_notice(stream: &str, task: &freefall_client_core::protocol::TaskUpdated) -> Option<Value> {
+    if !matches!(task.origin.as_deref(), None | Some("user"))
+        || !(task.task_id.is_i64() || task.task_id.is_u64() || task.task_id.is_string())
+    {
+        return None;
+    }
+    Some(json!({
+        "stream": stream,
+        "kind": "task",
+        "state": task.state,
+        "taskId": task.task_id,
+        "needs_input": task.needs_input == Some(true),
+    }))
+}
+
 fn clean_options(raw: Option<&[String]>) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -7527,6 +7536,35 @@ mod tests {
         let (purge_upd, frames_upd) = memory_set_frames_for_sync("ollama", "pref", Some(true), None);
         assert!(!purge_upd);
         assert_eq!(frames_upd, vec![("pref".to_owned(), Some(true), None)]);
+    }
+
+    #[test]
+    fn live_task_notices_keep_user_task_ids_and_question_hints() {
+        let mut task = freefall_client_core::protocol::TaskUpdated {
+            task_id: json!(7),
+            state: "active".into(),
+            title: "sample".into(),
+            origin: Some("user".into()),
+            notes: None,
+            needs_input: None,
+            routine: None,
+        };
+        assert_eq!(
+            live_task_notice("test", &task),
+            Some(json!({"stream":"test","kind":"task","state":"active","taskId":7,"needs_input":false}))
+        );
+        task.origin = Some("model".into());
+        assert_eq!(live_task_notice("test", &task), None);
+        task.origin = None;
+        task.task_id = json!("fb_2");
+        task.state = "done".into();
+        task.needs_input = Some(true);
+        assert_eq!(
+            live_task_notice("test", &task),
+            Some(json!({"stream":"test","kind":"task","state":"done","taskId":"fb_2","needs_input":true}))
+        );
+        task.task_id = Value::Null;
+        assert_eq!(live_task_notice("test", &task), None);
     }
 
     #[test]

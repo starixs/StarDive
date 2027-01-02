@@ -4439,6 +4439,7 @@ function island(){
         connected=m.on;
         live.connected=connected;
         const resumed=connected&&call.pendingAudio==="resume";
+        if(!connected)live.hasReply=false;
         if(resumed){
           muted=call.muted=false;
           listeningPaused=false;
@@ -4476,12 +4477,24 @@ function island(){
       }else if(m.kind==="task"&&connected){
         if(!["active","done","stopped","failed"].includes(m.state))return;
         const active=m.state==="active";
-        if(!active&&m.taskId!=null&&m.taskId!==live.taskId)return;
-        live.taskId=active?m.taskId:null;
+        // Swift decodes integer task IDs to strings. Keep opaque IDs intact.
+        const taskId=m.taskId==null?null:String(m.taskId);
+        if(!active&&taskId!==null&&taskId!==live.taskId)return;
+        if(active&&taskId!==null&&taskId!==live.taskId){
+          // Retire only the previous task's own question, including its old choices.
+          if(live.replyTaskId!=null&&live.replyTaskId!==taskId&&!activeConfirmId&&
+             corner?.kind==="reply"&&corner.question&&corner.text===live.lastAnswer&&
+             live.replyRevision===answerRevision&&lastOutput?.revision===live.replyRevision)dismissOutput();
+          live.replyTaskId=null;
+          reply="";live.lastAnswer="";live.lastQuestion=false;live.replyRevision=0;
+          live.replyDone=false;live.hasReply=false;
+        }
+        live.taskId=active?taskId:null;
         live.planning=live.working=active;
         if(active){
           liveTerminalError=null;
-          clearIdlePauseTimer();liveConfirmationNote=false;live.problem=false;live.hasReply=false;
+          clearIdlePauseTimer();liveConfirmationNote=false;live.problem=false;
+          if(taskId===null)live.hasReply=false;
           view?.status("正在执行","","working");
         }else{
           scheduleIdlePause(true);
@@ -4490,10 +4503,17 @@ function island(){
             if(live.problem)view?.render();
             else view?.status("正在聆听","","listening");
           }else if(gateway){
-            finishGatewayTurn(m.needs_input||Boolean(choiceHandler)?"asked":"done");
+            if(taskId===null||live.hasReply)finishGatewayTurn(m.needs_input||Boolean(choiceHandler)?"asked":"done");
             view?.status("正在聆听","","listening");
           }else{
             if(m.state==="done"){
+              // An ordinary final transcript can precede the task's question flag.
+              if(m.taskId!=null&&m.needs_input===true&&live.hasReply&&live.replyDone&&!live.problem&&
+                 !activeConfirmId&&live.replyRevision===answerRevision&&lastOutput?.revision===live.replyRevision&&
+                 corner?.kind==="reply"&&!corner.question&&corner.text===live.lastAnswer){
+                live.lastQuestion=true;
+                showOutput("reply",corner.text,true,corner.note,live.replyRevision,corner.options);
+              }
               live.hasReply=true;
               if(!m.needs_input){view?.markDone?.();view?.completed?.();}
             }
@@ -4502,7 +4522,8 @@ function island(){
         }
       }else if(m.kind==="status"&&connected){
         if(m.label==="Working"){
-          clearIdlePauseTimer();live.working=true;live.hasReply=false;live.problem=false;
+          clearIdlePauseTimer();live.working=true;live.problem=false;
+          if(live.taskId==null||!live.replyDone)live.hasReply=false;
           view?.status("正在执行","","working");
         }else if(m.label==="Thinking"){
           clearIdlePauseTimer();live.working=true;live.problem=false;
@@ -4537,6 +4558,7 @@ function island(){
       }else if(m.kind==="turn"&&gateway){
         finishGatewayTurn(m.state);
       }else if(m.kind==="interrupted"){
+        live.hasReply=false;
         clearChoices();
         stopSpeech();reply="";
         scheduleIdlePause(true);
@@ -4573,6 +4595,7 @@ function island(){
         const isQ=Boolean(m.question);
         const stripped=stripLegacyConfirmation(m.text,isQ,m.options);
         if(!stripped.text)return;
+        live.replyTaskId=live.taskId;
         live.lastAnswer=stripped.text;
         live.lastQuestion=isQ;
         if(!live.replyRevision||live.replyDone){live.replyRevision=bumpAnswerRevision();live.replyDone=false;}

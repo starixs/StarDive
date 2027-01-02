@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "about": [
+    "Task updates and final answer text are synthetic. Run each sequence in a fresh session.",
+    "A reply is a final assistant transcript. Options mark a question. A null text expects the old card to close.",
+    "question is the expected visible reply flag, done is the expected terminal completion indicator."
+  ],
+  "cases": [
+    {"id":"own-question","events":[{"active":71},{"reply":"哪一天？"},{"done":71,"ask":true}],"text":"哪一天？","question":true,"done":false},
+    {"id":"late-sibling","events":[{"active":71},{"reply":"哪一天？"},{"done":71,"ask":true},{"done":70}],"text":"哪一天？","question":true,"done":false},
+    {"id":"active-note","events":[{"active":71},{"reply":"哪一天？"},{"active":71},{"done":71,"ask":true}],"text":"哪一天？","question":true,"done":false},
+    {"id":"working-label","events":[{"active":71},{"reply":"哪一天？"},{"working":true},{"done":71,"ask":true}],"text":"哪一天？","question":true,"done":false},
+    {"id":"late-new-task","events":[{"active":71},{"reply":"旧回答"},{"done":71},{"active":72},{"done":72,"ask":true}],"text":"旧回答","question":false,"done":false},
+    {"id":"unrelated-while-active","events":[{"active":71},{"reply":"旧回答"},{"active":72},{"done":71,"ask":true}],"text":"旧回答","question":false,"done":false},
+    {"id":"answered-next","events":[{"active":71},{"reply":"旧回答"},{"done":71,"ask":true},{"active":72},{"reply":"新回答"},{"done":72}],"text":"新回答","question":false,"done":true},
+    {"id":"next-question","events":[{"active":71},{"reply":"旧回答"},{"done":71},{"active":72},{"reply":"新问题"},{"done":72,"ask":true}],"text":"新问题","question":true,"done":false},
+    {"id":"typed-id","events":[{"active":71},{"reply":"哪一天？"},{"done":"71","ask":true}],"text":"哪一天？","question":true,"done":false},
+    {"id":"opaque-id","events":[{"active":"071"},{"reply":"只认当前任务"},{"done":71,"ask":true}],"text":"只认当前任务","question":false,"done":false},
+    {"id":"restart-same-id","events":[{"active":71},{"reply":"先问一句？"},{"done":71,"ask":true},{"active":71},{"reply":"已记录"},{"done":71}],"text":"已记录","question":false,"done":true},
+    {"id":"replaced-before-done","events":[{"active":71},{"reply":"旧回答"},{"active":72},{"done":72,"ask":true}],"text":"旧回答","question":false,"done":false},
+    {"id":"equal-text","events":[{"active":71},{"reply":"时间"},{"done":71},{"active":72},{"reply":"时间"},{"done":72,"ask":true}],"text":"时间","question":true,"done":false},
+    {"id":"retire-old-question","events":[{"active":71},{"reply":"周几？"},{"done":71,"ask":true},{"active":72},{"done":72}],"text":null,"question":null,"done":true},
+    {"id":"retire-old-options","events":[{"active":71},{"reply":"周几？","options":["星期一","星期二"]},{"done":71,"ask":true},{"active":72}],"text":null,"question":null,"done":false},
+    {"id":"same-task-options","events":[{"active":71},{"reply":"周几？","options":["星期一","星期二"]},{"active":71}],"text":"周几？","question":true,"done":false}
+  ]
+}

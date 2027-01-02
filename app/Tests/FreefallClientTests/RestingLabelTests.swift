@@ -25,6 +25,118 @@ import Testing
         s.handle(Envelope(type: EventType.liveState, ts: 0, data: ["on": .bool(on)]))
     }
 
+    @Test(arguments: InputMode.allCases, ["user", "model"])
+    func aQuestionDoesNotAnnounceTaskCompletion(mode: InputMode, origin: String) throws {
+        var config = SessionConfig()
+        config.mode = mode
+        config.recordInputOnly = true
+        config.inputTap = false
+        config.captureEnabled = false
+        let model = BuddyModel(initialPointer: .zero)
+        var messages: [String] = []
+        model.announceStatus = { text, _ in messages.append(text) }
+        let s = ClientSession(config: config, overlay: OverlayController(model: model))
+        var received: [TaskUpdated] = []
+        s.events.task = { received.append($0) }
+        func update(_ id: String, _ state: String, needsInput: Bool? = nil) throws {
+            let task = TaskUpdated(taskID: id, state: state, title: "Fixture", origin: origin, needsInput: needsInput)
+            s.handle(Envelope(type: EventType.taskUpdated, ts: 1, data: try JSONValue.from(task)))
+            #expect(received.last == task)
+        }
+
+        model.state = .thinking
+        try update("1", "active")
+        try update("1", "done", needsInput: true)
+        #expect(messages.isEmpty && model.burstStart == nil && model.state != .done)
+
+        model.state = .working
+        try update("2", "active")
+        try update("1", "done", needsInput: true)
+        #expect(messages.isEmpty && model.burstStart == nil && model.state == .working)
+        try update("1", "done")
+        #expect(messages.isEmpty && model.burstStart == nil && model.state == .working)
+        try update("2", "done", needsInput: false)
+        #expect(messages.count == 1 && model.burstStart != nil && model.state == .done)
+
+        model.state = .error
+        try update("3", "done")
+        #expect(messages.count == 1 && model.state == .error)
+        model.state = .thinking
+        try update("4", "done")
+        #expect(messages.count == 2 && model.state == .done && received.count == 8)
+
+        // A previous task's note must leave the current confirmation alone.
+        try update("5", "active")
+        var decisions: [Bool] = []
+        model.onConfirm = { _, approved in decisions.append(approved) }
+        model.state = .waiting
+        model.clock = { 1 }
+        model.confirm = .init(id: "pending", summary: "Fixture", total: 5, start: 0)
+        try update("1", "done")
+        #expect(decisions.isEmpty && model.confirm?.id == "pending" && model.state == .waiting)
+        try update("5", "done", needsInput: true)
+        #expect(decisions == [false] && model.confirm == nil && model.state != .done)
+        #expect(received.count == 11)
+    }
+
+    @Test func questionOwnershipFollowsTaskUpdates() throws {
+        struct Fixture: Decodable {
+            struct Event: Decodable {
+                let active: JSONValue?
+                let done: JSONValue?
+                let ask: Bool?
+            }
+
+            struct Case: Decodable {
+                let id: String
+                let events: [Event]
+                let done: Bool
+            }
+
+            let schema: Int
+            let cases: [Case]
+        }
+
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let path = root.appendingPathComponent("protocol/client-contract/task_reply_cases.json")
+        let fixture = try JSONDecoder().decode(Fixture.self, from: Data(contentsOf: path))
+        #expect(fixture.schema == 1 && !fixture.cases.isEmpty)
+        for c in fixture.cases {
+            var config = SessionConfig()
+            config.mode = .drive
+            config.recordInputOnly = true
+            config.inputTap = false
+            config.captureEnabled = false
+            let model = BuddyModel(initialPointer: .zero)
+            var announcements = 0
+            model.announceStatus = { _, _ in announcements += 1 }
+            let s = ClientSession(config: config, overlay: OverlayController(model: model))
+            var received = 0
+            s.events.task = { _ in received += 1 }
+            var sent = 0
+            for event in c.events {
+                guard let id = event.active ?? event.done else { continue }
+                if event.active != nil { model.state = .working }
+                var payload: [String: JSONValue] = [
+                    "task_id": id, "title": .string("Test"), "origin": .string("user"),
+                    "state": .string(event.active != nil ? "active" : "done"),
+                ]
+                if event.ask == true { payload["needs_input"] = .bool(true) }
+                let frame = Envelope(type: EventType.taskUpdated, ts: 1, data: .object(payload))
+                let update = try frame.payload(TaskUpdated.self)
+                let completed = update.state == "done" && update.needs_input != true && update.task_id == s.activeTaskID
+                let expected = announcements + (completed ? 1 : 0)
+                s.handle(frame)
+                #expect(announcements == expected, "Unexpected status feedback in \(c.id)")
+                sent += 1
+            }
+            #expect(received == sent)
+            #expect((model.state == .done) == c.done, "Wrong task feedback in \(c.id)")
+        }
+    }
+
     /// Esc twice stops input locally. The brain may send Paused later or already be paused.
     @Test func escapeTwiceShowsHowToStartANewRequest() throws {
         let s = session()

@@ -483,6 +483,56 @@ const {chromium}=require("playwright");
     await island.evaluate(()=>finish({text:"已按选择继续"}));
     await island.waitForFunction(()=>card?.text==="已按选择继续");
     assert.equal((await display("reply")).text,"已按选择继续");
+    // A late needs_input belongs only to this task's still-visible final answer.
+    await island.goto("https://island.invalid/island.html");
+    await island.click("#mic");
+    await island.waitForFunction(()=>window.stream);
+    await voice({kind:"route",hosted:true});
+    await voice({kind:"state",on:true});
+    await voice({kind:"task",state:"active",taskId:72});
+    await voice({kind:"transcript",role:"agent",final:true,text:"哪一天？"});
+    const beforeHint=await display("reply");
+    await voice({kind:"voice_error",text:"播报暂不可用"});
+    await voice({kind:"task",state:"done",taskId:71,needs_input:true});
+    assert.equal(await island.evaluate(()=>card.question),false);
+    await voice({kind:"task",state:"done",taskId:72,needs_input:true});
+    const afterHint=await display("reply");
+    assert.equal(afterHint.question,true);
+    assert.equal(afterHint.id,beforeHint.id);
+    assert.equal(afterHint.note,"播报暂不可用");
+    assert.equal(await answer.isVisible("#waiting"),true);
+    await send("answer_action",{id:afterHint.id,action:"dismiss"});
+    await voice({kind:"task",state:"active",taskId:"fb_73"});
+    await voice({kind:"transcript",role:"agent",final:true,text:"几点钟？"});
+    const dismissedHint=await display("reply");
+    await send("answer_action",{id:dismissedHint.id,action:"dismiss"});
+    await voice({kind:"task",state:"done",taskId:"fb_73",needs_input:true});
+    assert.equal(await island.evaluate(()=>card),null);
+    const replyCases=require("node:fs").readFileSync(
+      path.join(__dirname,"../../../protocol/client-contract/task_reply_cases.json"),"utf8");
+    const fixture=JSON.parse(replyCases);
+    assert.equal(fixture.schema,1);
+    assert.ok(fixture.cases.length);
+    for(const hosted of [false,true]){
+      for(const sample of fixture.cases){
+        await island.goto("https://island.invalid/island.html");
+        await island.click("#mic");
+        await island.waitForFunction(()=>window.stream);
+        await voice({kind:"route",hosted});
+        await voice({kind:"state",on:true});
+        for(const step of sample.events){
+          if(step.reply!=null)await voice({kind:"transcript",role:"agent",final:true,
+            text:step.reply,question:Boolean(step.options?.length),options:step.options||[]});
+          else if(step.working)await voice({kind:"status",label:"Working"});
+          else await voice({kind:"task",state:step.active!=null?"active":"done",
+            taskId:step.active??step.done,needs_input:step.ask===true});
+        }
+        const card=await island.evaluate(()=>window.card);
+        if(sample.text===null){assert.equal(card,null,sample.id);continue;}
+        assert.equal(card?.text,sample.text,sample.id);
+        assert.equal(Boolean(card?.question),sample.question,sample.id);
+      }
+    }
     // P1-1: Muting after a terminal turn_error must not overwrite the newer problem card with an earlier reply,
     // while non-terminal turn_error must stay completely silent and leave the reply intact.
     await island.goto("https://island.invalid/island.html");
