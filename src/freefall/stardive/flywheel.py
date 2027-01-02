@@ -157,6 +157,10 @@ class FlywheelRecorder:
                 batch = [await self._queue.get()]
                 while len(batch) < 64 and not self._queue.empty():
                     batch.append(self._queue.get_nowait())
+                # A close requested with buffered data uses no queue slot.
+                # PrivateReplay needs exactly one final marker to flush audio.
+                if self._closed and self._queue.empty() and batch[-1][0] != "close":
+                    batch.append(("close", None))
                 await asyncio.to_thread(self._write_batch, batch)
                 if batch[-1][0] == "close":
                     break
@@ -228,7 +232,10 @@ class FlywheelRecorder:
         if not self._closed:
             self._closed = True
             self.start()
-            self._enqueue(("close", None))
+            # Only an empty queue needs a wake-up. With data pending the
+            # worker will attach the marker to the last batch itself.
+            if self._queue.empty():
+                self._queue.put_nowait(("close", None))
         # Repeated closes share the worker's result, including any write failure.
         assert self._worker is not None
         return await asyncio.shield(self._worker)
