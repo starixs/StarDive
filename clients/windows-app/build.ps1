@@ -106,18 +106,24 @@ $subDir = if ($Profile -eq 'release') { 'release' } else { 'debug' }
 
 function Build-DesktopComponent([string]$Manifest, [string]$Target, [string[]]$Options) {
     $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
-    $prevFlags = $env:RUSTFLAGS
+    $prevFlags = $env:CARGO_ENCODED_RUSTFLAGS
+    $prevDebug = $env:CARGO_PROFILE_DEV_DEBUG
     $prevTarget = $env:CARGO_TARGET_DIR
     try {
         # Static CRT (+crt-static) ensures clean Windows machines without VC++ Redistributable launch cleanly.
-        $env:RUSTFLAGS = "-C target-feature=+crt-static --remap-path-prefix=$repo=freefall --remap-path-prefix=$cargoHome=cargo"
+        # Cargo splits RUSTFLAGS at spaces, including those inside checkout and Cargo paths.
+        $env:CARGO_ENCODED_RUSTFLAGS = @(
+            '-C', 'target-feature=+crt-static',
+            "--remap-path-prefix=$repo=freefall", "--remap-path-prefix=$cargoHome=cargo"
+        ) -join [char]31
         $env:CARGO_TARGET_DIR = Join-Path $root $Target
         if ($Profile -eq 'debug') { $env:CARGO_PROFILE_DEV_DEBUG = '0' }
         cargo build --manifest-path $Manifest --locked @profileFlags @Options
         if ($LASTEXITCODE) { throw "Build failed for $Target" }
     } finally {
-        $env:RUSTFLAGS = $prevFlags
+        $env:CARGO_ENCODED_RUSTFLAGS = $prevFlags
         $env:CARGO_TARGET_DIR = $prevTarget
+        $env:CARGO_PROFILE_DEV_DEBUG = $prevDebug
     }
 }
 
