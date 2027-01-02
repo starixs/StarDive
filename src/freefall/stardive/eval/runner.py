@@ -8,6 +8,7 @@ import os
 import statistics
 import sys
 import wave
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -105,17 +106,6 @@ async def run_case_for_adapter(
         env = NavigationDesktop(case.scene_kind, case.setup_opts)
     else:
         env = InteractiveMockDesktop(case.scene_kind, case.setup_opts)
-    ctx = ContextManager(policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=10))
-    rt = StarDiveRuntime(
-        adapter,
-        env,
-        context=ctx,
-        calibration=calibration or ClickCalibration(),
-        enable_roi_guard=False,  # Isolated pure mock surface; no asynchronous popup during synchronous eval step
-        max_steps=16 if case.suite == "navigation" else 6,
-        settle_delay_s=0.0,
-    )
-
     # For Arch B (HTTP multimodal WAV), run audio through real local EnergyVAD (650ms endpoint).
     effective_pcm = pcm
     vad_ms = 0.0
@@ -133,9 +123,20 @@ async def run_case_for_adapter(
             effective_pcm = utt.pcm
             vad_ms = utt.duration_ms
 
-    await adapter.reset_session(ctx.system_prompt)
-    # Case IDs and titles contain expected actions. Keep them out of model memory.
-    ep = await rt.run_episode(audio_pcm=effective_pcm)
+    ctx = ContextManager(policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=10))
+    with closing(ctx.store):
+        rt = StarDiveRuntime(
+            adapter,
+            env,
+            context=ctx,
+            calibration=calibration or ClickCalibration(),
+            enable_roi_guard=False,  # Isolated pure mock surface; no asynchronous popup during synchronous eval step
+            max_steps=16 if case.suite == "navigation" else 6,
+            settle_delay_s=0.0,
+        )
+        await adapter.reset_session(ctx.system_prompt)
+        # Case IDs and titles contain expected actions. Keep them out of model memory.
+        ep = await rt.run_episode(audio_pcm=effective_pcm)
     passed, detail = case.evaluate(env.state, ep.final_status, ep.final_text)
 
     first_step = ep.steps[0] if ep.steps else None

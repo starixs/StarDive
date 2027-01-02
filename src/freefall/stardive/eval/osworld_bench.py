@@ -18,6 +18,7 @@ import os
 import statistics
 import tempfile
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any, Callable, TypedDict
 
@@ -419,51 +420,54 @@ async def run_osworld_bench(
                 await asyncio.sleep(0.1)
                 pcm = synthesize_mandarin_pcm(task["voice"], pad_silence_ms=500)
                 audio_ts = time.monotonic()
-                adapter = factory()
                 ctx = ContextManager(policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=5))
-                rt = StarDiveRuntime(adapter, env, context=ctx, max_steps=task["max_steps"], settle_delay_s=0.12)
-                try:
-                    ep = await rt.run_episode(audio_pcm=pcm)
-                    await rt.flush_writes()
-                finally:
-                    await adapter.close()
-
-                st = await env.eval_js("window.__state") or {}
-                ok = ep.final_status == "done" and bool(task["check"](st))
-                if ok:
-                    passed += 1
-                step_ttfts = [s.telemetry.ttft_ms for s in ep.steps if s.telemetry.ttft_ms > 0]
-                med_t = round(statistics.median(step_ttfts), 1) if step_ttfts else 0.0
-                if step_ttfts:
-                    ttfts.extend(step_ttfts)
-                totals.append(ep.total_ms)
-                fw_manifest = None
-                if flywheel_dir:
-                    fw = FlywheelRecorder(flywheel_dir, episode_id=f"{name}_{task['id']}")
-                    fw.start()
+                with closing(ctx.store):
+                    adapter = factory()
                     try:
-                        fw.record_audio(audio_ts, pcm)
-                        for s in ep.steps:
-                            t_rec = ctx.store.load_step_frame(s.step_id)
-                            if t_rec is not None:
-                                fw.record_frame(
-                                    s.step_id,
-                                    s.frame_ts,
-                                    t_rec.jpeg,
-                                    width=t_rec.width,
-                                    height=t_rec.height,
-                                    tier=t_rec.tier,
-                                )
-                            fw.record_event(
-                                "dsl",
-                                {
-                                    "step": s.step_id,
-                                    "cmds": [c.raw for c in s.commands],
-                                    "receipts": [r.status for r in s.receipts],
-                                },
-                            )
+                        rt = StarDiveRuntime(
+                            adapter, env, context=ctx, max_steps=task["max_steps"], settle_delay_s=0.12
+                        )
+                        ep = await rt.run_episode(audio_pcm=pcm)
+                        await rt.flush_writes()
                     finally:
-                        fw_manifest = await fw.close()
+                        await adapter.close()
+
+                    st = await env.eval_js("window.__state") or {}
+                    ok = ep.final_status == "done" and bool(task["check"](st))
+                    if ok:
+                        passed += 1
+                    step_ttfts = [s.telemetry.ttft_ms for s in ep.steps if s.telemetry.ttft_ms > 0]
+                    med_t = round(statistics.median(step_ttfts), 1) if step_ttfts else 0.0
+                    if step_ttfts:
+                        ttfts.extend(step_ttfts)
+                    totals.append(ep.total_ms)
+                    fw_manifest = None
+                    if flywheel_dir:
+                        fw = FlywheelRecorder(flywheel_dir, episode_id=f"{name}_{task['id']}")
+                        fw.start()
+                        try:
+                            fw.record_audio(audio_ts, pcm)
+                            for s in ep.steps:
+                                t_rec = ctx.store.load_step_frame(s.step_id)
+                                if t_rec is not None:
+                                    fw.record_frame(
+                                        s.step_id,
+                                        s.frame_ts,
+                                        t_rec.jpeg,
+                                        width=t_rec.width,
+                                        height=t_rec.height,
+                                        tier=t_rec.tier,
+                                    )
+                                fw.record_event(
+                                    "dsl",
+                                    {
+                                        "step": s.step_id,
+                                        "cmds": [c.raw for c in s.commands],
+                                        "receipts": [r.status for r in s.receipts],
+                                    },
+                                )
+                        finally:
+                            fw_manifest = await fw.close()
 
                 rec = {
                     "adapter": name,

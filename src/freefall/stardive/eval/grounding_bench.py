@@ -16,6 +16,7 @@ import json
 import math
 import os
 import statistics
+from contextlib import closing
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -307,15 +308,16 @@ async def benchmark_model_grounding(
             # Isolate each grounding probe into a fresh context so prior clicks cannot bias coordinates,
             # EXCEPT for DeepSeek/HTTP we keep the frozen System Prompt identical to verify prefix cache.
             ctx = ContextManager(system_prompt=GROUNDING_PROMPT)
-            frame = inspect_frame if t.tier == "inspect" else cruise_frame
-            if adapter.arch == "realtime_ws":
-                await adapter.reset_session(GROUNDING_PROMPT)
-            rec = ctx.start_turn(user_text=t.prompt, frame=frame)
-            chunks: list[str] = []
-            async for delta in adapter.stream_turn(context=ctx, frame=frame, user_text=t.prompt):
-                chunks.append(delta)
-            raw = "".join(chunks).strip()
-            ctx.finish_turn(rec, raw)
+            with closing(ctx.store):
+                frame = inspect_frame if t.tier == "inspect" else cruise_frame
+                if adapter.arch == "realtime_ws":
+                    await adapter.reset_session(GROUNDING_PROMPT)
+                rec = ctx.start_turn(user_text=t.prompt, frame=frame)
+                chunks: list[str] = []
+                async for delta in adapter.stream_turn(context=ctx, frame=frame, user_text=t.prompt):
+                    chunks.append(delta)
+                raw = "".join(chunks).strip()
+                ctx.finish_turn(rec, raw)
             tel = adapter.last_telemetry
 
             cmds = [] if tel.error or tel.cancelled else parse_dsl_text(raw)

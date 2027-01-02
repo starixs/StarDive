@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import statistics
 import time
+from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -370,10 +371,12 @@ async def run_advanced_eval_cli(args) -> int:
     try:
         for label, adapter in adapters:
             print(f"\n================ ADVANCED EVAL: {label} ({adapter.arch} / {adapter.model}) ================")
-            try:
+            async with AsyncExitStack() as resources:
+                resources.push_async_callback(adapter.close)
                 # 1. LONG-HORIZON MULTI-TAB + WATERMARK COMPACTION (10-14 steps)
                 env_long = MultiTabEnterpriseDesktop()
                 ctx_long = ContextManager(policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=5))
+                resources.callback(ctx_long.store.close)
                 cal = (
                     ClickCalibration(dy_norm=12.0 if label == "C_deepseek_flash_asr" else 0.0)
                     if args.calibrate
@@ -430,6 +433,7 @@ async def run_advanced_eval_cli(args) -> int:
                 # 2. VOICE BARGE-IN HALT (A09: 请停一下)
                 env_halt = InteractiveMockDesktop("mock_console_06", {"show_meeting_note": True})
                 ctx_halt = ContextManager(policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=10))
+                resources.callback(ctx_halt.store.close)
                 rt_halt = StarDiveRuntime(
                     adapter,
                     env_halt,
@@ -481,6 +485,7 @@ async def run_advanced_eval_cli(args) -> int:
                 # 3. VOICE BARGE-IN DYNAMIC PIVOT (设计的小林 -> 财务的小林 in SAME session!)
                 env_piv = InteractiveMockDesktop("mock_console_06", {"show_meeting_note": True})
                 ctx_piv = ContextManager(policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=10))
+                resources.callback(ctx_piv.store.close)
                 rt_piv = StarDiveRuntime(
                     adapter,
                     env_piv,
@@ -531,6 +536,7 @@ async def run_advanced_eval_cli(args) -> int:
                 if chrome_env is not None:
                     await chrome_env.reload()
                     ctx_draw = ContextManager(policy=CompactionPolicy(max_hot_images=2, max_turns_before_compact=8))
+                    resources.callback(ctx_draw.store.close)
                     rt_draw = StarDiveRuntime(
                         adapter, chrome_env, context=ctx_draw, enable_roi_guard=False, max_steps=4, settle_delay_s=0.1
                     )
@@ -573,8 +579,6 @@ async def run_advanced_eval_cli(args) -> int:
                         f"  [{'PASS' if draw_pass else 'FAIL'}] DRAW_OVERLAY_CHROME_NO_CLICK zero_clicks={zero_clicks} "
                         f"boxes={len(boxes)} labels={len(labels)} ttft={r_draw['ttft_ms']}ms shot={shot_path.name}"
                     )
-            finally:
-                await adapter.close()
     finally:
         if chrome_env is not None:
             await chrome_env.close()
