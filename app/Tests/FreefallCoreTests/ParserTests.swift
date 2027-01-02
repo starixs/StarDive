@@ -8,6 +8,12 @@ import Testing
         return nil
     }
 
+    @Test func pointLabelCountsUnicodeScalars() {
+        let label = String(repeating: "e\u{301}", count: CommandParser.maxLabelChars / 2)
+        #expect(cmd("point 10 20 \"\(label)\"") == .pointAt(x: 10, y: 20, label: label))
+        #expect(rejected("point 10 20 \"\(label)x\"") != nil)
+    }
+
     @Test func numericBounds() {
         #expect(rejected("wait " + String(repeating: "9", count: 500)) != nil)
         #expect(rejected("scroll 0 0 0 2147483648") != nil)

@@ -83,6 +83,22 @@
       }
     },
     {
+      "id": "CAP-CMD-01",
+      "area": "primitives",
+      "rule": "R-CMD-01..06",
+      "summary": "Count Unicode scalars in decoded type, type #N and open arguments and reject overlong text without truncation.",
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallCore/Commands.swift"],
+        "tests": ["app/Tests/FreefallCoreTests/ClientContractTests.swift"]
+      },
+      "windows": {
+        "status": "implemented",
+        "code": ["clients/core/src/lines.rs"],
+        "tests": ["clients/core/tests/client_contract.rs"]
+      }
+    },
+    {
       "id": "CAP-PRIM-03",
       "area": "primitives",
       "rule": "R-CMD-09",
