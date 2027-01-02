@@ -118,7 +118,7 @@ def test_cli_funnel_subcommand_json(monkeypatch, capsys):
     assert parsed == {"ok": True, "stage": "permissions_granted", "recorded": True}
 
 
-def test_windows_bridge_funnel_waits_for_completion_and_deduplicates(tmp_path, monkeypatch):
+def test_windows_bridge_funnel_waits_for_completion_and_deduplicates(tmp_path, monkeypatch, official_build):
     import importlib.util
     import sys
     import types
