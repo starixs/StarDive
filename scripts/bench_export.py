@@ -208,12 +208,16 @@ def derive(source, fixture_ids=False):
 
 def export(source, dest, fixture_ids=False):
     payload = encoded(derive(source, fixture_ids))
-    # Create a private file beside its destination. Hard-link publication
-    # fails if that name already exists, without following or replacing it.
+    # Publish the complete file without ever replacing an existing destination.
+    # Windows rename is no-clobber even on volumes without hard links. POSIX
+    # rename can overwrite, so retain the exclusive link there.
     with tempfile.TemporaryDirectory(dir=dest.parent) as scratch:
         stage = Path(scratch) / "summary.json"
         stage.write_bytes(payload)
-        os.link(stage, dest)
+        if os.name == "nt":
+            os.rename(stage, dest)
+        else:
+            os.link(stage, dest)
     return hashlib.sha256(payload).hexdigest()
 
 

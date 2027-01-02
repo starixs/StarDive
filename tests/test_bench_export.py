@@ -128,6 +128,23 @@ def test_invalid_rows_are_not_shared(field, value):
         bench.summary(d)
 
 
+@pytest.mark.skipif(bench.os.name != "nt", reason="Windows rename refuses an existing destination")
+def test_windows_export_without_hard_links(tmp_path, monkeypatch):
+    def unsupported(*args):
+        raise OSError("no hard links on this volume")
+
+    monkeypatch.setattr(bench.os, "link", unsupported)
+    source = tmp_path / "source"
+    source.write_text(json.dumps(sample()))
+    out = tmp_path / "public.json"
+    digest = bench.export(source, out)
+    assert hashlib.sha256(out.read_bytes()).hexdigest() == digest
+    assert json.loads(out.read_bytes()) == bench.summary(sample())
+    with pytest.raises(FileExistsError):
+        bench.export(source, out)
+    assert {p.name for p in tmp_path.iterdir()} == {"source", "public.json"}
+
+
 def test_no_overwrite_or_partial_export(tmp_path, monkeypatch):
     path = tmp_path / "raw"
     path.write_text(json.dumps(sample()))
@@ -140,7 +157,7 @@ def test_no_overwrite_or_partial_export(tmp_path, monkeypatch):
     def failed(*a):
         raise OSError
 
-    monkeypatch.setattr(bench.os, "link", failed)
+    monkeypatch.setattr(bench.os, "rename" if bench.os.name == "nt" else "link", failed)
     with pytest.raises(OSError):
         bench.export(path, tmp_path / "new")
     assert {p.name for p in tmp_path.iterdir()} == {"raw", "summary"}
