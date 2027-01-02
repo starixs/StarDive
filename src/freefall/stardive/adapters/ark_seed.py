@@ -144,6 +144,10 @@ class ArkSeedAdapter(ModelSessionAdapter):
         acc: list[str] = []
 
         for attempt in range(2):
+            if cancel_event is not None and cancel_event.is_set():
+                tel.cancelled = True
+                self._prev_response_id = None
+                return
             async with self._client.stream(
                 "POST",
                 f"{self.base_url}/responses",

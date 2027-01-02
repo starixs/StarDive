@@ -120,6 +120,9 @@ class QwenOmniHttpAdapter(ModelSessionAdapter):
 
         retry_delays = (2.5, 6.0, 12.0)
         for attempt in range(len(retry_delays) + 1):
+            if cancel_event is not None and cancel_event.is_set():
+                tel.cancelled = True
+                return
             async with self._client.stream(
                 "POST",
                 f"{self.base_url}/chat/completions",
@@ -128,10 +131,17 @@ class QwenOmniHttpAdapter(ModelSessionAdapter):
             ) as resp:
                 if resp.status_code == 429 and attempt < len(retry_delays):
                     await resp.aread()
-                    if cancel_event is not None and cancel_event.is_set():
-                        tel.cancelled = True
-                        return
-                    await asyncio.sleep(retry_delays[attempt])
+                    if cancel_event is None:
+                        await asyncio.sleep(retry_delays[attempt])
+                    else:
+                        try:
+                            async with asyncio.timeout(retry_delays[attempt]):
+                                await cancel_event.wait()
+                        except TimeoutError:
+                            pass
+                        else:
+                            tel.cancelled = True
+                            return
                     t0 = time.monotonic()
                     continue
                 if resp.status_code != 200:
