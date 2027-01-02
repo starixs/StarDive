@@ -703,7 +703,8 @@ fn wait_for_task_with_live<T: Transport>(
         let mut flush_now = false;
         if let Some(posted) = c.take_action_posted_at() {
             action_armed_at = Some(posted);
-            if pacing_supported == Some(true) && pacer.note_boundary_with_verification(Some(posted), true, true) {
+            // Input can be the first message, before sample_for_pacing reports support.
+            if pacing_supported != Some(false) && pacer.note_boundary_with_verification(Some(posted), true, true) {
                 flush_now = true;
             }
         }
@@ -1344,6 +1345,58 @@ mod tests {
                 assert_eq!(error, "unknown display (capture refresh, task text already sent)");
             }
         }
+    }
+
+    #[test]
+    fn first_input_result_arms_sampling_before_backend_detection() {
+        use crate::backend::{Capture, Frame};
+        use crate::privacy::CapturePlan;
+        use crate::protocol::{DisplayInfo, encode, ev};
+        use crate::transport::mem_pair;
+        use serde_json::json;
+
+        struct Sampling(Box<dyn Capture>);
+        impl Capture for Sampling {
+            fn displays(&self) -> Vec<DisplayInfo> {
+                self.0.displays()
+            }
+            fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
+                self.0.display_bounds(display)
+            }
+            fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+                self.0.grab(display, plan)
+            }
+            fn supports_local_sampling(&self) -> bool {
+                true
+            }
+            fn sample_change(&mut self, _: u32, _: &CapturePlan) -> Result<SampleResult, String> {
+                Ok(SampleResult::Sampled {
+                    changed: false,
+                    changed_rect: None,
+                    captured_at: Some(Instant::now()),
+                })
+            }
+        }
+
+        let (wire, mut peer) = mem_pair();
+        let (mut backends, h) = fakes::backends();
+        backends.capture = Box::new(Sampling(backends.capture));
+        let mut cfg = ClientConfig::new("stardive-windows/fixture");
+        cfg.owner_token = Some("fixture".into());
+        cfg.mode = Mode::Drive;
+        cfg.scope = CaptureScope::FullScreen { display: 1 };
+        let mut client = Client::new(cfg, wire, backends);
+        assert!(client.capture_once().unwrap());
+        let input = json!({"cmds": [{"cmd_id":"c1", "frame_seq":1, "line":"click 10 10", "mode":"drive"}]});
+        let done = json!({"task_id":1, "state":"done", "title":"fixture"});
+        peer.send_text(encode(ev::COMMANDS, None, 0.0, 1, &input)).unwrap();
+        peer.send_text(encode(ev::TASK_UPDATED, None, 0.0, 2, &done)).unwrap();
+
+        // No earlier event has probed support. An unchanged post-input sample
+        // can already refresh the frame before the next message ends the task.
+        wait_for_task(&mut client, "fixture", Duration::from_secs(1), || Duration::ZERO).unwrap();
+        assert!(!h.posted.borrow().is_empty());
+        assert_eq!(*h.grabs.borrow(), 2);
     }
 
     #[test]
