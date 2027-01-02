@@ -159,6 +159,8 @@ pub(crate) use args;
 pub(crate) struct Res {
     pub prefix: PyRe,
     pub call: PyRe,
+    pub bracketed_click_option: PyRe,
+    pub click_with_options: PyRe,
     pub verb: PyRe,
     pub num: PyRe,
     pub element: PyRe,
@@ -179,6 +181,16 @@ pub(crate) fn res() -> &'static Res {
             ..Flags::default()
         };
         Res {
+            bracketed_click_option: PyRe::new(
+                r"\[\s*(left|right|middle|x[1-3])\s*\]",
+                Flags {
+                    ignore_case: true,
+                    ..Flags::default()
+                },
+            ),
+            click_with_options: PyRe::plain(&format!(
+                r"click\s+{NUM}[\s,]+{NUM}[\s,]+(?:(?:left|right|middle)(?:[\s,]+x[1-3])?|x[1-3])"
+            )),
             prefix: PyRe::plain(r"^\s*(?:[-*•>]+\s*|\d+[.)]\s+|`+)?"),
             call: PyRe::plain(r"^([A-Za-z_]+)\((.*)\)\s*;?$"),
             verb: PyRe::plain(r"([A-Za-z_]+)\b(.*)$"),
@@ -324,7 +336,17 @@ fn clean(line: &str) -> String {
     let s = r.prefix.sub(&s, 1, |_| String::new());
     let s = strip(s.trim_end_matches('`')).to_string();
     // click(10, 20) / click 10,20 -> click 10 20
-    r.call.sub(&s, 0, |c| format!("{} {}", group(c, 1), group(c, 2)))
+    let s = r.call.sub(&s, 0, |c| format!("{} {}", group(c, 1), group(c, 2)));
+    // The client reads raw coordinates as ASCII digits. Match commands.py for complete clicks.
+    if s.contains('[') && s.contains(']') && s.is_ascii() && !s.contains(['\n', '\r']) {
+        let expanded = r
+            .bracketed_click_option
+            .sub(&s.replace("][", "] ["), 0, |c| group(c, 1).to_owned());
+        if r.click_with_options.is_full(&lower(&expanded)) {
+            return text::squash(&expanded);
+        }
+    }
+    s
 }
 
 /// A number token: `float()` then `round()`, within a 32-bit int, or None.

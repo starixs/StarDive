@@ -97,3 +97,46 @@ def test_code_fences_and_flush():
     out = parse_all(text)
     assert [c.verb for c in out] == ["click", "press", "done"]
     assert [c.index for c in out] == [0, 1, 2]
+
+
+def test_complete_bracketed_pointer_options_match_the_unwrapped_line():
+    for line, plain in (
+        ("click 72 19 [left]", "click 72 19 left"),
+        ("click 72 19 [Right] [x2]", "click 72 19 Right x2"),
+        ("click 72 19 [middle][x3]", "click 72 19 middle x3"),
+        ("click(72, 19, [x1])", "click 72, 19, x1"),
+        ("click 72 19 [ left ] x2", "click 72 19 left x2"),
+        ("click 72 19 right [X2]", "click 72 19 right X2"),
+        ("click 72 19 [x3]", "click 72 19 x3"),
+    ):
+        assert cmd(line) == cmd(plain)
+    assert isinstance(parse_line("click 72 19 [left]", width=72, height=20), Rejected)
+    assert isinstance(parse_line("click #4 [left]", elements={4: {"role": "button"}}), Rejected)
+    plan = parse_all("click 250 500 [right][x2]\nwait 25\n", width=800, height=600, space="norm1000")
+    assert [item.raw for item in plan] == ["click 200 300 right x2", "wait 25"]
+    assert cmd('type "click 72 19 [right]"').args["text"] == "click 72 19 [right]"
+    assert cmd("say “hold mouse [left]”").args["text"] == "hold mouse [left]"
+
+
+def test_bracketed_click_options_do_not_hide_conflicts_or_trailing_text():
+    for line in (
+        "click 72 19 [left|right|middle]",
+        "click 72 19 [xN]",
+        "click 72 19 [x4]",
+        "click １２ ２１ [left]",
+        "click ٤٧ ١٢ [right]",
+        "click 72 19 [rigth]",
+        "click 72 19 [left][right]",
+        "click 72 19 [x2] x3",
+        "click 72 19 [x3][left]",
+        "click 72 19 [left]over",
+        "click 72 19 [right]x2",
+        "click 72 19 [left] typo",
+        'click 72 19 "[left]"',
+        "rightclick 72 19 [left]",
+        "click 72 19 [left] [left]",
+        "click 72 19 [x2] [x2]",
+        "click 72 19 left [middle]",
+        "click 72 19 [right] [extra]",
+    ):
+        assert isinstance(parse_line(line), Rejected), line

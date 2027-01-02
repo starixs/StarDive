@@ -302,3 +302,48 @@ fn tables_come_from_the_fixture_python() {
     let f = fixture();
     assert_eq!(f["unidata"], freefall_pycompat::pyclass::UNIDATA);
 }
+
+#[test]
+fn bracketed_pointer_options_require_a_complete_unambiguous_line() {
+    let read = |line: &str| project(parse_line(line, None, None, 0, None, false), None);
+    for (line, plain) in [
+        ("click 72 19 [left]", "click 72 19 left"),
+        ("click 72 19 [Right] [x2]", "click 72 19 Right x2"),
+        ("click 72 19 [middle][x3]", "click 72 19 middle x3"),
+        ("click(72, 19, [x1])", "click 72, 19, x1"),
+        ("click 72 19 [ left ] x2", "click 72 19 left x2"),
+        ("click 72 19 right [X2]", "click 72 19 right X2"),
+        ("click 72 19 [x3]", "click 72 19 x3"),
+    ] {
+        let got = read(line);
+        assert_eq!(got["raw"], plain, "{line}");
+        assert_eq!(got, read(plain), "{line}");
+    }
+    for line in [
+        "click 72 19 [left|right|middle]",
+        "click 72 19 [xN]",
+        "click 72 19 [x4]",
+        "click １２ ２１ [left]",
+        "click ٤٧ ١٢ [right]",
+        "click 72 19 [rigth]",
+        "click 72 19 [left][right]",
+        "click 72 19 [x2] x3",
+        "click 72 19 [x3][left]",
+        "click 72 19 [left]over",
+        "click 72 19 [right]x2",
+        "click 72 19 [left] typo",
+        "click 72 19 \"[left]\"",
+        "rightclick 72 19 [left]",
+        "click 72 19 [left] [left]",
+        "click 72 19 [x2] [x2]",
+        "click 72 19 left [middle]",
+        "click 72 19 [right] [extra]",
+    ] {
+        assert_eq!(read(line)["rejected"], true, "{line}");
+    }
+    assert_eq!(
+        read(r#"type "click 72 19 [right]""#)["args"]["text"],
+        "click 72 19 [right]"
+    );
+    assert_eq!(read("say “hold mouse [left]”")["args"]["text"], "hold mouse [left]");
+}

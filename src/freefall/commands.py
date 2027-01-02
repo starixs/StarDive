@@ -218,6 +218,9 @@ Parsed = Union[Command, Rejected]
 
 _PREFIX = re.compile(r"^\s*(?:[-*•>]+\s*|\d+[.)]\s+|`+)?")
 _NUM = r"-?\d+(?:\.\d+)?"
+# Prompt brackets (adapted from Freefall PR 3630 by ABHAY1937, MIT).
+_BRACKETED_CLICK_OPTION = re.compile(r"\[\s*(left|right|middle|x[1-3])\s*\]", re.I)
+_CLICK_WITH_OPTIONS = re.compile(rf"click\s+{_NUM}[\s,]+{_NUM}[\s,]+(?:(?:left|right|middle)(?:[\s,]+x[1-3])?|x[1-3])")
 _SMART = str.maketrans({"“": '"', "”": '"', "„": '"', "‘": "'", "’": "'"})
 
 
@@ -336,6 +339,11 @@ def _clean(line: str) -> str:
     s = s.rstrip("`").strip()
     # click(10, 20) / click 10,20 -> click 10 20
     s = re.sub(r"^([A-Za-z_]+)\((.*)\)\s*;?$", r"\1 \2", s)
+    # The client reads raw coordinates as ASCII digits. Only unwrap a complete coordinate click.
+    if "[" in s and "]" in s and s.isascii() and "\n" not in s and "\r" not in s:
+        expanded = _BRACKETED_CLICK_OPTION.sub(r"\1", s.replace("][", "] ["))
+        if _CLICK_WITH_OPTIONS.fullmatch(expanded.lower()):
+            return " ".join(expanded.split())
     return s
 
 
