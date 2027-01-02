@@ -10029,11 +10029,11 @@ class QwenDirectLiveAgent:
                         self.context, "_avoid_toggles_summary", ""
                     )
                     if raw_toggle_sum:
-                        avoid_toggles_note = (
-                            f"[已保留状态] {re.sub(r'\(\s*\d{1,4}\s*,\s*\d{1,4}\s*\)', '[整屏坐标已省略]', raw_toggle_sum)}"
-                            if step_crop_active
-                            else f"[已保留状态] {raw_toggle_sum}"
-                        )
+                        if step_crop_active:
+                            raw_toggle_sum = re.sub(
+                                r"\(\s*\d{1,4}\s*,\s*\d{1,4}\s*\)", "[整屏坐标已省略]", raw_toggle_sum
+                            )
+                        avoid_toggles_note = f"[已保留状态] {raw_toggle_sum}"
                 step_start_page_key = self._current_page_key()
                 turn_rec = self.context.start_turn(
                     user_text=pending_text,
