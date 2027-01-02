@@ -119,6 +119,7 @@ Shared test cases live in [`plan_cases.json`](../../protocol/client-contract/pla
 - **Typing UTF-16 & CRLF (`R-PLAN-07`)**: UTF-16 chunked planners limit chunks to `20` UTF-16 units and never split a `\r\n` pair across two events (`crlf_pair_atomic: true`).
 - **Scroll (`R-PLAN-08`)**: `40` screenshot pixels per wheel line (`120 px` = `3` lines per notch), half-to-even rounding, non-zero sub-line distances clamped to $\pm 1$.
 - **Idempotent Hold & Release (`R-PLAN-10..11`)**: Repeating `hold` on an already-held key/button or `release` on an unheld key/button emits zero duplicate events; `release all` releases mouse button first, then keys in reverse order; emergency stop (`let_go`) returns held mouse to press-down point before release. Brain turn-end modifier cleanup must never wipe a pending Gate 4 `confirm_token`.
+- **Fast-brain turn cleanup** (`R-PLAN-10`) may release acknowledged modifiers in reverse order through the same Live command path before a queued turn starts. Only release modifiers that were free at dispatch, were confirmed posted and remain held by both sides. An omitted held report or an observed release ends the claim, even if the same modifier later reappears. While dialogue confirmation is pending, use a single `release all` only if the full held set belongs to this turn. Preserve the pending question and never resubmit its action during cleanup.
 
 ### 3.4 OS Input Synthesis Fidelity & Sanitized Diagnostic Observability (`CAP-PRIM-04`, `R-PLAN-12`)
 

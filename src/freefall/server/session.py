@@ -22,6 +22,7 @@ from io import BytesIO
 from PIL import Image
 
 from .. import draw, instant
+from ..act.keys import MODIFIERS
 from ..app_notes import AppNotes
 from ..instructions import load as load_instructions
 from ..audio import local_speech
@@ -896,6 +897,8 @@ class Session:
         self.focus_moved_t = 0.0
         self.focus_moved_serial = 0
         self.held = set()
+        # Per-modifier continuity, independent of other keys or pointer-only changes.
+        self.modifier_epochs: dict[str, int] | None = None
         # Text typed since the last Return, for the whole session: every task,
         # MCP act and Live act gets a fresh gate, and a command typed in one
         # and run by a Return in the next is still checked (gate.TypedLine).
@@ -1085,6 +1088,8 @@ class Session:
     async def label(self, value, *, nack_id=None):
         if value in ("Paused", "Listening"):
             self.held.clear()
+            if self.modifier_epochs:
+                self.modifier_epochs = None
         # Two stops can bracket new PCM even when the label has not changed.
         if value != self.status or (value == "Paused" and "audio.fallback_id" in self.capabilities):
             self.status = value
@@ -2222,6 +2227,12 @@ class Session:
                 self.state.pop("frontmost_bundle", None)
                 # A newer state without coordinates must not refresh an old pointer.
                 self.state.pop("pointer", None)
+                # A missing held report breaks ownership without relaxing the existing gate.
+                if "held" not in d:
+                    self.modifier_epochs = None
+                elif self.modifier_epochs is None or held != self.state.get("held"):
+                    previous = self.modifier_epochs or {}
+                    self.modifier_epochs = {k: previous.get(k, self.state_seq + 1) for k in held if k in MODIFIERS}
                 self.state.update(d)
                 self.state_t = time.monotonic()
                 self.state_seq += 1
@@ -4797,7 +4808,7 @@ class Session:
         finally:
             self.acting, self.acting_owner = False, None
 
-    async def live_act(self, lines, *, step=None):
+    async def live_act(self, lines, *, step=None, require_held: set[str] | None = None):
         """Live tool `act`: the same path as MCP act (safety gate, modes).
 
         Takes the one acting turn before the first await. Otherwise a typed
@@ -4838,6 +4849,8 @@ class Session:
                 if step and (
                     len(lines) != 1
                     or self.local
+                    # Check after fresh() but before the gate removes the keys for the release.
+                    or (require_held is not None and not require_held.issubset(self.held))
                     or not step.valid(
                         self,
                         typing=windows_step and lines[0].startswith("type "),

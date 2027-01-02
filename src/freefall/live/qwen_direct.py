@@ -1868,6 +1868,7 @@ class QwenDirectLiveAgent:
         self._opened_windows_wire: dict[str, Any] | None = None
         self._min_fresh_seq: int | None = None
         self._held_keys: list[str] = []
+        self._modifier_claims: dict[str, tuple[tuple[object, ...], int]] = {}
         self._custom_system_prompt = system_prompt
         self._memory_revoked = False
         self._closed = False
@@ -2878,37 +2879,114 @@ class QwenDirectLiveAgent:
         # A normal mute can retire the worker before Session detaches this agent.
         return self._worker is not None and self._worker.done() and not self._retiring
 
-    async def _release_held_keys(self) -> None:
-        """Release any modifier keys still held by this agent on turn end, cancel, or close."""
-        if not self._held_keys:
+    def _modifier_owner(self) -> tuple[object, ...] | None:
+        """Identify the running turn that can clean up its own acknowledged holds."""
+        turn = asyncio.current_task()
+        s = self.s
+        if turn is None or self._active_turn is not turn or turn.cancelling() or self._retiring or s._closed:
+            return None
+        if s.live is not self and not (s.live is None and s._qwen_text_agent is self and s.job is turn):
+            return None
+        authority = self._capture_authority()
+        if not s.owner or not s.owner_proof or self._turn_block_reason(authority):
+            return None
+        return turn, self._interrupt_seq, s.live is self, s.job, s.current, s.ws, s.owner_proof, authority
+
+    def _observe_modifier_hold(self, key: str, step) -> None:
+        """Only a posted hold on a previously free key can grant cleanup rights."""
+        s = self.s
+        if s.modifier_epochs is None or key in s.held or key in s.state.get("held", ()):
             return
-        keys = list(reversed(self._held_keys))
-        self._held_keys.clear()
-        ring = getattr(self.s, "ring", None)
-        frame = ring.newest() if ring is not None else None
-        if frame is None:
+        owner = self._modifier_owner()
+        if owner is None:
+            return
+        prior = step.command_observer
+        first_report = None
+
+        def observe(item, reply):
+            nonlocal first_report
+            if prior is not None:
+                prior(item, reply)
+            if item is not None:
+                # A state update may have arrived while awaiting fresh() or the Working label.
+                if s.modifier_epochs is not None and key not in s.state.get("held", ()):
+                    first_report = s.state_seq + 1
+                return
+            observed = reply.get("observed") if reply and reply.get("ok") is True else None
+            if (
+                first_report is not None
+                and isinstance(observed, dict)
+                and observed.get("via") in ("hid-events", "pid-events")
+                and ("posted" not in observed or observed["posted"] == "1")
+                and owner == self._modifier_owner()
+            ):
+                self._modifier_claims[key] = (owner, first_report)
+
+        step.command_observer = observe
+
+    async def _release_held_keys(self) -> None:
+        """Only the owning turn may unwind modifiers still held by this client."""
+        if not self._held_keys or self._active_turn is not asyncio.current_task():
+            return
+        keys, self._held_keys = self._held_keys, []
+        claims, self._modifier_claims = self._modifier_claims, {}
+        owner = self._modifier_owner()
+        if owner is None:
             return
         from ..server.dispatch import LiveStep
 
-        if self._pending_confirm is not None:
-            # Release stuck modifiers via `release all` while a Gate 4 confirm_token is
-            # awaiting user verbal approval so client confirmation state is never wiped.
-            parsed = parse_line("release all", width=frame.width, height=frame.height)
-            if isinstance(parsed, Command):
-                with suppress(Exception):
-                    step = LiveStep(frame, self.s.mode, epoch=self._interrupt_seq)
-                    async with asyncio.timeout(1.5):
-                        await self.s.dispatch(parsed, step)
-            return
+        # Keep all acknowledged holds for progress tracking, but never claim a pre-existing one.
+        reported = self.s.held.intersection(self.s.state.get("held", ()))
 
-        for k in keys:
-            parsed = parse_line(f"release {k}", width=frame.width, height=frame.height)
-            if not isinstance(parsed, Command):
+        def still_owned(key: str) -> bool:
+            # A later reappearance of the same key is a different hold.
+            epochs = self.s.modifier_epochs
+            return epochs is not None and claims.get(key) == (owner, epochs.get(key))
+
+        owned = {k for k in keys if k in reported and still_owned(k)}
+        if not owned:
+            return
+        pending = self._pending_confirm
+        if pending is not None:
+            # Preserve the dialogue handoff. Never release a different turn's key or a mouse button.
+            if owned != self.s.held:
+                return
+
+        for key in ["all"] if pending is not None else reversed(keys):
+            if key != "all" and (key not in owned or key not in self.s.held):
                 continue
+
+            def current(key: str = key) -> bool:
+                held = self.s.state.get("held", ())
+                if key == "all":
+                    # Gate finalization can already have removed this command's keys.
+                    if set(held) != owned or not self.s.held.issubset(owned) or not all(map(still_owned, owned)):
+                        return False
+                elif key not in held or not still_owned(key):
+                    return False
+                return (
+                    owner == self._modifier_owner()
+                    and self._pending_confirm is pending
+                    and self.s.status in ("Working", "Thinking")
+                    and (not self._opened or self._target_valid())
+                    and not (self._opened_windows_wire or {}).get("needs_ax_verify")
+                )
+
+            frame = self.s.ring.newest()
+            if frame is None or not current():
+                continue
+            step = LiveStep(
+                frame,
+                self.s.mode,
+                epoch=self._interrupt_seq,
+                frame_ts=self._frame_wire_ts(frame, time.monotonic()),
+                target_valid=current,
+            )
+            # On 3.11 wait_for would create a child task, losing the acting turn.
             with suppress(Exception):
-                step = LiveStep(frame, self.s.mode, epoch=self._interrupt_seq)
                 async with asyncio.timeout(1.5):
-                    await self.s.dispatch(parsed, step)
+                    required = owned if key == "all" else {key}
+                    await self.s.live_act([f"release {key}"], step=step, require_held=required)
 
     def _cancel_ltm_distillation(self) -> None:
         self._ltm_cancel_event.set()
@@ -11172,6 +11250,9 @@ class QwenDirectLiveAgent:
             raw_pre_bundle = st_pre.get("frontmost_bundle") if isinstance(st_pre, dict) else None
             pre_open_bundle = raw_pre_bundle if isinstance(raw_pre_bundle, str) and raw_pre_bundle else None
             try:
+                held_key = parsed.args.get("key") if parsed.verb == "hold" else None
+                if held_key in MODIFIERS and held_key not in self._held_keys:
+                    self._observe_modifier_hold(held_key, step)
                 began_ai = self._begin_ai_pointer_move(parsed.verb, parsed.args, raw_frame)
                 dispatch_t = self.s.clock.now()
                 try:
@@ -11266,9 +11347,9 @@ class QwenDirectLiveAgent:
                     rel_key = str(parsed.args.get("key", ""))
                     if rel_key in self._held_keys:
                         self._held_keys.remove(rel_key)
+                        self._modifier_claims.pop(rel_key, None)
                     return "released", "continue"
                 if parsed.verb == "hold":
-                    held_key = str(parsed.args.get("key", ""))
                     if held_key and held_key not in self._held_keys:
                         self._held_keys.append(held_key)
                     return "held", "continue"

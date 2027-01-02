@@ -1734,61 +1734,67 @@ def test_unverified_desktop_effect_preserves_unknown_receipt():
     assert error_code("effect_unknown") == "effect_unknown"
 
 
-def test_qwen_direct_release_held_keys_preserves_pending_confirm_token():
-    from types import SimpleNamespace
-    from freefall.config import Config
-    from freefall.live.qwen_direct import QwenDirectLiveAgent, _PendingConfirm
-    from freefall.server.session import Session
-    from freefall.stardive.dsl import ActionCommand
-
-    class _NoopWS:
-        async def send(self, text: str) -> None:
-            return None
-
-    class _NoopAdapter:
-        arch = "realtime"
-        model = "test"
-
-        async def open(self, system_prompt: str) -> None:
-            return None
-
-        async def close(self) -> None:
-            return None
+@pytest.mark.parametrize("foreign", [False, True])
+def test_qwen_direct_release_held_keys_preserves_pending_confirm_token(foreign):
+    from freefall.live.qwen_direct import QwenDirectLiveAgent
+    from test_qwen_direct_session import _StubAdapter
+    from test_qwen_live_control import Client
 
     async def run():
-        s = Session(Config(stt="none"), _NoopWS())
-        s.mode = "drive"
-        s.capture_mode = "screen"
-        dispatched: list[str] = []
+        confirmation = "cfm_" + "a" * 16
 
-        async def fake_dispatch(cmd, step):
-            dispatched.append(f"{cmd.verb} {cmd.args.get('key', '')}".strip())
-            step.acknowledged_at = 1.0
+        class Peer(Client):
+            async def send(self, raw):
+                event = json.loads(raw)
+                if event["type"] == "live.transcript" and event["data"].get("kind") == "question":
+                    self.pending = agent._pending_confirm
+                if event["type"] != "computer.commands":
+                    return await super().send(raw)
+                (item,) = event["data"]["cmds"]
+                if item["line"].startswith("release "):
+                    self.cleanup_fields = set(item)
+                self.commands.append(item["line"])
+                ack = {"cmd_id": item["cmd_id"], "ok": True, "at": s.clock.now(), "observed": {"via": "hid-events"}}
+                if item["line"].startswith("click "):
+                    ack.update(
+                        ok=False,
+                        error="local_ax_guard_confirm",
+                        observed={
+                            "via": "none",
+                            "posted": "0",
+                            "confirm_token": confirmation,
+                            "confirm_summary": "Synthetic confirmation",
+                        },
+                    )
+                if item["line"] == "release all":
+                    held.clear()
+                elif item["line"].startswith("hold "):
+                    held.append(item["line"].split()[1])
+                await s.receive(json.dumps({"type": "computer.command.results", "data": {"results": [ack]}}))
+                await s.receive(json.dumps({"type": "client.state", "data": {"held": held}}))
 
-        s.dispatch = fake_dispatch  # type: ignore[method-assign]
-        s.ring.newest = lambda: SimpleNamespace(width=1000, height=1000, seq=1)  # type: ignore[method-assign]
-
-        agent = QwenDirectLiveAgent(s, spec="qwen-direct:test", adapter=_NoopAdapter(), db_path=":memory:")
+        peer = Peer("fixture")
+        s = peer.session
+        s.owner, s.owner_proof = True, "fixture"
+        s.capabilities = {"seed.direct"}
+        held = ["option"] if foreign else []
+        adapter = _StubAdapter(["hold_key shift\nhold_key control\nclick 500 500\n"])
+        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, db_path=":memory:", native_vad=False)
         try:
-            pending = _PendingConfirm(
-                token="cfm_0123456789abcdef",
-                summary="Delete item",
-                cmd=ActionCommand("click", {"x": 500, "y": 500}, raw="click 500 500"),
-                line="click 500 500",
-                mode="drive",
-                sensitive_intent=True,
-                goal_text="delete item",
-                created_at=1.0,
-            )
-            agent._pending_confirm = pending
-            agent._held_keys = ["shift", "control"]
-
-            await agent._release_held_keys()
-
+            agent._active_turn = asyncio.current_task()
+            peer.frame(1)
+            await s.receive(json.dumps({"type": "client.state", "data": {"held": held}}))
+            await agent._run_utterance(bytes(640))
             assert agent._held_keys == []
-            assert agent._pending_confirm is pending
-            assert dispatched == ["release all"]
+            assert agent._pending_confirm is not None and agent._pending_confirm is peer.pending
+            assert agent._pending_confirm.token == confirmation
+            assert peer.commands[:3] == ["hold shift", "hold control", "click 320 200"]
+            assert peer.commands[3:] == ([] if foreign else ["release all"])
+            if not foreign:
+                assert peer.cleanup_fields.isdisjoint({"confirm_token", "confirm_handoff"})
         finally:
+            agent._active_turn = s.live = None
             await agent.close()
+            await s.close()
 
     asyncio.run(run())

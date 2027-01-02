@@ -149,9 +149,8 @@ def test_hold_key_release_key_dsl_and_wire_translation():
     assert parse_line(w_r, width=1000, height=1000).verb == "release"
 
 
-def test_on_demand_prompt_slimming_and_held_key_auto_release():
+def test_on_demand_prompt_slimming():
     import asyncio
-    from types import SimpleNamespace
     from freefall.config import Config
     from freefall.live.qwen_direct import QwenDirectLiveAgent
     from freefall.server.session import Session
@@ -183,14 +182,6 @@ def test_on_demand_prompt_slimming_and_held_key_auto_release():
         s.mode = "drive"
         s.capture_mode = "screen"
         s.capabilities = {CAP_UI_SURFACE}
-        dispatched: list[str] = []
-
-        async def fake_dispatch(cmd, step):
-            dispatched.append(f"{cmd.verb} {cmd.args.get('key', '')}".strip())
-            step.acknowledged_at = 1.0
-
-        s.dispatch = fake_dispatch  # type: ignore[method-assign]
-        s.ring.newest = lambda: SimpleNamespace(width=1000, height=1000, seq=1)  # type: ignore[method-assign]
 
         agent = QwenDirectLiveAgent(s, spec="qwen-direct:test", adapter=_NoopAdapter(), db_path=":memory:")
         try:
@@ -209,14 +200,146 @@ def test_on_demand_prompt_slimming_and_held_key_auto_release():
             notes_p = agent._effective_base_prompt(user_hint="把要点记到草稿笔记里")
             assert "vfs_patch" in notes_p
             assert '"preset":"countdown"' not in notes_p
-
-            # Auto-release safety invariant: forgotten held modifiers are released in LIFO order.
-            agent._held_keys = ["control", "shift"]
-            await agent._release_held_keys()
-            assert agent._held_keys == []
-            assert dispatched == ["release shift", "release control"]
         finally:
             await agent.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("platform", ["windows", "macos"])
+@pytest.mark.parametrize("channel", ["voice", "text"])
+@pytest.mark.parametrize(
+    "case,expected",
+    [
+        ("end", ["release shift", "release control"]),
+        ("close", ["release shift", "release control"]),
+        ("partial", ["release shift"]),
+        ("late_held", ["release shift"]),
+        ("preexisting", ["release shift"]),
+        ("held_at_send", ["release shift"]),
+        ("client_noop", ["release shift"]),
+        ("unknown_delivery", ["release shift"]),
+        ("held_again", ["release shift"]),
+        ("report_gap", []),
+        ("no_initial_state", ["release shift"]),
+        ("switched_during_release", ["release shift"]),
+        ("unverified", []),
+        ("detached_close", []),
+        ("stopping", []),
+        ("changed_before_send", []),
+        ("ended_before_send", []),
+        ("paused_before_send", []),
+        ("cleared_before_send", []),
+    ],
+)
+def test_only_release_this_turns_acknowledged_modifiers(monkeypatch, platform, channel, case, expected):
+    import asyncio
+    import json
+    import time
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from brain_host import as_brain_host
+    from freefall.config import Config
+    from freefall.live.qwen_direct import QwenDirectLiveAgent
+    from freefall.server.session import Session
+    from freefall.types import Frame
+
+    as_brain_host(monkeypatch, platform)
+
+    async def run():
+        sent = []
+        held = ["control"] if case == "preexisting" else []
+
+        class Client:
+            async def send(self, raw):
+                event = json.loads(raw)
+                if case == "held_at_send" and event["type"] == "computer.label.updated" and not held:
+                    held.append("control")
+                    await s.receive(json.dumps({"type": "client.state", "data": {"held": held}}))
+                if event["type"] != "computer.commands":
+                    return
+                (item,) = event["data"]["cmds"]
+                sent.append(item["line"])
+                verb, key = item["line"].split()
+                if verb == "hold" and key not in held:
+                    held.append(key)
+                if verb == "release":
+                    held.remove(key)
+                    if case == "late_held":
+                        s.held.add("control")
+                    if case == "switched_during_release":
+                        agent._interrupt_seq += 1
+                result = {"cmd_id": item["cmd_id"], "ok": True, "at": s.clock.now(), "observed": {"via": "hid-events"}}
+                if item["line"] == "hold control":
+                    if case == "client_noop":
+                        result["observed"] = {"via": "noop"}
+                    elif case == "unknown_delivery":
+                        result.pop("observed")
+                await s.receive(json.dumps({"type": "computer.command.results", "data": {"results": [result]}}))
+                await s.receive(json.dumps({"type": "client.state", "data": {"held": held}}))
+
+        s = Session(Config(provider="fake", decider="fake", stt="none"), Client())
+        s.owner, s.owner_proof = True, "fixture"
+        s.mode, s.modes = "drive", {"drive"}
+        s.platform = platform
+        s.capabilities = {"seed.direct"}
+        frame = s.ring.push(Frame(b"", 1000, 1000, s.clock.now(), meta={"meta_received": True, "display": 1}))
+        agent = QwenDirectLiveAgent(s, adapter=SimpleNamespace(close=AsyncMock()), db_path=":memory:", native_vad=False)
+        agent._active_turn = asyncio.current_task()
+        if channel == "text":
+            s._qwen_text_agent, s.job = agent, asyncio.current_task()
+        else:
+            s.live = agent
+        try:
+            if case != "no_initial_state":
+                await s.receive(json.dumps({"type": "client.state", "data": {"held": held}}))
+            for key in ("control", "shift"):
+                cmd = parse_dsl_line("hold_key " + key)
+                assert await agent._dispatch_dsl(cmd, frame, time.monotonic()) == ("held", "continue")
+            # The page-progress check needs to see even a modifier we did not acquire.
+            assert agent._held_keys == ["control", "shift"]
+            if case in ("held_again", "report_gap"):
+                interrupted = {"held": ["shift"]} if case == "held_again" else {}
+                await s.receive(json.dumps({"type": "client.state", "data": interrupted}))
+                await s.receive(json.dumps({"type": "client.state", "data": {"held": held}}))
+            if case == "partial":
+                await s.receive(json.dumps({"type": "client.state", "data": {"held": ["shift"]}}))
+            elif case == "late_held":
+                # The first release can race a late state update for the second modifier.
+                s.held.discard("control")
+            elif case == "detached_close":
+                s.live = s._qwen_text_agent = None
+            elif case == "unverified":
+                s.state.pop("held", None)
+            elif case == "stopping":
+                s.stopping = True
+            elif case.endswith("_before_send"):
+                fresh = s.fresh
+
+                async def replace_turn():
+                    await fresh()
+                    if case == "changed_before_send":
+                        agent._interrupt_seq += 1
+                    elif case == "cleared_before_send":
+                        s.held.clear()
+                    else:
+                        await s.label("Listening" if case == "ended_before_send" else "Paused")
+
+                s.fresh = replace_turn
+            if case in ("close", "detached_close"):
+                await agent.close()
+            else:
+                await agent._release_held_keys()
+                await agent._release_held_keys()
+            assert sent == ["hold control", "hold shift", *expected]
+            assert not agent._held_keys
+        finally:
+            s.job = s.live = s._qwen_text_agent = None
+            agent._active_turn = None
+            if not agent._closed:
+                await agent.close()
+            await s.close()
 
     asyncio.run(run())
 
