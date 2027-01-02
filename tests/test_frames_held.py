@@ -222,17 +222,22 @@ def test_unknown_hold_does_not_echo_client_text():
 
 
 @pytest.mark.parametrize("recovering", [False, True])
-def test_user_stop_during_a_screen_hold_keeps_the_stop_reason(recovering):
+@pytest.mark.parametrize("verifying", [False, True], ids=["before-turn", "checking-done"])
+def test_user_stop_during_a_screen_hold_keeps_the_stop_reason(recovering, verifying):
     from test_brain import make
 
-    brain, provider, backend, _ = make("click 10 10\n")
+    brain, provider, backend, _ = make('done "complete"\n' if verifying else "click 10 10\n", verify_done=True)
 
     async def stop_during_recovery(*args, **kwargs):
         brain.killswitch.trigger("user stop")
 
     def held():
+        if verifying and brain._done_summary is None:
+            return None
         if recovering:
             brain.frames_held = lambda: None
+            if verifying:
+                brain.frame_ready = lambda frame: False
             brain.ring.wait_for = stop_during_recovery
         else:
             brain.killswitch.trigger("user stop")
@@ -241,4 +246,6 @@ def test_user_stop_during_a_screen_hold_keeps_the_stop_reason(recovering):
     brain.frames_held = held
     result = asyncio.run(brain.run("Read the page"))
     assert result.status == "stopped" and result.summary == "user stop"
-    assert not result.error and not provider.calls and not backend.posted
+    assert not result.error and not backend.posted
+    assert result.verified_p is None
+    assert len(provider.calls) == (1 if verifying else 0)

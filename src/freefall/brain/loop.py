@@ -4092,6 +4092,9 @@ class Brain:
                     self._progress(check="explicit", score=p, threshold=self.cfg.done_threshold)
                 result.verified_p = p
                 if self.cfg.verify_done and p is None:
+                    if self._verify_held and self.killswitch.stopped:
+                        result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
+                        break
                     # The action may have succeeded. A missing verdict is no reason to repeat it.
                     result.status, result.summary = "unverified", summary
                     result.error = (
