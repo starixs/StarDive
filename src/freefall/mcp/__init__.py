@@ -37,6 +37,17 @@ WAIT_MAX_S = 120.0
 _WAIT_UNTIL: ContextVar[float | None] = ContextVar("mcp_wait_until", default=None)
 
 
+@asynccontextmanager
+async def _control_timeout(deadline: asyncio.Timeout):
+    try:
+        async with deadline:
+            yield
+    except TimeoutError:
+        if not deadline.expired():
+            raise
+        raise ValueError("Brain control query timed out") from None
+
+
 async def _check_raixis_login(provider: str | None = None, decider: str | None = None) -> None:
     if raixis_auth.is_official_build():
         await _to_thread(raixis_auth.require_official_operation, provider, decider)
@@ -238,13 +249,17 @@ class Bridge:
         if active is not None and active[0] not in ports:
             ports.append(active[0])
 
+        # A wait's remaining budget also covers opening the control connection,
+        # including reading the Windows endpoint and trying a shifted app port.
+        until = _WAIT_UNTIL.get() if op == "task_status" else None
         conn = None
         connected_port = None
-        for port in ports:
-            conn = await self._open_port(port)
-            if conn is not None:
-                connected_port = port
-                break
+        async with _control_timeout(asyncio.timeout_at(until)):
+            for port in ports:
+                conn = await self._open_port(port)
+                if conn is not None:
+                    connected_port = port
+                    break
 
         app_brain_active = active is not None and active[1]
         if conn is not None:
@@ -255,18 +270,13 @@ class Bridge:
             # Queries share one budget for sending and receiving. Actions may
             # wait for confirmation or run a whole batch of commands.
             budget = QUERY_TIMEOUT_S if op in ("observe", "tasks", "task_status", "status") else None
-            if op == "task_status" and (until := _WAIT_UNTIL.get()) is not None:
+            if until is not None:
                 budget = min(QUERY_TIMEOUT_S, until - asyncio.get_running_loop().time())
-            deadline = asyncio.timeout(budget)
             try:
-                async with deadline:
+                async with _control_timeout(asyncio.timeout(budget)):
                     writer.write(json.dumps(request).encode() + b"\n")
                     await writer.drain()
                     raw = await reader.readline()
-            except TimeoutError:
-                if not deadline.expired():
-                    raise
-                raise ValueError("Brain control query timed out") from None
             finally:
                 writer.close()
             if not raw:

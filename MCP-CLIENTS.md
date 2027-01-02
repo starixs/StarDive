@@ -28,6 +28,11 @@ For security, the desktop service managed by the macOS and Windows StarDive apps
 
 Official builds require a Raixis account. While signed out, only `freefall_status` is available. Sign in with `stardive login` or through the app to use Raixis. Before observing or acting, verify the app, mode and recipient. A stopped desktop service and a second standalone MCP session do not share task history. An empty task list alone cannot identify a session. Never resubmit an action simply because a wait timed out.
 
+The wait budget includes opening the control connection and exchanging the status request.
+If a check stalls past the final polling window, `freefall_wait_task` returns a query error.
+A result with `timed_out: true` means the service replied and the task was still running.
+In either case, check the same task ID again.
+
 If the app connects during a local dry run, `freefall_tasks` lists the busy local session.
 Use `freefall_task_status` or `freefall_wait_task` with the original ID for the outcome.
 `freefall_status` describes the connected app. Once local work and its waiters have finished,
