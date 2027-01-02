@@ -315,13 +315,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             show("onboarding")
         } else {
             if updates?.focusActiveAlert() == true { return false }
+            if updates?.returnFromReleaseNotes() == true { return false }
+            if updates?.hasActiveOrPendingAlert == true { return false }
             // AppKit may finish activation *after* this callback. Yield only
             // while we still own focus. Never pull it back from a third app.
             DispatchQueue.main.async { [weak self] in
                 guard sender.isActive, NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid(),
                       let previous = self?.previousApplication, previous.processIdentifier != getpid(),
                       !previous.isTerminated, sender.modalWindow == nil,
-                      self?.updates?.activeAlertWindow?.isVisible != true else { return }
+                      self?.updates?.hasActiveOrPendingAlert != true,
+                      self?.updates?.hasPendingNotesReturn != true else { return }
                 sender.yieldActivation(to: previous)
                 previous.activate()
             }

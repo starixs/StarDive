@@ -41,7 +41,7 @@ final class UpdateController: NSObject {
     var changed: () -> Void = {}
     /// Returns true while first-run or re-run onboarding is active so automatic update prompts do not interrupt setup.
     var isOnboardingActive: () -> Bool = { false }
-    /// Version dismissed via "Later" / "Release notes" during this app run; reset on next launch.
+    /// Version dismissed via "Later" during this app run; reset on next launch.
     private(set) var dismissedPromptVersion: String?
     /// Whether this process has already initiated its automatic launch update check.
     private(set) var hasAttemptedLaunchCheck = false
@@ -51,8 +51,21 @@ final class UpdateController: NSObject {
     var alertRunner: ((String, String, [String], Int?) -> NSApplication.ModalResponse)?
     /// Injectable update check runner factory for offline unit tests.
     var runnerFactory: (() -> UpdateCheck.Runner?)?
+    /// Injectable browser launcher for release notes so unit tests never open an external browser.
+    var urlOpener: (URL) -> Bool = { NSWorkspace.shared.open($0) }
     private var progressPanel: UpdateProgressPanel?
     private var progressPanelHiddenByUser = false
+    private var queuedAlertCount = 0
+    private var isPresentingAlert = false
+    private var pendingOfferAfterNotes: (offer: UpdateCheck.Offer, automatic: Bool)?
+    private var sawResignActiveAfterNotes = false
+    private var notesResignObserver: NSObjectProtocol?
+    private var notesActivateObserver: NSObjectProtocol?
+
+    var hasPendingNotesReturn: Bool { pendingOfferAfterNotes != nil }
+    var hasActiveOrPendingAlert: Bool {
+        queuedAlertCount > 0 || isPresentingAlert || activeAlertWindow?.isVisible == true
+    }
 
     static var isRunningUnderTests: Bool {
         let env = ProcessInfo.processInfo.environment
@@ -119,6 +132,72 @@ final class UpdateController: NSObject {
         syncState()
     }
 
+    deinit {
+        clearPendingNotesReturn()
+    }
+
+    private func clearPendingNotesReturn() {
+        pendingOfferAfterNotes = nil
+        sawResignActiveAfterNotes = false
+        if let obs = notesResignObserver {
+            NotificationCenter.default.removeObserver(obs)
+            notesResignObserver = nil
+        }
+        if let obs = notesActivateObserver {
+            NotificationCenter.default.removeObserver(obs)
+            notesActivateObserver = nil
+        }
+    }
+
+    private func openReleaseNotesAndAwaitReturn(for offer: UpdateCheck.Offer, automatic: Bool) {
+        clearPendingNotesReturn()
+        guard let u = offer.notesURL.flatMap({ UpdateCheck.validatedURL($0.absoluteString) }) else {
+            return
+        }
+        pendingOfferAfterNotes = (offer, automatic)
+        sawResignActiveAfterNotes = false
+        notesResignObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.noteAppResignedActive()
+        }
+        notesActivateObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.noteAppBecameActive()
+        }
+        if !urlOpener(u) {
+            clearPendingNotesReturn()
+        }
+    }
+
+    func noteAppResignedActive() {
+        guard pendingOfferAfterNotes != nil else { return }
+        sawResignActiveAfterNotes = true
+    }
+
+    func noteAppBecameActive() {
+        guard sawResignActiveAfterNotes else { return }
+        _ = returnFromReleaseNotes()
+    }
+
+    @discardableResult
+    func returnFromReleaseNotes() -> Bool {
+        guard let pending = pendingOfferAfterNotes else { return false }
+        guard case .available(let current) = phase, current.version == pending.offer.version else {
+            clearPendingNotesReturn()
+            return false
+        }
+        if pending.automatic && (!state.updateDaily || dismissedPromptVersion == current.version) {
+            clearPendingNotesReturn()
+            return false
+        }
+        guard !isOnboardingActive(), !promptBusy, !hasActiveOrPendingAlert else { return false }
+        clearPendingNotesReturn()
+        askToDownload(current, automatic: pending.automatic)
+        return true
+    }
+
     /// Mirror current update action label, enabled state and rollback target into AppState
     /// so Settings buttons stay in lockstep with the menu bar item.
     func syncState() {
@@ -159,7 +238,7 @@ final class UpdateController: NSObject {
         default: canRecheck = false
         }
         guard canRecheck,
-              activeAlertWindow?.isVisible != true,
+              !hasActiveOrPendingAlert,
               !isOnboardingActive(),
               UpdateCheck.shouldCheck(.daily, dailyOptIn: state.updateDaily, lastCheck: lastCheck) else { return }
         check(.daily)
@@ -169,10 +248,11 @@ final class UpdateController: NSObject {
     /// Surfaces an already-detected un-dismissed update immediately (even during idle hands-free listening),
     /// or initiates the skipped launch check / overdue daily check without needing Settings.
     func islandOpened() {
+        if returnFromReleaseNotes() { return }
         guard state.updateDaily,
               !isOnboardingActive(),
               !promptBusy,
-              activeAlertWindow?.isVisible != true else { return }
+              !hasActiveOrPendingAlert else { return }
         switch phase {
         case .available(let offer):
             guard canPresentAutomaticPrompt(for: offer) else { return }
@@ -190,13 +270,14 @@ final class UpdateController: NSObject {
         }
     }
 
-    func canPresentAutomaticPrompt(for offer: UpdateCheck.Offer) -> Bool {
+    func canPresentAutomaticPrompt(for offer: UpdateCheck.Offer, includeQueued: Bool = true) -> Bool {
+        let alertBusy = includeQueued ? hasActiveOrPendingAlert : (isPresentingAlert || activeAlertWindow?.isVisible == true)
         guard case .available(let current) = phase, current.version == offer.version,
               state.updateDaily,
               !isOnboardingActive(),
               !promptBusy,
               dismissedPromptVersion != offer.version,
-              activeAlertWindow?.isVisible != true else { return false }
+              !alertBusy else { return false }
         return true
     }
 
@@ -274,6 +355,7 @@ final class UpdateController: NSObject {
     /// The menu item's action: what the next step is depends on the phase.
     @objc func menuAction() {
         if focusActiveAlert() { return }
+        clearPendingNotesReturn()
         switch phase {
         case .idle: check(.user)
         case .available(let o): askToDownload(o)
@@ -337,6 +419,7 @@ final class UpdateController: NSObject {
         if case .upToDate = outcome {
             state.updateNote = nil
             dismissedPromptVersion = nil
+            clearPendingNotesReturn()
         }
         switch UpdateCheck.next(after: outcome, trigger: trigger) {
         case .askToDownload:
@@ -380,7 +463,7 @@ final class UpdateController: NSObject {
         let shouldPresent: () -> Bool = { [weak self] in
             guard let self else { return false }
             guard case .available(let current) = self.phase, current.version == o.version else { return false }
-            return !automatic || self.canPresentAutomaticPrompt(for: o)
+            return !automatic || self.canPresentAutomaticPrompt(for: o, includeQueued: false)
         }
         if o.isHotfix {
             presentConditionalAlert(
@@ -395,6 +478,7 @@ final class UpdateController: NSObject {
                 guard let self else { return }
                 switch a {
                 case .alertFirstButtonReturn:
+                    self.clearPendingNotesReturn()
                     if case .waitForTask(let why) = UpdateCheck.installGate(taskRunning: self.taskRunning) {
                         self.tell(why, releases: nil)
                         return
@@ -404,11 +488,9 @@ final class UpdateController: NSObject {
                     self.progressPanelHiddenByUser = false
                     self.applyHotfix(o)
                 case .alertThirdButtonReturn:
-                    self.dismissedPromptVersion = o.version
-                    if let u = o.notesURL.flatMap({ UpdateCheck.validatedURL($0.absoluteString) }) {
-                        NSWorkspace.shared.open(u)
-                    }
+                    self.openReleaseNotesAndAwaitReturn(for: o, automatic: automatic)
                 default:
+                    self.clearPendingNotesReturn()
                     self.dismissedPromptVersion = o.version
                 }
             }
@@ -431,16 +513,15 @@ final class UpdateController: NSObject {
             guard let self else { return }
             switch a {
             case .alertFirstButtonReturn:
+                self.clearPendingNotesReturn()
                 self.state.updateNote = nil
                 self.dismissedPromptVersion = nil
                 self.progressPanelHiddenByUser = false
                 self.download(o)
             case .alertThirdButtonReturn:
-                self.dismissedPromptVersion = o.version
-                if let u = o.notesURL.flatMap({ UpdateCheck.validatedURL($0.absoluteString) }) {
-                    NSWorkspace.shared.open(u)
-                }
+                self.openReleaseNotesAndAwaitReturn(for: o, automatic: automatic)
             default:
+                self.clearPendingNotesReturn()
                 self.dismissedPromptVersion = o.version  // Later: stays in the menu as "Download StarDive X…"
             }
         }
@@ -727,12 +808,20 @@ final class UpdateController: NSObject {
                                          cancelButton: Int? = nil,
                                          shouldPresent: (() -> Bool)?,
                                          completion: @escaping (NSApplication.ModalResponse) -> Void) {
+        queuedAlertCount += 1
         CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue) { [weak self] in
             guard let self else { return }
+            self.queuedAlertCount = max(0, self.queuedAlertCount - 1)
             if let shouldPresent, !shouldPresent() { return }
             if self.focusActiveAlert() { return }
-            let response = self.alertRunner?(title, info, buttons, safeDefault)
-                ?? self.runFloatingAlert(title, info, buttons: buttons, safeDefault: safeDefault, cancelButton: cancelButton)
+            guard !self.isPresentingAlert else { return }
+            self.isPresentingAlert = true
+            let response: NSApplication.ModalResponse
+            do {
+                defer { self.isPresentingAlert = false }
+                response = self.alertRunner?(title, info, buttons, safeDefault)
+                    ?? self.runFloatingAlert(title, info, buttons: buttons, safeDefault: safeDefault, cancelButton: cancelButton)
+            }
             completion(response)
         }
         CFRunLoopWakeUp(CFRunLoopGetMain())

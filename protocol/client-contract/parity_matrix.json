@@ -572,7 +572,7 @@
       "id": "CAP-UX-08",
       "area": "ux",
       "rule": "R-PROD-22",
-      "summary": "Default-on startup and Island-open automatic update check (2.5s settle delay, bypassing 24h periodic throttle on fresh launch while preserving 24h periodic checks and explicit opt-out) with silent up_to_date/no_key/error handling, idle-listening-tolerant active-task/onboarding/per-run-Later suppression guards, standalone small foreground Update now / Later / Release notes dialog (never revealing Settings; native NSAlert with blue Update now and first-frame activation on macOS, on-demand update.html window on Windows), and live download progress preserving Ed25519/SHA-256/OS-signature and active-task/call install gates.",
+      "summary": "Default-on startup and Island-open automatic update check (2.5s settle delay, bypassing 24h periodic throttle on fresh launch while preserving 24h periodic checks and explicit opt-out) with silent up_to_date/no_key/error handling, idle-listening-tolerant active-task/onboarding/per-run-Later suppression guards, standalone small foreground Update now / Later / Release notes dialog (never revealing Settings; native NSAlert with blue Update now, first-frame activation, and automatic restore on return from Release notes on macOS; on-demand update.html window kept open across Release notes on Windows), and live download progress preserving Ed25519/SHA-256/OS-signature and active-task/call install gates.",
       "macos": {
         "status": "implemented",
         "code": [

@@ -892,3 +892,176 @@ private func sampleUpdateOffer(version: String = "0.3.0", current: String = "0.2
     #expect(failAlert.buttons[0].keyEquivalent == "\r")
     #expect(failAlert.buttons[1].keyEquivalent == "")
 }
+
+@MainActor
+@Test func clickingReleaseNotesReopensNativeUpdateAlertOnReturnWithoutDismissing() throws {
+    let suite = "com.starixs.StarDive.update-notes-return-tests"
+    let (state, u) = try #require(restingUpdate(suite))
+    defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+    state.onboarded = true
+    u.isOnboardingActive = { false }
+
+    var openedURLs: [URL] = []
+    u.urlOpener = { openedURLs.append($0); return true }
+
+    // 1st prompt: user clicks "更新说明" (.alertThirdButtonReturn)
+    // 2nd prompt (after returning from browser): user clicks "更新说明" again
+    // 3rd prompt: user clicks "稍后" (.alertSecondButtonReturn)
+    var responses: [NSApplication.ModalResponse] = [
+        .alertThirdButtonReturn,
+        .alertThirdButtonReturn,
+        .alertSecondButtonReturn,
+    ]
+    var presented = 0
+    u.alertRunner = { _, _, _, _ in
+        presented += 1
+        return responses.isEmpty ? .alertSecondButtonReturn : responses.removeFirst()
+    }
+
+    let offer = sampleUpdateOffer(version: "0.3.5", current: "0.3.4", kind: "installer")
+    u.handle(.available(offer), trigger: .launch)
+    #expect(u.hasActiveOrPendingAlert)
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1))
+
+    #expect(presented == 1)
+    #expect(openedURLs.count == 1)
+    #expect(u.dismissedPromptVersion == nil)
+    #expect(u.hasPendingNotesReturn)
+    #expect(!u.hasActiveOrPendingAlert)
+
+    // Spurious didBecomeActive before resigning active must not immediately re-pop over the browser launch.
+    u.noteAppBecameActive()
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.05))
+    #expect(presented == 1)
+    #expect(u.hasPendingNotesReturn)
+
+    // Browser activates (app resigns active), then user clicks Dock icon:
+    // didBecomeActive queues the return alert before applicationShouldHandleReopen/islandOpened runs.
+    // hasActiveOrPendingAlert must immediately be true so reopen/islandOpened cannot yield focus or queue a duplicate.
+    u.noteAppResignedActive()
+    u.noteAppBecameActive()
+    #expect(!u.hasPendingNotesReturn)
+    #expect(u.hasActiveOrPendingAlert)
+    #expect(!u.returnFromReleaseNotes())
+    u.islandOpened()
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1))
+    // Response #2 was also "更新说明"; must NOT have queued a duplicate prompt over the browser!
+    #expect(presented == 2)
+    #expect(openedURLs.count == 2)
+    #expect(u.hasPendingNotesReturn)
+    #expect(!u.hasActiveOrPendingAlert)
+
+    // Return a second time -> response #3 clicks "稍后".
+    u.noteAppResignedActive()
+    u.noteAppBecameActive()
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1))
+    #expect(presented == 3)
+    #expect(!u.hasPendingNotesReturn)
+    #expect(u.dismissedPromptVersion == "0.3.5")
+
+    // Once user clicks "稍后", returning to app or reopening Island stays quiet.
+    u.noteAppResignedActive()
+    u.noteAppBecameActive()
+    u.islandOpened()
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1))
+    #expect(presented == 3)
+
+    // Manual check with auto-update OFF: clicking "更新说明" then reopening Island/Dock still restores the alert.
+    let suite2 = "com.starixs.StarDive.update-notes-return-manual-tests"
+    let (state2, u2) = try #require(restingUpdate(suite2))
+    defer { UserDefaults(suiteName: suite2)?.removePersistentDomain(forName: suite2) }
+    state2.onboarded = true
+    state2.updateDaily = false
+    u2.isOnboardingActive = { false }
+    u2.urlOpener = { _ in true }
+    var manualResponses: [NSApplication.ModalResponse] = [.alertThirdButtonReturn, .alertSecondButtonReturn]
+    var manualPresented = 0
+    u2.alertRunner = { _, _, _, _ in
+        manualPresented += 1
+        return manualResponses.isEmpty ? .alertSecondButtonReturn : manualResponses.removeFirst()
+    }
+    let hotfix = sampleUpdateOffer(version: "0.3.5.1", current: "0.3.5", kind: "brain_patch")
+    u2.handle(.available(hotfix), trigger: .user)
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1))
+    #expect(manualPresented == 1)
+    #expect(u2.hasPendingNotesReturn)
+    #expect(u2.returnFromReleaseNotes())
+    #expect(u2.hasActiveOrPendingAlert)
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1))
+    #expect(manualPresented == 2)
+    #expect(!u2.hasPendingNotesReturn)
+    #expect(!u2.hasActiveOrPendingAlert)
+}
+
+@MainActor
+@Test func releaseNotesReturnGuardsInvalidURLFailedLaunchAndAutoCheckOptOut() throws {
+    // 1) Missing or invalid notesURL must NOT arm observers or leave pending return state.
+    let suite1 = "com.starixs.StarDive.update-notes-invalid-url-tests"
+    let (state1, u1) = try #require(restingUpdate(suite1))
+    defer { UserDefaults(suiteName: suite1)?.removePersistentDomain(forName: suite1) }
+    state1.onboarded = true
+    u1.isOnboardingActive = { false }
+    var opened1 = 0
+    u1.urlOpener = { _ in opened1 += 1; return true }
+    var presented1 = 0
+    u1.alertRunner = { _, _, _, _ in
+        presented1 += 1
+        return .alertThirdButtonReturn
+    }
+    var noNotes = sampleUpdateOffer(version: "0.3.6", current: "0.3.5", kind: "installer")
+    noNotes.notesURL = nil
+    u1.handle(.available(noNotes), trigger: .launch)
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1))
+    #expect(presented1 == 1)
+    #expect(opened1 == 0)
+    #expect(!u1.hasPendingNotesReturn)
+    u1.noteAppResignedActive()
+    u1.noteAppBecameActive()
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.05))
+    #expect(presented1 == 1)
+
+    var badNotes = sampleUpdateOffer(version: "0.3.7", current: "0.3.5", kind: "installer")
+    badNotes.notesURL = URL(string: "javascript:alert(1)")
+    u1.handle(.available(badNotes), trigger: .launch)
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1))
+    #expect(presented1 == 2)
+    #expect(opened1 == 0)
+    #expect(!u1.hasPendingNotesReturn)
+
+    // 2) Failed browser launch (urlOpener returns false) clears pending observers cleanly.
+    var failOpen = 0
+    u1.urlOpener = { _ in failOpen += 1; return false }
+    let validOffer = sampleUpdateOffer(version: "0.3.8", current: "0.3.5", kind: "installer")
+    u1.handle(.available(validOffer), trigger: .launch)
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1))
+    #expect(presented1 == 3)
+    #expect(failOpen == 1)
+    #expect(!u1.hasPendingNotesReturn)
+
+    // 3) Turning updateDaily off mid-browse after an automatic prompt makes returnFromReleaseNotes()
+    //    return false and clear pending state so Dock reopen still invites Agent Island cleanly.
+    let suite2 = "com.starixs.StarDive.update-notes-optout-midbrowse-tests"
+    let (state2, u2) = try #require(restingUpdate(suite2))
+    defer { UserDefaults(suiteName: suite2)?.removePersistentDomain(forName: suite2) }
+    state2.onboarded = true
+    state2.updateDaily = true
+    u2.isOnboardingActive = { false }
+    u2.urlOpener = { _ in true }
+    var presented2 = 0
+    u2.alertRunner = { _, _, _, _ in
+        presented2 += 1
+        return .alertThirdButtonReturn
+    }
+    let autoOffer = sampleUpdateOffer(version: "0.3.9", current: "0.3.5", kind: "installer")
+    u2.handle(.available(autoOffer), trigger: .launch)
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1))
+    #expect(presented2 == 1)
+    #expect(u2.hasPendingNotesReturn)
+
+    state2.updateDaily = false
+    #expect(!u2.returnFromReleaseNotes())
+    #expect(!u2.hasPendingNotesReturn)
+    #expect(!u2.hasActiveOrPendingAlert)
+    RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.05))
+    #expect(presented2 == 1)
+}
