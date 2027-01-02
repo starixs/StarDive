@@ -403,50 +403,36 @@ pub fn compute_cpu_tile_diff(
             let mut max_py = 0usize;
 
             if !has_masks {
-                if let Some(prev) = prev_pixels {
-                    for py in y0..y1 {
-                        let row = py * stride;
-                        for px in x0..x1 {
-                            let o = row + px * 4;
-                            let cb = bgra[o];
-                            let cg = bgra[o + 1];
-                            let cr = bgra[o + 2];
-                            sb += cb as u64;
-                            sg += cg as u64;
-                            sr += cr as u64;
-
-                            let db = cb.abs_diff(prev[o]);
-                            let dg = cg.abs_diff(prev[o + 1]);
-                            let dr = cr.abs_diff(prev[o + 2]);
-                            let d = dr.max(dg).max(db);
-                            if d > peak_delta {
-                                peak_delta = d;
-                            }
+                for py in y0..y1 {
+                    let row = py * stride;
+                    let span = row + x0 * 4..row + x1 * 4;
+                    let current = &bgra[span.clone()];
+                    let previous = prev_pixels.map(|p| &p[span]);
+                    // Identical rows still contribute to the tile mean, but all pixel deltas are zero.
+                    if let Some(previous) = previous.filter(|&p| p != current) {
+                        for (i, (now, old)) in current.chunks_exact(4).zip(previous.chunks_exact(4)).enumerate() {
+                            let px = x0 + i;
+                            sb += u64::from(now[0]);
+                            sg += u64::from(now[1]);
+                            sr += u64::from(now[2]);
+                            let d = now[0]
+                                .abs_diff(old[0])
+                                .max(now[1].abs_diff(old[1]))
+                                .max(now[2].abs_diff(old[2]));
+                            peak_delta = peak_delta.max(d);
                             if d >= FINE_PIXEL_DELTA_THRESHOLD {
                                 fine_pixels += 1;
-                                if px < min_px {
-                                    min_px = px;
-                                }
-                                if px > max_px {
-                                    max_px = px;
-                                }
-                                if py < min_py {
-                                    min_py = py;
-                                }
-                                if py > max_py {
-                                    max_py = py;
-                                }
+                                min_px = min_px.min(px);
+                                max_px = max_px.max(px);
+                                min_py = min_py.min(py);
+                                max_py = max_py.max(py);
                             }
                         }
-                    }
-                } else {
-                    for py in y0..y1 {
-                        let row = py * stride;
-                        for px in x0..x1 {
-                            let o = row + px * 4;
-                            sb += bgra[o] as u64;
-                            sg += bgra[o + 1] as u64;
-                            sr += bgra[o + 2] as u64;
+                    } else {
+                        for pixel in current.chunks_exact(4) {
+                            sb += u64::from(pixel[0]);
+                            sg += u64::from(pixel[1]);
+                            sr += u64::from(pixel[2]);
                         }
                     }
                 }
@@ -1140,6 +1126,32 @@ mod tests {
         assert!(!noise_res.changed);
         assert!(noise_res.diff_tiles.is_empty());
         assert!(!noise_res.diff_tile_overflow);
+    }
+
+    #[test]
+    fn unmasked_tile_rows_match_a_full_allow_rect_for_odd_and_small_frames() {
+        for (w, h) in [(7u32, 5u32), (133, 99)] {
+            let mut plain = CpuTileDiffer::new();
+            let mut allowed = CpuTileDiffer::new();
+            let full = [TilePixelRect::new(0, 0, w as i32, h as i32)];
+            let base = solid_bgra(w, h, 23, 114, 87);
+            let mut patch = base.clone();
+            for px in patch.chunks_exact_mut(4).rev().take(4) {
+                px[1] += FINE_TILE_MAX_DELTA_THRESHOLD;
+            }
+            let mut alpha = patch.clone();
+            for px in alpha.chunks_exact_mut(4) {
+                px[3] = 0;
+            }
+            for image in [&base, &base, &patch, &alpha, &base] {
+                assert_eq!(
+                    plain.evaluate(image, w, h, &[], None),
+                    allowed.evaluate(image, w, h, &[], Some(&full))
+                );
+                plain.commit();
+                allowed.commit();
+            }
+        }
     }
 
     #[test]
