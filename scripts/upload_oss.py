@@ -44,7 +44,6 @@ CONTENT_TYPES = {
     ".dmg": "application/x-apple-diskimage",
     ".msi": "application/x-msi",
     ".exe": "application/vnd.microsoft.portable-executable",
-    ".appimage": "application/octet-stream",
     ".gz": "application/gzip",
     ".json": "application/json; charset=utf-8",
     ".sig": "text/plain; charset=utf-8",
