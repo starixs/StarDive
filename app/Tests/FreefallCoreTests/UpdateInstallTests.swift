@@ -599,6 +599,59 @@ import Testing
         #expect(i.load()?.previousPath == "")
     }
 
+    @Test func newerLaunchKeepsItsBackupWhenOnlyTheOldHealthyRecordSurvived() throws {
+        defer { cleanup() }
+        let i = installer()
+        // The second update moved its backup, but could not replace the first update's state.
+        try Self.makeApp(at: i.previousApp, version: "0.3.0", sig: "valid ABCDE12345")
+        var old = UpdateInstall.State(fromVersion: "0.2.0", toVersion: "0.3.0",
+                                      appPath: running.path, previousPath: "")
+        old.healthy = true
+        try i.save(old)
+        var queued: [() -> Void] = []
+        i.backupPruner = { queued.append($0) }
+        i.recordLaunch(version: "0.4.0")
+        #expect(queued.isEmpty)
+        for work in queued { work() }
+        #expect(version(i.previousApp) == "0.3.0")
+        #expect(i.load() == old)
+    }
+
+    @Test func deferredCleanupRechecksEachBackupBeforeRemovingIt() throws {
+        defer { cleanup() }
+        let i = installer()
+        try Self.makeApp(at: i.previousApp, version: "0.2.0", sig: "valid ABCDE12345")
+        try Self.makeApp(at: i.legacyPreviousApp, version: "0.2.0", sig: "valid ABCDE12345")
+        var state = UpdateInstall.State(fromVersion: "0.2.0", toVersion: "0.3.0",
+                                        appPath: running.path, previousPath: i.previousApp.path)
+        state.healthy = true
+        try i.save(state)
+        var queued: [() -> Void] = []
+        i.backupPruner = { queued.append($0) }
+        i.recordLaunch(version: "0.3.0")
+        let prune = try #require(queued.first)
+
+        // The next update reused the same path before the background queue ran.
+        try Self.makeApp(at: i.previousApp, version: "0.3.0", sig: "valid ABCDE12345")
+        prune()
+        #expect(version(i.previousApp) == "0.3.0")
+        #expect(!FileManager.default.fileExists(atPath: i.legacyPreviousApp.path))
+        #expect(i.load() == state)
+    }
+
+    @Test func confirmedCleanupLeavesUnidentifiableBackupsAlone() throws {
+        defer { cleanup() }
+        let i = installer()
+        try FileManager.default.createDirectory(at: i.legacyPreviousApp, withIntermediateDirectories: true)
+        var state = UpdateInstall.State(fromVersion: "0.2.0", toVersion: "0.3.0",
+                                        appPath: running.path, previousPath: i.legacyPreviousApp.path)
+        state.healthy = true
+        try i.save(state)
+        i.pruneConfirmedBackups()
+        #expect(FileManager.default.fileExists(atPath: i.legacyPreviousApp.path))
+        #expect(i.load() == state)
+    }
+
     @Test func legacyPreviousAppBackupStillRollsBackAndCleansUpWhenConfirmedHealthy() throws {
         defer { cleanup() }
         try Self.makeApp(at: running, version: "0.3.0", sig: "valid ABCDE12345")

@@ -479,24 +479,19 @@ public final class UpdateInstaller {
         return [previousApp, legacyPreviousApp].contains { (try? fm.attributesOfItem(atPath: $0.path)) != nil }
     }
 
-    /// Delete controlled rollback backup directories inside `profile` once the
-    /// persisted update state confirms `healthy == true`.
+    /// A later install can reuse either backup path before its new state is
+    /// durable. Only prune the version that the healthy update replaced.
     public func pruneConfirmedBackups() {
-        guard var state = load(), state.healthy else { return }
-        var changed = false
+        guard var state = load(), state.healthy, UpdateCheck.Version(state.fromVersion) != nil else { return }
         for candidate in [previousApp, legacyPreviousApp] {
-            if (try? fm.attributesOfItem(atPath: candidate.path)) != nil {
-                try? fm.removeItem(at: candidate)
-                if (try? fm.attributesOfItem(atPath: candidate.path)) == nil {
-                    changed = true
-                }
-            }
+            guard let attrs = try? fm.attributesOfItem(atPath: candidate.path),
+                  attrs[.type] as? FileAttributeType == .typeDirectory,
+                  Self.bundleInfo(candidate).version == state.fromVersion,
+                  load() == state else { continue }
+            try? fm.removeItem(at: candidate)
         }
-        if !state.previousPath.isEmpty && validatedPreviousURL(for: state) == nil {
+        if !state.previousPath.isEmpty, validatedPreviousURL(for: state) == nil, load() == state {
             state.previousPath = ""
-            changed = true
-        }
-        if changed {
             try? save(state)
         }
     }
@@ -512,14 +507,13 @@ public final class UpdateInstaller {
     /// The launch marker: the new build counts its launches, and prunes any
     /// leftover rollback backup from an already-confirmed update.
     public func recordLaunch(version: String) {
-        guard var s = load() else { return }
+        guard var s = load(), s.toVersion == version else { return }
         if s.healthy {
             if hasPendingConfirmedCleanup(for: s) {
                 scheduleConfirmedBackupPruning()
             }
             return
         }
-        guard s.toVersion == version else { return }
         s.launches += 1
         try? save(s)
     }
