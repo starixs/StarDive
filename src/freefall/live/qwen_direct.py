@@ -16,12 +16,13 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import aclosing, suppress
+from contextlib import aclosing, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
@@ -112,6 +113,7 @@ from freefall.stardive.context import (
     CompactionPolicy,
     ContextManager,
     KeychainUnavailableError,
+    MemoryClear,
     PrimaryGoal,
     SteeringNote,
     TurnRecord,
@@ -253,6 +255,7 @@ from .base import resample_pcm16
 from .seed_context import shared_frame_bounds
 
 _log = logging.getLogger(__name__)
+TURN_STORE_ERROR = "本地对话存储不可用，本次操作已停止。请检查存储空间和访问权限。"
 DEFAULT_MODEL = "qwen3.8-omni-flash-realtime"
 INSPECT_FRAME_WAIT_S = 1.5
 _TurnAuthority = tuple[tuple[Any, ...], int, bool]
@@ -1523,7 +1526,7 @@ class _LiveContext(ContextManager):
         self._voice_goal = ""
         self._rev = 0
         self._revoke_rev = 0
-        self._purge_on_exit_prefix: str | None = None
+        self._pending_clear: MemoryClear | None = None
         self._pending_vfs_futures: set[asyncio.Future[Any]] = set()
         self._notes_seq = 0
         self._note_log_tail: deque[tuple[int, str]] = deque(maxlen=16)
@@ -2090,6 +2093,10 @@ class _LiveContext(ContextManager):
         """Synchronously wipe hot state, queued writes, and SQLite tables."""
         self.revoke_all(writer_active=False, purge_entire_db=False, disable_disk=False)
 
+    @property
+    def _purge_on_exit_prefix(self) -> str | None:
+        return self._pending_clear.prefix if self._pending_clear is not None else None
+
     def revoke_all(
         self,
         *,
@@ -2097,6 +2104,8 @@ class _LiveContext(ContextManager):
         purge_entire_db: bool = False,
         disable_disk: bool = False,
         preserve_disk: bool = False,
+        clear_conversation: bool = False,
+        defer_clear: bool = False,
     ) -> None:
         """Invalidate queued writes and clear RAM. Only explicit erasure purges disk."""
         self._rev += 1
@@ -2120,31 +2129,24 @@ class _LiveContext(ContextManager):
                 shutdown_pending = True
         archive_ids = list(self._archive_ids.values())
         self.clear_all(purge_store=False)
-        target_prefix = "" if purge_entire_db else self._prefix
-        if preserve_disk and self.store.path != ":memory:":
-            # Never schedule a delete for a switch. Preserve an already requested clear.
+        if preserve_disk or disable_disk:
             self._persistence_enabled = False
-            if self._purge_on_exit_prefix is not None and writer_active:
-                self.writes.put_nowait(
-                    (self._rev, None, partial(self.store.purge_scope, self._purge_on_exit_prefix, vacuum=True))
-                )
-        elif not writer_active or self.store.path == ":memory:":
-            try:
-                self.store.purge_scope(target_prefix, vacuum=purge_entire_db, archive_ids=archive_ids)
-            except Exception:
-                self._purge_on_exit_prefix = target_prefix
-                raise
-        else:
-            self._purge_on_exit_prefix = target_prefix
-            self.writes.put_nowait(
-                (
-                    self._rev,
-                    None,
-                    partial(self.store.purge_scope, target_prefix, vacuum=purge_entire_db, archive_ids=archive_ids),
-                )
+        if not preserve_disk:
+            self._pending_clear = MemoryClear(
+                self.store,
+                "" if purge_entire_db else self._prefix,
+                vacuum=purge_entire_db,
+                archive_ids=tuple(archive_ids),
+                clear_conversation=clear_conversation,
             )
-        if disable_disk:
-            self._persistence_enabled = False
+        if self._pending_clear is not None:
+            # A pause may invalidate the queue while an old write is committing.
+            # Transfer the same request, so it can only finish outstanding work.
+            if writer_active and self.store.path != ":memory:":
+                self.writes.put_nowait((self._rev, None, self._pending_clear))
+            elif not preserve_disk and not defer_clear:
+                self._pending_clear()
+                self._pending_clear = None
         if shutdown_pending:
             self.writes.put_nowait(None)
 
@@ -2480,10 +2482,6 @@ class QwenDirectLiveAgent:
             store = ColdMemoryStore(":memory:", encrypt=False, reuse_frames=True)
         self._writer_closing_store = False
         self._retiring_writer: asyncio.Task[None] | None = None
-        if self._managed_disk_db and getattr(session, "_pending_fastbrain_purge", False):
-            with suppress(Exception):
-                store.purge_scope("", vacuum=False)
-                session._pending_fastbrain_purge = False
         resolved_scope: str | None = scope_key
         if resolved_scope is None and str(resolved_db) != ":memory:":
             resolved_scope = self._compute_scope_key(resolved_db)
@@ -2499,6 +2497,7 @@ class QwenDirectLiveAgent:
             policy=policy,
             store=store,
             scope_key=resolved_scope,
+            hydrate=not self._memory_suspended,
         )
         self.context._dialogue_enabled = not self._memory_suspended
         self.context._session_constraints_provider = self._format_session_constraints_block
@@ -2506,6 +2505,10 @@ class QwenDirectLiveAgent:
         self._last_vfs_hint: str = ""
         self._last_batch_hint: str = ""
         self._last_agent_os_seq: int = 0
+        self._memory_off_store: ColdMemoryStore | None = None
+        if self._memory_suspended:
+            self.context._persistence_enabled = False
+        self.turn_store_failed = False
         self._last_ingested_agent_os_turn: tuple[int, str] | None = None
         self._dispatch_pending_count: int = 0
         self._unconfirmed_dispatch_seq: int = 0
@@ -3316,6 +3319,16 @@ class QwenDirectLiveAgent:
         """
         if not is_slow_brain_qa_intent(query):
             return None, "none"
+        start_generation = self.context.generation if generation is None else generation
+
+        def require_current_history() -> None:
+            # A later turn can clear the shared cancellation latch. Never pass
+            # its context to an old request, or let a stale reply fall through
+            # to a second route as if the first provider had declined it.
+            if self.context.generation != start_generation:
+                raise asyncio.CancelledError("conversation memory revoked")
+
+        require_current_history()
         provider = self._resolve_slow_brain()
         if provider is None:
             return None, "none"
@@ -3337,8 +3350,10 @@ class QwenDirectLiveAgent:
         if self._turn_block_reason(authority):
             return None, "none"
 
+        require_current_history()
         dialogue_history = self.context.dialogue_history if self.context._dialogue_enabled else ()
-        self._sync_agent_os_store()
+        with self._turn_store_operation():
+            self._sync_agent_os_store()
         state_for_ltm = getattr(self.s, "state", None)
         fg_for_ltm = str(state_for_ltm.get("frontmost_app") or "") if isinstance(state_for_ltm, dict) else ""
         coord = getattr(self.s, "coordinator", None)
@@ -3348,15 +3363,16 @@ class QwenDirectLiveAgent:
             frontmost_app=fg_for_ltm,
             dialogue_history=dialogue_history,
         )
-        longform_view = (
-            views.build_longform_view(
-                query_text=query,
-                allow_screen=needs_hires_screen_for_qa(query),
-                allow_auto_insert=want_auto_insert,
+        with self._turn_store_operation():
+            longform_view = (
+                views.build_longform_view(
+                    query_text=query,
+                    allow_screen=needs_hires_screen_for_qa(query),
+                    allow_auto_insert=want_auto_insert,
+                )
+                if (coord is not None and views is not None)
+                else None
             )
-            if (coord is not None and views is not None)
-            else None
-        )
         live_context = (
             self.s.live_context(matter_scoped=bool(coord is not None and coord.current_matter_id))
             if getattr(self.s, "memory_on", False)
@@ -3372,6 +3388,7 @@ class QwenDirectLiveAgent:
         async def _emit_partial(cumulative: str) -> None:
             if text_input or self._turn_block_reason(authority):
                 return
+            require_current_history()
             await self.s.emit("live.transcript", role="agent", text=cumulative, final=False)
 
         self._slow_brain_saw_input_takeover = False
@@ -3393,22 +3410,28 @@ class QwenDirectLiveAgent:
             )
         finally:
             self._in_readonly_slow_brain = False
-        if reply and coord is not None:
-            coord.record_assistant_reply(
-                text=reply,
-                path_kind="longform",
-                referenced_artifact_ref=(
-                    longform_view.referenced_artifact.ref
-                    if (longform_view is not None and longform_view.referenced_artifact is not None)
-                    else ""
-                ),
-            )
-
         saw_input_takeover = self._slow_brain_saw_input_takeover
         self._slow_brain_saw_input_takeover = False
 
-        if not reply or self._turn_block_reason(authority):
+        if self._turn_block_reason(authority):
             return None, "none"
+        require_current_history()
+        if not reply:
+            return None, "none"
+        if coord is not None and longform_view is not None:
+            if self.s.coordinator is not coord or coord.current_matter_id != longform_view.matter_id:
+                raise asyncio.CancelledError("conversation changed")
+            with self._turn_store_operation(write=True):
+                recorded = coord.record_assistant_reply(
+                    text=reply,
+                    path_kind="longform",
+                    referenced_artifact_ref=(
+                        longform_view.referenced_artifact.ref if longform_view.referenced_artifact else ""
+                    ),
+                    expected_privacy_epoch=longform_view.privacy_epoch,
+                )
+            if recorded is None:
+                raise asyncio.CancelledError("conversation memory revoked")
         if native_vad_turn is not None and self.native_vad is not None:
             with suppress(Exception):
                 await self.native_vad.abort_turn(native_vad_turn, "slow_brain_qa")
@@ -3416,6 +3439,7 @@ class QwenDirectLiveAgent:
             await self._retire_prestreamed_audio("slow_brain_qa")
         if self.context.retire_previous_items and isinstance(self.adapter, QwenRealtimeAdapter):
             await self.adapter.retire_pending_items(self.context)
+        require_current_history()
         self.stats["slow_brain_turns"] += 1
 
         # Option 2: when in a chat/editor context (and not read-only or taken over), insert the
@@ -3457,6 +3481,7 @@ class QwenDirectLiveAgent:
                 chunks = [insert_text[i : i + chunk_limit] for i in range(0, len(insert_text), max(1, chunk_limit))]
                 all_inserted = True
                 for chunk in chunks:
+                    require_current_history()
                     latest_frame = self.s.ring.newest() or frame
                     if latest_frame is None or self.s.frame_hold(latest_frame) is not None:
                         all_inserted = False
@@ -3472,6 +3497,7 @@ class QwenDirectLiveAgent:
                         text_input=text_input,
                         generation=generation,
                     )
+                    require_current_history()
                     if ctrl == "confirm_handoff":
                         return reply, "confirm_handoff"
                     chunk_inserted = rcpt == "field_value_verified" or (
@@ -3963,7 +3989,7 @@ class QwenDirectLiveAgent:
         return workspace_scope_key(profile_id)
 
     def _maybe_upgrade_to_managed_disk(self) -> None:
-        if self.context.store.path != ":memory:":
+        if self.context.store.path != ":memory:" or getattr(self.s, "_pending_fastbrain_purge", False):
             return
         mem_policy = resolve_managed_memory_policy(
             self.s,
@@ -3988,7 +4014,7 @@ class QwenDirectLiveAgent:
             )
             return
         if purged:
-            self.s._pending_fastbrain_purge = False
+            self.s.memory_write_finished()
         if old_store is not self.context.store:
             writer_active = self._write_worker is not None and not self._write_worker.done()
             if writer_active and not self._closed:
@@ -4000,47 +4026,198 @@ class QwenDirectLiveAgent:
         self._managed_disk_db = True
         self._attach_agent_os()
 
-    def _attach_agent_os(self) -> None:
+    def _conversation_store(self) -> ColdMemoryStore:
+        """Only a fresh, explicitly owned session store is readable during suspension."""
+        if not self._memory_suspended:
+            return self.context.store
+        if self._closed or self._writer_closing_store or self.context.store.closed:
+            raise sqlite3.ProgrammingError("conversation store closed")
+        if self._memory_off_store is None:
+            self._memory_off_store = ColdMemoryStore()
+            self._memory_off_store.session_only = True
+        return self._memory_off_store
+
+    def _discard_memory_off_store(self) -> None:
+        store, self._memory_off_store = self._memory_off_store, None
+        if store is not None:
+            try:
+                self.s.detach_agent_os_store(store)
+            finally:
+                store.close()
+
+    def _attach_agent_os(self, *, required: bool = False) -> None:
         """Bind the session's Agent OS v2 coordinator/store/Codex host onto the managed ColdMemoryStore."""
         ensure = getattr(self.s, "ensure_agent_os", None)
         if not callable(ensure):
             return
+        if self._closed or self._writer_closing_store or self.context.store.closed:
+            if required:
+                raise sqlite3.ProgrammingError("conversation store closed")
+            return
         data_dir = getattr(getattr(self.s, "cfg", None), "data_dir", "") or ""
-        is_disk = str(getattr(self.context.store, "path", ":memory:")) != ":memory:"
+        store = self._conversation_store()
+        is_disk = store.path != ":memory:"
         md_dir = str(Path(data_dir).expanduser() / "agent_os") if (is_disk and data_dir) else None
         try:
-            ensure(cold_store=self.context.store, markdown_dir=md_dir)
+            ensure(cold_store=store, markdown_dir=md_dir)
         except Exception as exc:
+            if store is self._memory_off_store:
+                self._discard_memory_off_store()
+            if required:
+                raise
             _log.debug("agent_os_attach_skipped err=%s", type(exc).__name__)
 
     def _sync_agent_os_store(self) -> None:
         cur_store = getattr(self.s, "agent_os_store", None)
-        if cur_store is None or getattr(cur_store, "cold_store", None) is not self.context.store:
-            self._attach_agent_os()
+        if cur_store is None or getattr(cur_store, "cold_store", None) is not self._conversation_store():
+            self._attach_agent_os(required=True)
+
+    @contextmanager
+    def _turn_store_operation(self, *, write: bool = False):
+        """Keep the original exception for the caller, but classify it at the local boundary."""
+        try:
+            if not self._memory_suspended and (
+                self.context._pending_clear is not None or (self._managed_disk_db and self.s._pending_fastbrain_purge)
+            ):
+                raise sqlite3.OperationalError("memory clear pending")
+            with self._conversation_store().immediate_access() if write else nullcontext():
+                yield
+        except (sqlite3.Error, OSError, ValueError):
+            self.turn_store_failed = True
+            raise
 
     def _ingest_agent_os_turn(self, text: str, *, source: str, modality: str) -> None:
         cleaned = (text or "").strip()
-        if not cleaned:
+        if not cleaned or self._closed:
             return
         turn_idx = int(self.stats.get("turns", 0))
         marker = (turn_idx, cleaned)
         if self._last_ingested_agent_os_turn == marker:
             return
-        self._last_ingested_agent_os_turn = marker
         cancel_resume = getattr(self.s, "cancel_yield_resume", None)
         if callable(cancel_resume):
             cancel_resume()
-        self._sync_agent_os_store()
+        generation = self.context.revoke_generation
+        with self._turn_store_operation(write=True):
+            if self._memory_revoked and not self._memory_suspended:
+                raise asyncio.CancelledError("conversation memory revoked")
+            self._sync_agent_os_store()
+            coord = getattr(self.s, "coordinator", None)
+            if coord is None:
+                return
+            ingest = coord.ingest_user_input(cleaned, source=source, modality=modality)
+            if generation != self.context.revoke_generation or coord is not self.s.coordinator:
+                raise asyncio.CancelledError("conversation memory revoked")
+            # The event has committed. Rule extraction can still fail, but a
+            # repeated transcript of this turn must not append it a second time.
+            self._last_ingested_agent_os_turn = marker
+            coord.scope.maybe_capture_explicit_rule(
+                cleaned,
+                matter_id=ingest.active_matter_id,
+                source_event_id=ingest.event_id,
+                expected_privacy_epoch=ingest.privacy_epoch,
+            )
+            if generation != self.context.revoke_generation or coord.store.privacy_epoch() != ingest.privacy_epoch:
+                raise asyncio.CancelledError("conversation memory revoked")
+
+    async def _codex_for_turn(self, query: str, **kwargs: Any) -> tuple[str | None, str]:
+        # Only local database operations carry a store-failure marker. An engine
+        # exception (even sqlite3.Error) is not evidence of a memory failure.
+        generation = self.context.revoke_generation
+        result = await self._try_codex_slow_brain(query, **kwargs)
+        if self.context.revoke_generation != generation:
+            raise asyncio.CancelledError("conversation memory revoked")
+        return result
+
+    async def _fast_turn_view(self, query: str, authority: _TurnAuthority):
+        if self._memory_suspended and query:
+            self._sync_agent_os_store()
         coord = getattr(self.s, "coordinator", None)
-        if coord is None:
-            return
-        ingest = coord.ingest_user_input(cleaned, source=source, modality=modality)
-        coord.scope.maybe_capture_explicit_rule(
-            cleaned,
-            matter_id=ingest.active_matter_id,
-            source_event_id=ingest.event_id,
-            expected_privacy_epoch=ingest.privacy_epoch,
-        )
+        views = getattr(self.s, "context_views", None)
+        if coord is None or views is None or not query:
+            return None, False
+        store = coord.store
+        if store.cold_store is not self._conversation_store() or store.cold_store.closed:
+            raise sqlite3.OperationalError("conversation store unavailable")
+        build = partial(views.build_fast_brain_view, query_text=query, since_state_seq=self._last_agent_os_seq)
+        lock = store.cold_store._lock
+        if lock.acquire(blocking=False):
+            try:
+                return build(), False
+            finally:
+                lock.release()
+
+        # Only the event loop may be able to release the competing transaction.
+        # A read-only view never authorizes a desktop mutation or a pending approval.
+        if self._pending_confirm is not None:
+            raise sqlite3.OperationalError("confirmation needs current conversation state")
+        generation = self.context.revoke_generation
+
+        def current_target() -> tuple[int, int, str | None, str | None]:
+            return coord.execution_epoch, coord.target_generation(), coord.current_matter_id, coord.focus_artifact_ref
+
+        target = current_target()
+        conversation = coord.conversation_id
+        session_id = getattr(self.s, "voice_session_id", None)
+
+        def history_allowed() -> bool:
+            return self.s.memory_on and not getattr(store.cold_store, "session_only", False)
+
+        allow_history = history_allowed()
+        retired = threading.Event()
+
+        def current() -> bool:
+            # The worker may finish after a cancellation. Never let it infer a
+            # file request from an old binding, or keep reading on its behalf.
+            return (
+                not retired.is_set()
+                and self.s.coordinator is coord
+                and coord.store is store
+                and self.s.context_views is views
+                and not store.cold_store.closed
+                and self.context.revoke_generation == generation
+                and getattr(self.s, "voice_session_id", None) == session_id
+                and coord.conversation_id == conversation
+                and target == current_target()
+                and history_allowed() == allow_history
+                and not self._memory_suspended
+                and self._conversation_store() is store.cold_store
+            )
+
+        def committed_view():
+            from freefall.stardive.engines.codex import is_codex_slow_brain_intent
+
+            with store.committed_read(allowed=current):
+                matter = coord.current_matter_id
+                has_file = bool(
+                    allow_history
+                    and matter
+                    and any(a.location for a in store.list_artifacts(matter_id=matter, latest_only=True, limit=6))
+                )
+                if not current():
+                    raise asyncio.CancelledError("conversation changed")
+                if is_slow_brain_qa_intent(query) or is_codex_slow_brain_intent(
+                    query, has_matter_file_artifact=has_file
+                ):
+                    # Preserve the requested route. A snapshot cannot record a
+                    # delegated run, its result or a verified file handoff.
+                    raise sqlite3.OperationalError("conversation write required")
+                if not allow_history:
+                    # No prior files, facts or exchanges. If a current rule
+                    # cannot be proven here, stop rather than dropping it.
+                    store.require_no_snapshot_rules(matter)
+                    return None
+                return build()
+
+        try:
+            view = await asyncio.to_thread(committed_view)
+        except asyncio.CancelledError:
+            # Cancelling a to_thread waiter does not interrupt its worker.
+            retired.set()
+            raise
+        if not current() or self._turn_block_reason(authority):
+            raise asyncio.CancelledError("conversation changed")
+        return view, True
 
     _CODEX_FILE_DELIVERABLE_RE = re.compile(
         r"(?:ppt|pptx|幻灯片|演示文稿|excel|xlsx|表格|csv|pdf|word|docx|文档|网页|html|脚本|代码|程序|报告文件|方案文件|markdown)",
@@ -4433,7 +4610,8 @@ class QwenDirectLiveAgent:
             or self.s.frame_hold() is not None
         ):
             return None, "none"
-        self._sync_agent_os_store()
+        with self._turn_store_operation():
+            self._sync_agent_os_store()
         coord = getattr(self.s, "coordinator", None)
         views = getattr(self.s, "context_views", None)
         engine = getattr(self.s, "slow_brain_engine", None)
@@ -4454,19 +4632,25 @@ class QwenDirectLiveAgent:
             ):
                 return None, "none"
 
-        from freefall.stardive.agent_os.models import EvidenceState, TaskRecord
+        from freefall.stardive.agent_os.models import EvidenceState, ReferenceResolution, TaskRecord
         from freefall.stardive.engines.codex import (
             is_codex_slow_brain_intent,
             is_incomplete_codex_deliverable_request,
         )
 
         eff_matter = coord.current_matter_id
-        has_file_art = bool(
-            eff_matter
-            and any(
-                a.location for a in coord.store.list_artifacts(matter_id=eff_matter, latest_only=True, limit=6)
+        store = coord.store
+
+        def history_allowed() -> bool:
+            return self.s.memory_on and not getattr(store.cold_store, "session_only", False)
+
+        with self._turn_store_operation():
+            allow_history = history_allowed()
+            has_file_art = bool(
+                allow_history
+                and eff_matter
+                and any(a.location for a in store.list_artifacts(matter_id=eff_matter, latest_only=True, limit=6))
             )
-        )
         pending_ask_q = self._pending_codex_ask_query
         if pending_ask_q:
             self._pending_codex_ask_query = ""
@@ -4480,6 +4664,27 @@ class QwenDirectLiveAgent:
 
         if not is_codex_slow_brain_intent(cleaned, has_matter_file_artifact=has_file_art):
             return None, "none"
+
+        # Only a request that has actually selected the file route needs
+        # these checks. A failed read is different from an unavailable engine.
+        generation = self.context.revoke_generation
+        session_id = self.s.voice_session_id
+        bound_matter = eff_matter if allow_history else None
+        with self._turn_store_operation():
+            epoch = store.file_task_epoch(bound_matter)
+
+        def check_scope() -> None:
+            if (
+                self.s.coordinator is not coord
+                or coord.store is not store
+                or self.s.context_views is not views
+                or coord.current_matter_id != eff_matter
+                or self.context.revoke_generation != generation
+                or self.s.voice_session_id != session_id
+                or history_allowed() != allow_history
+                or store.file_task_epoch(bound_matter) != epoch
+            ):
+                raise asyncio.CancelledError("conversation memory revoked")
 
         probe = getattr(self.s, "_codex_probe_result", None)
         probe_at = float(getattr(self.s, "_codex_probe_at", 0.0) or 0.0)
@@ -4498,6 +4703,8 @@ class QwenDirectLiveAgent:
                 file=sys.stderr,
                 flush=True,
             )
+        with self._turn_store_operation():
+            check_scope()
         if not getattr(probe, "callable", False):
             return None, "none"
         # Re-check authority / frame_hold / cancel AFTER awaiting async probe so a
@@ -4524,8 +4731,12 @@ class QwenDirectLiveAgent:
                     with suppress(Exception):
                         await self.adapter.discard_native_output(set(native_vad_turn.output_ids))
 
+        await _release_concurrent_native_turn()
+        with self._turn_store_operation():
+            check_scope()
+        if self._turn_block_reason(authority) or self.s.frame_hold() is not None:
+            return None, "cancelled"
         if is_incomplete_codex_deliverable_request(cleaned, has_matter_file_artifact=has_file_art):
-            await _release_concurrent_native_turn()
             ask_msg = "好的，请告诉我这份文档或演示文稿的主题和大致内容，我马上为你制作。"
             self._pending_codex_ask_query = cleaned
             self._pending_ask_options.clear()
@@ -4535,12 +4746,16 @@ class QwenDirectLiveAgent:
             await self._emit_reply(ask_msg, text_input=text_input, kind="question")
             return ask_msg, "asked"
 
-        ref_res = coord.resolve_artifact_reference(cleaned, matter_id=eff_matter)
+        with self._turn_store_operation():
+            check_scope()
+            ref_res = (
+                coord.resolve_artifact_reference(cleaned, matter_id=eff_matter)
+                if allow_history
+                else ReferenceResolution(resolved=None)
+            )
+            check_scope()
         if ref_res.ambiguous and ref_res.clarification_prompt:
-            await _release_concurrent_native_turn()
             return ref_res.clarification_prompt, "done"
-
-        await _release_concurrent_native_turn()
 
         data_dir = getattr(getattr(self.s, "cfg", None), "data_dir", "") or ""
         ws_root = (
@@ -4548,39 +4763,68 @@ class QwenDirectLiveAgent:
             if data_dir
             else Path.home() / ".stardive" / "workspaces" / (eff_matter or "default")
         )
-        prior_tasks = (
-            coord.store.list_tasks(matter_id=eff_matter, limit=5) if eff_matter else []
-        )
-        resumable = next(
-            (t for t in prior_tasks if t.engine_kind == "codex" and t.engine_thread_id),
-            None,
-        )
-        task_id = resumable.task_id if resumable is not None else f"T-{uuid.uuid4().hex[:8]}"
-        task = TaskRecord(
-            task_id=task_id,
-            matter_id=eff_matter,
-            goal=cleaned,
-            status="queued",
-            evidence_state=EvidenceState.PLANNED,
-            run_id=f"run-{uuid.uuid4().hex[:8]}",
-            revision=(resumable.revision + 1) if resumable is not None else 1,
-            engine_kind="codex",
-            engine_thread_id=resumable.engine_thread_id if resumable is not None else "",
-            privacy_epoch=coord.store.privacy_epoch(),
-        )
-        coord.store.upsert_task(task)
-        sb_view = views.build_slow_brain_view(
-            task=task,
-            raw_utterance=cleaned,
-            intent_hint=cleaned,
-            target_artifact_ref=ref_res.resolved.ref if ref_res.resolved is not None else None,
-        )
+        with self._turn_store_operation():
+            check_scope()
+            prior_tasks = store.list_tasks(matter_id=eff_matter, limit=5) if allow_history and eff_matter else []
+            resumable = next(
+                (
+                    t
+                    for t in prior_tasks
+                    if t.engine_kind == "codex"
+                    and t.engine_thread_id
+                    and t.status == "completed"
+                    and t.evidence_state == EvidenceState.VERIFIED
+                    and t.privacy_epoch == epoch
+                ),
+                None,
+            )
+            task_id = resumable.task_id if resumable is not None else f"T-{uuid.uuid4().hex[:8]}"
+            task = TaskRecord(
+                task_id=task_id,
+                matter_id=eff_matter,
+                goal=cleaned,
+                status="queued",
+                evidence_state=EvidenceState.PLANNED,
+                run_id=f"run-{uuid.uuid4().hex[:8]}",
+                revision=(resumable.revision + 1) if resumable is not None else 1,
+                engine_kind="codex",
+                engine_thread_id=resumable.engine_thread_id if resumable is not None else "",
+                privacy_epoch=epoch,
+            )
+            sb_view = views.build_slow_brain_view(
+                task=task,
+                raw_utterance=cleaned,
+                intent_hint=cleaned,
+                target_artifact_ref=ref_res.resolved.ref if ref_res.resolved is not None else None,
+                include_history=allow_history,
+                prior_run_id=resumable.run_id if resumable else None,
+            )
+            check_scope()
+            if (
+                sb_view.privacy_epoch != epoch
+                or sb_view.task_id != task.task_id
+                or sb_view.matter_id != eff_matter
+                or (resumable is not None and resumable.engine_thread_id not in sb_view.authorized_thread_ids)
+            ):
+                raise sqlite3.OperationalError("file task context unavailable")
         await self.s.emit(
             "live.transcript",
             role="agent",
             text="正在整理内容与排版，制作期间可随时补充要求或说「停」取消…",
             final=False,
         )
+        # The progress notification can yield to a stop, switch or purge.
+        # Do not publish a queued task before the last await has completed.
+        if self._turn_block_reason(authority) or self.s.frame_hold() is not None:
+            return None, "cancelled"
+        with self._turn_store_operation(write=True):
+            check_scope()
+            saved_task = store.upsert_task(
+                task, expected_privacy_epoch=epoch, min_revision=resumable.revision if resumable else 0
+            )
+            if saved_task is None:
+                raise asyncio.CancelledError("conversation task changed")
+            task = saved_task
 
         async def _on_codex_progress(ev: dict[str, Any]) -> None:
             summary = str(ev.get("summary") or "").strip()
@@ -4778,7 +5022,8 @@ class QwenDirectLiveAgent:
 
     def refresh_user_context(self) -> None:
         """Resume persistence after the session enables memory."""
-        if self._memory_suspended:
+        resuming = self._memory_suspended
+        if resuming:
             # Invalidate disabled-period turns (including late replies and queued
             # notes) before either reopening access or migrating from RAM.
             self.suspend_memory()
@@ -4789,21 +5034,17 @@ class QwenDirectLiveAgent:
             self._ltm_cancel_event.clear()
         if isinstance(self.adapter, QwenRealtimeAdapter):
             self.adapter._recovery_allowed = True
+        pending = self.context._pending_clear
+        if pending is not None:
+            # A scoped store can also own a committed export-only retry.
+            # Do not hydrate either kind of store until its writer confirms.
+            if self._write_worker is not None and not self._write_worker.done():
+                if not resuming and self.s._pending_fastbrain_purge and self.context.writes.empty():
+                    self.context.writes.put_nowait((self.context._rev, None, pending))
+                return
+            self.finish_sync_memory_clear()
+            self.s.memory_write_finished()
         if self._managed_disk_db and getattr(self.s, "memory_on", False) and not self.context._hydration_error:
-            # If an earlier revocation purge failed, execute it BEFORE allowing new writes
-            # so `_purge_on_exit_prefix` never wipes newly persisted data at session shutdown.
-            if self.context._purge_on_exit_prefix is not None and getattr(self.s, "_pending_fastbrain_purge", False):
-                pending_prefix = self.context._purge_on_exit_prefix
-                self.context._purge_on_exit_prefix = None
-                self.context.writes.put_nowait(
-                    (
-                        self.context._rev,
-                        None,
-                        partial(self.context.store.purge_scope, pending_prefix, vacuum=True),
-                    )
-                )
-            elif self.context._purge_on_exit_prefix is not None and self.context.writes.empty():
-                self.context._purge_on_exit_prefix = None
             if not self.context._persistence_enabled and self.context._purge_on_exit_prefix is None:
                 # Discard transient work done while off. Never backfill it into the checkpoint.
                 self.context.clear_all(purge_store=False)
@@ -4813,6 +5054,10 @@ class QwenDirectLiveAgent:
             self.context.enable_persistence()
         else:
             self._maybe_upgrade_to_managed_disk()
+            if resuming and not self._managed_disk_db and not self.context._hydration_error:
+                self.context.enable_persistence()
+        if resuming and self.context._purge_on_exit_prefix is None:
+            self._attach_agent_os()
 
     def _has_crop_context(self) -> bool:
         return (
@@ -5034,9 +5279,6 @@ class QwenDirectLiveAgent:
     async def close(self) -> None:
         self._cancel_ltm_distillation()
         self._paused_voice_ask_goal = ""
-        detach = getattr(self.s, "detach_agent_os_store", None)
-        if callable(detach):
-            detach(self.context.store)
         try:
             await self._release_held_keys()
             await self.stop_stream()
@@ -5084,6 +5326,12 @@ class QwenDirectLiveAgent:
     ) -> None:
         """Release input and the model socket independently of SQLite contention."""
         self._cancel_idle_timer()
+        # Both live.stop and the mic-off text path retire via stop_stream,
+        # without necessarily calling close(). Only detach our own store.
+        self._discard_memory_off_store()
+        detach = getattr(self.s, "detach_agent_os_store", None)
+        if callable(detach):
+            detach(self.context.store)
         writer = self._write_worker
         if pending_writes is not None and writer is not None and not writer.done():
             pending_writes.add(writer)
@@ -5188,47 +5436,54 @@ class QwenDirectLiveAgent:
                     if item is None:
                         break
                     _, _, write_fn = item
-                    fn = getattr(write_fn, "func", None)
-                    is_purge = fn == self.context.store.purge_scope or getattr(fn, "__name__", "") == "purge_scope"
                     await self.context.persist(*item)
-                    if is_purge and item[0] == self.context._rev:
+                    if isinstance(write_fn, MemoryClear) and item[0] == self.context._rev:
                         if self._managed_disk_db and getattr(self.s, "owner", False):
                             await asyncio.to_thread(clear_legacy_store, Path(self.context.store.path).parent)
                         if item[0] == self.context._rev:
-                            self.context._purge_on_exit_prefix = None
-                            self.s._pending_fastbrain_purge = False
+                            self.context._pending_clear = None
+                            self.s.memory_write_finished()
                             # Clear with the switch still on starts an empty memory.
                             if self._managed_disk_db and getattr(self.s, "memory_on", False) and not self._closed:
+                                self._memory_revoked = False
                                 self._memory_suspended = False
                                 self.context.enable_persistence()
                     self.stats["async_writes_completed"] += 1
                 except Exception as exc:
                     self.stats["last_error"] = f"write_err:{type(exc).__name__}"
                     self.stats["write_failures"] += 1
-                    err_fn = getattr(item[2], "func", None) if item is not None else None
-                    is_purge = (
-                        err_fn == self.context.store.purge_scope or getattr(err_fn, "__name__", "") == "purge_scope"
-                    )
-                    if is_purge:
-                        self.s._pending_fastbrain_purge = True
+                    if item is not None and isinstance(item[2], MemoryClear) and item[0] == self.context._rev:
+                        if item[2].complete:
+                            self.context._pending_clear = None
+                            self.s.memory_write_finished()
+                            if self._managed_disk_db and self.s.memory_on and not self._closed:
+                                self._memory_revoked = False
+                                self._memory_suspended = False
+                                self.context.enable_persistence()
+                        else:
+                            self.s._pending_fastbrain_purge = True
                         from ..server.session import log as session_log
 
-                        session_log(f"memory.clear live fastbrain store failed: {type(exc).__name__}: {exc}")
+                        session_log(f"memory.clear live fastbrain store incomplete: {type(exc).__name__}")
+                        if not self._closed and not self._retiring:
+                            await self.s.report_memory_error(exc)
                     if self.stats["write_failures"] == 1 and not self._closed and self.context.store.path != ":memory:":
                         from ..server.session import log as session_log
 
                         session_log(f"fastbrain history store write failed: {type(exc).__name__}")
                 finally:
                     self._write_queue.task_done()
-            while self.context._purge_on_exit_prefix is not None:
-                pending_prefix = self.context._purge_on_exit_prefix
-                self.context._purge_on_exit_prefix = None
+            while self.context._pending_clear is not None:
+                pending = self.context._pending_clear
                 try:
-                    if self.context.store.path == ":memory:":
-                        self.context.store.purge_scope(pending_prefix, vacuum=False)
+                    if pending.store.path == ":memory:":
+                        pending()
                     else:
-                        await asyncio.to_thread(self.context.store.purge_scope, pending_prefix, vacuum=False)
-                    self.s._pending_fastbrain_purge = False
+                        await asyncio.to_thread(pending)
+                    if self.context._pending_clear is not pending:
+                        continue
+                    self.context._pending_clear = None
+                    self.s.memory_write_finished()
                 except Exception as exc:
                     self.stats["last_error"] = f"purge_err:{type(exc).__name__}"
                     self.s._pending_fastbrain_purge = True
@@ -5981,12 +6236,45 @@ class QwenDirectLiveAgent:
     def suspend_memory(self) -> None:
         """Drop access, pending writes and remote context without purging the user's store."""
         self._memory_suspended = True
+        # Never let Session.ensure_agent_os carry a prior matter into a temporary store.
+        coord = getattr(self.s, "coordinator", None)
+        if coord is not None and coord.store.cold_store is self.context.store:
+            coord.invalidate_memory()
+            self.s.detach_agent_os_store(self.context.store)
         self.revoke_memory(preserve_disk=True)
 
-    def revoke_memory(self, *, preserve_disk: bool = False) -> None:
+    def isolate_failed_memory_revoke(self) -> None:
+        """An early adapter failure cannot leave the old turn or queued writes authorized."""
+        self._memory_suspended = self._memory_revoked = True
+        self._cancel_event.set()
+        self.context._persistence_enabled = False
+        self.context.revoke_all(writer_active=False, preserve_disk=True)
+
+    def finish_sync_memory_clear(self) -> None:
+        """Session calls this after every owner has dropped its old turn and grants."""
+        pending = self.context._pending_clear
+        if pending is None or (
+            self.context.store.path != ":memory:" and self._write_worker is not None and not self._write_worker.done()
+        ):
+            return
+        try:
+            pending()
+        except Exception as exc:
+            self.stats["last_error"] = f"purge_err:{type(exc).__name__}"
+            self.context._persistence_enabled = False
+            self._memory_suspended = True
+            raise
+        finally:
+            if pending.complete and self.context._pending_clear is pending:
+                self.context._pending_clear = None
+
+    def revoke_memory(self, *, preserve_disk: bool = False, defer_clear: bool = False) -> None:
         """Invalidate the active generation before detaching the current socket."""
+        purge_failure = None
         self._cancel_ltm_distillation()
         self._memory_revoked = True
+        self._last_ingested_agent_os_turn = None
+        self._last_agent_os_seq = 0
         self._paused_voice_ask_goal = ""
         self.context._dialogue_enabled = False
         self.context.clear_dialogue_isolation()
@@ -6033,7 +6321,9 @@ class QwenDirectLiveAgent:
         writer_active = (
             self._write_worker is not None and not self._write_worker.done() and not self._writer_closing_store
         )
-        if self._writer_closing_store:
+        if writer_active and not preserve_disk and self._managed_disk_db and self.context.store.exports is not None:
+            self.context.store.exports.suspend_for_clear()
+        if self._writer_closing_store or self.context.store.closed:
             # Store is already closing on the writer thread: clear RAM state without
             # racing the closing connection; session.py will purge disk directly.
             self.context._rev += 1
@@ -6053,12 +6343,15 @@ class QwenDirectLiveAgent:
                     purge_entire_db=self._managed_disk_db,
                     disable_disk=self._managed_disk_db,
                     preserve_disk=preserve_disk,
+                    clear_conversation=True,
+                    defer_clear=defer_clear,
                 )
             except Exception as exc:
                 self.stats["last_error"] = f"purge_err:{type(exc).__name__}"
+                self.context._persistence_enabled = False
+                purge_failure = exc
                 if self._managed_disk_db and not preserve_disk:
                     self.s._pending_fastbrain_purge = True
-        self._attach_agent_os()
         if isinstance(self.adapter, QwenRealtimeAdapter):
             detached_ws = self.adapter.detach_socket(abort=True, preserve_goal=False)
             if detached_ws is not None:
@@ -6073,6 +6366,9 @@ class QwenDirectLiveAgent:
                     self._revoke_close_task = task
                     self._revoke_tasks.add(task)
                     task.add_done_callback(self._revoke_tasks.discard)
+        self._discard_memory_off_store()
+        if purge_failure is not None:
+            raise purge_failure
 
     def record_takeover(self, scope: str) -> None:
         self._last_takeover_scope = scope
@@ -6920,32 +7216,44 @@ class QwenDirectLiveAgent:
         self._busy = True
         self._active_turn = asyncio.current_task()
         self.turn = self._active_turn
-        # A brand-new user text request supersedes any prior turn's opened-app binding
-        # BEFORE fast-lane runs, preventing spurious cloud WS dials on `open <App>`.
-        self._opened = None
-        self._opened_windows_wire = None
-        pending = self._pending_confirm
-        if _is_pending_confirm_expired(pending):
-            self._pending_confirm = None
-            pending = None
-        declining = pending is not None and _is_confirm_cancel_phrase(cleaned)
-        confirm_reply = declining or (
-            pending is not None and _is_confirm_approve_phrase(cleaned, pending, text_input=True)
-        )
-        approving_self_quit = bool(
-            pending is not None and _pending_confirm_verb(pending) == "quit_self" and not declining and confirm_reply
-        )
-        if not confirm_reply:
-            self._ingest_agent_os_turn(cleaned, source="text", modality="text")
-            self._reset_replay_state()
-            if pending is not None:
-                # An unrelated new request supersedes the paused confirmation before fast-lane runs.
-                self._pending_confirm = None
-                self._checkpoint_paused = False
-                self._pending_ask_options.clear()
-                self._awaiting_ask_reply = False
-                self._paused_voice_ask_goal = ""
+        self.turn_store_failed = False
+        generation = self.context.revoke_generation
         try:
+            # A brand-new user text request supersedes any prior turn's opened-app binding
+            # BEFORE fast-lane runs, preventing spurious cloud WS dials on `open <App>`.
+            self._opened = None
+            self._opened_windows_wire = None
+            pending = self._pending_confirm
+            if _is_pending_confirm_expired(pending):
+                self._pending_confirm = None
+                pending = None
+            declining = pending is not None and _is_confirm_cancel_phrase(cleaned)
+            confirm_reply = declining or (
+                pending is not None and _is_confirm_approve_phrase(cleaned, pending, text_input=True)
+            )
+            approving_self_quit = bool(
+                pending is not None
+                and _pending_confirm_verb(pending) == "quit_self"
+                and not declining
+                and confirm_reply
+            )
+            if not confirm_reply:
+                self._reset_replay_state()
+                if pending is not None:
+                    # An unrelated new request supersedes the paused confirmation before fast-lane runs.
+                    self._pending_confirm = None
+                    self._checkpoint_paused = False
+                    self._pending_ask_options.clear()
+                    self._awaiting_ask_reply = False
+                    self._paused_voice_ask_goal = ""
+                # A local fast-lane turn can finish without incrementing stats["turns"].
+                self._last_ingested_agent_os_turn = None
+                if (
+                    not self._turn_block_reason(authority)
+                    and not analyze_fragment_safety(cleaned)[1]
+                    and not is_self_quit_intent(cleaned)
+                ):
+                    self._ingest_agent_os_turn(cleaned, source="text", modality="text")
             if not confirm_reply and await self._try_local_fast_lane(
                 cleaned,
                 pointer=pointer,
@@ -6964,6 +7272,8 @@ class QwenDirectLiveAgent:
                 self.duplex = None
             if not declining and not approving_self_quit and not self.duplex and not self.native_vad:
                 await self.adapter.open(self.context.system_prompt)
+            if self.context.revoke_generation != generation or self._cancel_event.is_set():
+                return
             await self._run_utterance(
                 None,
                 cleaned,
@@ -7042,6 +7352,29 @@ class QwenDirectLiveAgent:
         else:
             await self.s.emit("live.transcript", role="agent", text=text, final=True, **extra)
 
+    async def _await_live_turn(self, turn: asyncio.Task[None]) -> None:
+        """Only a fully unwound turn may yield the worker to the next request."""
+        generation = self.context.revoke_generation
+        interrupt = self._interrupt_seq
+        try:
+            await turn
+        except Exception as exc:
+            if (
+                self._active_turn is not turn
+                or self._closed
+                or self.s.stopping
+                or self._cancel_event.is_set()
+                or generation != self.context.revoke_generation
+                or interrupt != self._interrupt_seq
+            ):
+                return
+            # A consumer that failed outside normal turn cleanup must still
+            # retire its own stream via _worker_finished. Never replay input.
+            if self._busy or self._held_keys or self.turn_store_failed:
+                raise
+            _log.warning("qwen_live_turn_failed err=%s", type(exc).__name__)
+            await self.s.emit("error", code="task", message="本轮任务处理失败，已停止。请重试。")
+
     async def _loop(self) -> None:
         interrupted_seq = None
         stop = False
@@ -7060,7 +7393,7 @@ class QwenDirectLiveAgent:
                 self._busy = True
                 self.turn = self._active_turn = self.native_vad.start_run_task(payload)
                 try:
-                    await self.turn
+                    await self._await_live_turn(self.turn)
                 except asyncio.CancelledError:
                     pass
                 finally:
@@ -7084,7 +7417,7 @@ class QwenDirectLiveAgent:
                 self._starting_speech = payload.replay_id
                 self.turn = self._active_turn = asyncio.create_task(self.duplex.run(payload))
                 try:
-                    await self.turn
+                    await self._await_live_turn(self.turn)
                 except asyncio.CancelledError:
                     reason = "superseded" if self._interrupt_reason == "voice_barge_in" else "cancelled"
                 else:
@@ -7108,7 +7441,7 @@ class QwenDirectLiveAgent:
                 self._active_turn = asyncio.create_task(self._run_utterance(None, note, prestreamed_audio=False))
                 self.turn = self._active_turn
                 try:
-                    await self._active_turn
+                    await self._await_live_turn(self._active_turn)
                 except asyncio.CancelledError:
                     pass
                 finally:
@@ -7141,7 +7474,7 @@ class QwenDirectLiveAgent:
                 )
                 self.turn = self._active_turn
                 try:
-                    await self._active_turn
+                    await self._await_live_turn(self._active_turn)
                 except asyncio.CancelledError:
                     pass
                 finally:
@@ -7177,7 +7510,7 @@ class QwenDirectLiveAgent:
                 )
                 self.turn = self._active_turn
                 try:
-                    await self._active_turn
+                    await self._await_live_turn(self._active_turn)
                 except asyncio.CancelledError:
                     if self._starting_speech is not None:
                         reason = "superseded" if self._interrupt_reason == "voice_barge_in" else "cancelled"
@@ -7572,12 +7905,50 @@ class QwenDirectLiveAgent:
             ):
                 return
         self._busy = True
+        self.turn_store_failed = False
         self._roi_reobserved_target = None
         self._roi_reobserved_page_key = ("", "")
         self._invalid_open_retries = 0
         self._empty_step_retries = 0
         self._cancel_idle_timer()
         turn_revoke_gen = self.context.revoke_generation
+        turn_owner = self._active_turn
+        interrupt_seq = self._interrupt_seq
+        original_ws = getattr(self.adapter, "_ws", None)
+        original_speech = getattr(self.duplex, "active", None)
+
+        def still_current() -> bool:
+            return (
+                self._active_turn is turn_owner
+                and self._interrupt_seq == interrupt_seq
+                and self.context.revoke_generation == turn_revoke_gen
+                and not self._cancel_event.is_set()
+                and not self._closed
+                and not self.s.stopping
+            )
+
+        async def finish_store_failure(exc: Exception) -> None:
+            self.stats["last_error"] = f"store_err:{type(exc).__name__}"
+            same_stream = (
+                still_current()
+                and getattr(self.adapter, "_ws", None) is original_ws
+                and getattr(self.duplex, "active", None) is original_speech
+            )
+            if native_vad_turn is not None:
+                abort = getattr(self.native_vad, "abort_turn", None)
+                if same_stream and callable(abort) and not native_vad_turn.cancel_event.is_set():
+                    with suppress(Exception):
+                        await abort(native_vad_turn, "store_error", preserve_goal=False)
+                if not native_vad_turn.cancel_event.is_set():
+                    native_vad_turn.cancel_event.set()
+                    native_vad_turn.stop_tx()
+                    if same_stream and native_vad_turn.output_ids and isinstance(self.adapter, QwenRealtimeAdapter):
+                        with suppress(Exception):
+                            await self.adapter.discard_native_output(set(native_vad_turn.output_ids))
+            elif prestreamed_audio and same_stream:
+                await self._retire_prestreamed_audio("store_error")
+            if still_current():
+                await self.s.emit("error", code="task", message=TURN_STORE_ERROR)
 
         def _turn_write_gen() -> int:
             if self._memory_revoked or self.context.revoke_generation != turn_revoke_gen:
@@ -8113,18 +8484,35 @@ class QwenDirectLiveAgent:
         # without ever mutating the frozen KV-cache system prefix. Runs AFTER abort & filler early exits
         # so stop phrases and ambient fillers never pollute Agent OS memory.
         turn_query_for_os = (user_note if text_input else (voice_text or local_transcript or "")).strip()
-        if turn_query_for_os and not text_input and not sensitive_intent and not contains_sensitive_secret(turn_query_for_os):
-            self._ingest_agent_os_turn(turn_query_for_os, source="voice", modality="voice")
-        coord_for_fb = getattr(self.s, "coordinator", None)
-        views_for_fb = getattr(self.s, "context_views", None)
-        if coord_for_fb is not None and views_for_fb is not None and turn_query_for_os:
-            fb_view = views_for_fb.build_fast_brain_view(
-                query_text=turn_query_for_os,
-                since_state_seq=self._last_agent_os_seq,
-            )
-            if fb_view.effective_rules or fb_view.immediate_facts or fb_view.task_deltas or fb_view.focus_artifact:
-                reference = (reference + "\n" + fb_view.prompt_tail_block).strip()
-                self._last_agent_os_seq = fb_view.state_seq
+        try:
+            if self.context.revoke_generation != turn_revoke_gen:
+                raise asyncio.CancelledError("conversation memory revoked")
+            if (
+                turn_query_for_os
+                and not text_input
+                and not sensitive_intent
+                and not self._turn_block_reason(turn_authority)
+                and not is_self_quit_intent(turn_query_for_os)
+                and not contains_sensitive_secret(turn_query_for_os)
+            ):
+                self._ingest_agent_os_turn(turn_query_for_os, source="voice", modality="voice")
+            with self._turn_store_operation():
+                fb_view, snapshot_only = await self._fast_turn_view(turn_query_for_os, turn_authority)
+            readonly_intent = readonly_intent or snapshot_only
+        except (Exception, asyncio.CancelledError) as exc:
+            self._busy = False
+            self.context._turn_sensitive = self.context._turn_sensitive_secret = False
+            if isinstance(exc, asyncio.CancelledError) or not self.turn_store_failed:
+                raise
+            await finish_store_failure(exc)
+            if still_current() and not self._has_queued_task():
+                await self.s.label("Listening")
+            return
+        if fb_view and (
+            fb_view.effective_rules or fb_view.immediate_facts or fb_view.task_deltas or fb_view.focus_artifact
+        ):
+            reference = (reference + "\n" + fb_view.prompt_tail_block).strip()
+            self._last_agent_os_seq = fb_view.state_seq
         if check_voice:
             source = native_vad_turn or getattr(self.duplex, "active", None)
             self._emit_diag_trace(
@@ -9014,7 +9402,7 @@ class QwenDirectLiveAgent:
                         if not pre_ro_a and not pre_sens_a and not pre_sec_a:
                             codex_query = f"{pre_frag_a} {slow_query}".strip()
                 if codex_query and not readonly_intent and not sensitive_intent:
-                    codex_reply, codex_status = await self._try_codex_slow_brain(
+                    codex_reply, codex_status = await self._codex_for_turn(
                         codex_query,
                         authority=turn_authority,
                         text_input=text_input,
@@ -12759,7 +13147,15 @@ class QwenDirectLiveAgent:
                                     if isinstance(self.adapter, QwenRealtimeAdapter):
                                         self.adapter._pinned_voice_transcript = ""
                                         self.adapter._active_voice_goal = ""
-                                if not sensitive_intent:
+                                if self.context.revoke_generation != turn_revoke_gen:
+                                    raise asyncio.CancelledError("conversation memory revoked")
+                                if (
+                                    not sensitive_intent
+                                    and not post_sec
+                                    and not is_filler_transcript(native_tx)
+                                    and not is_abort_phrase(native_tx)
+                                    and not self._turn_block_reason(turn_authority)
+                                ):
                                     self._ingest_agent_os_turn(native_tx, source="voice", modality="voice")
                                     if interrupted or getattr(self.context, "steering", False):
                                         self._merge_voice_steering_goal(native_tx, sensitive_intent=sensitive_intent)
@@ -12775,7 +13171,7 @@ class QwenDirectLiveAgent:
                                 if post_frag and not post_ro and not post_sens and not post_sec and post_frag not in native_tx:
                                     codex_native_tx = f"{post_frag} {native_tx}".strip()
                                 if not native_slow_readonly and not sensitive_intent:
-                                    native_slow_reply, native_slow_status = await self._try_codex_slow_brain(
+                                    native_slow_reply, native_slow_status = await self._codex_for_turn(
                                         codex_native_tx,
                                         authority=turn_authority,
                                         text_input=False,
@@ -13030,6 +13426,12 @@ class QwenDirectLiveAgent:
                             dur_ms=round((time.monotonic() - step_t0) * 1000),
                             err="frame_held",
                         )
+                        _record_step_timing()
+                        break
+                    if self.turn_store_failed:
+                        outcome = "error"
+                        turn_err = type(exc).__name__
+                        await finish_store_failure(exc)
                         _record_step_timing()
                         break
                     transient_exc = self._is_transient_ws_exception(exc)
@@ -13882,6 +14284,14 @@ class QwenDirectLiveAgent:
                 )
                 await self._emit_reply(msg, text_input=text_input, kind="question", options=["继续"])
 
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            # Only exceptions from a marked store operation belong to this turn.
+            # Keep provider errors and cancellation on their original paths.
+            if not self.turn_store_failed:
+                raise
+            outcome = "error"
+            turn_err = type(exc).__name__
+            await finish_store_failure(exc)
         finally:
             if step_ax_task is not None:
                 if not step_ax_task.done():

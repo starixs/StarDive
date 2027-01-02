@@ -1551,6 +1551,96 @@ def test_pending_tracker_binds_divergence_reasons_and_rejects_unrelated_exceptio
     empty_tracker.assert_clean()
 
 
+@pytest.mark.parametrize("platform", ["macos", "windows"])
+def test_memory_lifecycle_wire_keeps_pause_and_clear_distinct(tmp_path, monkeypatch, platform):
+    import sqlite3
+    from unittest.mock import Mock
+
+    from test_qwen_live_text_input import _StubAdapter, _make_session
+
+    from freefall.live.qwen_direct import QwenDirectLiveAgent
+
+    fixture = _load_json("memory_lifecycle_cases.json")
+
+    async def run():
+        session, client = _make_session(monkeypatch)
+        session.platform = platform
+        session.cfg.data_dir = str(tmp_path)
+        await session.receive(json.dumps(fixture["resume"]))
+        agent = session.live = QwenDirectLiveAgent(session, adapter=_StubAdapter([]))
+        try:
+            disk = session.agent_os_store.cold_store
+            assert disk.path != ":memory:"
+            disk.upsert_task("old", "合成归档")
+            await session.receive(json.dumps(fixture["pause"]))
+            assert not session.memory_on and session.agent_os_store is None
+            agent._sync_agent_os_store()
+            ram = session.agent_os_store.cold_store
+            assert ram.path == ":memory:" and not ram.list_tasks()
+            await session.receive(json.dumps(fixture["resume"]))
+            assert ram.closed and session.memory_on and len(disk.list_tasks()) == 1
+            await session.receive(json.dumps(fixture["erase"]))
+            assert session.memory_on and not disk.list_tasks()
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    session.context_views, "build_fast_brain_view", Mock(side_effect=sqlite3.OperationalError())
+                )
+                await agent.run_text_once("检查当前页面")
+            errors = [m["data"] for m in client.messages if m["type"] == fixture["failure"]["type"]]
+            assert errors == [fixture["failure"]["data"]]
+            disk.upsert_task("new", "合成记录")
+            await session.receive(json.dumps(fixture["legacy_erase"]))
+            await agent.context.writes.join()
+            assert not session.memory_on and not disk.list_tasks()
+        finally:
+            await session.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("platform", ["macos", "windows"])
+def test_incomplete_clear_and_failed_resume_report_once_without_closing_session(tmp_path, monkeypatch, platform):
+    import sqlite3
+    from unittest.mock import Mock
+
+    from test_qwen_live_text_input import _StubAdapter, _make_session
+
+    from freefall.live.qwen_direct import QwenDirectLiveAgent
+
+    fixture = _load_json("memory_lifecycle_cases.json")
+
+    async def run():
+        session, client = _make_session(monkeypatch)
+        session.platform = platform
+        session.cfg.data_dir = str(tmp_path)
+        await session.receive(json.dumps(fixture["resume"]))
+        agent = session.live = QwenDirectLiveAgent(session, adapter=_StubAdapter([]))
+        try:
+            store = session.agent_os_store
+            details = fixture["private_export"]
+            matter = store.upsert_matter(matter_id="M", title=details["original_title"])
+            note = store.matter_markdown_dir(matter) / details["note"]
+            note.write_bytes(b"kept")
+            renamed = store.upsert_matter(matter_id="M", title=details["renamed_title"])
+            current = store.matter_markdown_dir(renamed)
+            await session.receive(json.dumps(fixture["erase"]))
+            assert not session.memory_on and not store.get_matter("M") and note.read_bytes() == b"kept"
+            assert not (note.parent / "rules.md").exists() and not current.exists()
+            with monkeypatch.context() as patch:
+                patch.setattr(agent, "refresh_user_context", Mock(side_effect=sqlite3.OperationalError("private")))
+                await session.receive(json.dumps(fixture["resume"]))
+            assert not session.memory_on and session.coordinator is None
+            await session.receive(json.dumps(fixture["resume"]))
+            assert session.memory_on and session.live is agent
+            errors = [m["data"] for m in client.messages if m["type"] == "error"]
+            assert errors == [fixture["clear_failure"]["data"], fixture["refresh_failure"]["data"]]
+            assert all(value not in errors[0]["message"] for value in details.values())
+        finally:
+            await session.close()
+
+    asyncio.run(run())
+
+
 def test_structured_error_feedback_contract_and_no_macos_prose_rewriting():
     """CAP-UX-02 / A8: Brain emits structured Error/LiveState fields; macOS retires prose-substring rewriting."""
     from freefall.server.session import (

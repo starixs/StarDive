@@ -57,6 +57,8 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
         "src/freefall/decide/local.py",
         "src/freefall/server/app_quit.py",
         "src/freefall/server/session.py",
+        "src/freefall/stardive/memory_exports.py",  # CAP-UX-05: per-matter receipts and export-only retries
+        "src/freefall/stardive/memory_policy.py",
         "src/freefall/server/windows_memory.py",
         "src/freefall/server/__init__.py",
         "src/freefall/live/agent.py",
@@ -70,6 +72,7 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
         "src/freefall/stardive/adapters/qwen_realtime.py",
         "src/freefall/stardive/dsl.py",
         "src/freefall/stardive/completion_evidence.py",
+        "src/freefall/stardive/agent_os/store.py",
         "src/freefall/stardive/context.py",
         "src/freefall/stardive/agent_os/context_view.py",
         "src/freefall/stardive/agent_os/conversation.py",

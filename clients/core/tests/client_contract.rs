@@ -2298,6 +2298,47 @@ fn open_resolution_contract_fixture_and_sanitized_open_diagnostics() {
 }
 
 #[test]
+fn memory_suspend_and_clear_are_distinct_on_the_wire() {
+    use freefall_protocol::BrainEvent;
+
+    let file: Value = load_contract_json("memory_lifecycle_cases.json");
+    for (key, enabled, clear) in [
+        ("pause", Some(false), None),
+        ("resume", Some(true), None),
+        ("erase", Some(true), Some(true)),
+        ("legacy_erase", None, None),
+    ] {
+        assert_eq!(file[key]["type"], ev::MEMORY_SET);
+        let setting: brain::MemorySet = serde_json::from_value(file[key]["data"].clone()).unwrap();
+        assert!(setting.text.is_empty());
+        assert_eq!((setting.enabled, setting.clear), (enabled, clear));
+        assert_eq!(serde_json::to_value(setting).unwrap(), file[key]["data"]);
+    }
+    let BrainEvent::Error(error) = BrainEvent::parse(&file["failure"].to_string()).unwrap() else {
+        panic!("expected a terminal task error");
+    };
+    assert_eq!(error.code, "task");
+    assert_eq!(error.category.as_deref(), Some("task"));
+    assert_eq!(error.terminal, Some(true));
+    assert!(!error.message.is_empty());
+    let private_export = file["private_export"].as_object().unwrap();
+    assert_eq!(private_export.len(), 3);
+    for key in ["clear_failure", "refresh_failure"] {
+        let BrainEvent::Error(setting) = BrainEvent::parse(&file[key].to_string()).unwrap() else {
+            panic!("expected a memory setting error");
+        };
+        assert_eq!(setting.code, "task");
+        assert_eq!(setting.category.as_deref(), Some("task"));
+        assert_eq!(setting.terminal, Some(true));
+        assert!(!setting.message.is_empty());
+        assert_ne!(setting.message, error.message);
+        for value in private_export.values() {
+            assert!(!setting.message.contains(value.as_str().unwrap()));
+        }
+    }
+}
+
+#[test]
 fn unverified_file_notice_decodes_for_typed_and_voice_replies() {
     use freefall_protocol::BrainEvent;
 

@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "rule": "R-PROD-08",
+  "pause": {"type": "memory.set", "data": {"text": "", "enabled": false}},
+  "resume": {"type": "memory.set", "data": {"text": "", "enabled": true}},
+  "erase": {"type": "memory.set", "data": {"text": "", "enabled": true, "clear": true}},
+  "legacy_erase": {"type": "memory.set", "data": {"text": ""}},
+  "private_export": {"original_title": "synthetic-before", "renamed_title": "synthetic-after", "note": "synthetic-note.md"},
+  "failure": {"type": "error", "data": {"code": "task", "message": "本地对话存储不可用，本次操作已停止。请检查存储空间和访问权限。", "terminal": true, "category": "task"}},
+  "clear_failure": {"type": "error", "data": {"code": "task", "message": "记忆清理未全部完成，部分本地数据可能仍保留。请检查存储空间和访问权限后重试。", "terminal": true, "category": "task"}},
+  "refresh_failure": {"type": "error", "data": {"code": "task", "message": "本地记忆暂时不可用，已暂停读写。请检查存储空间和访问权限后重试。", "terminal": true, "category": "task"}}
+}

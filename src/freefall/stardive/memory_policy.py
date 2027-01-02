@@ -95,7 +95,11 @@ def resolve_managed_memory_policy(
     )
     # A queued purge would erase writes from a newly enabled disk store.
     # Keep both new agents and mid-session upgrades in RAM until it finishes.
-    if authorized and not getattr(session, "_fastbrain_purge_active", False):
+    if (
+        authorized
+        and not getattr(session, "_fastbrain_purge_active", False)
+        and not getattr(session, "_pending_fastbrain_purge", False)
+    ):
         disk_path = Path(data_dir).expanduser() / MANAGED_DB_FILENAME
         return ManagedMemoryPolicy(
             use_disk=True,

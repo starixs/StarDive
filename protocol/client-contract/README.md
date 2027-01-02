@@ -32,6 +32,7 @@ Run the three contract test suites directly from the repo root:
 | `plan_cases.json` | Cross-runner `EventPlan` fixtures (click, double, adaptive & polyline drag, scroll rounding, press modifier ordering, idempotent hold/release, UTF-16/CRLF chunking) | Python, Swift, Rust |
 | `ax_guard_cases.json` | Cross-runner Gate 4 semantic safety fixtures (keywords, safe compounds, `help`/`identifier`, destructive chords, `R-G4-07` Backspace, fail-closed AX timeout) | Python (schema), Swift (`FreefallClientTests`), Rust |
 | `client_state_cases.json` | Real wire-shape `client.state` fixtures serialized from macOS & Windows validated against `protocol/freefall-protocol.v1.json` and Python `WireGate` / `is_terminal_context` | Python, Swift (decode), Rust (decode/shape) |
+| `memory_lifecycle_cases.json` | Memory pause, resume, explicit and legacy erasure, retained notes across matter renames, and separate terminal errors for incomplete erasure, failed resume and turn storage (`CAP-UX-05`) | Python (session and disk state), Swift and Rust (wire shapes and private export details excluded from errors) |
 | `platform_forks_allowlist.json` | Baseline ceiling on `resolve_platform` / `sys.platform` / `.platform` sites in `src/freefall/{server,live,safety,brain}/` and known pre-Phase-2 unregistered client error tokens | Python |
 | `pending_{python,swift,rust}.json` | Strict bidirectional divergence trackers: unlisted divergences fail immediately, and listed cases MUST fail until fixed so stale entries are deleted promptly | Python, Swift, Rust |
 

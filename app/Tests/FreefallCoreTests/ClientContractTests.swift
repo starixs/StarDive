@@ -815,6 +815,46 @@ struct ClientContractTests {
         #expect(tracker.unlistedDivergences[0].contains("case_unlisted_bug"))
     }
 
+    @Test("Memory suspension and explicit erasure have distinct wire payloads and a shared task error")
+    func memoryLifecycle() throws {
+        struct Fixture: Decodable {
+            struct Event<Payload: Decodable>: Decodable {
+                let type: String
+                let data: Payload
+            }
+            struct Setting: Decodable {
+                let text: String
+                let enabled: Bool?
+                let clear: Bool?
+            }
+            let pause, resume, erase, legacy_erase: Event<Setting>
+            let private_export: [String: String]
+            let failure, clear_failure, refresh_failure: Event<ErrorEvent>
+        }
+        let file = try Self.load("memory_lifecycle_cases.json", as: Fixture.self)
+        for event in [file.pause, file.resume, file.erase, file.legacy_erase] {
+            #expect(event.type == EventType.memorySet)
+            #expect(event.data.text.isEmpty)
+        }
+        #expect(file.pause.data.enabled == false && file.pause.data.clear == nil)
+        #expect(file.resume.data.enabled == true && file.resume.data.clear == nil)
+        #expect(file.erase.data.enabled == true && file.erase.data.clear == true)
+        #expect(file.legacy_erase.data.enabled == nil && file.legacy_erase.data.clear == nil)
+        #expect(file.private_export.count == 3)
+        for value in file.private_export.values {
+            #expect(!file.clear_failure.data.message.contains(value))
+        }
+        #expect(file.failure.type == EventType.error)
+        #expect(file.failure.data.code == "task" && file.failure.data.category == "task")
+        #expect(file.failure.data.terminal == true && !file.failure.data.message.isEmpty)
+        for failure in [file.clear_failure, file.refresh_failure] {
+            #expect(failure.type == EventType.error)
+            #expect(failure.data.code == "task" && failure.data.category == "task")
+            #expect(failure.data.terminal == true && !failure.data.message.isEmpty)
+            #expect(failure.data.message != file.failure.data.message)
+        }
+    }
+
     private struct ErrorFeedbackFile: Decodable {
         struct Case: Decodable {
             let id: String

@@ -518,16 +518,20 @@
       "id": "CAP-UX-05",
       "area": "ux",
       "rule": "R-PROD-08",
-      "summary": "Single global per-user companion memory store (disabling pauses read/write without wiping; explicit clear button purges).",
+      "summary": "Pause detaches history while retaining temporary constraints. Forget and clear remove only unchanged, registered exports across title changes. A retry keeps its original scope and preserves later work. Incomplete clear, failed resume and failed turn storage report distinct task errors without ending the stream.",
+      "brain": {
+        "code": ["src/freefall/server/session.py", "src/freefall/live/qwen_direct.py", "src/freefall/stardive/agent_os/store.py", "src/freefall/stardive/agent_os/conversation.py", "src/freefall/stardive/context.py", "src/freefall/stardive/memory_exports.py"],
+        "tests": ["tests/test_agent_os_memory_boundaries.py", "tests/test_agent_os_turn_store.py", "tests/test_memory_clear_recovery.py", "tests/test_client_contract.py"]
+      },
       "macos": {
         "status": "implemented",
         "code": ["app/Sources/FreefallApp/AppState.swift"],
-        "tests": ["tests/test_memory_protocol_convergence.py"]
+        "tests": ["tests/test_memory_protocol_convergence.py", "app/Tests/FreefallCoreTests/ClientContractTests.swift"]
       },
       "windows": {
         "status": "implemented",
         "code": ["clients/windows-app/src-tauri/src/session_host.rs", "src/freefall/server/windows_memory.py"],
-        "tests": ["tests/test_brain_contract_deplatform.py", "tests/test_memory_protocol_convergence.py"]
+        "tests": ["tests/test_brain_contract_deplatform.py", "tests/test_memory_protocol_convergence.py", "clients/core/tests/client_contract.rs"]
       }
     },
     {

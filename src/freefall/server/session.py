@@ -7,6 +7,7 @@ import logging
 import math
 import os
 import re
+import sqlite3
 import struct
 import sys
 import threading
@@ -87,6 +88,7 @@ from freefall.stardive.agent_os.takeover_resume import (
     parse_nack_reason,
 )
 from freefall.stardive.intent import is_readonly_intent, is_self_quit_intent
+from freefall.stardive.memory_exports import RetainedExport
 
 _log = logging.getLogger(__name__)
 HEADER = struct.Struct(">BdI")
@@ -1042,6 +1044,9 @@ class Session:
         self._client_memory_enabled: bool | None = None
         self._fastbrain_task_seq = 0
         self._pending_fastbrain_purge = False
+        self._memory_clear_serial = 0
+        self._memory_clear_notified = -1
+        self._other_purge_incomplete = False
         self._retiring_live_agents: set = set()
         self.user_tasks = set()  # task ids the user started in the app (origin "user")
         self.routines = {}  # supplied by this client only, never read from another session
@@ -2448,7 +2453,13 @@ class Session:
                     raise ValueError("invalid memory")
                 if not isinstance(clear, bool):
                     raise ValueError("invalid memory")
-                self.set_memory(d.get("text"), enabled=enabled, clear=clear)
+                text = d.get("text")
+                if not isinstance(text, str) or len(text) > MAX_MEMORY_CHARS:
+                    raise ValueError("invalid memory")
+                try:
+                    self.set_memory(text, enabled=enabled, clear=clear)
+                except (sqlite3.Error, OSError, ValueError) as exc:
+                    await self.report_memory_error(exc, clearing=clear or (enabled is None and not text.strip()))
             case "answer.insert":
                 await self._supersede_yield()
                 await self.acknowledge_manual_input()
@@ -2972,6 +2983,33 @@ class Session:
             b.provider.use_session_hint(self._openrouter_reasoning)
         return b
 
+    async def report_memory_error(self, exc: Exception, *, clearing: bool = True) -> None:
+        """Report a failed setting once, without forwarding SQLite text, filenames or user content."""
+        if self._closed:
+            return
+        if clearing:
+            if self._memory_clear_notified == self._memory_clear_serial:
+                return
+            self._memory_clear_notified = self._memory_clear_serial
+        log(f"memory setting incomplete err={type(exc).__name__}")
+        message = (
+            "记忆清理未全部完成，部分本地数据可能仍保留。请检查存储空间和访问权限后重试。"
+            if clearing
+            else "本地记忆暂时不可用，已暂停读写。请检查存储空间和访问权限后重试。"
+        )
+        await self.emit("error", code="task", message=message, terminal=True, category="task")
+
+    def memory_write_finished(self) -> None:
+        """One successful cleanup must not lift a different store's pending fence."""
+        self._pending_fastbrain_purge = (
+            self._fastbrain_purge_active
+            or self._other_purge_incomplete
+            or any(
+                getattr(getattr(agent, "context", None), "_pending_clear", None) is not None
+                for agent in (self.live, self._qwen_text_agent, *self._retiring_live_agents)
+            )
+        )
+
     def _purge_managed_fastbrain_db(self) -> None:
         """Purge the managed fast-brain SQLite store for an authenticated local owner.
 
@@ -2999,22 +3037,51 @@ class Session:
         has_db = db_path.exists() and not db_path.is_symlink()
         has_stale = stale_db_path.exists() and not stale_db_path.is_symlink()
         if not has_db and not has_stale:
-            self._pending_fastbrain_purge = False
+            self.memory_write_finished()
             return
-        import sqlite3
         from freefall.stardive.context import ColdMemoryStore
+        from freefall.stardive.memory_exports import MemoryExports
+
+        # Pin the target at the user's request, before a queued worker can run.
+        original = db_path.lstat() if has_db else None
+        legacy = stale_db_path.lstat() if has_stale else None
+
+        def require_original():
+            if original is None or not os.path.samestat(original, db_path.lstat()):
+                raise sqlite3.OperationalError("memory database changed")
 
         self._fastbrain_purge_gen += 1
         gen = self._fastbrain_purge_gen
+        serial = self._memory_clear_serial
 
         def _purge_and_vacuum_sync() -> None:
             with self._fastbrain_purge_thread_lock:
-                clear_legacy_store(base_dir)
-                if not db_path.exists() or db_path.is_symlink():
+                if legacy is not None and stale_db_path.exists() and os.path.samestat(legacy, stale_db_path.lstat()):
+                    clear_legacy_store(base_dir)
+                if original is None:
                     return
+                require_original()
                 try:
                     store = ColdMemoryStore(db_path, encrypt=False)
                     try:
+                        require_original()
+                        # A legacy database has no per-file receipts. Reuse
+                        # the regular view renderer, without requiring a key
+                        # or importing any files just to perform an erasure.
+                        if (
+                            store.db.execute(
+                                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='os_matters'"
+                            ).fetchone()
+                            and store.db.execute("SELECT 1 FROM os_matters WHERE md_hash != '' LIMIT 1").fetchone()
+                            and not store.db.execute(
+                                "SELECT 1 FROM os_meta WHERE key GLOB 'export_view:*' LIMIT 1"
+                            ).fetchone()
+                        ):
+                            from freefall.stardive.agent_os.store import AgentOSStore
+
+                            AgentOSStore(cold_store=store, markdown_dir=base_dir / "agent_os")
+                        else:
+                            store.exports = MemoryExports(store.path, base_dir / "agent_os")
                         store.purge_scope("", vacuum=False)
                         store._checkpoint_and_vacuum(force=True, raise_on_error=True)
                     finally:
@@ -3023,18 +3090,20 @@ class Session:
                     # Busy, permission and I/O errors are not evidence of corruption.
                     if not is_corrupt_sqlite_error(exc):
                         raise
+                    require_original()
                     _unlink_corrupt_sqlite_files(db_path)
-                    log(f"memory.clear unlinked corrupt fastbrain store: {type(exc).__name__}: {exc}")
+                    log(f"memory.clear unlinked corrupt fastbrain store: {type(exc).__name__}")
 
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             try:
                 _purge_and_vacuum_sync()
-                self._pending_fastbrain_purge = False
+                self.memory_write_finished()
             except Exception as exc:
                 self._pending_fastbrain_purge = True
-                log(f"memory.clear managed fastbrain store failed: {type(exc).__name__}: {exc}")
+                log(f"memory.clear managed fastbrain store incomplete: {type(exc).__name__}")
+                raise
             return
 
         self._pending_fastbrain_purge = True
@@ -3045,19 +3114,24 @@ class Session:
                 try:
                     await asyncio.to_thread(_purge_and_vacuum_sync)
                 except Exception as exc:
-                    if self._fastbrain_purge_gen == gen:
-                        self._pending_fastbrain_purge = True
-                    log(f"memory.clear managed fastbrain store failed: {type(exc).__name__}: {exc}")
-                    return
+                    if self._fastbrain_purge_gen == gen and serial == self._memory_clear_serial:
+                        if not isinstance(exc, RetainedExport):
+                            self._pending_fastbrain_purge = self._other_purge_incomplete = True
+                        await self.report_memory_error(exc)
+                    if not isinstance(exc, RetainedExport):
+                        return
                 finally:
                     if self._fastbrain_purge_gen == gen:
                         self._fastbrain_purge_active = False
                 if self._fastbrain_purge_gen == gen:
-                    self._pending_fastbrain_purge = False
+                    self.memory_write_finished()
                     # Only the last clear can reattach the current agents. A new
                     # goal collected during the purge is migrated from RAM.
-                    if not self._closed and self.memory_on:
-                        self._refresh_memory_agents()
+                    if not self._closed and self.memory_on and not self._pending_fastbrain_purge:
+                        try:
+                            self._refresh_memory_agents()
+                        except (sqlite3.Error, OSError, ValueError) as exc:
+                            await self.report_memory_error(exc, clearing=False)
 
         task = loop.create_task(_bg_purge(), name="fastbrain-db-purge")
         self._live_writes.add(task)
@@ -3086,22 +3160,13 @@ class Session:
             self.voice_context.reset_history()
             self._conversation_tasks.clear()
             self._history.clear()
-            revoked_disk = False
-            for agent in (self.live, self._qwen_text_agent, *self._retiring_live_agents):
-                if agent is None or not hasattr(agent, "revoke_memory"):
-                    continue
-                if not purge and hasattr(agent, "suspend_memory"):
-                    agent.suspend_memory()
-                    continue
-                if getattr(agent, "_managed_disk_db", False) and not getattr(agent, "_writer_closing_store", False):
-                    revoked_disk = True
-                agent.revoke_memory()
-                if not memory_enabled and hasattr(agent, "_memory_suspended"):
-                    agent._memory_suspended = True
-            if purge and self.coordinator is not None:
-                self.coordinator.purge_all_memory(purge_cold_store=False)
-            if purge and not revoked_disk:
-                self._purge_managed_fastbrain_db()
+            # Do not leave memory enabled if a synchronous clear fails.
+            self.memory = ""
+            self._client_memory_enabled = False
+            if purge:
+                self._memory_clear_serial += 1
+                self._other_purge_incomplete = False
+            self._revoke_memory_agents(purge=purge, memory_enabled=memory_enabled)
         elif self.memory and changed:
             # Only rotate voice_session_id when previously stored entries were removed or
             # modified; appending a newly completed task to Recent tasks must keep the
@@ -3129,11 +3194,133 @@ class Session:
         ):
             self._refresh_memory_agents()
 
+    def _revoke_memory_agents(self, *, purge: bool, memory_enabled: bool) -> None:
+        """Revoke all owners even when an earlier store fails. Propagate the first error to direct callers."""
+        failure = None
+        claimed = set()
+        deferred = []
+        seen = set()
+        managed = set()
+        for agent in (self.live, self._qwen_text_agent, *self._retiring_live_agents):
+            if agent is None or id(agent) in seen or not hasattr(agent, "revoke_memory"):
+                continue
+            seen.add(id(agent))
+            context = getattr(agent, "context", None)
+            store = getattr(context, "store", None)
+            owns_clear = (
+                purge
+                and store is not None
+                and not getattr(agent, "_writer_closing_store", False)
+                and not getattr(store, "closed", False)
+            )
+            new_claim = owns_clear and id(store) not in claimed
+            try:
+                if not purge and hasattr(agent, "suspend_memory"):
+                    agent.suspend_memory()
+                elif owns_clear and id(store) in claimed:
+                    agent.revoke_memory(preserve_disk=True)
+                else:
+                    if owns_clear:
+                        # Record responsibility before I/O. A synchronous error
+                        # can occur after COMMIT, during export retirement.
+                        claimed.add(id(store))
+                        if getattr(agent, "_managed_disk_db", False):
+                            managed.add(id(store))
+                    if owns_clear and hasattr(agent, "finish_sync_memory_clear"):
+                        deferred.append(agent)
+                        agent.revoke_memory(defer_clear=True)
+                    else:
+                        agent.revoke_memory()
+            except Exception as exc:
+                failure = failure or exc
+                if getattr(context, "_pending_clear", None) is None:
+                    if new_claim:
+                        # Failure before any SQL request was created. The
+                        # coordinator / managed store still owns this cleanup.
+                        claimed.discard(id(store))
+                        managed.discard(id(store))
+                    if purge:
+                        self._other_purge_incomplete = True
+                    if hasattr(agent, "isolate_failed_memory_revoke"):
+                        with suppress(Exception):
+                            agent.isolate_failed_memory_revoke()
+            if (not memory_enabled or failure) and hasattr(agent, "_memory_suspended"):
+                agent._memory_suspended = True
+
+        detached_closed = False
+        coord = self.coordinator
+        if coord is not None:
+            shared = coord.store.cold_store
+            epoch = coord.execution_epoch
+            try:
+                if not purge or id(shared) in claimed:
+                    coord.invalidate_memory()
+                elif self._coordinator_uses_managed_db(coord):
+                    # The managed purge will remove both sets of rows in one
+                    # transaction. Never delete a replacement by pathname.
+                    coord.invalidate_memory()
+                    if (
+                        shared.closed
+                        or coord.store._file is None
+                        or not os.path.samestat(coord.store._file, os.stat(shared.path, follow_symlinks=False))
+                    ):
+                        detached_closed = True
+                        raise sqlite3.OperationalError("memory database changed")
+                elif not coord.purge_if_open():
+                    # A stale borrowed handle does not authorize selecting
+                    # another database by the session's configured pathname.
+                    detached_closed = True
+                    if shared.path != ":memory:":
+                        log("memory.clear detached closed conversation store, disk erasure not confirmed")
+            except Exception as exc:
+                failure = failure or exc
+                if purge and not isinstance(exc, RetainedExport):
+                    self._other_purge_incomplete = True
+                if coord.execution_epoch == epoch:
+                    with suppress(Exception):
+                        coord.invalidate_memory()
+        for agent in deferred:
+            try:
+                agent.finish_sync_memory_clear()
+            except Exception as exc:
+                failure = failure or exc
+
+        if purge:
+            self.memory_write_finished()
+        if coord is not None and (not memory_enabled or detached_closed or failure or self._pending_fastbrain_purge):
+            try:
+                self.detach_agent_os_store(shared)
+            except Exception as exc:
+                failure = failure or exc
+        if purge and not managed and not detached_closed:
+            try:
+                self._purge_managed_fastbrain_db()
+            except Exception as exc:
+                failure = failure or exc
+                if not isinstance(exc, RetainedExport):
+                    self._pending_fastbrain_purge = self._other_purge_incomplete = True
+        if failure is not None:
+            raise failure
+
+    def _coordinator_uses_managed_db(self, coord) -> bool:
+        from freefall.stardive.memory_policy import MANAGED_DB_FILENAME
+
+        data_dir = getattr(self.cfg, "data_dir", "")
+        if not self.owner or not data_dir:
+            return False
+        managed = os.path.abspath(os.path.expanduser(os.path.join(data_dir, MANAGED_DB_FILENAME)))
+        return os.path.abspath(coord.store.cold_store.path) == managed
+
     def _refresh_memory_agents(self) -> None:
-        if self.live is not None and hasattr(self.live, "refresh_user_context"):
-            self.live.refresh_user_context()
-        if self._qwen_text_agent is not None and hasattr(self._qwen_text_agent, "refresh_user_context"):
-            self._qwen_text_agent.refresh_user_context()
+        try:
+            for agent in (self.live, self._qwen_text_agent):
+                if agent is not None and hasattr(agent, "refresh_user_context"):
+                    agent.refresh_user_context()
+        except (sqlite3.Error, OSError, ValueError):
+            # A partially resumed session must never retain previous authority.
+            with suppress(Exception):
+                self.set_memory("", enabled=False)
+            raise
 
     async def record_fastbrain_task(self, title: str, *, outcome: str = "done") -> None:
         """Write back a completed user-initiated fast-brain task to client Memory without mutating TaskStore."""
@@ -3202,7 +3389,13 @@ class Session:
         ):
             return self.coordinator
 
-        prev_matter = self.coordinator.current_matter_id if self.coordinator is not None else None
+        prev_matter = None
+        if (
+            self.coordinator is not None
+            and not getattr(cold_store, "session_only", False)
+            and not self.coordinator.store.cold_store.session_only
+        ):
+            prev_matter = self.coordinator.current_matter_id
         if self.consolidator_scheduler is not None:
             self.consolidator_scheduler.stop()
             self.consolidator_scheduler = None
@@ -3702,7 +3895,7 @@ class Session:
 
     async def start_qwen_text(self, text: str, spec: str, *, pointer=None):
         """Run a typed instruction on QwenDirectLiveAgent without opening the microphone."""
-        from ..live.qwen_direct import QwenDirectLiveAgent
+        from freefall.live.qwen_direct import TURN_STORE_ERROR, QwenDirectLiveAgent
         from ..stardive.adapters.qwen_realtime import hosted_error
 
         cleaned = text.strip()
@@ -3739,14 +3932,20 @@ class Session:
             )
             self._qwen_text_scope = scope
         agent = self._qwen_text_agent
+        generation = agent.context.revoke_generation
 
         async def _run():
+            if self._qwen_text_agent is not agent or agent.context.revoke_generation != generation:
+                return
             try:
                 await agent.run_text_once(cleaned, pointer=pointer)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                msg = hosted_error(exc).strip() if spec == RAIXIS_STARDIVE else redact(str(exc))
+                if agent.turn_store_failed:
+                    msg = TURN_STORE_ERROR
+                else:
+                    msg = hosted_error(exc).strip() if spec == RAIXIS_STARDIVE else redact(str(exc))
                 if not msg:
                     msg = "发送指令失败，请稍后重试。"
                 await self.emit("error", code="task", message=msg)

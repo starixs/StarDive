@@ -41,6 +41,7 @@ from freefall.stardive.long_term_memory import (
     MemoryEntry,
     extract_local_memories,
 )
+from freefall.stardive.memory_exports import MemoryExports, ReplacedExport, RetainedExport, UnverifiedExport
 from freefall.stardive.vision import ScaledFrame
 
 MAX_BLOB_BYTES = 8 * 1024 * 1024  # 8 MiB per local blob
@@ -1366,6 +1367,30 @@ def _harden_windows_file(path: str, sddl: str) -> bool:
         return False
 
 
+@dataclass
+class MemoryClear:
+    """One explicit clear follows the same store and completed stages across writer retries."""
+
+    store: ColdMemoryStore
+    prefix: str
+    vacuum: bool
+    archive_ids: tuple[int, ...]
+    clear_conversation: bool
+    committed_epoch: int | None = None
+    complete: bool = False
+
+    def __call__(self) -> None:
+        if self.complete:
+            return
+        try:
+            self.store.purge_scope(self.prefix, vacuum=self.vacuum, archive_ids=self.archive_ids, request=self)
+        except RetainedExport:
+            # Only a durable notice remains. There is no safe deletion to retry.
+            self.complete = True
+            raise
+        self.complete = True
+
+
 class ColdMemoryStore:
     """Local 4-table SQLite cold store matching the StarDive memory schema.
 
@@ -1389,12 +1414,15 @@ class ColdMemoryStore:
         max_memory_items: int = DEFAULT_MAX_MEMORY_ITEMS,
     ) -> None:
         self.path = str(path)
+        self.session_only = False
+        self.exports: MemoryExports | None = None
         self.max_db_bytes = max_db_bytes
         self.ttl_seconds = ttl_seconds
         self.max_memory_frames = max_memory_frames
         self.max_memory_blob_bytes = max_memory_blob_bytes
         self.max_memory_items = max_memory_items
         self._lock = threading.RLock()
+        self.closed = False
         self._read_uri = None if self.path == ":memory:" else Path(path).absolute().as_uri() + "?mode=ro"
         self._frame_refs: OrderedDict[tuple, str] | None = OrderedDict() if reuse_frames else None
         self._writes_since_gc = 0
@@ -1651,13 +1679,140 @@ class ColdMemoryStore:
         eff_ttl = self.ttl_seconds if ttl is None else ttl
         return bool(eff_ttl > 0 and updated_at and (now - float(updated_at)) > eff_ttl)
 
+    @contextmanager
+    def immediate_access(self) -> Iterator[None]:
+        """Fail immediately when an archive or another SQLite writer owns the connection."""
+        if not self._lock.acquire(blocking=False):
+            raise sqlite3.OperationalError("conversation store busy")
+        try:
+            if self.closed:
+                raise sqlite3.ProgrammingError("conversation store closed")
+            if self.path == ":memory:":
+                yield
+                return
+            # The archive worker keeps its normal timeout. This override only
+            # applies to the synchronous caller holding the connection lock.
+            timeout = self.db.execute("PRAGMA busy_timeout").fetchone()[0]
+            self.db.execute("PRAGMA busy_timeout=0")
+            try:
+                yield
+            finally:
+                if not self.closed:
+                    self.db.execute(f"PRAGMA busy_timeout={int(timeout)}")
+        finally:
+            self._lock.release()
+
     def close(self) -> None:
         with self._lock:
-            self.db.close()
+            if not self.closed:
+                self.db.close()
+                self.closed = True
 
     def purge(self, *, prefix: str = "", archive_ids: Sequence[int] = ()) -> None:
         """Delete tasks, VFS files, history items, and blobs for this session (or entire store if unprefixed)."""
         self.purge_scope(prefix, vacuum=False, archive_ids=archive_ids)
+
+    def _clear_conversation_locked(self, removed: dict[str, int]) -> int:
+        """Fence old callbacks and delete Agent OS rows in the same transaction as history."""
+        tables = {
+            row[0] for row in self.db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'os_%'")
+        }
+        epoch = 0
+        if "os_meta" in tables:
+            row = self.db.execute("SELECT value FROM os_meta WHERE key='privacy_epoch'").fetchone()
+            epoch = (int(row[0]) if row else 1) + 1
+            owner = self.db.execute("SELECT value FROM os_meta WHERE key='export_identity'").fetchone()
+            if owner and owner[0] == "unverified":
+                self._release_export_owner_locked(incomplete=True)
+                owner = None
+            elif self.exports is not None and "os_matters" in tables:
+                self.exports.load(self.db)
+                has_views = self.db.execute("SELECT 1 FROM os_matters WHERE md_hash != '' LIMIT 1").fetchone()
+                notice = self.db.execute("SELECT 1 FROM os_meta WHERE key='export_incomplete'").fetchone()
+                if (has_views or notice) and not (owner and self.exports.has_receipts):
+                    try:
+                        token = self.exports.legacy_owner(self.db)
+                    except (OSError, ValueError) as exc:
+                        # Leave the database usable even if the legacy directory
+                        # cannot be verified. Never turn a warning into an owner.
+                        _log.warning("memory exports retained err=%s", type(exc).__name__)
+                        if not owner:
+                            self._release_export_owner_locked(incomplete=True)
+                    else:
+                        if token:
+                            owner = (token,)
+                            self.db.execute("INSERT OR REPLACE INTO os_meta VALUES ('export_identity',?)", owner)
+                        elif not owner:
+                            self._release_export_owner_locked(incomplete=False)
+            self.db.executemany(
+                "INSERT INTO os_meta(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (("privacy_epoch", str(epoch)), ("pending_purge_epoch", str(epoch) if owner else "0")),
+            )
+        for table in ("os_events", "os_tasks", "os_artifacts", "os_memory_rules", "os_engine_runs", "os_matters"):
+            if table in tables:
+                cur = self.db.execute(f"DELETE FROM {table}")
+                removed[table] = max(0, cur.rowcount or 0)
+        return epoch
+
+    def _release_export_owner_locked(self, *, incomplete: bool) -> None:
+        self.db.execute(
+            "DELETE FROM os_meta WHERE key IN ('export_identity', 'export_incomplete','export_retry_epoch') "
+            "OR key GLOB 'export_view:*' OR key GLOB 'export_forget:*'"
+        )
+        if incomplete:
+            self.db.execute("INSERT INTO os_meta(key, value) VALUES ('export_incomplete', '1')")
+        self.db.execute("UPDATE os_meta SET value='0' WHERE key='pending_purge_epoch'")
+
+    def finish_export_clear(self, epoch: int, *, reopening: bool = False) -> None:
+        """Retry only the retired views. Never clear a later database generation."""
+        if not epoch:
+            return
+        with self._write_txn():
+            meta = dict(
+                self.db.execute(
+                    "SELECT key, value FROM os_meta WHERE key IN "
+                    "('privacy_epoch','pending_purge_epoch','export_identity','export_incomplete','export_retry_epoch')"
+                )
+            )
+            if meta.get("pending_purge_epoch") == "0":
+                if meta.get("export_incomplete"):
+                    raise RetainedExport("unverified memory exports retained")
+                return
+            if meta.get("pending_purge_epoch") != str(epoch):
+                raise sqlite3.OperationalError("memory clear superseded")
+            token = meta.get("export_identity")
+            incomplete = False
+            if token == "unverified":
+                # An old release used this sentinel AFTER the SQL purge. There
+                # is no authority to even inspect the present directory.
+                incomplete = True
+            # A single-matter forget can advance privacy_epoch without replacing
+            # the full purge. Only the original pending epoch owns this retry.
+            elif (
+                meta.get("privacy_epoch") != str(epoch)
+                and meta.get("export_retry_epoch") != f"{epoch}:{meta.get('privacy_epoch')}"
+            ):
+                if not reopening:
+                    raise sqlite3.OperationalError("memory clear superseded")
+                incomplete = True
+            elif token and self.exports is None and reopening:
+                _log.warning("memory export location unavailable, cleanup deferred")
+                return
+            elif not token or self.exports is None:
+                raise sqlite3.OperationalError("memory export cleanup pending")
+            else:
+                self.exports.load(self.db)
+                try:
+                    self.exports.remove(token)
+                except ReplacedExport:
+                    if not reopening:
+                        raise
+                    incomplete = True
+                except UnverifiedExport:
+                    incomplete = True
+            self._release_export_owner_locked(incomplete=incomplete)
+        if incomplete:
+            raise RetainedExport("unverified memory exports retained")
 
     def purge_scope(
         self,
@@ -1665,43 +1820,23 @@ class ColdMemoryStore:
         *,
         vacuum: bool = False,
         archive_ids: Sequence[int] = (),
+        request: MemoryClear | None = None,
     ) -> dict[str, int]:
-        """Delete all rows across the 4 tables for `prefix` (or the entire DB when `prefix == ''`)."""
+        """Clear the selected history and optionally its separate Agent OS conversation."""
+        if request is not None and request.committed_epoch is not None:
+            # The database already committed. A later session may have written new rows.
+            if vacuum and self.path != ":memory:":
+                self._checkpoint_and_vacuum(force=True, raise_on_error=True)
+            self.finish_export_clear(request.committed_epoch)
+            return {}
         removed: dict[str, int] = {}
         with self._write_txn():
+            clear_conversation = not prefix or (request is not None and request.clear_conversation)
+            epoch = self._clear_conversation_locked(removed) if clear_conversation else 0
             if not prefix:
                 for table in ("history_items", "history_blobs", "files", "tasks"):
                     cur = self.db.execute(f"DELETE FROM {table}")
                     removed[table] = max(0, cur.rowcount or 0)
-                existing_os = {
-                    row[0]
-                    for row in self.db.execute(
-                        "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'os_%'"
-                    ).fetchall()
-                }
-                if "os_meta" in existing_os:
-                    row = self.db.execute("SELECT value FROM os_meta WHERE key = 'privacy_epoch'").fetchone()
-                    next_epoch = (int(row[0]) if row else 1) + 1
-                    self.db.execute(
-                        "INSERT INTO os_meta (key, value) VALUES ('privacy_epoch', ?) "
-                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                        (str(next_epoch),),
-                    )
-                    self.db.execute(
-                        "INSERT INTO os_meta (key, value) VALUES ('pending_purge_epoch', '0') "
-                        "ON CONFLICT(key) DO UPDATE SET value = '0'"
-                    )
-                for os_tbl in (
-                    "os_events",
-                    "os_tasks",
-                    "os_artifacts",
-                    "os_memory_rules",
-                    "os_engine_runs",
-                    "os_matters",
-                ):
-                    if os_tbl in existing_os:
-                        cur = self.db.execute(f"DELETE FROM {os_tbl}")
-                        removed[os_tbl] = max(0, cur.rowcount or 0)
                 max_row = self.db.execute("SELECT COALESCE(MAX(revision), 0) FROM state_revisions").fetchone()
                 next_rev = int(max_row[0] or 0) + 1
                 self.db.execute("DELETE FROM state_revisions")
@@ -1732,20 +1867,25 @@ class ColdMemoryStore:
                 )
                 c3 = self.db.execute("DELETE FROM files WHERE substr(path, 1, ?) = ?", (plen, prefix))
                 c4 = self.db.execute("DELETE FROM tasks WHERE substr(task_id, 1, ?) = ?", (plen, prefix))
-                removed = {
-                    "history_items": max(0, c1.rowcount or 0) + extra_items,
-                    "history_blobs": max(0, c2.rowcount or 0),
-                    "files": max(0, c3.rowcount or 0),
-                    "tasks": max(0, c4.rowcount or 0),
-                }
+                removed.update(
+                    {
+                        "history_items": max(0, c1.rowcount or 0) + extra_items,
+                        "history_blobs": max(0, c2.rowcount or 0),
+                        "files": max(0, c3.rowcount or 0),
+                        "tasks": max(0, c4.rowcount or 0),
+                    }
+                )
                 self._bump_revision_locked(prefix)
             if self._frame_refs is not None:
                 if not prefix:
                     self._frame_refs.clear()
                 else:
                     self._prune_frame_refs()
+        if request is not None:
+            request.committed_epoch = epoch
         if vacuum and self.path != ":memory:":
             self._checkpoint_and_vacuum(force=True, raise_on_error=True)
+        self.finish_export_clear(epoch)
         return removed
 
     def max_logical_step(self, prefix: str = "") -> int:

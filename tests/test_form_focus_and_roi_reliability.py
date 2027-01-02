@@ -550,7 +550,7 @@ def test_slow_brain_refuses_auto_insert_into_recipient_subject_or_button(monkeyp
             authority=agent._capture_authority(),
             text_input=True,
             readonly=False,
-            generation=1,
+            generation=agent.context.generation,
         )
         await agent.close()
         assert outcome == "done"

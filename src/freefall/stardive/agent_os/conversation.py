@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 import threading
 import time
 import uuid
 from dataclasses import dataclass
-from typing import Any
 
 from freefall.stardive.agent_os.memory_scope import MemoryScopeManager
 from freefall.stardive.agent_os.models import (
@@ -143,6 +143,9 @@ class ConversationCoordinator:
         reply_artifact_ref: str | None = None,
     ) -> IngestResult:
         """Register every user turn before routing to fast-lane, longform, fast-brain, or Codex."""
+        # Bind the input to the original privacy epoch, including the reads
+        # that resolve its matter. A concurrent clear invalidates this request.
+        epoch = self.store.privacy_epoch()
         reply_matter_id: str | None = None
         if reply_task_id:
             t = self.store.get_task(reply_task_id)
@@ -164,14 +167,6 @@ class ConversationCoordinator:
             current_matter_id=self.current_matter_id,
             active_task_matter_ids=active_task_matters,
         )
-        with self._lock:
-            if binding.matter_id is not None:
-                self._current_matter_id = binding.matter_id
-            elif binding.confidence in ("ambiguous", "unbound") and explicit_matter_id is None:
-                # Explicitly clear active matter on switch/ambiguity to prevent cross-client bleed.
-                self._current_matter_id = None
-
-        epoch = self.store.privacy_epoch()
         ev = self.store.append_event(
             conversation_id=self.conversation_id,
             matter_id=binding.matter_id,
@@ -185,7 +180,8 @@ class ConversationCoordinator:
             },
             expected_privacy_epoch=epoch,
         )
-        assert ev is not None
+        if ev is None:
+            raise asyncio.CancelledError("conversation memory revoked")
 
         recorded_fact = ""
         if _FACT_UPDATE_RE.search(text or ""):
@@ -198,8 +194,18 @@ class ConversationCoordinator:
                 payload={"fact": text.strip(), "source_event_id": ev.event_id},
                 expected_privacy_epoch=epoch,
             )
-            if fact_ev is not None:
-                recorded_fact = text.strip()
+            if fact_ev is None:
+                raise asyncio.CancelledError("conversation memory revoked")
+            recorded_fact = text.strip()
+
+        with self._lock:
+            if self.store.privacy_epoch() != epoch:
+                raise asyncio.CancelledError("conversation memory revoked")
+            if binding.matter_id is not None:
+                self._current_matter_id = binding.matter_id
+            elif binding.confidence in ("ambiguous", "unbound") and explicit_matter_id is None:
+                # A failed input must not switch the matter of the next request.
+                self._current_matter_id = None
 
         return IngestResult(
             event_seq=ev.seq,
@@ -569,20 +575,32 @@ class ConversationCoordinator:
     # ------------------------------------------------------------------
 
     def forget_matter(self, matter_id: str) -> int:
-        epoch = self.store.forget_matter(matter_id)
+        # A locked export can raise after the database already forgot this matter.
         self.invalidate_observations("forget_matter")
         with self._lock:
             if self._current_matter_id == matter_id:
                 self._current_matter_id = None
                 self._focus_artifact_ref = None
-        return epoch
+        return self.store.forget_matter(matter_id)
+
+    def purge_if_open(self) -> bool:
+        """A borrowed handle can close independently. Check under the same lock as close()."""
+        with self._lock, self.store._lock:
+            if self.store.cold_store.closed:
+                self.invalidate_memory()
+                return False
+            self.purge_all_memory(purge_cold_store=False)
+            return True
 
     def purge_all_memory(self, *, purge_cold_store: bool = True) -> int:
-        epoch = self.store.purge_all(purge_cold_store=purge_cold_store)
+        self.invalidate_memory()
+        return self.store.purge_all(purge_cold_store=purge_cold_store)
+
+    def invalidate_memory(self) -> None:
+        """Revoke in-process authority even when the disk purge is queued."""
         self.invalidate_observations("purge_all_memory")
         self.write_lease.force_release()
         with self._lock:
             self._current_matter_id = None
             self._focus_artifact_ref = None
             self._blocked_action_keys.clear()
-        return epoch
