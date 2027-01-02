@@ -792,15 +792,18 @@ pub fn match_device<'a>(
     }
     if let Some(label) = requested_label.map(str::trim).filter(|s| !s.is_empty()) {
         let needle = label.to_ascii_lowercase();
-        if let Some(found) = devices.iter().find(|d| d.name.to_ascii_lowercase() == needle) {
-            return Some(found);
+        // WebView device ids can differ from WASAPI ids. Only fall back to
+        // a label when the best matching tier identifies a single device.
+        let mut exact = devices.iter().filter(|d| d.name.trim().eq_ignore_ascii_case(&needle));
+        if let Some(found) = exact.next() {
+            return exact.next().is_none().then_some(found);
         }
-        if let Some(found) = devices
-            .iter()
-            .find(|d| d.name.to_ascii_lowercase().contains(&needle) || needle.contains(&d.name.to_ascii_lowercase()))
-        {
-            return Some(found);
-        }
+        let mut partial = devices.iter().filter(|d| {
+            let name = d.name.trim().to_ascii_lowercase();
+            !name.is_empty() && (name.contains(&needle) || needle.contains(&name))
+        });
+        let found = partial.next()?;
+        return partial.next().is_none().then_some(found);
     }
     None
 }
@@ -1019,6 +1022,26 @@ mod tests {
             tail_err < 0.02,
             "silent far-end must pass owner voice without distortion, max err={tail_err}"
         );
+    }
+
+    #[test]
+    fn microphone_fallback_does_not_guess_between_labels() {
+        let device = |id: &str, name: &str| AudioDeviceInfo {
+            id: id.into(),
+            name: name.into(),
+            is_default: false,
+        };
+        let mut list = [device("a", "USB Mic"), device("b", "USB Mic Pro"), device("c", "")];
+        for _ in 0..2 {
+            assert_eq!(match_device(&list, Some("stale"), Some("USB")), None);
+            assert_eq!(match_device(&list, None, Some("missing")), None);
+            assert_eq!(match_device(&list, None, Some("usb mic")).unwrap().id, "a");
+            assert_eq!(match_device(&list, None, Some("Pro")).unwrap().id, "b");
+            list.reverse();
+        }
+        let twins = [device("a", "USB Mic"), device("b", "USB MIC")];
+        assert_eq!(match_device(&twins, Some("stale"), Some("USB Mic")), None);
+        assert_eq!(match_device(&twins, Some("b"), Some("USB Mic")).unwrap().id, "b");
     }
 
     #[test]
