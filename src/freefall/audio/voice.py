@@ -12,6 +12,7 @@ we wait for the final transcript because a pause can precede a negation.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import re
 import time
 from dataclasses import dataclass, field
@@ -136,7 +137,7 @@ class VoicePipeline:
         if cb is None:
             return
         r = cb(text)
-        if asyncio.iscoroutine(r):
+        if inspect.isawaitable(r):
             await r
 
     async def run(self, chunks: AsyncIterator[tuple[bytes, int]]) -> list[VoiceEvent]:
@@ -195,11 +196,14 @@ class VoicePipeline:
             async for pcm, rate in chunks:
                 if vad is None:
                     vad = make_voice_vad(rate, self.stt_language)
+                # Observe a finished callback before a later partial can replace it.
+                # A running intent can still depend on receiving the final transcript.
+                if pending is not None and pending.done():
+                    await pending
+                    pending = None
                 # Copy the utterance so far only when we can submit it.
                 partial_due = (
-                    accept_partials
-                    and (pending is None or pending.done())
-                    and time.monotonic() - last_partial >= self.partial_every_s
+                    accept_partials and pending is None and time.monotonic() - last_partial >= self.partial_every_s
                 )
                 fed = False
                 for ev in vad.feed(pcm, emit_speech=partial_due):

@@ -73,6 +73,67 @@ def test_cancelled_partial_cannot_start_a_request(stage, failure):
     asyncio.run(asyncio.wait_for(run(), 2))
 
 
+def test_final_waits_for_intent_future():
+    async def run():
+        pending = asyncio.get_running_loop().create_future()
+        ordering = []
+
+        def intent(text):
+            def complete():
+                ordering.append("intent")
+                pending.set_result(None)
+
+            asyncio.get_running_loop().call_soon(complete)
+            return pending
+
+        async def chunks():
+            yield SPEECH, RATE
+            yield SILENCE, RATE
+
+        pipe = VoicePipeline(FakeSTT(FINAL), None, on_intent=intent, on_final=lambda _: ordering.append("final"))
+        await pipe.run(chunks())
+        assert ordering == ["intent", "final"]
+
+    asyncio.run(asyncio.wait_for(run(), 2))
+
+
+def test_pipeline_awaits_custom_final_callback():
+    class FailedDelivery:
+        def __await__(self):
+            raise RuntimeError("delivery failed")
+            yield
+
+    async def chunks():
+        yield SPEECH, RATE
+        yield SILENCE, RATE
+
+    pipe = VoicePipeline(FakeSTT(FINAL), None, on_final=lambda _: FailedDelivery())
+    with pytest.raises(RuntimeError, match="delivery failed"):
+        asyncio.run(pipe.run(chunks()))
+
+
+def test_completed_intent_failure_is_not_overwritten_by_next_partial():
+    async def run():
+        fired = asyncio.Event()
+
+        async def intent(text):
+            fired.set()
+            raise RuntimeError("intent failed")
+
+        async def chunks():
+            yield SPEECH, RATE
+            yield SPEECH, RATE
+            await fired.wait()
+            yield SPEECH, RATE
+            yield SILENCE, RATE
+
+        pipe = VoicePipeline(FakeSTT(PARTIAL), None, partial_every_s=0, min_words_for_intent=1, on_intent=intent)
+        with pytest.raises(RuntimeError, match="intent failed"):
+            await pipe.run(chunks())
+
+    asyncio.run(asyncio.wait_for(run(), 2))
+
+
 def test_each_new_utterance_can_still_start_early():
     async def run():
         early = asyncio.Event()
