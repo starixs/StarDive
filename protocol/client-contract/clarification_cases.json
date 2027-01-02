@@ -1,0 +1,54 @@
+{
+  "schema": 1,
+  "rule": "R-G4-11",
+  "questions": [
+    {
+      "type": "say", "id": "evt_typed", "session": "s_test", "ts": 1.0,
+      "data": { "kind": "question", "text": "选哪一组？", "options": ["1", "2"] }
+    },
+    {
+      "type": "live.transcript", "id": "evt_voice", "session": "s_test", "ts": 1.0,
+      "data": { "role": "agent", "final": true, "kind": "question", "text": "选哪一组？", "options": ["1", "2"] }
+    }
+  ],
+  "followups": [
+    {
+      "type": "say", "id": "evt_page", "session": "s_test", "ts": 2.0,
+      "data": { "kind": "question", "text": "请说页码" }
+    },
+    {
+      "type": "live.transcript", "id": "evt_voice_page", "session": "s_test", "ts": 2.0,
+      "data": { "role": "agent", "final": true, "kind": "question", "text": "请说页码" }
+    }
+  ],
+  "states": {
+    "original": {
+      "held": [], "frontmost_bundle": "notes.exe",
+      "ax_focus": { "role": "field", "title": "Page", "context": "Document", "after_cmd": "c_000000000001" }
+    },
+    "missing": { "held": [], "frontmost_bundle": "notes.exe" },
+    "overlay": { "held": [], "frontmost_bundle": "stardive.exe" },
+    "editing": { "held": [], "frontmost_bundle": "stardive.exe", "editing_reply": true },
+    "restored": {
+      "held": [], "frontmost_bundle": "notes.exe", "editing_reply": false,
+      "ax_focus": { "role": "field", "title": "Page", "context": "Document", "after_cmd": "c_000000000001" }
+    },
+    "other_field": {
+      "held": [], "frontmost_bundle": "notes.exe",
+      "ax_focus": { "role": "field", "title": "Name", "context": "Document", "after_cmd": "c_000000000001" }
+    }
+  },
+  "cases": [
+    { "id": "choice-refreshed", "observations": ["original", "original"], "continue": true },
+    { "id": "choice-missing", "observations": ["missing"], "continue": false },
+    { "id": "choice-lost", "observations": ["missing", "original"], "continue": false },
+    { "id": "choice-roundtrip", "observations": ["overlay", "original"], "continue": false },
+    { "id": "choice-editor", "observations": ["editing", "editing", "restored", "original"], "continue": true },
+    { "id": "choice-editor-active", "observations": ["editing"], "continue": false },
+    { "id": "choice-editor-gap", "observations": ["editing", "missing", "restored"], "continue": false },
+    { "id": "choice-editor-unverified", "observations": ["editing", "original"], "continue": false },
+    { "id": "choice-editor-external", "observations": ["editing", "overlay", "restored"], "continue": false },
+    { "id": "choice-editor-unpaired", "observations": ["restored"], "continue": false },
+    { "id": "choice-field", "observations": ["other_field", "original"], "continue": false }
+  ]
+}

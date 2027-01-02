@@ -937,6 +937,37 @@ struct ClientContractTests {
         #expect(CommandParser.parse("timed_keys right:0:400,d:0:400")?.command == nil)
     }
 
+    @Test("R-G4-11: typed and final spoken questions identify an option, never approval")
+    func clarificationQuestions() throws {
+        struct Cases: Decodable {
+            let questions: [Envelope]
+            let followups: [Envelope]
+            let states: [String: ClientState]
+        }
+        let fixture: Cases = try Self.load("clarification_cases.json")
+        for (events, choices) in [(fixture.questions, ["1", "2"] as [String]?), (fixture.followups, nil)] {
+            #expect(events.map(\.type) == [EventType.say, EventType.liveTranscript])
+            let typed = try events[0].payload(SayEvent.self)
+            let spoken = try events[1].payload(LiveTranscript.self)
+            #expect(typed.kind == "question" && typed.options == choices)
+            #expect(spoken.kind == "question" && spoken.options == choices)
+            #expect(spoken.role == "agent" && spoken.final == true && spoken.confirm_id == nil)
+            #expect(typed.text == spoken.text && !typed.text.isEmpty)
+        }
+        let original = try #require(fixture.states["original"])
+        let missing = try #require(fixture.states["missing"])
+        let overlay = try #require(fixture.states["overlay"])
+        let other = try #require(fixture.states["other_field"])
+        #expect(original.ax_focus?.title == "Page" && original.ax_focus?.after_cmd == "c_000000000001")
+        #expect(original.frontmost_bundle == missing.frontmost_bundle && missing.ax_focus == nil)
+        #expect(overlay.frontmost_bundle != original.frontmost_bundle && overlay.ax_focus == nil)
+        let editing = try #require(fixture.states["editing"])
+        let restored = try #require(fixture.states["restored"])
+        #expect(editing.editing_reply == true && editing.ax_focus == nil && overlay.editing_reply == nil)
+        #expect(restored.editing_reply == false && restored.ax_focus == original.ax_focus)
+        #expect(other.frontmost_bundle == original.frontmost_bundle && other.ax_focus?.title != original.ax_focus?.title)
+    }
+
     @Test("R-TAKE-24: takeover questions and follow-ups decode without approval or options")
     func takeoverQuestions() throws {
         struct Cases: Decodable {

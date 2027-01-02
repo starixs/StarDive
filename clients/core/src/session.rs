@@ -6,6 +6,7 @@
 //! confirmations denied by a client without UI, Esc twice stops everything.
 
 mod annotations;
+mod clarification;
 #[cfg(test)]
 mod feature_tests;
 use std::collections::{HashSet, VecDeque};
@@ -294,6 +295,7 @@ type StateWireKey = (
     Option<(i64, i64)>,
     Option<String>,
     Option<(String, String, Option<String>, Option<String>)>,
+    Option<bool>,
 );
 
 struct CapturedPost {
@@ -769,6 +771,8 @@ pub struct Client<T: Transport> {
     last_finished_cmd_id: Option<String>,
     /// `last_finished_cmd_id` at the time `last_ax_focus` was refreshed.
     last_ax_focus_cmd_id: Option<String>,
+    /// Local display/window/control proof only while awaiting a choice.
+    question_focus: Option<clarification::QuestionFocus>,
     /// Most recent non-password keyboard focus metadata, the probe frontmost state
     /// observed when it was read, and its timestamp (5 s TTL, never password).
     last_ax_focus: Option<(crate::protocol::AxFocus, Option<Option<TargetBinding>>, Instant)>,
@@ -853,6 +857,7 @@ impl<T: Transport> Client<T> {
             last_finished_cmd_id: None,
             last_ax_focus_cmd_id: None,
             last_ax_focus: None,
+            question_focus: None,
             last_high_risk_dialog: None,
             gate3_animated_memo: None,
             surface_epoch: 0,
@@ -932,6 +937,7 @@ impl<T: Transport> Client<T> {
         self.clear_pending_inspect();
         self.dialogue_confirm = None;
         self.last_ax_focus = None;
+        self.question_focus = None;
         self.last_high_risk_dialog = None;
         self.gate3_animated_memo = None;
         if !self.queue.is_empty() {
@@ -1052,14 +1058,19 @@ impl<T: Transport> Client<T> {
         }
         self.last_ax_focus
             .as_ref()
-            .filter(|(_, recorded_front, at)| *recorded_front == probe_front && at.elapsed() < Duration::from_secs(5))
+            .filter(|(_, recorded_front, at)| *recorded_front == probe_front && at.elapsed() < clarification::FOCUS_TTL)
             .map(|(f, _, _)| f.clone())
     }
 
     /// Publish `client.state` with live cursor position, held keys, and scoped
     /// frontmost app on the single shared display (matching macOS `ClientSession.publishState`).
     pub fn sync_state(&mut self) -> Result<(), String> {
+        self.sync_question_state(false)
+    }
+
+    fn sync_question_state(&mut self, submitting: bool) -> Result<(), String> {
         if self.screens_asleep() {
+            self.question_focus = None;
             self.last_ax_focus = None;
             return Ok(());
         }
@@ -1069,10 +1080,21 @@ impl<T: Transport> Client<T> {
             .last_state_wire
             .as_ref()
             .is_some_and(|k| k.1.is_some() || k.2.is_some() || k.3.is_some() || k.4.is_some());
-        let probe_front = self.b.probe.frontmost();
+        let mut probe_front = self.b.probe.frontmost();
+        let mut editing_reply = None;
+        if self.question_focus.is_some() {
+            editing_reply = self.refresh_question_focus(probe_front, submitting);
+            // A bounded read can still race a foreground change.
+            let after = self.b.probe.frontmost();
+            if after != probe_front {
+                self.question_focus = None;
+                self.last_ax_focus = None;
+                editing_reply = None;
+                probe_front = after;
+            }
+        }
         let frontmost = probe_front.flatten();
-        // Refresh live keyboard focus once after each finished command (never before
-        // dispatch and never spamming UIA on mouse moves). When the frontmost window
+        // Ordinary focus is read once after a finished command. When the frontmost window
         // is on an unshared display (`Some(None)`), never query UIA focus and drop any
         // cached focus immediately.
         if probe_front == Some(None) {
@@ -1098,28 +1120,8 @@ impl<T: Transport> Client<T> {
                 {
                     self.last_high_risk_dialog = None;
                 }
-                let focus_title = if !snap.title.is_empty() {
-                    snap.title.clone()
-                } else if !snap.label.is_empty() {
-                    snap.label.clone()
-                } else {
-                    snap.help.clone()
-                };
-                let role = normalize_focus_role(&snap.role);
-                if !role.is_empty() && (!focus_title.is_empty() || !snap.dialog.is_empty() || role != "control") {
-                    self.last_ax_focus = Some((
-                        crate::protocol::AxFocus {
-                            role,
-                            title: focus_title,
-                            context: (!snap.dialog.is_empty()).then(|| snap.dialog.clone()),
-                            after_cmd: self.last_finished_cmd_id.clone(),
-                        },
-                        probe_front,
-                        Instant::now(),
-                    ));
-                } else {
-                    self.last_ax_focus = None;
-                }
+                self.last_ax_focus = clarification::wire_focus(snap, self.last_finished_cmd_id.clone())
+                    .map(|focus| (focus, probe_front, Instant::now()));
             } else {
                 self.last_ax_focus = None;
             }
@@ -1134,13 +1136,20 @@ impl<T: Transport> Client<T> {
             if !prev_had_state && held_reason.is_none() && wire_bundle.is_none() && ax_focus_key.is_none() {
                 return Ok(());
             }
-            let key = (held.clone(), wire_bundle, None, held_reason, ax_focus_key);
+            let key = (
+                held.clone(),
+                wire_bundle,
+                None,
+                held_reason,
+                ax_focus_key,
+                editing_reply,
+            );
             if self.last_state_wire.as_ref() == Some(&key) {
                 return Ok(());
             }
             self.last_state_wire = Some(key);
             self.last_state_sent_at = Some(Instant::now());
-            return self.send_state_wire(held, None, probe_front);
+            return self.send_state_wire(held, None, probe_front, editing_reply);
         };
         let key = (
             held.clone(),
@@ -1148,6 +1157,7 @@ impl<T: Transport> Client<T> {
             Some((rounded.x as i64, rounded.y as i64)),
             held_reason,
             ax_focus_key,
+            editing_reply,
         );
         let stale = self
             .last_state_sent_at
@@ -1157,7 +1167,7 @@ impl<T: Transport> Client<T> {
         }
         self.last_state_wire = Some(key);
         self.last_state_sent_at = Some(Instant::now());
-        self.send_state_wire(held, Some(rounded), probe_front)
+        self.send_state_wire(held, Some(rounded), probe_front, editing_reply)
     }
 
     /// Force-publish `client.state` bypassing unchanged-state deduplication
@@ -1290,6 +1300,7 @@ impl<T: Transport> Client<T> {
         self.last_finished_cmd_id = None;
         self.last_ax_focus_cmd_id = None;
         self.last_ax_focus = None;
+        self.question_focus = None;
         self.last_high_risk_dialog = None;
         self.gate3_animated_memo = None;
         self.interrupted = false;
@@ -1433,6 +1444,10 @@ impl<T: Transport> Client<T> {
     }
 
     pub fn send_text_with_live_provider(&mut self, text: &str, live_provider: Option<&str>) -> Result<(), String> {
+        if self.question_focus.is_some() {
+            // Publish handback (or loss of focus) in wire order before the answer.
+            self.sync_question_state(true)?;
+        }
         let mut payload = json!({ "text": text });
         if let Some(ptr) = self.shared_display_pointer() {
             payload["pointer"] = json!(brain::Point { x: ptr.x, y: ptr.y });
@@ -1491,6 +1506,7 @@ impl<T: Transport> Client<T> {
     /// - Passing `clear = Some(true)` wipes session and managed fast-brain memory immediately
     ///   while honoring `enabled`.
     pub fn send_memory_set(&mut self, text: &str, enabled: Option<bool>, clear: Option<bool>) -> Result<(), String> {
+        self.question_focus = None;
         let capped: String = text.chars().take(MAX_MEMORY_CHARS).collect();
         let payload = brain::MemorySet {
             text: capped,
@@ -1586,6 +1602,7 @@ impl<T: Transport> Client<T> {
     pub fn stop_live(&mut self, keep_task: bool) -> Result<(), String> {
         self.flush_voice();
         if !keep_task {
+            self.question_focus = None;
             self.seed_live = false;
             self.hosted_qwen_text = false;
             self.clear_pending_inspect();
@@ -1660,6 +1677,7 @@ impl<T: Transport> Client<T> {
     fn clear_transient_observations(&mut self) {
         self.dialogue_confirm = None;
         self.last_ax_focus = None;
+        self.question_focus = None;
         self.last_ax_focus_cmd_id = None;
         self.last_high_risk_dialog = None;
         self.gate3_animated_memo = None;
@@ -1717,6 +1735,7 @@ impl<T: Transport> Client<T> {
     }
 
     fn halt(&mut self, scope: NackScope, reason: Option<NackReason>) -> Result<(), String> {
+        self.question_focus = None;
         if scope == NackScope::UserInput {
             self.takeover_pending = true;
         }
@@ -1903,6 +1922,9 @@ impl<T: Transport> Client<T> {
                 // and clearing pending Dialogue Consent for 2.0 s (1:1 with macOS `holdReportAfter`).
                 self.clear_pending_inspect();
                 let now = self.now();
+                if self.question_focus.take().is_some() {
+                    self.last_ax_focus = None;
+                }
                 let since = *self.frames_held_pending_since.get_or_insert(now);
                 if now - since >= 2.0 {
                     self.dialogue_confirm = None;
@@ -2157,6 +2179,7 @@ impl<T: Transport> Client<T> {
             }
             BrainEvent::Label(l) => {
                 if l.label == "Paused" {
+                    self.question_focus = None;
                     self.flush_voice();
                 }
                 if matches!(l.label.as_str(), "Paused" | "Listening") {
@@ -2219,7 +2242,13 @@ impl<T: Transport> Client<T> {
                     overlay.draw(ink, region, mapped.map(|m| m.frame));
                 }
             }
-            BrainEvent::Say(s) => push_bounded(&mut self.said, s.text.clone()),
+            BrainEvent::Say(s) => {
+                self.observe_question(s.kind.as_deref(), s.options.as_deref());
+                push_bounded(&mut self.said, s.text.clone());
+            }
+            BrainEvent::LiveTranscript(t) if t.role == brain::Speaker::Agent && t.is_final == Some(true) => {
+                self.observe_question(t.kind.as_deref(), t.options.as_deref());
+            }
             BrainEvent::Error(e) => push_bounded(&mut self.log, format!("brain error {}: {}", e.code, e.message)),
             BrainEvent::Commands(c) => {
                 if self.app_quit_dispatched {
@@ -2238,6 +2267,7 @@ impl<T: Transport> Client<T> {
                 if fresh.is_empty() {
                     return Ok(());
                 }
+                self.question_focus = None;
                 if let Some(incoming_epoch) = fresh.iter().filter_map(|cmd| cmd.epoch).max() {
                     let prior_epoch = self.final_gate.min_accepted_epoch();
                     self.preempt_stale_queue_for_epoch(incoming_epoch, prior_epoch);
@@ -2247,6 +2277,7 @@ impl<T: Transport> Client<T> {
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
+                self.question_focus = None;
                 if self.app_quit_dispatched {
                     return Ok(());
                 }
@@ -2403,6 +2434,7 @@ impl<T: Transport> Client<T> {
                 let cancels_actions = activity.cancel_actions == Some(true)
                     || (activity.interrupted == Some(true) && activity.cancel_actions != Some(false));
                 if cancels_actions {
+                    self.question_focus = None;
                     let at = self.now();
                     self.dialogue_confirm = None;
                     self.gate3_animated_memo = None;
@@ -2422,6 +2454,7 @@ impl<T: Transport> Client<T> {
             }
             BrainEvent::LiveState(st) => {
                 if !st.on && st.task_active != Some(true) {
+                    self.question_focus = None;
                     self.flush_voice();
                     self.seed_live = false;
                     self.queue.clear();
@@ -4024,7 +4057,7 @@ impl<T: Transport> Client<T> {
                 .display_bounds(self.cfg.scope.display())
                 .is_some_and(|bounds| privacy::point_in_bounds(pointer, bounds));
         let probe_front = frontmost.map(Some).or_else(|| self.b.probe.frontmost());
-        self.send_state_wire(held, inside.then_some(pointer), probe_front)
+        self.send_state_wire(held, inside.then_some(pointer), probe_front, None)
     }
 
     fn send_state_wire(
@@ -4032,6 +4065,7 @@ impl<T: Transport> Client<T> {
         held: Vec<String>,
         pointer: Option<Point>,
         probe_front: Option<Option<TargetBinding>>,
+        editing_reply: Option<bool>,
     ) -> Result<(), String> {
         let (frames_held, frames_held_since) = match &self.frames_held {
             Some((why, since)) => (Some(why.clone()), Some(*since)),
@@ -4046,6 +4080,7 @@ impl<T: Transport> Client<T> {
             frontmost_app,
             frontmost_bundle,
             pointer,
+            editing_reply,
             ax_focus,
             frames_held,
             frames_held_since,

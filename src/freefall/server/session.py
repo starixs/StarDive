@@ -50,6 +50,7 @@ from ..commands import MAX_TYPE_CHARS, quote
 from ..decide import Question, get_decider
 from ..live.agent import windows_app_name, windows_desktop_open
 from ..live.ark import ArkConversation
+from freefall.live.clarification import ReplyEdit
 from ..live.local_wake import VoiceContext
 from ..live.seed_agent import SeedRealtimeAgent, current_action
 from ..providers import ProviderError, get_provider
@@ -920,6 +921,8 @@ class Session:
         self.state = {}
         self.state_t = 0.0  # monotonic time of the last client.state
         self.state_seq = 0  # monotonic counter of accepted client.state updates
+        self._reply_edit: ReplyEdit | None = None
+        self.focus_generation = 0
         # When and after which command a line last moved keyboard focus
         # (SessionBrain); a focus report older than that does not count.
         self.focus_moved_t = 0.0
@@ -2317,6 +2320,16 @@ class Session:
                 # Checked first: a malformed hold rejects the whole report,
                 # never half of it.
                 self.note_frames_held(d.get("frames_held"))
+                # Only paired, owner-verified editing reports may preserve a question.
+                # All observers still see the actual foreground, including takeover recovery.
+                agent = self.live or self._qwen_text_agent
+                question = None
+                if self.owner and self.owner_proof and self.mode == "drive":
+                    question = getattr(agent, "_clarification", None)
+                self._reply_edit, changed = ReplyEdit.update(self._reply_edit, question, self.state, d)
+                if changed:
+                    self.focus_generation += 1
+                self.state.pop("editing_reply", None)
                 self.state.pop("ax_focus", None)
                 # Omitting frontmost_app or frontmost_bundle (e.g. focus moved to an
                 # unshared display) must clear stale values from earlier states.

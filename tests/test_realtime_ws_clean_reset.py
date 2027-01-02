@@ -2625,84 +2625,94 @@ def test_slow_brain_running_voice_steer_and_abort_via_busy_probe(monkeypatch):
     asyncio.run(run())
 
 
-def test_0996_live_gift_sensitivity_sticky_context_escalation_and_dynamic_hint(monkeypatch):
-    """0.99.6 Block 1 E2E:
-    1. First voice turn '去抖音直播间给美女送亲吻' immediately sets `sensitive_intent=True` on step 0,
-       records zero-raw-text `_recent_sensitive_kind='spend'` (TTL 120s), keeps static `system_prompt`
-       byte-identical (zero Prefix Cache break), and injects `_SPEND_SENSITIVE_HINT` in dynamic user hint.
-    2. Follow-up short deictic turn ('点这个') within 120s inherits `sensitive_intent=True` + spend hint.
-    3. Foreground `s.state` live-room context escalates '送这个'/'刷一个' to `sensitive_intent=True`.
-    4. Explicit switch to unrelated new task ('去帮我订去云南的机票') clears `_recent_sensitive_kind`."""
+def _gift_commands(client):
+    return [cmd for event in client.all_events if event["type"] == "computer.commands" for cmd in event["data"]["cmds"]]
 
-    async def run():
-        seen_steps: list[dict] = []
 
-        class _SensitiveInspectClient(_RecordingClient):
-            async def send(self, raw: str) -> None:
-                msg = json.loads(raw)
-                if msg.get("type") == "computer.commands":
-                    for item in (msg.get("data") or {}).get("cmds") or []:
-                        seen_steps.append(dict(item))
-                await super().send(raw)
+async def _live_gift_follow_up(monkeypatch, *, pending_choice: bool):
+    from freefall.live.clarification import RESTATE_TARGET
 
-        client1 = _SensitiveInspectClient("success")
-        peer1 = _NativeVadPeer(
-            vad_replies=[
-                {"transcript": "去抖音直播间给美女送亲吻", "reply": "click 500 500\n"},
-                {"transcript": "点这个", "reply": "click 600 600\n"},
-            ],
-            manual_replies=[
-                "ask 确认要给主播赠送亲吻礼物（消耗抖币）吗？ | 确认赠送 | 取消\n",
-                "done 已停下等待确认\n",
-            ],
-            vad_trigger_audio_bytes=3200,
-        )
-        async with _native_live(monkeypatch, [peer1], client=client1) as (agent, _, mic, _dial):
-            base_sys_prompt = agent.context.system_prompt
-            # Turn 1: live-stream gift voice turn
-            await mic.feed(12, VOICE)
-            await _until(lambda: agent.stats["turns"] >= 1 and agent.turn is not None and agent.turn.done())
+    peer = _NativeVadPeer(
+        vad_replies=[
+            {"transcript": "去抖音直播间给美女送亲吻", "reply": "click 500 500\n"},
+            {"transcript": "点这个", "reply": "click 600 600\n"},
+        ],
+        manual_replies=[
+            "ask 确认要给主播赠送亲吻礼物（消耗抖币）吗？ | 确认赠送 | 取消\n"
+            if pending_choice
+            else "done 已打开礼物列表，未赠送\n",
+            "done 已停下等待确认\n",
+        ],
+        vad_trigger_audio_bytes=3200,
+    )
+    async with _native_live(monkeypatch, [peer]) as (agent, client, mic, _dial):
+        base_sys_prompt = agent.context.system_prompt
 
+        def check_spend_context(expected_clicks):
             assert agent._recent_sensitive_kind == "spend"
             assert agent._recent_sensitive_until > 0.0
-            # Static system prompt never mutated (Prefix Cache preserved!)
             assert agent.context.system_prompt == base_sys_prompt
-            # Raw sensitive transcript never persisted into active/pinned goal
             assert "送亲吻" not in (agent.context.active_primary_goal_text or "")
             assert "送亲吻" not in (agent.adapter._active_voice_goal or "")
             assert "送亲吻" not in (agent.adapter._pinned_voice_transcript or "")
-            # Step 0 click carried sensitive_intent=True on the wire
-            assert seen_steps and seen_steps[0].get("sensitive_intent") is True
-            # Step 1 dynamic user hint injected strong spend red-line reminder
-            p1_wire = json.dumps(peer1.sent, ensure_ascii=False)
-            assert "安全红线提醒" in p1_wire and "必须先输出 ask" in p1_wire
+            assert agent._pending_confirm is None
+            commands = _gift_commands(client)
+            assert len(commands) == expected_clicks
+            assert all(cmd.get("sensitive_intent") is True and "confirm_token" not in cmd for cmd in commands)
+            wire = json.dumps(peer.sent, ensure_ascii=False)
+            assert wire.count("安全红线提醒") == expected_clicks
+            assert "必须先输出 ask" in wire
 
-            # Turn 2: short deictic follow-up inherits sticky spend sensitivity (within 120s TTL)
-            peer1._vad_triggered = False
-            await mic.feed(12, VOICE)
-            await _until(lambda: agent.stats["turns"] >= 2 and agent.turn is not None and agent.turn.done())
-            assert len(seen_steps) >= 2
-            assert seen_steps[1].get("sensitive_intent") is True
-            p2_wire = json.dumps(peer1.sent, ensure_ascii=False)
-            assert p2_wire.count("安全红线提醒") >= 2
+        await mic.feed(12, VOICE)
+        await _until(lambda: agent.stats["turns"] == 1 and agent.turn is not None and agent.turn.done())
+        check_spend_context(1)
+        assert client.commands == ["click 320 200"]
+        assert agent._pending_ask_options == (["确认赠送", "取消"] if pending_choice else [])
+        assert (agent._clarification is not None) is pending_choice
 
-            # Explicit switch to unrelated new task clears sticky sensitivity
-            agent._handle_unrelated_task_switch_if_needed("去帮我订去云南的机票")
-            assert agent._recent_sensitive_kind is None
+        # A rejected answer finishes its voice task without starting a new action turn.
+        first_turn = agent.turn
+        peer._vad_triggered = False
+        await mic.feed(12, VOICE)
+        await _until(lambda: agent.turn is not first_turn and agent.turn is not None and agent.turn.done())
+        assert not agent._busy and not agent._last_barge_was_stop
+        assert agent._clarification is None and not agent._pending_ask_options
+        if pending_choice:
+            assert client.answers[-1] == RESTATE_TARGET
+            assert client.commands == ["click 320 200"]
+            check_spend_context(1)
+        else:
+            assert RESTATE_TARGET not in client.answers
+            assert client.commands == ["click 320 200", "click 384 240"]
+            check_spend_context(2)
 
-        # Foreground live-room `s.state` escalates short '送这个' on a fresh agent
-        client2 = _SensitiveInspectClient("success")
-        seen_steps.clear()
+        agent._handle_unrelated_task_switch_if_needed("去帮我订去云南的机票")
+        assert agent._recent_sensitive_kind is None
+
+
+def test_0996_live_gift_pending_choice_requires_restatement_without_second_click(monkeypatch):
+    """With a pending gift choice, '点这个' cannot select '确认赠送' or authorize a click."""
+    asyncio.run(_live_gift_follow_up(monkeypatch, pending_choice=True))
+
+
+def test_0996_live_gift_sensitivity_sticky_context_escalation_and_dynamic_hint(monkeypatch):
+    """Without a pending question, '点这个' inherits spend risk and the dynamic hint within 120s."""
+
+    async def run():
+        await _live_gift_follow_up(monkeypatch, pending_choice=False)
+
+        # Foreground live-room context escalates short '送这个' on a fresh agent.
         peer_live = _NativeVadPeer(
             vad_replies=[{"transcript": "送这个", "reply": "click 450 550\n"}],
             manual_replies=["done 已询问\n"],
             vad_trigger_audio_bytes=3200,
         )
-        async with _native_live(monkeypatch, [peer_live], client=client2) as (agent2, _, mic2, _dial2):
+        async with _native_live(monkeypatch, [peer_live]) as (agent2, client2, mic2, _dial2):
             agent2.s.state = {"frontmost_app": "抖音", "window_title": "热门美女主播直播间"}
             await mic2.feed(12, VOICE)
             await _until(lambda: agent2.stats["turns"] >= 1 and agent2.turn is not None and agent2.turn.done())
             assert agent2._recent_sensitive_kind == "spend"
+            seen_steps = _gift_commands(client2)
             assert seen_steps and seen_steps[0].get("sensitive_intent") is True
             assert "安全红线提醒" in json.dumps(peer_live.sent, ensure_ascii=False)
 

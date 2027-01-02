@@ -291,6 +291,24 @@ pub fn process_at(x: i32, y: i32) -> Option<TargetBinding> {
     None
 }
 
+// Top-level handles never leave this process. The Tauri island registers
+// the exact handoff before activation and clears it after giving focus back.
+static REPLY_EDITOR: std::sync::Mutex<Option<(isize, isize)>> = std::sync::Mutex::new(None);
+
+pub fn set_reply_editor(editor: Option<HWND>) {
+    if let Ok(mut slot) = REPLY_EDITOR.lock() {
+        *slot = editor.and_then(|hwnd| {
+            // SAFETY: read-only foreground query immediately before activation.
+            let from = unsafe { GetForegroundWindow() };
+            (!from.is_invalid()
+                && !hwnd.is_invalid()
+                && pid_of(hwnd) == std::process::id()
+                && pid_of(from) != std::process::id())
+            .then_some((hwnd.0 as isize, from.0 as isize))
+        });
+    }
+}
+
 /// The real process probe for the frame guard.
 #[derive(Default)]
 pub struct WinProbe {
@@ -326,6 +344,24 @@ impl ProcessProbe for WinProbe {
             }
         }
         Some(frontmost())
+    }
+
+    fn editing_reply(&self, stamp: &[u8]) -> bool {
+        let Some((editor, from)) = REPLY_EDITOR.lock().ok().and_then(|slot| *slot) else {
+            return false;
+        };
+        // The first word of review::question_focus is the original top-level HWND.
+        // SAFETY: the process, display and foreground are all checked locally.
+        let front = unsafe { GetForegroundWindow() };
+        front.0 as isize == editor
+            && pid_of(front) == std::process::id()
+            && stamp.starts_with(&from.to_le_bytes())
+            && super::input::selected_monitor_for(front, None, self.display_spec.as_deref()).is_some()
+    }
+
+    fn question_focus_stamp(&self, target: TargetBinding) -> Option<Vec<u8>> {
+        let spec = self.display_spec.as_ref().filter(|s| !s.trim().is_empty())?;
+        super::review::question_focus(target, spec.clone())
     }
 
     fn process_at(&self, x: i32, y: i32) -> Option<Option<TargetBinding>> {

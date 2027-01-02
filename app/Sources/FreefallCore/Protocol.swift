@@ -561,6 +561,8 @@ public struct ClientState: Codable, Equatable, Sendable {
     /// The bundle id of the app `frontmost_app` names, under the same rule.
     public var frontmost_bundle: String? = nil
     public var pointer: Point?
+    /// True pauses a question during local editing. False pairs a verified return.
+    public var editing_reply: Bool? = nil
     public var ax_focus: Focus?
     /// While the app holds every frame (a password field it cannot hide,
     /// or no Accessibility access): the reason, and since when (session clock).

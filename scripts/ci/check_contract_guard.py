@@ -60,6 +60,8 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
         "src/freefall/server/windows_memory.py",
         "src/freefall/server/__init__.py",
         "src/freefall/live/agent.py",
+        "src/freefall/live/clarification.py",
+        "src/freefall/stardive/arbiter.py",  # R-G4-11 spoken choice routing
         "src/freefall/live/qwen_direct.py",
         "src/freefall/live/qwen_duplex.py",
         "src/freefall/live/qwen_native_vad.py",
@@ -69,6 +71,7 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
         "src/freefall/stardive/vision.py",
         "src/freefall/stardive/adapters/qwen_realtime.py",
         "src/freefall/stardive/dsl.py",
+        "src/freefall/stardive/fast_lane.py",
         "src/freefall/stardive/completion_evidence.py",
         "src/freefall/stardive/context.py",
         "src/freefall/stardive/agent_os/context_view.py",
@@ -144,6 +147,7 @@ CONTRACTED_EXACT: frozenset[str] = frozenset(
         "clients/windows/src/background.rs",
         "clients/windows/packaging/stardive.cmd",
         "clients/windows-app/bridge.py",
+        "clients/windows-app/src-tauri/src/island.rs",  # R-G4-11 local editor focus handback
         "clients/windows-app/src-tauri/src/session_host.rs",
         "clients/windows-app/src-tauri/src/brain_manager.rs",
         "clients/windows-app/src-tauri/src/session_lock.rs",

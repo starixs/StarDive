@@ -83,8 +83,22 @@ fn query<T: Send + 'static>(ms: u64, f: impl FnOnce(&IUIAutomation) -> Option<T>
 }
 
 pub(super) fn focus(point: Option<(i32, i32)>, display_spec: Option<String>) -> Option<(Vec<u8>, (i32, i32))> {
+    checked_focus(point, display_spec, None)
+}
+
+/// Compare only OS identities and geometry. No pixels, control values or app names.
+pub(super) fn question_focus(target: TargetBinding, display_spec: String) -> Option<Vec<u8>> {
+    checked_focus(None, Some(display_spec), Some(target)).map(|(stamp, _)| stamp)
+}
+
+fn checked_focus(
+    point: Option<(i32, i32)>,
+    display_spec: Option<String>,
+    question: Option<TargetBinding>,
+) -> Option<(Vec<u8>, (i32, i32))> {
     // SAFETY: read-only queries, with owned runtime ID array released on every outcome.
-    query(150, move |uia| unsafe {
+    let budget = if question.is_some() { 40 } else { 150 };
+    query(budget, move |uia| unsafe {
         if let Some(spec) = display_spec.as_deref()
             && let Some((px, py)) = point
             && super::input::selected_monitor_for(HWND::default(), Some(POINT { x: px, y: py }), Some(spec)).is_none()
@@ -101,6 +115,11 @@ pub(super) fn focus(point: Option<(i32, i32)>, display_spec: Option<String>) -> 
             super::input::selected_monitor_for(target_hwnd, None, Some(spec))?;
         }
         let pid = probe::pid_of(front);
+        if let Some(target) = question
+            && (pid != target.pid || pid == std::process::id() || probe::start_time(pid)? != target.start_time)
+        {
+            return None;
+        }
         let thread = GetWindowThreadProcessId(front, None);
         let mut info = GUITHREADINFO {
             cbSize: size_of::<GUITHREADINFO>() as u32,
@@ -113,12 +132,32 @@ pub(super) fn focus(point: Option<(i32, i32)>, display_spec: Option<String>) -> 
         let mut rect = RECT::default();
         GetWindowRect(front, &mut rect).ok()?;
         let el = uia.GetFocusedElement().ok()?;
+        if question.is_some()
+            && (GetAncestor(info.hwndFocus, GA_ROOT) != front
+                || probe::pid_of(info.hwndFocus) != pid
+                || el.CurrentProcessId().ok()? as u32 != pid
+                || !el.CurrentHasKeyboardFocus().ok()?.as_bool()
+                || el.CurrentIsPassword().ok()?.as_bool())
+        {
+            return None;
+        }
         let r = el.CurrentBoundingRectangle().ok()?;
         let middle = |a: i32, b: i32| ((i64::from(a) + i64::from(b)) / 2) as i32;
         let xy = point.unwrap_or((middle(r.left, r.right), middle(r.top, r.bottom)));
         let hit = WindowFromPoint(POINT { x: xy.0, y: xy.1 });
         if hit.is_invalid() {
             return None;
+        }
+        if question.is_some() {
+            if r.right <= r.left || r.bottom <= r.top || GetAncestor(hit, GA_ROOT) != front || probe::pid_of(hit) != pid
+            {
+                return None;
+            }
+            super::input::selected_monitor_for(
+                HWND::default(),
+                Some(POINT { x: xy.0, y: xy.1 }),
+                display_spec.as_deref(),
+            )?;
         }
         let mut stamp = Vec::new();
         for n in [

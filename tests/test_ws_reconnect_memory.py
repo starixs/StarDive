@@ -384,18 +384,14 @@ def test_barge_in_steering_preserves_primary_goal(monkeypatch):
 
 
 def test_new_voice_turn_clears_stale_text_goal_before_disambiguation_choice(monkeypatch):
-    """Starting a fresh voice turn clears any prior text goal (even with pending options) so choices never resume it."""
+    """An untranscribed answer retires the question without replay. A new request needs its own connection."""
     from freefall.live.qwen_direct import QwenDirectLiveAgent
     from test_qwen_live_control import Client
 
-    peer = _Peer(
-        [
-            _Turn(reply="ask 要发送哪份财务表格？ | Q3 | Q4"),
-            _Turn(reply="ask 要操作哪个窗口？ | 飞书 | 浏览器"),
-            _Turn(reply="done 已打开飞书"),
-        ]
-    )
-    monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(return_value=peer))
+    old = _Peer([_Turn(reply="ask 要发送哪份财务表格？ | Q3 | Q4")])
+    fresh = _Peer([_Turn(reply="ask 要操作哪个窗口？ | 飞书 | 浏览器"), _Turn(reply="done 看完了")])
+    connect = AsyncMock(side_effect=[old, fresh])
+    monkeypatch.setattr(qwen_realtime, "ws_connect", connect)
 
     async def run():
         client = Client("success")
@@ -408,14 +404,22 @@ def test_new_voice_turn_clears_stale_text_goal_before_disambiguation_choice(monk
             await agent._run_utterance(None, "整理旧的财务表格", text_input=True)
             assert agent.context.primary_goal is not None
             assert agent._pending_ask_options == ["Q3", "Q4"]
+            sent = len(old.sent)
             await agent._run_utterance(bytes(640))
             assert agent.context.primary_goal is None
+            assert not agent._pending_ask_options and not agent._has_resumable_goal()
+            assert "重新说明" in client.answers[-1] and not client.commands
+            assert connect.await_count == 1 and adapter._ws is None
+            assert not any(msg["type"] in ("response.create", "input_audio_buffer.append") for msg in old.sent[sent:])
+            await agent._run_utterance(bytes(640), local_transcript="帮我查一下新资料")
+            assert connect.await_count == 2 and adapter._ws is fresh
             assert agent._pending_ask_options == ["飞书", "浏览器"]
-            before = len(peer.sent)
+            before = len(fresh.sent)
             await agent._run_utterance(None, "飞书", text_input=True)
-            created_choice = "\n".join(_created(peer, before))
-            assert "整理旧的财务表格" not in created_choice
+            created_choice = "\n".join(_created(fresh, before))
+            assert "整理旧的财务表格" not in "\n".join(_created(fresh))
             assert "[用户已选择目标: 飞书] 请直接继续完成刚才的请求。" in created_choice
+            assert not client.commands and not agent.stats["last_error"]
         finally:
             await agent.close()
 
@@ -427,14 +431,10 @@ def test_new_voice_turn_mentioning_old_option_in_new_request_clears_stale_goal(m
     from freefall.live.qwen_direct import QwenDirectLiveAgent
     from test_qwen_live_control import Client
 
-    peer = _Peer(
-        [
-            _Turn(reply="ask 发给谁？ | 张三 | 李四"),
-            _Turn(reply="ask 选哪个窗口？ | 飞书 | 浏览器"),
-            _Turn(reply="done 好"),
-        ]
-    )
-    monkeypatch.setattr(qwen_realtime, "ws_connect", AsyncMock(return_value=peer))
+    old = _Peer([_Turn(reply="ask 发给谁？ | 张三 | 李四")])
+    fresh = _Peer([_Turn(reply="ask 选哪个窗口？ | 飞书 | 浏览器"), _Turn(reply="done 好")])
+    connect = AsyncMock(side_effect=[old, fresh])
+    monkeypatch.setattr(qwen_realtime, "ws_connect", connect)
 
     async def run():
         client = Client("success")
@@ -446,14 +446,18 @@ def test_new_voice_turn_mentioning_old_option_in_new_request_clears_stale_goal(m
         try:
             await agent._run_utterance(None, "发送年度报表", text_input=True)
             assert agent._pending_ask_options == ["张三", "李四"]
+            sent = len(old.sent)
             await agent._run_utterance(bytes(640), local_transcript="取消发送，帮我查张三的资料")
+            assert connect.await_count == 2 and adapter._ws is fresh
+            assert not any(msg["type"] in ("response.create", "input_audio_buffer.append") for msg in old.sent[sent:])
             assert agent.context.primary_goal is None
             assert agent._pending_ask_options == ["飞书", "浏览器"]
-            before = len(peer.sent)
+            before = len(fresh.sent)
             await agent._run_utterance(None, "浏览器", text_input=True)
-            created_choice = "\n".join(_created(peer, before))
-            assert "发送年度报表" not in created_choice
+            created_choice = "\n".join(_created(fresh, before))
+            assert "发送年度报表" not in "\n".join(_created(fresh))
             assert "[用户已选择目标: 浏览器] 请直接继续完成刚才的请求。" in created_choice
+            assert not client.commands and not agent.stats["last_error"]
         finally:
             await agent.close()
 

@@ -13,6 +13,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from freefall.live.clarification import matches_option as _matches_pending_option
+
 from .. import instant
 from ..commands import Command, parse_line
 from .intent import is_readonly_intent, is_self_quit_intent
@@ -34,50 +36,6 @@ class FastLanePlan:
     commands: list[Command]
     match_ms: float
     target_norm: tuple[int, int] | None = None
-
-
-def _matches_pending_option(text: str, options: Sequence[str]) -> bool:
-    cleaned = " ".join(str(text or "").split()).strip()
-    if not cleaned or not options:
-        return False
-    low = cleaned.casefold()
-    for opt in options:
-        opt_low = str(opt).casefold()
-        if low == opt_low or (len(cleaned) <= 24 and opt_low in low):
-            return True
-    ordinal_map = {
-        "1": 1,
-        "一": 1,
-        "第一个": 1,
-        "第1个": 1,
-        "选第一个": 1,
-        "选第1个": 1,
-        "first": 1,
-        "2": 2,
-        "二": 2,
-        "第二个": 2,
-        "第2个": 2,
-        "选第二个": 2,
-        "选第2个": 2,
-        "second": 2,
-        "3": 3,
-        "三": 3,
-        "第三个": 3,
-        "第3个": 3,
-        "选第三个": 3,
-        "选第3个": 3,
-        "third": 3,
-        "4": 4,
-        "四": 4,
-        "第四个": 4,
-        "第4个": 4,
-        "选第四个": 4,
-        "选第4个": 4,
-        "fourth": 4,
-    }
-    stripped = low.strip("。！？,.!? ")
-    idx = ordinal_map.get(stripped)
-    return idx is not None and 1 <= idx <= len(options)
 
 
 def match_fast_lane(

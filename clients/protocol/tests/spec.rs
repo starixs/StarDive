@@ -481,6 +481,7 @@ fn client_types_match_mac_protocol_parity() {
         frontmost_app: Some("Notepad".into()),
         frontmost_bundle: Some("notepad.exe".into()),
         pointer: Some(freefall_protocol::Point { x: 420.0, y: 315.0 }),
+        editing_reply: None,
         ax_focus: Some(freefall_protocol::AxFocus {
             role: "button".into(),
             title: "Send".into(),

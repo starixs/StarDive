@@ -298,6 +298,7 @@ def test_all_contract_json_files_parse_and_have_valid_schemas():
         "timed_input_cases.json",
         "ax_guard_cases.json",
         "client_state_cases.json",
+        "clarification_cases.json",
         "platform_forks_allowlist.json",
         "pending_python.json",
         "pending_swift.json",
@@ -1241,6 +1242,27 @@ def test_python_plan_cases_match_contract_with_bidirectional_pending():
     for case in data["cases"]:
         tracker.record("plan_cases", case["id"], _evaluate_python_plan_case(case, mapping))
     tracker.assert_clean()
+
+
+def test_clarification_wire_questions_and_focus_observations():
+    data = _load_json("clarification_cases.json")
+    validator = Draft202012Validator(SPEC)
+    for group, options in [("questions", ["1", "2"]), ("followups", None)]:
+        typed, spoken = data[group]
+        assert (typed["type"], spoken["type"]) == ("say", "live.transcript")
+        assert spoken["data"]["role"] == "agent" and spoken["data"]["final"] is True
+        assert typed["data"]["text"] == spoken["data"]["text"]
+        for event in (typed, spoken):
+            validator.validate(event)
+            assert event["data"]["kind"] == "question" and event["data"].get("options") == options
+            assert "confirm_id" not in event["data"]
+    for state in data["states"].values():
+        CLIENT_STATE_VALIDATOR.validate(state)
+    for case in data["cases"]:
+        assert case["observations"] and set(case["observations"]) <= data["states"].keys()
+        assert case["continue"] is (case["id"] in {"choice-refreshed", "choice-editor"})
+    assert data["states"]["editing"] == dict(data["states"]["overlay"], editing_reply=True)
+    assert data["states"]["restored"] == dict(data["states"]["original"], editing_reply=False)
 
 
 def test_client_state_cases_validate_real_wire_shapes_and_terminal_gate(monkeypatch):

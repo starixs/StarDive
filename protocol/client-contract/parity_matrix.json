@@ -194,20 +194,20 @@
       "id": "CAP-SAFE-02",
       "area": "safety",
       "rule": "R-G4-05",
-      "summary": "Gate 4 high-risk AX/UIA semantic review covering role/title/label/help/identifier(AutomationId), child icon label recovery, risky top-level window title promotion, symmetric bounded local card-context collection (cardContext/card_context with 5 anti-false-positive invariants: text-input/isBacksOut isolation, named standalone controls never scanning siblings, 320x240 pt/DIP & 55,000 area card cap / 120 height & 80,000 area button cap, depth<=3 / visited<=16 / children<=8 / 2 ancestor hops / 120-char cap, 200 ms sensitive query budget, and macOS refineHit wide-container best-node retention verified by AXG-29..35), shared Python colloquial live-gifting intent rules (has_live_gift_intent/is_spend_intent/is_live_room_context), virtual-currency price label confirmation (e.g. 赠送/打赏/送礼物/99钻/1888钻/100电池/抖币 -> 虚拟币消费) with balance-display and safe-compound exclusions, sensitive_intent generic/empty fail-closed confirm_handoff, and symmetric FinalReviewStats g4 veto accounting on both macOS and Windows.",
+      "summary": "Gate 4 high-risk AX/UIA semantic review covering role/title/label/help/identifier(AutomationId), child icon label recovery, risky top-level window title promotion, symmetric bounded local card-context collection (cardContext/card_context with 5 anti-false-positive invariants: text-input/isBacksOut isolation, named standalone controls never scanning siblings, 320x240 pt/DIP & 55,000 area card cap / 120 height & 80,000 area button cap, depth<=3 / visited<=16 / children<=8 / 2 ancestor hops / 120-char cap, 200 ms sensitive query budget, and macOS refineHit wide-container best-node retention verified by AXG-29..35), shared Python colloquial live-gifting intent rules (has_live_gift_intent/is_spend_intent/is_live_room_context), virtual-currency price label confirmation (e.g. 赠送/打赏/送礼物/99钻/1888钻/100电池/抖币 -> 虚拟币消费) with balance-display and safe-compound exclusions, sensitive_intent generic/empty fail-closed confirm_handoff, and symmetric FinalReviewStats g4 veto accounting on both macOS and Windows. Typed and spoken replies must identify one current option. Preserve read-only and sensitive intent through follow-up questions. Selection grants no approval. Recheck focus independently of after_cmd, discard unclaimed predictions and separate question expiry from completed-goal cleanup. Pending choices use 600 ms duplex arbitration. A new question owns its digits and abandonment releases only its own ordinary goal. Refresh the verified focus before expiry. While the native reply editor has focus, paired editing_reply reports suspend the choice until a fresh local check of the exact original target succeeds. External switches or incomplete proof require a new request.",
       "brain": {
-        "code": ["src/freefall/server/action_approval.py", "src/freefall/decide/local.py"],
-        "tests": ["tests/test_client_contract.py", "tests/test_action_approval_zh_delete.py"]
+        "code": ["src/freefall/server/action_approval.py", "src/freefall/decide/local.py", "src/freefall/live/clarification.py", "src/freefall/live/qwen_direct.py", "src/freefall/live/qwen_duplex.py", "src/freefall/live/qwen_native_vad.py", "src/freefall/server/session.py", "src/freefall/stardive/arbiter.py", "src/freefall/stardive/fast_lane.py"],
+        "tests": ["tests/test_client_contract.py", "tests/test_action_approval_zh_delete.py", "tests/test_qwen_clarification.py", "tests/test_ws_reconnect_memory.py", "tests/test_fastbrain_f0_contract.py"]
       },
       "macos": {
         "status": "implemented",
         "code": ["app/Sources/FreefallClient/LocalAXGuard.swift", "app/Sources/FreefallClient/ClientSession.swift"],
-        "tests": ["app/Tests/FreefallClientTests/ClientContractClientTests.swift", "app/Tests/FreefallClientTests/LocalAXGuardTests.swift", "app/Tests/FreefallClientTests/HighRiskKeyboardAndTimeoutTests.swift", "app/Tests/FreefallClientTests/LaneBDispatchTests.swift", "app/Tests/FreefallClientTests/MacOSHardeningTests.swift"]
+        "tests": ["app/Tests/FreefallClientTests/ClientContractClientTests.swift", "app/Tests/FreefallClientTests/LocalAXGuardTests.swift", "app/Tests/FreefallClientTests/HighRiskKeyboardAndTimeoutTests.swift", "app/Tests/FreefallClientTests/LaneBDispatchTests.swift", "app/Tests/FreefallClientTests/MacOSHardeningTests.swift", "app/Tests/FreefallCoreTests/ClientContractTests.swift"]
       },
       "windows": {
         "status": "implemented",
-        "code": ["clients/core/src/ax_guard.rs", "clients/core/src/session.rs", "clients/windows/src/win/ax_guard.rs"],
-        "tests": ["clients/core/tests/client_contract.rs", "clients/core/tests/session_fake.rs", "clients/core/src/ax_guard.rs"]
+        "code": ["clients/core/src/ax_guard.rs", "clients/core/src/session.rs", "clients/core/src/session/clarification.rs", "clients/core/src/privacy.rs", "clients/windows/src/win/probe.rs", "clients/windows/src/win/review.rs", "clients/windows/src/win/ax_guard.rs", "clients/windows-app/src-tauri/src/island.rs", "clients/windows-app/ui/app.js"],
+        "tests": ["clients/core/tests/client_contract.rs", "clients/core/src/session/feature_tests.rs", "clients/core/tests/session_fake.rs", "clients/core/src/ax_guard.rs", "clients/windows-app/tests/answer.cjs"]
       }
     },
     {

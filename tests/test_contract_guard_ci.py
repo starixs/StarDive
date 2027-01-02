@@ -171,6 +171,7 @@ def test_non_triggering_paths_pass_without_declarations(guard, tmp_path, files):
         "clients/protocol/src/lib.rs",
         "clients/core/src/disclosure.rs",
         "clients/windows/src/win/monitor.rs",
+        "clients/windows-app/src-tauri/src/island.rs",
         "clients/brain/gate/src/lib.rs",
         "clients/brain/lines/src/lib.rs",
     ],
@@ -325,7 +326,10 @@ def test_single_platform_change_with_parity_matrix_update_passes(guard, tmp_path
 def test_single_platform_change_with_valid_parity_declaration_passes(guard, tmp_path):
     res = guard.evaluate_guard(
         files=["clients/windows-app/src-tauri/src/island.rs"],
-        pr_body="- Parity-Impact: none — Pure Win32 HWND z-order helper refactor; UX unchanged.",
+        pr_body=(
+            "Contract-Impact: none — The local z-order refactor preserves editor focus and wire reports.\n"
+            "Parity-Impact: none — Win32 HWND helper refactor with unchanged behavior."
+        ),
         repo_root=tmp_path,
     )
     assert res.ok, res.errors

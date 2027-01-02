@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from freefall.audio.utterance import clean_transcript
+from freefall.live.clarification import matches_option
 from freefall.stardive.audio import is_filler_transcript
 from freefall.stardive.context import classify_utterance
 from freefall.stardive.eou import is_abort_phrase
@@ -62,23 +63,6 @@ _SLOTS = {
 }
 
 
-def _matches_option(words: str, options: Sequence[str]) -> bool:
-    for i, option in enumerate(options, 1):
-        if words in (option.strip().casefold(), str(i)):
-            return True
-        if i <= 4:
-            han = "一二三四"[i - 1]
-            ordinal = ("first", "second", "third", "fourth")[i - 1]
-            if re.fullmatch(rf"选?第?[{han}{i}]个?|(?:the )?{ordinal}(?: one)?", words):
-                return True
-    return False
-
-
-def matches_option(text: str, options: Sequence[str]) -> bool:
-    words = clean_transcript(text).casefold().replace("’", "'").strip(" ，。！？,.!?…")
-    return _matches_option(words, options)
-
-
 def _restricts_action(words: str) -> bool:
     # Planning treats both constraints and how-to questions as read-only.
     # Only constraints revoke permission for the step already in flight.
@@ -113,7 +97,7 @@ class BargeInArbiter:
             branch, reason = "abort", "stop"
         elif is_filler_transcript(words) or words in ("uh", "um", "hmm"):
             branch, reason = "absorb", "filler"
-        elif _matches_option(words, pending_ask_options):
+        elif matches_option(text, pending_ask_options):
             branch, reason = "steer", "option"
         elif is_busy and _FEEDBACK.fullmatch(words):
             branch, reason = "absorb", "feedback"

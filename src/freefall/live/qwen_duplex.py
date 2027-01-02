@@ -1328,7 +1328,11 @@ class QwenDuplex:
             )
             duration_s = c.eou.voiced_ms / 1000
             arbitrate = not self.speaker.too_short(*c.key) and (
-                c.busy or self.rebind or paused_resume_eligible or getattr(a.s, "awaiting_resume_reply", False)
+                c.busy
+                or self.rebind
+                or paused_resume_eligible
+                or a._clarification is not None
+                or getattr(a.s, "awaiting_resume_reply", False)
             )
             check_stop = self.speaker.can_fast_stop(*c.key, duration_s=duration_s)
             paused_flush = c.close_reason == "flush" and a._audio_paused
@@ -1491,7 +1495,9 @@ class QwenDuplex:
                 is_paused_resume = (a._checkpoint_paused or a._takeover_paused) and is_checkpoint_resume_phrase(
                     c.transcript or ""
                 )
-                if not is_paused_resume:
+                # The issuing question owns a choice. Do not turn its transcript
+                # into a task or a steering note before scope and expiry checks.
+                if not is_paused_resume and a._clarification is None:
                     a.context.record_user_intent(c.transcript, source="voice", force_steering=True, persist=False)
                     note = f"[语音纠正 frame_ts={self.frame_ts()}] {c.transcript}。核对最新画面，不重放已派发操作。"
             pcm = bytes(c.eou.pcm_buf)

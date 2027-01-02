@@ -1334,6 +1334,44 @@ fn pending_tracker_enforces_bidirectional_discipline() {
 }
 
 #[test]
+fn clarification_questions_match_typed_and_spoken_wire_without_approval() {
+    use freefall_client_core::protocol::BrainEvent;
+
+    let fixture: Value = load_contract_json("clarification_cases.json");
+    for (group, options) in [
+        ("questions", Some(vec!["1".to_string(), "2".to_string()])),
+        ("followups", None),
+    ] {
+        let events = fixture[group].as_array().unwrap();
+        assert_eq!(events.len(), 2);
+        let BrainEvent::Say(typed) = BrainEvent::parse(&events[0].to_string()).unwrap() else {
+            panic!("missing typed question");
+        };
+        let BrainEvent::LiveTranscript(spoken) = BrainEvent::parse(&events[1].to_string()).unwrap() else {
+            panic!("missing spoken question");
+        };
+        assert_eq!(typed.kind.as_deref(), Some("question"));
+        assert_eq!(spoken.kind, typed.kind);
+        assert_eq!(spoken.text, typed.text);
+        assert_eq!(spoken.role, brain::Speaker::Agent);
+        assert_eq!(spoken.is_final, Some(true));
+        assert!(spoken.confirm_id.is_none());
+        assert_eq!(typed.options, options);
+        assert_eq!(spoken.options, options);
+    }
+    let state = |key: &str| serde_json::from_value::<brain::ClientState>(fixture["states"][key].clone()).unwrap();
+    let original = state("original");
+    assert_eq!(original.frontmost_bundle, state("missing").frontmost_bundle);
+    assert!(state("missing").ax_focus.is_none());
+    assert_ne!(original.frontmost_bundle, state("overlay").frontmost_bundle);
+    assert_eq!(state("overlay").editing_reply, None);
+    assert_eq!(state("editing").editing_reply, Some(true));
+    assert_eq!(state("restored").editing_reply, Some(false));
+    assert_eq!(original.ax_focus, state("restored").ax_focus);
+    assert_ne!(original.ax_focus, state("other_field").ax_focus);
+}
+
+#[test]
 fn takeover_questions_decode_without_approval_or_options() {
     use freefall_client_core::protocol::BrainEvent;
 

@@ -4063,6 +4063,7 @@ function island(){
     }
     function receive({payload:m}){
       if(!current()||m.stream!==id)return;
+      const task=call.taskId, running=Boolean(call.working||call.planning);
       try{
       if(m.kind==="route"){
         gateway=m.hosted!==true;
@@ -4231,6 +4232,11 @@ function island(){
         cursor=Math.max(cursor,ctx.currentTime+.025);s.start(cursor);cursor+=buffer.duration;
       }
       }finally{
+        // A running task can receive a typed correction. Invalidate only submissions
+        // that straddle a task boundary or another utterance during native handback.
+        if(call.taskId!==task||Boolean(call.working||call.planning)!==running||
+           m.kind==="user_turn"||m.kind==="interrupted"||!call.connected||
+           (m.kind==="transcript"&&m.role==="user"&&m.final&&!m.after_reply))replySubmission++;
         syncTaskTokenLimitBusy();
       }
     }
@@ -4314,7 +4320,9 @@ function island(){
       try{localStorage.setItem(TASK_TOKEN_LIMIT_BUSY_KEY,"0");}catch{}
     }
   });
+  let replySubmission=0;
   function edit(open,{forConfirm=false}={}){
+    if(open)replySubmission++;
     if(open&&!cornerEnabled)clearChoices();
     if(open&&(forConfirm||activeConfirmId)){
       if(!confirmInputMode){
@@ -4341,10 +4349,11 @@ function island(){
     }
     live?.rescheduleIdlePause?.();
     view?.render();
-    Promise.resolve(invoke("island_focus",{focusable:Boolean(open)}))
-      .then(()=>{if(open&&editing)input.focus?.();})
-      .catch(()=>{});
+    const focusChange=Promise.resolve(invoke("island_focus",{focusable:Boolean(open)}))
+      .then(()=>{if(open&&editing)input.focus?.();return true;})
+      .catch(()=>false);
     if(open)input.focus?.();
+    return focusChange;
   }
   function isTaskTokenLimitBusy(){
     return Boolean(
@@ -4540,9 +4549,20 @@ function island(){
         input.reportValidity();
         return;
       }
-      const call=live;
+      const call=live, turn=generation, revision=answerRevision, choice=choiceHandler, submission=++replySubmission;
+      // Native focus handback must finish before the session checks the original target.
+      const handedBack=await edit(false);
+      if(call!==live||!call.connected||call.closing||choice!==choiceHandler||editing||activeConfirmId||
+         generation!==turn||answerRevision!==revision||replySubmission!==submission||input.value.trim()!==text)return;
+      if(!handedBack){
+        edit(true);
+        const message="请切回原窗口后重新发送。";
+        input.setCustomValidity?.(globalThis.StarDiveI18n?.t?.(message,"Return to the original window and send again.",p.uiLanguage)??message);
+        input.reportValidity?.();
+        return;
+      }
       call.lastAnswer="";call.lastQuestion=false;call.replyRevision=0;call.replyDone=false;
-      clearOutput();clearChoices();edit(false);
+      clearOutput();clearChoices();
       try{
         await invoke("live_text",{stream:call.id,text});
         if(call===live&&input.value.trim()===text)input.value="";
@@ -4586,7 +4606,10 @@ function island(){
     }
     if(m.event==="step"){
       clearChoices();
-      if(live?.connected)live.working=true;
+      if(live?.connected){
+        if(!live.working&&!live.planning)replySubmission++;
+        live.working=true;
+      }
       syncTaskTokenLimitBusy();
       // Per #819 parity: never display in-flight failed single steps on the pill while the task continues.
       const rawStepText=String(m.text||"");
@@ -4673,6 +4696,7 @@ function island(){
     else await startSingleVoice();
   });
   listen("task-stop",()=>{
+    replySubmission++;
     if(live?.connected){
       live.working=false;
       live.planning=false;
@@ -4778,7 +4802,7 @@ function island(){
   input.addEventListener?.("input",()=>input.setCustomValidity(""));
   if(!view)$("more").onclick=()=>panel("settings");
   $("keyboard").onclick=e=>input.hidden?openInput():view?edit(false):send(e);
-  input.onkeydown=e=>{if(e.isComposing)return;if(e.key==="Enter")send(e);if(e.key==="Escape"){e.stopPropagation?.();edit(false);}};
+  input.onkeydown=e=>{if(e.isComposing)return;if(e.key==="Enter")return send(e);if(e.key==="Escape"){e.stopPropagation?.();edit(false);}};
   $("mic").innerHTML=svg("M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0zM5 11a7 7 0 0 0 14 0M12 18v4m-4 0h8");
   async function startSingleVoice(){
     clearOutput();edit(false);const gen=++generation, recordingPrefs=prefs();let stream,signal,timer;

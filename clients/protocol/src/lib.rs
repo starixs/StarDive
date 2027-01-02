@@ -308,6 +308,8 @@ pub struct ClientState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pointer: Option<Point>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editing_reply: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ax_focus: Option<AxFocus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frames_held: Option<String>,

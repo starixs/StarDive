@@ -361,6 +361,7 @@
         "frontmost_bundle": {"type": ["string", "null"], "maxLength": 255, "description": "Identifier of the active app on the shared display while key lines route to that app (macOS bundle ID on macOS; executable name or UWP AUMID on Windows). Absent when unknown or on an unshared display."},
         "pointer": {"type": ["object", "null"], "required": ["x", "y"], "additionalProperties": false,
                     "properties": {"x": {"type": "number"}, "y": {"type": "number"}}},
+        "editing_reply": {"type": "boolean", "description": "Only while a displayed clarification owns a verified named focus. True suspends that binding during local reply editing and reports the real foreground without ax_focus. False ends that pause only after fresh verification of the original window, process and field. Omit on uncertainty. Never grants approval."},
         "ax_focus": {"type": ["object", "null"], "required": ["role", "title"], "additionalProperties": false,
                      "description": "The focused element of the frontmost app on the shared display: what Space or Return would press. title is its name (title, description, placeholder, help, else its nearest named ancestor); context is the title and text of the dialog around it. Never a value.",
                      "properties": {"role": {"type": "string"}, "title": {"type": "string"}, "context": {"type": "string"}, "after_cmd": {"type": "string", "description": "cmd_id of the last command the client had run when it read this focus; the brain ignores a focus read that a later focus-moving command may have made stale."}}},
@@ -368,7 +369,8 @@
         "frames_held_since": {"type": "number", "description": "Session clock time the hold began."}
       },
       "examples": [{"held": [], "frontmost_app": null, "pointer": {"x": 600, "y": 400}},
-                   {"held": [], "frontmost_app": null}]
+                   {"held": [], "frontmost_app": null},
+                   {"held": [], "frontmost_bundle": "editor.exe", "editing_reply": true}]
     },
     "FrameMeta": {
       "x-events": ["media.frame.meta"], "x-direction": "client-to-brain", "x-swift": "FrameMeta",

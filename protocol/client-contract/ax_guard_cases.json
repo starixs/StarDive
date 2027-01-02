@@ -284,6 +284,33 @@
       "snapshot": { "role": "AXButton", "title": "编辑" },
       "for_return_submit": false,
       "expect_risk": false
+    },
+    {
+      "id": "AXG-36/clarified-deletion-unavailable",
+      "rule": "R-G4-11",
+      "kind": "outcome",
+      "clarification": { "request": "帮我删掉旧草稿", "ask": "ask 哪个项目？ | 甲组 | 乙组", "choice": "甲组" },
+      "outcome": "unavailable",
+      "sensitive_intent": true,
+      "expect_review": true
+    },
+    {
+      "id": "AXG-37/clarified-navigation-unavailable",
+      "rule": "R-G4-11",
+      "kind": "outcome",
+      "clarification": { "request": "帮我查看草稿列表", "ask": "ask 哪个项目？ | 甲组 | 乙组", "choice": "甲组" },
+      "outcome": "unavailable",
+      "sensitive_intent": false,
+      "expect_review": false
+    },
+    {
+      "id": "AXG-38/spoken-gift-target-still-needs-review",
+      "rule": "R-G4-11",
+      "kind": "outcome",
+      "clarification": { "request": "帮我打赏一份礼物", "ask": "ask 打赏给哪组？ | 甲组 | 乙组", "choice": "就甲组吧" },
+      "outcome": "unavailable",
+      "sensitive_intent": true,
+      "expect_review": true
     }
   ]
 }

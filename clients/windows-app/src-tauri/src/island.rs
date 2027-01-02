@@ -594,6 +594,7 @@ unsafe extern "system" fn island_drag_subclass_proc(
     _ref_data: usize,
 ) -> LRESULT {
     if msg == WM_NCDESTROY {
+        freefall_windows::win::probe::set_reply_editor(None);
         set_island_dragging_state(false);
         // SAFETY: detaches our own subclass on island window teardown.
         unsafe {
@@ -714,6 +715,7 @@ pub(crate) fn show_no_activate(window: &WebviewWindow) -> Result<(), String> {
 
 pub(crate) fn hide_no_activate(window: &WebviewWindow) {
     if window.label() == "island" {
+        freefall_windows::win::probe::set_reply_editor(None);
         ISLAND_TYPING_ACTIVE.store(false, Ordering::Release);
         set_island_dragging_state(false);
         ISLAND_HIT_GEN.fetch_add(1, Ordering::AcqRel);
@@ -745,6 +747,7 @@ pub(crate) fn island_focus(
     if focusable {
         set_island_dragging_state(false);
         tracker.observe_foreground();
+        freefall_windows::win::probe::set_reply_editor(window.hwnd().ok().map(|raw| HWND(raw.0 as _)));
         set_no_activate(&window, false);
         if let Ok(raw) = window.hwnd() {
             // SAFETY: explicitly focus our own island HWND when user opens text input.
@@ -756,12 +759,19 @@ pub(crate) fn island_focus(
         }
     } else {
         set_no_activate(&window, true);
-        if let Ok(raw) = window.hwnd() {
+        let handed_back = window.hwnd().is_ok_and(|raw| {
             let hwnd = HWND(raw.0 as _);
             // Only hand back focus if the island itself still owns foreground.
             if unsafe { GetForegroundWindow() } == hwnd {
                 tracker.restore_external_focus(None);
             }
+            let front = unsafe { GetForegroundWindow() };
+            let pid = window_pid(front);
+            !front.is_invalid() && pid != 0 && pid != std::process::id()
+        });
+        freefall_windows::win::probe::set_reply_editor(None);
+        if !handed_back {
+            return Err("Could not restore foreground focus");
         }
     }
     Ok(())

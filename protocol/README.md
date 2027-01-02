@@ -117,6 +117,12 @@ releases held input. An unrelated stop must discard any new recording too.
   text fields and everything under them are never read or listed. Off-display
   app names never go to the brain (`client.state.frontmost_app` is null when
   the frontmost window is on an unshared display).
+- A local editor can temporarily take focus while a clarification is pending.
+  Report the real foreground with `client.state.editing_reply` set to true and
+  omit `ax_focus`. On a verified return to the same process, windows and field,
+  report false with the freshly read focus before sending the answer. Omit the
+  flag on uncertainty. Unpaired reports never restore the question. A selection
+  identifies a target and still requires any separate confirmation.
 - Esc twice stops everything (`computer.input.nack` with scope `escape`). A client
   that draws clears its drawings on one Esc and says so (`draw.event` cleared).
 - Drawings never post input and are never drawn over a password field.
