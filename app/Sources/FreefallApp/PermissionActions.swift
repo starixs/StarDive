@@ -9,9 +9,47 @@ import FreefallCore
 /// resets stale TCC entries for StarDive alone, and reveals the active bundle in Finder when needed.
 enum PermissionActions {
     private static let workQueue = DispatchQueue(label: "com.starixs.StarDive.permission-recovery", qos: .userInitiated)
-    // Opening the pane again must not start a second authorization request.
-    // Only a successful, explicit reset can request the same service again.
-    @MainActor private static var prompted: Set<PermissionKind> = []
+    @MainActor private static var prompts = PromptHistory()
+
+    /// Process-local requests, never evidence that a permission was granted.
+    struct PromptHistory {
+        enum ControlRequest { case ax, postEvent }
+        private var requestedAX = false
+        private var requestedPostEvent = false
+        private var requestedScreen = false
+
+        // Both control requests open the same pane. Wait for AX trust before
+        // checking event access on a subsequent user action.
+        mutating func nextControl(axTrusted: Bool, canPost: @autoclosure () -> Bool) -> ControlRequest? {
+            if !axTrusted {
+                guard !requestedAX else { return nil }
+                requestedAX = true
+                return .ax
+            }
+            guard !requestedPostEvent, !canPost() else { return nil }
+            requestedPostEvent = true
+            return .postEvent
+        }
+
+        mutating func takeScreenRequest(ifNeeded needed: @autoclosure () -> Bool) -> Bool {
+            guard !requestedScreen, needed() else { return false }
+            requestedScreen = true
+            return true
+        }
+
+        mutating func finishReset(_ kind: PermissionKind, outcome: PermissionRecovery.ResetOutcome) {
+            guard case .succeeded = outcome else { return }
+            switch kind {
+            case .accessibility:
+                requestedAX = false
+                requestedPostEvent = false
+            case .screenRecording:
+                requestedScreen = false
+            case .microphone:
+                break
+            }
+        }
+    }
 
     /// Registers the running `.app` with LaunchServices so macOS and `tccutil` recognize this path.
     static func registerCurrentBundle() {
@@ -21,7 +59,7 @@ enum PermissionActions {
     }
 
     @MainActor
-    static func openSettings(for pane: String, forcePrompt: Bool = false, lastScreenFrame: Date? = nil,
+    static func openSettings(for pane: String, lastScreenFrame: Date? = nil,
                              requestScreenRecording: Bool = false) {
         registerCurrentBundle()
         switch PermissionKind(settingsPane: pane) {
@@ -31,23 +69,19 @@ enum PermissionActions {
                 return
             }
         case .screenRecording:
-            // Only an explicit, successful reset may clear the one-shot prompt guard
-            // so macOS registers the current bundle again in Screen Recording.
-            if forcePrompt {
-                prompted.remove(.screenRecording)
-            }
-            // Recovery is navigation only. A refused or stale entry must
-            // never bring back the same modal on top of System Settings.
-            if (requestScreenRecording || forcePrompt),
-               PermissionsModel.shouldRequestScreenRecording(preflight: CGPreflightScreenCaptureAccess(), lastFrame: lastScreenFrame),
-               prompted.insert(.screenRecording).inserted {
+            if requestScreenRecording, prompts.takeScreenRequest(ifNeeded: PermissionsModel.shouldRequestScreenRecording(
+                preflight: CGPreflightScreenCaptureAccess(), lastFrame: lastScreenFrame
+            )) {
                 _ = CGRequestScreenCaptureAccess()
             }
         case .accessibility:
-            if !AXPermission.trusted, prompted.insert(.accessibility).inserted || forcePrompt {
+            switch prompts.nextControl(axTrusted: AXPermission.trusted, canPost: CGEventPoster.canPost) {
+            case .ax:
                 _ = AXPermission.check(prompt: true)
-            } else if !CGEventPoster.canPost, prompted.insert(.accessibility).inserted || forcePrompt {
+            case .postEvent:
                 _ = CGRequestPostEventAccess()
+            case nil:
+                break
             }
         case nil:
             break
@@ -55,7 +89,9 @@ enum PermissionActions {
         openSystemSettingsPane(pane)
     }
 
-    private static func openSystemSettingsPane(_ pane: String) {
+    /// Navigation only. Never request access while restoring a drag target.
+    @MainActor
+    static func openSystemSettingsPane(_ pane: String) {
         let urls = PermissionRecovery.settingsURLs(for: pane)
         openFirstReachableURL(urls, index: 0)
     }
@@ -118,7 +154,11 @@ enum PermissionActions {
                     outcome = .failed(admin.stderr.isEmpty ? result.stderr : admin.stderr)
                 }
             }
-            Task { @MainActor in completion(outcome) }
+            Task { @MainActor in
+                // The caller may find access already granted and skip reopening.
+                prompts.finishReset(kind, outcome: outcome)
+                completion(outcome)
+            }
         }
     }
 

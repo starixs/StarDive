@@ -250,9 +250,8 @@ final class PermissionGuideController {
     }
 
     private func ensureSettingsVisibleDuringDrag() {
-        guard let state, let model else { return }
-        guard Self.systemSettingsFrame() == nil else { return }
-        openSettingsPane(for: model.guide.active, state: state)
+        guard state != nil, let model, Self.systemSettingsFrame() == nil else { return }
+        PermissionActions.openSystemSettingsPane(model.guide.active.settingsPane)
     }
 
     private func handleDragEnded(droppedOutside: Bool) {

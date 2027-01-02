@@ -102,7 +102,7 @@ extension AppState {
         _ kind: PermissionKind,
         reset: (PermissionKind, @escaping @MainActor (PermissionRecovery.ResetOutcome) -> Void) -> Void = PermissionActions.resetPermission,
         reopen: @escaping @MainActor (PermissionKind, Date?) -> Void = { kind, frame in
-            PermissionActions.openSettings(for: kind.settingsPane, forcePrompt: true, lastScreenFrame: frame,
+            PermissionActions.openSettings(for: kind.settingsPane, lastScreenFrame: frame,
                                            requestScreenRecording: kind == .screenRecording)
         }
     ) {

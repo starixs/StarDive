@@ -7,6 +7,57 @@ import Testing
 
 @MainActor
 @Suite struct PermissionRecoveryAppTests {
+    @Test func askingForAXDoesNotConsumeTheFirstPostEventRequest() {
+        var prompts = PermissionActions.PromptHistory()
+        var postChecks = 0
+        func canPost() -> Bool {
+            postChecks += 1
+            return false
+        }
+
+        #expect(prompts.nextControl(axTrusted: false, canPost: canPost()) == .ax)
+        #expect(prompts.nextControl(axTrusted: false, canPost: canPost()) == nil)
+        #expect(postChecks == 0)
+        #expect(prompts.nextControl(axTrusted: true, canPost: canPost()) == .postEvent)
+        #expect(prompts.nextControl(axTrusted: true, canPost: canPost()) == nil)
+        #expect(postChecks == 1)
+    }
+
+    @Test func anAlreadyGrantedCapabilityDoesNotConsumeItsPrompt() {
+        var prompts = PermissionActions.PromptHistory()
+        #expect(prompts.nextControl(axTrusted: true, canPost: true) == nil)
+        #expect(prompts.nextControl(axTrusted: true, canPost: false) == .postEvent)
+        #expect(prompts.nextControl(axTrusted: false, canPost: true) == .ax)
+        #expect(prompts.takeScreenRequest(ifNeeded: false) == false)
+        #expect(prompts.takeScreenRequest(ifNeeded: true) == true)
+        #expect(prompts.takeScreenRequest(ifNeeded: true) == false)
+    }
+
+    @Test func onlyASuccessfulResetRearmsTheCorrespondingRequests() {
+        var prompts = PermissionActions.PromptHistory()
+        #expect(prompts.nextControl(axTrusted: false, canPost: false) == .ax)
+        #expect(prompts.nextControl(axTrusted: true, canPost: false) == .postEvent)
+        #expect(prompts.takeScreenRequest(ifNeeded: true) == true)
+        for outcome in [PermissionRecovery.ResetOutcome.cancelled, .invalidBundleID, .failed("test")] {
+            prompts.finishReset(.accessibility, outcome: outcome)
+            prompts.finishReset(.screenRecording, outcome: outcome)
+            #expect(prompts.nextControl(axTrusted: false, canPost: false) == nil)
+            #expect(prompts.nextControl(axTrusted: true, canPost: false) == nil)
+            #expect(prompts.takeScreenRequest(ifNeeded: true) == false)
+        }
+
+        prompts.finishReset(.screenRecording, outcome: .succeeded(usedAdminPrompt: false))
+        #expect(prompts.takeScreenRequest(ifNeeded: true) == true)
+        #expect(prompts.nextControl(axTrusted: false, canPost: false) == nil)
+        #expect(prompts.nextControl(axTrusted: true, canPost: false) == nil)
+
+        prompts.finishReset(.accessibility, outcome: .succeeded(usedAdminPrompt: true))
+        #expect(prompts.takeScreenRequest(ifNeeded: true) == false)
+        #expect(prompts.nextControl(axTrusted: true, canPost: true) == nil)
+        #expect(prompts.nextControl(axTrusted: false, canPost: false) == .ax)
+        #expect(prompts.nextControl(axTrusted: true, canPost: false) == .postEvent)
+    }
+
     @Test func upgradedInstallWithBothGrantsMissingOffersCleanTriggerAndRepairSheetControls() {
         _ = NSApplication.shared
         let state = onboardingState()
