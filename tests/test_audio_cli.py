@@ -360,7 +360,18 @@ def test_hosted_openai_stt_still_needs_a_key(monkeypatch):
         _stt_capture(monkeypatch, "openai:gpt-4o-mini-transcribe")
 
 
-def test_deepseek_stt_mocked(monkeypatch):
+@pytest.mark.parametrize(
+    ("base", "endpoint"),
+    [
+        (None, "https://api.deepseek.com/v1/tools/asr"),
+        ("https://speech.invalid/v1", "https://speech.invalid/v1/tools/asr"),
+        ("https://speech.invalid:9443/team/v1/", "https://speech.invalid:9443/team/v1/tools/asr"),
+        ("https://speech.invalid/team/", "https://speech.invalid/team/v1/tools/asr"),
+        ("https://speech.invalid/team/v10", "https://speech.invalid/team/v10/v1/tools/asr"),
+        ("https://v1", "https://v1/v1/tools/asr"),
+    ],
+)
+def test_deepseek_stt_mocked(monkeypatch, base, endpoint):
     from unittest.mock import patch
 
     import httpx
@@ -370,6 +381,8 @@ def test_deepseek_stt_mocked(monkeypatch):
     from freefall.config import Config
 
     monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    monkeypatch.delenv("FREEFALL_DEEPSEEK_BASE_URL", raising=False)
+    monkeypatch.delenv("FREEFALL_EXIT_WITH_APP", raising=False)
     seen = []
 
     def handler(req: httpx.Request) -> httpx.Response:
@@ -381,14 +394,17 @@ def test_deepseek_stt_mocked(monkeypatch):
     async def run():
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
             with patch.object(stt_mod, "client", return_value=c):
-                rec = stt_mod.make_stt("deepseek:asr", Config())
+                cfg = Config()
+                if base is not None:
+                    cfg.base_urls["deepseek"] = base
+                rec = stt_mod.make_stt("deepseek:asr", cfg)
                 text = await rec.transcribe(tone(0.1), RATE)
                 with pytest.raises(RuntimeError, match="429: slow down"):
                     await rec.transcribe(tone(0.1), RATE)
                 return text
 
     assert asyncio.run(run()) == "ouvre les réglages"
-    assert str(seen[0].url) == "https://api.deepseek.com/v1/tools/asr"
+    assert [str(req.url) for req in seen] == [endpoint, endpoint]
     assert seen[0].headers["authorization"] == "Bearer test-key"
     assert b'name="file"' in seen[0].content and b"RIFF" in seen[0].content
 

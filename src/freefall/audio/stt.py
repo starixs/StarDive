@@ -30,6 +30,7 @@ import re
 import time
 import wave
 from typing import Protocol
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -377,9 +378,15 @@ class DeepSeekTranscription:
         # error after leaving the Mac. (Push to talk can run past 2 minutes.)
         if (seconds := pcm_seconds(pcm, rate)) > self.MAX_SECONDS:
             raise AudioTooLong("DeepSeek", seconds, self.MAX_SECONDS)
+        # A custom gateway may already include the version in its API base.
+        endpoint = f"{self.base_url}/v1/tools/asr"
+        if "?" not in self.base_url and "#" not in self.base_url:
+            base = self.base_url.rstrip("/")
+            if urlsplit(base).path.endswith("/v1"):
+                endpoint = f"{base}/tools/asr"
         t0 = time.perf_counter()
         resp = await client(self.base_url).post(
-            f"{self.base_url}/v1/tools/asr",
+            endpoint,
             headers={"authorization": f"Bearer {self._key}"},
             files={"file": ("audio.wav", pcm_to_wav(pcm, rate), "audio/wav")},
             timeout=httpx.Timeout(30.0),
