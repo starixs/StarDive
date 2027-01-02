@@ -299,9 +299,9 @@ _CLARIFY = re.compile(
 )
 
 
-def _choice_tokens(text: str) -> set[str]:
+def _choice_tokens(normalized: str) -> set[str]:
     out: set[str] = set()
-    for run in _CHOICE_TOKEN.findall(normalize(text)):
+    for run in _CHOICE_TOKEN.findall(normalized):
         if len(run) > 1 and _CJK_CHARS.match(run[0]):
             out.update(run[i : i + 2] for i in range(len(run) - 1))
         else:
@@ -313,16 +313,28 @@ def _choice_tokens(text: str) -> set[str]:
 # can sit right against other Han characters ("点击保存", "项目2按钮").
 # Only non-CJK word characters end a label: an ASCII word embedded in a
 # longer token ("Save" in "SaveAs", "项目2" in "项目20") still does not match.
-_NON_CJK_WORD = rf"[^\W{_CJK}]"
+_NON_CJK_WORDS = re.compile(rf"[^\W{_CJK}]+")
 
 
 def _whole_label(text: str, label: str) -> bool:
-    """`label` appears in `text` as a whole name after `normalize`: a CJK
-    bigram can also match inside a longer phrase, an exact label cannot."""
-    label = normalize(label).strip()
+    """Check a whole visible name. Both arguments have already been normalized."""
+    label = label.strip()
     if not label:
         return False
-    return re.search(rf"(?<!{_NON_CJK_WORD}){re.escape(label)}(?!{_NON_CJK_WORD})", normalize(text)) is not None
+
+    # Look for literal names, reusing one boundary check across all controls.
+    start = text.find(label)
+    while start >= 0:
+        # No occurrence inside this word or immediately after it can start a label.
+        if start and (word := _NON_CJK_WORDS.match(text, start - 1)):
+            start = text.find(label, word.end() + 1)
+            continue
+        end = start + len(label)
+        if not _NON_CJK_WORDS.match(text, end, end + 1):
+            return True
+        # The next valid occurrence can overlap this one.
+        start = text.find(label, start + 1)
+    return False
 
 
 # AXElement.label() names an option as "<role> <repr(name)>", e.g.
@@ -368,7 +380,8 @@ class LocalDecider:
                     a.probability = 0.5
             elif q.kind == "choice":
                 opts = q.options or []
-                words = _choice_tokens(text)
+                request = normalize(text)
+                words = _choice_tokens(request)
                 # Score only the visible name: the list number, the role and
                 # an element's current value are not the action the user named.
                 # A value such as "发送" inside a Save field must not make
@@ -376,12 +389,13 @@ class LocalDecider:
                 names = [_choice_name(o) for o in opts]
                 scores = []
                 for name in names:
-                    overlap = len(words & _choice_tokens(name))
+                    label = normalize(name)
+                    overlap = len(words & _choice_tokens(label))
                     # A whole-label match outweighs any partial bigram overlap:
                     # with ["项目记录2", "项目2"] the text "项目2" must not tie.
                     # It also counts without a shared token: a single-character
                     # CJK label ("是", "否") has no bigram to appear in "点击是".
-                    bonus = len(words) if _whole_label(text, name) else 0
+                    bonus = len(words) if _whole_label(request, label) else 0
                     scores.append(overlap + bonus + 0.01)
                 top = max(scores, default=0.0)
                 # Equally strong candidates are ambiguous: ask instead of

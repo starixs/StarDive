@@ -178,6 +178,47 @@ def test_cjk_request_keeps_the_whole_label_against_a_shared_bigram(text, options
     assert a.probabilities[expected] > a.probabilities[other]
 
 
+def test_choice_does_not_build_a_regex_per_visible_name():
+    from unittest.mock import patch
+
+    from freefall.decide import local
+
+    options = [f"{i}. AXButton 'Setting {i}'" for i in range(1, 41)]
+    options += ["41. AXButton 'Ｓｔｒａßｅ＋'", "none of these"]
+    q = Question("target", "choice", "Which?", options=options)
+    # Count dynamic patterns so this check does not depend on timing or a warm cache.
+    with patch.object(local, "re", wraps=local.re) as patterns:
+        (answer,) = decide(q, text="select STRASSE+")
+    assert answer.choice == options[-2]
+    patterns.search.assert_not_called()
+    patterns.compile.assert_not_called()
+
+
+def test_choice_normalizes_the_request_and_visible_names_once():
+    # Removing the invisible separator leaves a combining accent. A second
+    # normalization would compose it and could change a match into a tie.
+    name = "e\u200b\u0301"
+    question = Question("target", "choice", "Which?", options=[name, "é", "none of these"])
+    (answer,) = decide(question, text=name)
+    assert answer.choice == name
+    assert answer.probabilities[name] > answer.probabilities["é"]
+
+
+@pytest.mark.parametrize(
+    "text, target, other",
+    [
+        ("SaveAs Save", "Save", "SaveAs copy"),
+        ("mySave Save", "Save", "mySave now"),
+        ("Save2Save Save", "Save", "Save2Save copy"),
+        ("3项目项目项目", "项目项目", "项目项目说明"),
+    ],
+)
+def test_choice_can_match_after_an_embedded_occurrence(text, target, other):
+    q = Question("target", "choice", "Which?", options=[other, target, "none of these"])
+    (answer,) = decide(q, text=text)
+    assert answer.choice == target
+
+
 def test_a_label_inside_a_longer_number_is_not_a_whole_label():
     q = Question("target", "choice", "Which?", options=["项目2", "项目20"])
     (a,) = decide(q, text="打开项目20")
