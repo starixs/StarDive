@@ -28,7 +28,6 @@ body:
         - 全部平台 / All platforms
         - macOS
         - Windows
-        - Linux
     validations:
       required: true
 

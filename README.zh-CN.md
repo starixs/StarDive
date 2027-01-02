@@ -76,7 +76,7 @@
 | **前台可控 &amp; 后台静默双模式** | **前台（默认）** 移动鼠标随时接管 + **原生 macOS AX &amp; Windows UIA 后台**不抢鼠标 | 仅前台接管键鼠 | macOS AX（Windows 预览） |
 | **随行灵动岛 &amp; A2UI 微界面** | **Agent Island** + 原生 **A2UI 小组件**（60fps 倒计时、待办、信息卡） | 浮层提示 | 菜单栏弹框 |
 | **端侧低延迟快脑感知** | **Swift Metal 32×32**（Mac）+ **D3D11 30fps**（Win）+ 1ms 流式 DSL | 云端主导 | ScreenCaptureKit |
-| **跨平台原生桌面客户端** | **macOS 14+（Swift 6）** + **Windows 10/11（Rust + Tauri 2）** + Linux CLI | 仅 macOS（闭源测试） | macOS（Win/Linux 预览） |
+| **跨平台原生桌面客户端** | **macOS 14+（Swift 6）** + **Windows 10/11（Rust + Tauri 2）** | 仅 macOS（闭源测试） | macOS（Windows 预览） |
 | **多模型、本机语音与中英双语** | **中英双语**；自有 Key、**Ollama / vLLM**、Codex CLI、本机 **Qwen3-ASR / SenseVoice / Whisper** | 单一闭源云端模型 | 国际 API + Ollama |
 | **外部 Coding Agent 接入（MCP）** | **11 个 stdio MCP 工具**，直连 Claude Code / Cursor / Codex + 单屏严格隔离 | 无 | MCP 工具 |
 
@@ -188,7 +188,7 @@ StarDive 提供两种执行模式，默认 **前台（Drive）** 模式直接操
 
 ## 系统架构
 
-围绕实时流式桌面交互范式并基于 **Freefall** 公开核心持续演进，StarDive 将端侧低延迟感知、全双工语音仲裁与客户端五道 FinalReviewGate 终审解耦到 macOS、Windows 与 Linux 原生执行层：
+围绕实时流式桌面交互范式并基于 **Freefall** 公开核心持续演进，StarDive 将端侧低延迟感知、全双工语音仲裁与客户端五道 FinalReviewGate 终审解耦到 macOS 与 Windows 原生执行层：
 
 <p align="center">
   <img src="assets/readme/architecture-zh.png" width="100%" alt="StarDive 系统架构图" />

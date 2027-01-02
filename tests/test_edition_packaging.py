@@ -36,7 +36,6 @@ def test_release_paths_always_select_official_even_when_unsigned():
     assert bundle.index('StarDiveEdition -string "$EDITION"') < bundle.index("sign --force --options runtime")
     for path in (
         "scripts/dmg_brain.py",
-        "clients/linux/packaging/build-appimage.sh",
         "clients/windows/packaging/build-msi.ps1",
         "clients/windows-app/build.ps1",
     ):

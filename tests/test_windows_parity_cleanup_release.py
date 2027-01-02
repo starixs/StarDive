@@ -103,6 +103,5 @@ def test_release_pipeline_builds_windows_and_macos_together_for_new_versions():
     assert "windows-desktop:" in wf
     assert "if: needs.version.outputs.mode == 'full'" in wf
     assert (
-        "needs: [version, dmg, appimage, msi, windows-desktop, hotfix, benchmark-acceptance, publish-hotfix, publish-oss]"
-        in wf
+        "needs: [version, dmg, msi, windows-desktop, hotfix, benchmark-acceptance, publish-hotfix, publish-oss]" in wf
     )
