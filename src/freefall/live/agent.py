@@ -831,6 +831,8 @@ class LiveAgent:
                         await s.stop(notify=False)
                     await asyncio.gather(*pending, return_exceptions=True)
         elif ev.kind == "turn_complete":
+            if ev.replace and not self.heard_stop:
+                self.agent_text = ev.text[-TRANSCRIPT_CHARS:]
             if self.agent_text.strip():
                 self.trace.append({"t": round(s.clock.now(), 3), "agent": self.agent_text[-200:]})
                 await s.emit("live.transcript", role="agent", text=self.agent_text, final=True)

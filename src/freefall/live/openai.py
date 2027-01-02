@@ -50,6 +50,86 @@ def usage_from(u: dict[str, Any]) -> Usage:
     return out
 
 
+# Adapted from codingfeng-fufu, Freefall PR 3473 (48b3cd71c993, MIT).
+def _final_caption(response: dict, ref: tuple[str, int, int] | None, *, audio: bool) -> str:
+    """Read only the completed assistant part that supplied this caption."""
+    items = response.get("output")
+    if response.get("status") != "completed" or not isinstance(items, list):
+        return ""
+    kind, field = ("output_audio", "transcript") if audio else ("output_text", "text")
+    candidate = None
+    for index, message in enumerate(items):
+        if not isinstance(message, dict) or message.get("type") != "message":
+            continue
+        if message.get("role") != "assistant" or message.get("status") != "completed":
+            continue
+        parts = message.get("content")
+        if not isinstance(parts, list):
+            continue
+        for slot, part in enumerate(parts):
+            if ref is not None and (message.get("id"), index, slot) != ref:
+                continue
+            if not isinstance(part, dict) or part.get("type") != kind:
+                continue
+            text = part.get(field)
+            if candidate is not None or not isinstance(text, str) or not text.strip():
+                return ""
+            candidate = text
+    return candidate or ""
+
+
+class _CaptionOrder:
+    """Only the newest reply owns the preview. Never guess across an overlap."""
+
+    def __init__(self):
+        self.active: str | None = None
+        self.pending: deque[str] = deque(maxlen=64)
+        self.finished: deque[str] = deque(maxlen=64)
+        self.unlabelled = 0
+        # Once an unresolved ID has been evicted, only an explicit match
+        # can establish ownership of a later caption on this connection.
+        self.overflow = False
+
+    def accepts(self, rid: str | None) -> bool:
+        if self.active is not None:
+            return not rid or rid == self.active
+        return not self.pending and not self.overflow and rid not in self.finished
+
+    def start(self, rid: str) -> bool:
+        if rid in self.pending or rid in self.finished:
+            return False
+        if len(self.pending) == self.pending.maxlen:
+            self.overflow = True
+        self.pending.append(rid)
+        self.active = rid
+        return True
+
+    def finish(self, rid: str | None) -> tuple[bool, bool]:
+        """Return whether to finish this turn and whether the event belongs to it."""
+        if rid in self.finished:
+            return False, False
+        if not self.pending:
+            return (False, False) if self.overflow else (True, True)  # legacy stream without response.created
+        current = rid == self.active and rid is not None
+        if rid is None:
+            current = len(self.pending) == 1 and not self.overflow and self.active is not None
+            self.unlabelled += 1
+        elif rid in self.pending:
+            self.pending.remove(rid)
+            self.finished.append(rid)
+        else:
+            return False, False
+        empty = self.unlabelled >= len(self.pending)
+        if empty:
+            self.finished.extend(self.pending)
+            self.pending.clear()
+            self.unlabelled = 0
+        finish = current or (empty and self.active is not None)
+        if finish:
+            self.active = None
+        return finish, current
+
+
 class OpenAIRealtimeBackend:
     max_fps = 0.5  # every image is a separate item billed on each reply
     # For about 2 s after an act, changed frames (mostly small crops) go out
@@ -206,6 +286,12 @@ class OpenAIRealtimeBackend:
         cancelled_responses: set[str] = set()
         recent_cancellations: deque[tuple[str, str]] = deque(maxlen=64)
         output_events = (*self.text_delta_events, *self.audio_delta_events, self.function_call_event)
+        caption_events = (*self.text_delta_events, "response.output_text.done", "response.output_audio_transcript.done")
+        order = _CaptionOrder()
+        caption_ref: tuple[str, int, int] | None = None
+        recover = False
+        reset_caption = False
+        caption_kind = "response.output_audio_transcript" if self.speak else "response.output_text"
         while True:
             try:
                 ev = json.loads(await self._ws.recv())
@@ -214,8 +300,16 @@ class OpenAIRealtimeBackend:
                 yield LiveEvent("closed")
                 return
             kind = ev.get("type", "")
+            item = ev.get("item_id")
             if self.vendor == "openai":
-                item = ev.get("item_id")
+                if kind == "response.created":
+                    response = ev.get("response")
+                    rid = response.get("id") if isinstance(response, dict) else None
+                    replacing = order.active is not None
+                    if isinstance(rid, str) and rid and rid not in cancelled_responses and order.start(rid):
+                        reset_caption = replacing
+                        caption_ref, recover = None, True
+                    continue
                 if kind in ("input_audio_buffer.speech_started", "input_audio_buffer.committed"):
                     if isinstance(item, str) and item and item not in speech_items:
                         speech_items.append(item)
@@ -230,8 +324,27 @@ class OpenAIRealtimeBackend:
                 response_id = ev.get("response_id")
                 if isinstance(response_id, str) and response_id in cancelled_responses:
                     continue
+            if kind in caption_events and self.vendor == "openai":
+                rid = ev.get("response_id")
+                if not order.accepts(rid):
+                    continue
+                # A missing delta is recoverable, a mix of different parts is not.
+                index, slot = ev.get("output_index"), ev.get("content_index")
+                if (
+                    rid != order.active
+                    or not kind.startswith(caption_kind + ".")
+                    or not isinstance(item, str)
+                    or not item
+                    or type(index) is not int
+                    or type(slot) is not int
+                    or (caption_ref is not None and caption_ref != (item, index, slot))
+                ):
+                    recover = False
+                else:
+                    caption_ref = (item, index, slot)
             if kind in self.text_delta_events:
-                yield LiveEvent("transcript_out", text=ev.get("delta", ""))
+                yield LiveEvent("transcript_out", text=ev.get("delta", ""), replace=reset_caption)
+                reset_caption = False
             elif kind in self.audio_delta_events:
                 yield LiveEvent("audio_out", audio=base64.b64decode(ev.get("delta", "")))
             elif kind == "conversation.item.input_audio_transcription.delta":
@@ -255,8 +368,8 @@ class OpenAIRealtimeBackend:
                 yield LiveEvent("tool_call", call_id=ev.get("call_id", ""), name=ev.get("name", ""), args=args)
             elif kind == "response.done":
                 resp = ev.get("response") or {}
+                response_id = resp.get("id")
                 if resp.get("status") == "cancelled":
-                    response_id = resp.get("id")
                     if isinstance(response_id, str) and response_id:
                         # A replay can interrupt the next reply and count usage twice.
                         event_id = ev.get("event_id")
@@ -266,10 +379,19 @@ class OpenAIRealtimeBackend:
                                 continue
                             recent_cancellations.append(key)
                         cancelled_responses.add(response_id)
+                tracked = order.active is not None
+                finish, current = order.finish(response_id)
+                if current and resp.get("status") == "cancelled":
                     yield LiveEvent("interrupted")
                 if resp.get("usage"):
                     yield LiveEvent("usage", usage=usage_from(resp["usage"]))
-                yield LiveEvent("turn_complete")
+                if not finish:
+                    continue
+                # If anonymous completions overlap, keep the observed preview.
+                matched = tracked and current and recover
+                caption = _final_caption(resp, caption_ref, audio=self.speak) if matched else ""
+                yield LiveEvent("turn_complete", text=caption, replace=bool(caption) or reset_caption)
+                reset_caption = False
             elif kind == "error":
                 err = ev.get("error") or {}
                 yield LiveEvent("error", text=str(err.get("code") or err.get("message") or "error"))

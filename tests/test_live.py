@@ -249,6 +249,206 @@ def test_openai_late_transcription_only_drops_known_older_items():
     asyncio.run(run())
 
 
+def _caption_response(rid, text, *, audio=False, status="completed"):
+    block = {"type": "output_audio", "transcript": text} if audio else {"type": "output_text", "text": text}
+    msg = dict(type="message", id="m", role="assistant", status="completed", content=[block])
+    return dict(type="response.done", response=dict(id=rid, status=status, output=[msg]))
+
+
+def _live_captions(*events, audio=False, stopped=False, interrupts=0):
+    async def run():
+        backend = OpenAIRealtimeBackend(api_key="fixture", speak=audio)
+        end = {"type": "input_audio_buffer.speech_stopped"}
+        backend._ws = Mock(recv=AsyncMock(side_effect=[json.dumps(event) for event in (*events, end)]))
+        ws = AsyncMock()
+        session = Session(Config(provider="fake:scripted", decider="local", grounder=""), ws=ws)
+        agent = LiveAgent(session, backend, None, None)
+        agent.heard_stop = stopped
+        try:
+            async with aclosing(backend.events()) as stream:
+                async for event in stream:
+                    if event.kind == "activity":
+                        break
+                    await agent._on_event(event)
+        finally:
+            await session.close()
+        assert agent.metrics.interrupts == interrupts
+        sent = [json.loads(call.args[0]) for call in ws.send.await_args_list]
+        return [(e["data"]["text"], e["data"]["final"]) for e in sent if e["type"] == "live.transcript"]
+
+    return asyncio.run(run())
+
+
+@pytest.mark.parametrize("audio", [False, True])
+@pytest.mark.parametrize("preview", ["", "可以发送", "不可以发送"])
+def test_openai_final_caption_uses_the_matching_completed_message(audio, preview):
+    start = dict(type="response.created", response={"id": "r"})
+    done = _caption_response("r", "不可以发送", audio=audio)
+    if not preview:
+        assert _live_captions(start, done, audio=audio) == [("不可以发送", True)]
+        return
+    kind = "response.output_audio_transcript.delta" if audio else "response.output_text.delta"
+    delta = dict(type=kind, delta=preview, response_id="r", item_id="m", output_index=0, content_index=0)
+    assert _live_captions(start, delta, done, audio=audio) == [(preview, False), ("不可以发送", True)]
+
+
+@pytest.mark.parametrize(
+    "change", [{"item_id": "other"}, {"output_index": 2}, {"content_index": 1}, {"output_index": False}]
+)
+def test_openai_does_not_replace_an_unmatched_caption(change):
+    start = dict(type="response.created", response={"id": "r"})
+    delta = dict(
+        type="response.output_text.delta",
+        delta="preview",
+        response_id="r",
+        item_id="m",
+        output_index=0,
+        content_index=0,
+    )
+    assert _live_captions(start, delta | change, _caption_response("r", "other")) == [
+        ("preview", False),
+        ("preview", True),
+    ]
+
+
+def test_openai_late_completion_cannot_end_a_new_reply():
+    first = dict(type="response.created", response={"id": "old"})
+    stale = dict(type="response.output_text.delta", response_id="old", delta="old words")
+    second = dict(type="response.created", response={"id": "new"})
+    delta = dict(
+        type="response.output_text.delta", response_id="new", item_id="m", output_index=0, content_index=0, delta="part"
+    )
+    old = _caption_response("old", "late")
+    assert _live_captions(first, stale, second, delta, old, _caption_response("new", "whole")) == [
+        ("old words", False),
+        ("part", False),
+        ("whole", True),
+    ]
+
+
+@pytest.mark.parametrize("audio", [False, True])
+def test_openai_idless_completion_only_fills_an_unambiguous_reply(audio):
+    first = dict(type="response.created", response={"id": "first"})
+    next_reply = dict(type="response.created", response={"id": "next"})
+    unknown = _caption_response(None, "first answer", audio=audio)
+    del unknown["response"]["id"]
+    assert _live_captions(first, unknown, audio=audio) == [("first answer", True)]
+    latest = _caption_response("next", "next answer", audio=audio)
+    assert _live_captions(first, next_reply, unknown, latest, audio=audio) == [("next answer", True)]
+
+
+def test_openai_cancelled_old_reply_does_not_interrupt_the_new_caption():
+    first = dict(type="response.created", response={"id": "first"})
+    second = dict(type="response.created", response={"id": "second"})
+    old = _caption_response("first", "discard", status="cancelled")
+    live = _caption_response("second", "keep")
+    assert _live_captions(first, second, old, live) == [("keep", True)]
+
+
+def test_openai_anonymous_completions_do_not_hide_future_captions():
+    first = dict(type="response.created", response={"id": "first"})
+    second = dict(type="response.created", response={"id": "second"})
+    third = dict(type="response.created", response={"id": "third"})
+    done = _caption_response(None, "latest")
+    old = _caption_response("first", "dropped", status="cancelled")
+    assert _live_captions(first, second, old, done) == [("latest", True)]
+    assert _live_captions(first, second, _caption_response(None, "old"), done, third, done) == [("latest", True)]
+
+
+@pytest.mark.parametrize("status", ["completed", "failed", "incomplete", "cancelled", None])
+def test_openai_anonymous_old_terminal_does_not_end_next_response(status):
+    first = dict(type="response.created", response={"id": "first"})
+    second = dict(type="response.created", response={"id": "second"})
+    old = _caption_response(None, "old answer", status=status)
+    assert _live_captions(first, second, old, _caption_response("second", "current")) == [("current", True)]
+
+
+@pytest.mark.parametrize("middle", ["middle", None])
+def test_openai_multiple_outstanding_completions_keep_the_latest_caption(middle):
+    starts = [dict(type="response.created", response={"id": rid}) for rid in ("first", "middle", "last")]
+    prior = [_caption_response(middle, "middle answer"), _caption_response(None, "first answer")]
+    current = _caption_response("last", "current")
+    assert _live_captions(*starts, *prior, current) == [("current", True)]
+
+
+def test_openai_stale_cancellation_after_current_response_does_not_flush_speech():
+    first = dict(type="response.created", response={"id": "first"})
+    second = dict(type="response.created", response={"id": "second"})
+    old = _caption_response("first", "dropped", status="cancelled")
+    assert _live_captions(first, second, _caption_response("second", "keep"), old) == [("keep", True)]
+
+
+def test_openai_final_caption_stays_bounded_and_respects_stop():
+    from freefall.live.agent import TRANSCRIPT_CHARS
+
+    start = dict(type="response.created", response={"id": "r"})
+    done = _caption_response("r", "x" * TRANSCRIPT_CHARS + "end")
+    assert _live_captions(start, done, stopped=True) == []
+    assert _live_captions(start, done) == [("x" * (TRANSCRIPT_CHARS - 3) + "end", True)]
+
+
+def test_openai_incomplete_and_ambiguous_responses_do_not_supply_captions():
+    start = dict(type="response.created", response={"id": "r"})
+    for status in ("cancelled", "failed", "incomplete"):
+        assert (
+            _live_captions(start, _caption_response("r", "stale", status=status), interrupts=int(status == "cancelled"))
+            == []
+        )
+    done = _caption_response("r", "first")
+    done["response"]["output"].extend(_caption_response("r", "second")["response"]["output"])
+    assert _live_captions(start, done) == []
+
+
+@pytest.mark.parametrize("audio", [False, True])
+def test_openai_late_delta_cannot_revive_a_superseded_caption(audio):
+    kind = "response.output_audio_transcript.delta" if audio else "response.output_text.delta"
+    events = []
+
+    def start(rid):
+        events.append(dict(type="response.created", response={"id": rid}))
+
+    def preview(rid):
+        events.append(dict(type=kind, response_id=rid, item_id="m-" + rid, output_index=0, content_index=0, delta=rid))
+
+    def finish(rid):
+        event = _caption_response(rid, rid + " full", audio=audio)
+        event["response"]["output"][0]["id"] = "m-" + rid
+        events.append(event)
+
+    start("a")
+    start("b")
+    preview("b")
+    finish("b")
+    preview("a")
+    finish("a")
+    start("c")
+    preview("c")
+    finish("c")
+    assert _live_captions(*events, audio=audio) == [("b", False), ("b full", True), ("c", False), ("c full", True)]
+
+
+def test_openai_replayed_creation_does_not_take_a_newer_caption():
+    first = dict(type="response.created", response={"id": "one"})
+    second = dict(type="response.created", response={"id": "two"})
+    assert _live_captions(first, _caption_response("one", "a"), second, first, _caption_response("two", "b")) == [
+        ("a", True),
+        ("b", True),
+    ]
+
+
+def test_openai_caption_history_is_bounded_without_accepting_an_evicted_reply():
+    starts = [dict(type="response.created", response={"id": str(i)}) for i in range(65)]
+    finish = [_caption_response(str(i), "answer") for i in range(1, 65)]
+    stale = dict(type="response.output_text.delta", response_id="0", delta="stale")
+    after = dict(type="response.created", response={"id": "next"})
+    assert _live_captions(
+        *starts, *finish, stale, _caption_response("0", "old"), after, _caption_response("next", "ok")
+    ) == [
+        ("answer", True),
+        ("ok", True),
+    ]
+
+
 def test_openai_dispatches_only_completed_function_calls():
     def call(call_id, status):
         fields = dict(call_id=call_id, name="say", arguments='{"text":"hello"}')
