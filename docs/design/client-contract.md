@@ -63,6 +63,7 @@ A client **must never** emit both `computer.input.nack` and a `CommandResult` fo
 3. **Partial Delivery (`R-RCPT-04..05`)**: When $\ge 1$ OS/AX events were posted before failure or target loss, `ok: false` reports the actual channel in `observed.via`, the count in `observed.posted` (`"<N>"` or `"unknown"`), and `at` equal to the session clock instant right before the first posted OS event (or mouse-up instant for `drag`).
 4. **Collateral Queue Flush (`R-RCPT-08`)**: When a direct-review action fails, returns `effect_unknown`, a close/quit chord fails, or a quit chord opens a same-PID confirmation modal (`ok: true`, `observed.quit = "dialog_shown"`), remaining queued commands in the batch are aborted without dispatch and reported individually as `stale_target` with zero-delivery `observed`.
 5. **Privacy & Fact Hygiene (`R-RCPT-06`)**: `observed` contains only structural facts. Raw control text values and localized human sentences never cross the wire in `observed` or `error`.
+6. **Accepted URLs and file completion**. Accepting an open request does not prove that the browser reached the requested file. For an unambiguous root-file request on a supported repository URL, the shared planner defers completion of the active task to session settlement. If the accepted URL names a different file, report the mismatch without another capture or request. See [the offline cases](../../tests/test_repository_file_done.py).
 
 ### 2.3 Canonical Error Code Catalog (`R-ERR-01..13`)
 

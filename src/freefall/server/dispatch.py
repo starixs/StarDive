@@ -1961,6 +1961,10 @@ class SessionBrain(Brain):
                 self.executor._type_retry = None
 
     def _task_cmd(self, cmd: Command) -> None:
+        # The planner can emit task done on either side of the open. Do not
+        # publish completion for this file request until Session.plan settles it.
+        if self._requested_file and cmd.args["op"] == "done" and cmd.args["id"] == self.executor.s.current:
+            return
         super()._task_cmd(cmd)
         if cmd.args["op"] == "done":
             # A question already has state "done". Settle that ID before

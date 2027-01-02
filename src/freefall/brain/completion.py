@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from dataclasses import dataclass
+from urllib.parse import unquote, urlsplit
 
 from ..commands import element_name, element_role
 from ..elements import MAX_ELEMENTS, ElementTable
@@ -13,6 +14,58 @@ from ..elements import MAX_ELEMENTS, ElementTable
 _POLITE = r"(?:请帮我|请你|请|帮我|麻烦你?(?:帮我)?)?(?:再)?"
 _OPEN = _POLITE + r"(?:打开|点开|进入|open\s+)"
 _BA_OPEN = _POLITE + r"把(.+?)(?:打开|点开)(?:一下)?。?"
+
+
+_REPOSITORY_FILE = re.compile(
+    r"(?:please )?open (?:the )?([\w.-]+)(?: file)? (?:in|of) (?:this|the current) repo(?:sitory)?[.!]?"
+    r"|(?:请|帮我|請|幫我)?(?:打开|打開)(?:这个|這個|当前|當前|本)(?:仓库|倉庫)的\s*([\w.-]+?)\s*(?:文件|檔案)?[。！]?",
+    re.I,
+)
+
+
+def repository_file_request(task: str) -> str:
+    """A single, named repository file; never infer a goal for compound requests."""
+    request = _REPOSITORY_FILE.fullmatch(" ".join(task.split()))
+    if not request:
+        return ""
+    wanted = unicodedata.normalize("NFC", request[1] or request[2]).casefold()
+    if wanted in {"readme", "license", "changelog", "contributing"}:
+        return wanted
+    return wanted if re.fullmatch(r"[a-z0-9_-][a-z0-9_.-]*\.[a-z0-9]+", wanted) else ""
+
+
+def claims_file_opened(text: str, wanted: str) -> bool:
+    """Match only short claims of success, not questions or a different filename."""
+    status = text.strip().casefold().rstrip(".!。！")
+    if status in {"done", "completed", "opened", "已完成", "已打开", "已打開"}:
+        return True
+    match = re.fullmatch(r"(?:(?:i (?:have )?)?opened\s+|我?已(?:经|經)?打[开開]\s*)([\w.-]+)", status)
+    return bool(match and match[1] == wanted)
+
+
+def different_repository_file(wanted: str, url: str) -> bool:
+    """A single acknowledged blob URL can contradict a filename, never prove arrival."""
+    try:
+        link = urlsplit(url)
+        if link.scheme != "https" or link.query or link.fragment:
+            return False
+        # Only compare canonical root-file links. A lookalike path on a custom
+        # host, ambiguous ref, nested directory or redirect is inconclusive.
+        route = {"github.com": "blob", "gitlab.com": "-/blob"}.get(link.netloc.casefold())
+        if not route:
+            return False
+        match = re.fullmatch(r"/[\w.-]+/[\w.-]+/" + route + r"/[\w.-]+/([^/]+)", link.path)
+        if not match or any(part in (".", "..") for part in link.path.split("/")):
+            return False
+        leaf = unicodedata.normalize("NFC", unquote(match[1], errors="strict")).casefold()
+    except ValueError:
+        return False
+    if not re.fullmatch(r"[\w-][\w.-]*\.[\w-]+", leaf):
+        return False
+    # An extensionless request for a README also permits README.fr.md.
+    if "." not in wanted:
+        return not leaf.startswith(wanted + ".")
+    return wanted != leaf
 
 
 @dataclass(frozen=True)

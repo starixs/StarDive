@@ -67,7 +67,16 @@ from ..tasks import TaskStore
 from ..telemetry import Telemetry
 from ..types import Frame
 from ..platforms import resolve_platform
-from .completion import FolderGoal, explorer_target, folder_shortcut, navigation_target, unresolved_folder
+from .completion import (
+    FolderGoal,
+    claims_file_opened,
+    different_repository_file,
+    explorer_target,
+    folder_shortcut,
+    navigation_target,
+    repository_file_request,
+    unresolved_folder,
+)
 from .prompt import NAVIGATION_CHECK, build_context, folder_hint, system_prompt
 from .stream_guard import StreamGuard
 
@@ -468,6 +477,9 @@ class Brain:
         self._directory_lines: list[str] = []
         self._planned_folder: FolderGoal | None = None
         self._folder_issue = ""
+        self._file_link_conflict = False
+        self._requested_file = ""
+        self._file_notices = 0
         self._folder_request = False
         self._named_folder = False
         self._navigation = False
@@ -697,6 +709,8 @@ class Brain:
             if text.strip() != self.task.strip():
                 self.feedback.append(f"The user finished speaking; full request: {text!r}")
                 self._planned_folder = None
+                self._file_link_conflict = False
+                self._requested_file = ""
                 self._folder_request = self._named_folder = self._navigation = self._observing = False
                 self.task = text
 
@@ -1511,6 +1525,21 @@ class Brain:
                 return front
         return front
 
+    def _file_notice(self, cmd: Command) -> str | None:
+        """Do not announce a successful open before we can check its receipt."""
+        if not self._requested_file or not self.cfg.verify_done or self._actions_run > 1:
+            return None
+        if self._actions_run and not self._file_link_conflict:
+            return None
+        if cmd.verb == "say":
+            if not claims_file_opened(cmd.args["text"], self._requested_file):
+                return None
+        elif cmd.verb != "done" or not self._file_link_conflict:
+            return None
+        if self.cfg.language.startswith("zh") or re.search(r"[一-鿿]", self.task):
+            return "正在核实目标文件。"
+        return "Checking the requested file."
+
     async def _dispatch(
         self,
         cmd: Command,
@@ -1566,11 +1595,15 @@ class Brain:
             else:
                 active = self.tasks.active()
                 note_task_id = active.id if active else None
+        notice = self._file_notice(cmd)
         if cmd.verb == "task":
             self._task_cmd(cmd)
         elif cmd.verb == "say":
-            self.print(f'say: "{cmd.args["text"]}"')
-            self.said.append(cmd.args["text"])
+            reply = notice or cmd.args["text"]
+            self.print(f'say: "{reply}"')
+            self.said.append(reply)
+            if notice:
+                self._file_notices += 1
         elif cmd.verb in ("answer", "el_answer"):
             self.print(f"answer: {len(cmd.args['text'])} chars")
             self.said.append(cmd.args["text"])
@@ -1638,9 +1671,12 @@ class Brain:
         if refocus_error:
             res = ExecResult(cmd, error=refocus_error)
         else:
-            res = await self.executor.execute(
-                replace(cmd, args={**cmd.args, "ax_only": True}) if verdict.fast else cmd, frame
-            )
+            wire = replace(cmd, args={**cmd.args, "ax_only": True}) if verdict.fast else cmd
+            if notice:
+                # The client records done/say in History before verification. Keep the
+                # original command for gate decisions, planner context and scoring.
+                wire = replace(wire, args={**wire.args, "text": notice}, raw=f"{cmd.verb} {quote(notice)}")
+            res = await self.executor.execute(wire, frame)
         if res.error == STOPPED_BEFORE_SEND:
             self._skip_stopped(cmd, timing, held, line_before)  # the sink saw the stop before it posted
             return
@@ -1751,6 +1787,8 @@ class Brain:
                     and res.opened_kind == "url"
                     and cmd.args["text"].strip().lower().startswith(("http://", "https://"))
                 )
+                if self._requested_file and self._last_mutation_was_link and self._actions_run == 1:
+                    self._file_link_conflict = different_repository_file(self._requested_file, cmd.args["text"])
                 if uncertain:
                     self._verify_only = True
                     timing.extra["verify_only"] = True
@@ -3747,6 +3785,9 @@ class Brain:
         self._verify_only = False
         self._folder_response_until = None
         self._observing = False
+        self._file_link_conflict = False
+        self._requested_file = repository_file_request(task) if self.cfg.app_client and self.cfg.verify_done else ""
+        self._file_notices = 0
         # Resolving a visible target is independent of permission to operate it.
         requested_target = navigation_target(task)
         self._folder_request = (
@@ -4242,6 +4283,20 @@ class Brain:
                 self._state_history = (self._state_history + [(thumb_after, elem_after, app_after)])[
                     -OSCILLATION_HISTORY_LIMIT:
                 ]
+        # Final veto only. A low score inside the loop could cause another model call or reopen the URL.
+        if (
+            result.status == "done"
+            and self.cfg.verify_done
+            and self._file_link_conflict
+            and self._actions_run == 1
+            and task == self.task
+        ):
+            result.status, result.summary, result.verified_p = "unverified", "", None
+            result.error = "The link named a different file. Check the requested file."
+        elif result.status == "done" and self._file_notices and len(self.said) == self._file_notices:
+            # Session announces the final summary only when there was no answer.
+            # A provisional progress notice is not an answer to a corrected open.
+            self.said.clear()
         return result
 
 
