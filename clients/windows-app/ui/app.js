@@ -2304,6 +2304,7 @@ function settings(){
     $("ollamaBaseUrl").value=p.providerBaseUrls.ollama||"";
     $("ollamaBaseUrl").onchange=()=>syncCustomField("ollama",$("ollamaBaseUrl").value,"providerBaseUrls");
     $("providerModel").onchange=()=>{if(isDirect(p.provider))syncCustomField(p.provider,$("providerModel").value,"providerModels");};
+    $("ollamaModel").oninput=$("ollamaBaseUrl").oninput=$("providerModel").oninput=syncSetup;
     $("providerBaseUrl").oninput=()=>box.oninput();
     $("providerBaseUrl").onchange=()=>{if(isDirect(p.provider))syncCustomField(p.provider,$("providerBaseUrl").value,"providerBaseUrls");};
     function chooseProvider(next){
@@ -3255,17 +3256,29 @@ function settings(){
     if(p.provider==="fake")return "";
     if(keyBusy)return "正在检查模型设置…";
     if($("providerKey").value.trim())return "请先保存或清空密钥";
-    if(!effectiveModel(p))return "请输入模型 ID";
-    if(keyOptional(p.provider)&&!effectiveBaseUrl(p))return "请填写接口地址";
-    if(effectiveBaseUrl(p)&&!setupHost())return "请检查接口地址";
+    // Validate the draft immediately. Keep saving preferences on change, not on every keystroke.
+    const ollama=p.provider==="ollama";
+    const model=$(ollama?"ollamaModel":"providerModel").value.trim();
+    const baseUrl=$(ollama?"ollamaBaseUrl":"providerBaseUrl").value.trim();
+    if(!model&&(ollama||!directModels[p.provider]))return "请输入模型 ID";
+    if(keyOptional(p.provider)&&!baseUrl)return "请填写接口地址";
+    if(baseUrl&&!setupHost(baseUrl))return "请检查接口地址";
     if(isDirect(p.provider)&&!keyOptional(p.provider)&&!keySaved)return "请先保存密钥";
     return "";
   }
-  function setupHost(){
+  function setupHost(raw=effectiveBaseUrl(p)){
     // Never show userinfo, query parameters or paths in the consent summary.
     try{
-      const url=new URL(effectiveBaseUrl(p));
-      return ["http:","https:"].includes(url.protocol)?url.host:"";
+      // Match the native validate_base_url rules before advancing to sharing.
+      const authority=raw.match(/^https?:\/\/([^/?#]+)/i)?.[1];
+      if(!authority||authority.includes("@")||/[\x00-\x20\x7f\\]/.test(raw)||new TextEncoder().encode(raw).length>2048)return "";
+      const url=new URL(raw);
+      if(url.protocol==="http:"){
+        const host=authority.replace(/:\d*$/,"").toLowerCase();
+        const local=host==="localhost"||url.hostname==="[::1]"||(host===url.hostname&&/^127(?:\.\d+){3}$/.test(host));
+        if(!local)return "";
+      }
+      return url.host;
     }catch{return "";}
   }
   function setupDisclosure(){

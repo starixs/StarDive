@@ -953,6 +953,26 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   assert.equal(await page.isVisible("#ollamaPanel"),true);
   await page.setViewportSize({width:900,height:650});
   await snap("setup-oss");
+  await page.click('[data-provider="openai-compatible"]');
+  await page.waitForSelector("#providerKey:enabled");
+  await page.fill("#providerModel","demo-model");
+  assert.equal(await page.textContent("#obHint"),"请填写接口地址");
+  await page.fill("#providerBaseUrl","https://model.example.org/v1");
+  assert.equal(await page.isEnabled("#obNext"),true);
+  for(const invalid of ["http://example.invalid/v1","http://127.example.org/v1","https://user@example.org/v1","https://example.org/a b"]){
+    await page.fill("#providerBaseUrl",invalid);
+    assert.equal(await page.isDisabled("#obNext"),true);
+    await page.press("#providerBaseUrl","Tab");
+    assert.equal(await page.isDisabled("#obNext"),true);
+  }
+  for(const local of ["localhost","127.0.0.1","127.0.0.2","[::1]"]){
+    await page.fill("#providerBaseUrl","http://"+local+":8000/v1");
+    assert.equal(await page.isEnabled("#obNext"),true);
+  }
+  await page.fill("#providerModel","");
+  assert.equal(await page.isDisabled("#obNext"),true);
+  await page.fill("#providerBaseUrl","");
+  await page.click('[data-provider="ollama"]');
   await page.fill("#ollamaBaseUrl","invalid");
   await page.press("#ollamaBaseUrl","Tab");
   assert.equal(await page.isDisabled("#obNext"),true);
