@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import AsyncIterator, Sequence
 
-from ._http import sse_json
+from ._http import api_endpoint, sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec, label_views
 
 API_VERSION = "2023-06-01"
@@ -57,7 +57,7 @@ class AnthropicProvider:
         payload = build_payload(self.model, messages, images, max_tokens)
         received = False
         async for ev in sse_json(
-            f"{self.base_url}/messages",
+            api_endpoint(self.base_url, "/messages"),
             headers=headers,
             payload=payload,
             timing=self.timing,

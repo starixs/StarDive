@@ -11,7 +11,7 @@ import httpx
 
 from ..commands import NORM1000
 from ..config import Config
-from ._http import PLANNER_TIMEOUT, sse_json
+from ._http import PLANNER_TIMEOUT, api_endpoint, sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 from .openai_responses import inputs
 
@@ -155,7 +155,7 @@ class ArkProvider:
         if raixis_planner and getattr(stream_fn, "func", stream_fn) is sse_json:
             extra_kwargs["timeout"] = PLANNER_TIMEOUT
         events = stream_fn(
-            f"{self.base_url}/responses",
+            api_endpoint(self.base_url, "/responses"),
             headers=headers,
             payload=payload,
             timing=timing,

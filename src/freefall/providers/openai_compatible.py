@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 from ..commands import model_space
 from ..config import _is_loopback
 from ..redact import redact_provider_text
-from ._http import sse_json
+from ._http import api_endpoint, sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec, label_views
 
 OLLAMA_PORT = 11434
@@ -22,11 +22,7 @@ OLLAMA_THINK_OFF = {"reasoning_effort": "none", "think": False}
 
 def _chat_completions_url(base_url: str) -> str:
     """Accept an API base or a full gateway route, keeping the query intact."""
-    parts = urlsplit(base_url)
-    path = parts.path.rstrip("/")
-    if not path.endswith("/chat/completions"):
-        path += "/chat/completions"
-    return parts._replace(path=path).geturl()
+    return api_endpoint(base_url, "/chat/completions")
 
 
 def build_payload(model: str, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:

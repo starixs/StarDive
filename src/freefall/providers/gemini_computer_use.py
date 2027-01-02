@@ -17,7 +17,7 @@ from typing import Any, AsyncIterator, Mapping, Sequence
 
 from ..act.keys import normalize_key
 from ..commands import MAX_TYPE_CHARS, MAX_WAIT_MS
-from ._http import sse_json
+from ._http import api_endpoint, sse_json
 from .gemini import output_budget
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec, coordinate_frame, label_views
 from .gemini import _drop_thinking_for_retry, default_thinking
@@ -483,7 +483,7 @@ class GeminiComputerUseProvider:
         self.model = (model or DEFAULT_MODEL).removeprefix("models/")
         self.name = f"gemini-computer-use:{self.model}"
         self._key = api_key
-        self.base_url = (base_url or DEFAULT_BASE_URL).rstrip("/")
+        self.base_url = base_url or DEFAULT_BASE_URL
         self.environment = environment
         self.default_width = default_width
         self.default_height = default_height
@@ -512,7 +512,7 @@ class GeminiComputerUseProvider:
         target = coordinate_frame(images) if images else None
         width = target.width if target else self.default_width
         height = target.height if target else self.default_height
-        url = f"{self.base_url}/models/{self.model}:streamGenerateContent?alt=sse"
+        url = api_endpoint(self.base_url, f"/models/{self.model}:streamGenerateContent", sse=True)
         headers = {"x-goog-api-key": self._key, "content-type": "application/json"}
 
         self.timing = StreamTiming()

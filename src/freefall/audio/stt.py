@@ -34,7 +34,7 @@ from typing import Protocol
 import httpx
 
 from ..config import Config, split_spec
-from ..providers._http import _safe_error_text, client
+from ..providers._http import _safe_error_text, api_endpoint, client
 from .local_speech import LocalSpeechError, LocalTranscription, is_local
 
 LOCAL_VENDOR = "whisper-local"
@@ -209,7 +209,7 @@ class GeminiTranscription:
         }
         t0 = time.perf_counter()
         resp = await client(self.base_url).post(
-            f"{self.base_url}/models/{self.model}:generateContent",
+            api_endpoint(self.base_url, f"/models/{self.model}:generateContent"),
             headers={"x-goog-api-key": self._key, "content-type": "application/json"},
             json=payload,
             timeout=httpx.Timeout(30.0),

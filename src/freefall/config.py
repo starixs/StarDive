@@ -99,6 +99,9 @@ DEFAULT_BASE_URLS: dict[str, str] = {
     "whisper-local": "http://127.0.0.1:8178/v1",
 }
 
+# These adapters append the endpoint to the path, preserving the raw query.
+_QUERY_AWARE_VENDORS = ("openai-compatible", "ollama", "lmstudio", "vllm", "openai", "ark", "anthropic", "gemini")
+
 FREEFALL_ENVS = {
     "FREEFALL_POINTER": "pointer",
     "FREEFALL_DEXTER_URL": "dexter_url",
@@ -467,7 +470,7 @@ class Config:
         if not is_official_build() and vendor in app_base_urls:
             env = (os.environ.get(f"FREEFALL_{vendor.upper().replace('-', '_')}_BASE_URL") or "").strip()
             if env:
-                if vendor in ("openai-compatible", "ollama", "lmstudio", "vllm") and "?" in env:
+                if vendor in _QUERY_AWARE_VENDORS and "?" in env:
                     return env
                 return env.rstrip("/")
         if vendor == "bailian":
@@ -476,8 +479,8 @@ class Config:
             return DEFAULT_BASE_URLS[vendor]
         env = os.environ.get(f"FREEFALL_{vendor.upper().replace('-', '_')}_BASE_URL")
         url = env or self.base_urls.get(vendor) or ""
-        # The compatible planner trims the path itself. A final slash can be part of a query value.
-        if vendor in ("openai-compatible", "ollama", "lmstudio", "vllm") and "?" in url:
+        # A final slash can be part of a query value.
+        if vendor in _QUERY_AWARE_VENDORS and "?" in url:
             return url
         return url.rstrip("/")
 

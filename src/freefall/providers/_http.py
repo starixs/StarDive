@@ -9,6 +9,7 @@ from collections.abc import Callable
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Literal
+from urllib.parse import unquote_plus, urlsplit
 from urllib.request import getproxies
 
 import anyio
@@ -114,6 +115,21 @@ WINDOWS_PLANNER_TIMEOUT = PLANNER_TIMEOUT
 # leaves the machine, so it gets longer; the task's own time limit
 # (max_seconds) still ends a run that takes too long.
 LOCAL_TIMEOUT = httpx.Timeout(connect=10.0, read=300.0, write=30.0, pool=10.0)
+
+
+def api_endpoint(base_url: str, route: str, *, sse: bool = False) -> str:
+    """Append to the path and keep gateway query values byte-for-byte."""
+    parts = urlsplit(base_url)
+    path = parts.path.rstrip("/")
+    if not path.endswith(route):
+        path += route
+    query = parts.query
+    if sse:
+        # Streaming requires exactly one alt=sse. Do not re-encode other keys.
+        fields = query.split("&") if query else []
+        fields = [field for field in fields if unquote_plus(field.partition("=")[0]) != "alt"]
+        query = "&".join([*fields, "alt=sse"])
+    return parts._replace(path=path, query=query).geturl()
 
 
 def timeout_for(url: str) -> httpx.Timeout:
