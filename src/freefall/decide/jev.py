@@ -16,6 +16,7 @@ from uuid import uuid4
 import httpx
 
 from ..commands import GRID
+from ..config import ConfigError
 from .structured import answers, levels, validate
 
 
@@ -232,8 +233,11 @@ class RaixisJevDecider(JevDecider):
 def create(model, config):
     if model and model.startswith("openrouter:"):
         # jev:openrouter:typesafe/jev-1.14 -> OpenRouter Decisions API
+        suffix = model.split(":", 1)[1].strip()
+        if not suffix:
+            raise ConfigError("jev:openrouter: requires a model name, e.g. jev:openrouter:typesafe/jev-1.14")
         return JevDecider(
-            model.split(":", 1)[1],
+            suffix,
             api_key=config.api_key("openrouter"),
             base_url=config.base_url("openrouter") or "https://openrouter.ai/api/v1",
             openrouter=True,
