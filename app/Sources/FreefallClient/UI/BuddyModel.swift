@@ -482,11 +482,23 @@ public final class BuddyModel: ObservableObject {
         } else if showsPointer && !islandMode && followPointer && !previewing && holdUntil == nil && state != .working && state != .waiting {
             // Critically-damped-ish spring toward pointer + rest offset.
             let target = CGPoint(x: pointer.x + Theme.Buddy.restOffset.width, y: pointer.y + Theme.Buddy.restOffset.height)
-            let k = 120.0, damp = 2 * sqrt(k) * 0.72
-            let ax = k * (target.x - p.tip.x) - damp * velocity.x
-            let ay = k * (target.y - p.tip.y) - damp * velocity.y
-            velocity = CGPoint(x: velocity.x + ax * dt, y: velocity.y + ay * dt)
-            p.tip = CGPoint(x: p.tip.x + velocity.x * dt, y: p.tip.y + velocity.y * dt)
+            // Exact critically damped response to the current sample (Freefall #3621).
+            let rate = 45.0, decay = exp(-rate * dt)
+            func follow(_ start: CGFloat, to goal: CGFloat, speed: inout CGFloat) -> CGFloat {
+                let gap = goal - start
+                let drift = (speed - rate * gap) * dt
+                let remaining = (gap - drift) * decay
+                // A nearer target can cross the old trajectory. Finish within the
+                // overlay's half-point motion tolerance so rounding cannot keep it awake.
+                if gap * remaining <= 0 || abs(remaining) <= 0.5 {
+                    speed = 0
+                    return goal
+                }
+                speed = (speed - rate * drift) * decay
+                return goal - remaining
+            }
+            p.tip.x = follow(p.tip.x, to: target.x, speed: &velocity.x)
+            p.tip.y = follow(p.tip.y, to: target.y, speed: &velocity.y)
         }
         // idle breathing 2 s after the last state change (only when the classic guide pointer is visible)
         if showsPointer && !islandMode && !Theme.Motion.reduce, t - lastStateChange > 2 {
