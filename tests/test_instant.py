@@ -818,33 +818,48 @@ def test_linux_background_instant_commands_go_to_the_planner(monkeypatch):
     assert built == ["openai:gpt-6-luna"]
 
 
+@pytest.mark.parametrize("language", ["", "zh", "en"])
 @pytest.mark.parametrize(
     "request_text, expected_line, refusal, expected_err",
     [
-        ("open Nonexistent App", 'open "Nonexistent"', "open_not_found", "no app or folder"),
+        ("open Nonexistent App", 'open "Nonexistent"', "open_not_found", None),
+        ("打开我的话图程序。", 'open "我的话图"', "open_not_found: local detail", None),
+        ("open Privatefolder folder", 'open "Privatefolder"', "open_not_found", None),
         ("open example.com", 'open "https://example.com"', "open_not_found", "no app or folder"),
         # Public #923 with the lead's rule: an app name with a spoken full
         # stop stays an app, and a host keeps its https link.
-        ("Open Notes.", 'open "Notes"', "open_not_found", "no app or folder"),
+        ("Open Notes.", 'open "Notes"', "open_not_found", None),
         ("Open Amazon.com.", 'open "https://Amazon.com"', "open_not_found", "no app or folder"),
         ("open YouTube", 'open "YouTube"', "off_target_app", "only acts on the shared screen"),
     ],
 )
 def test_open_refusals_stay_instant_and_never_call_planner(
-    monkeypatch, request_text, expected_line, refusal, expected_err
+    monkeypatch, request_text, expected_line, refusal, expected_err, language
 ):
     as_brain_host(monkeypatch, "macos")
     net = NoNetwork(monkeypatch)
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
 
     async def run():
-        async with client("background", decider="fake") as (ws, s):
+        async with client("background", decider="fake", stt_language=language) as (ws, s):
             await send(ws, "input.text.append", text=request_text)
+            task = await until(ws, "task.updated", state="active")
             c = (await until(ws, "computer.commands"))["cmds"][0]
             assert c["line"] == expected_line
             await ack(ws, c, ok=False, error=refusal)
             err = await until(ws, "error", code="instant")
-            assert expected_err in err["message"]
+            assert err["task_id"] == task["task_id"] and err["terminal"] is True and err["category"] == "task"
+            if expected_err is None:
+                assert err["message"] == (
+                    "没找到匹配的应用或文件夹。请核对完整名称。如果语音识别有误，可以直接输入指令。"
+                    if language == "zh" or (not language and request_text == "打开我的话图程序。")
+                    else "I found no app or folder with that name. Check the full name or type the name if I misheard it."
+                )
+            elif "://" in expected_line:
+                assert err["message"] == f"“{request_text}” did not run: no app or folder by that name"
+            else:
+                assert expected_err in err["message"]
+            await until(ws, "task.updated", state="stopped", task_id=task["task_id"])
             await until(ws, "computer.label.updated", label="Listening")
             await asyncio.wait_for(s.job, 3)
             assert s.stopped

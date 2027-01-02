@@ -3955,6 +3955,24 @@ class Session:
                 reason = why = self.SCROLL_NOT_SEEN[status]
                 self.tasks.note(why, t.id)
                 await self.emit("error", code="instant", message=f"“{t.title[:80]}”: {why}"[:300], task_id=t.id)
+            elif (
+                intent.kind == "open"
+                and not SCHEME.match(intent.text)
+                and failed
+                and (failed[0].extra.get("error") or "").partition(":")[0] == "open_not_found"
+            ):
+                self.stopped.add(t.id)
+                reason = self.INSTANT_ERRORS["open_not_found"]
+                # Use the command verb when the speech language is automatic.
+                language = self.cfg.stt_language
+                if not language and instant.strip_polite_prefix(t.title).startswith(("打开", "切换到", "切到")):
+                    language = "zh"
+                message = (
+                    "没找到匹配的应用或文件夹。请核对完整名称。如果语音识别有误，可以直接输入指令。"
+                    if language == "zh"
+                    else "I found no app or folder with that name. Check the full name or type the name if I misheard it."
+                )
+                await self.emit("error", code="instant", message=message, task_id=t.id)
             elif not ran:
                 self.stopped.add(t.id)
                 why = (

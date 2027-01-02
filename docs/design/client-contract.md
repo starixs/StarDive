@@ -84,6 +84,8 @@ Wire `error` strings follow `<code>` or `<code>: <ascii_detail>`, where `<code>`
 | Clipboard & overlay | `copy_failed`, `draw_paused`, `draw_secure_field`, `draw_limit` | Zero | `copy X Y W H` writes brain-cut `cmd.image.png` directly to the OS clipboard (falling back to retained frame crop when `image` is omitted) and reports zero-delivery `copy_failed` on failure. |
 | Grammar & safety chord refusal | `bad_command` | Zero | Malformed DSL line, out-of-bounds frame coordinates, OS-critical session chords, typing while agent shortcut modifier is held, or split close chords. |
 
+When an instant app or folder open ends in `open_not_found`, the brain sends a retry hint without the original command or local diagnostic. The existing `instant` error and task identity stay intact. Links and other refusals keep their existing messages.
+
 ---
 
 ## 3. Command DSL, Key Normalization & Event Planning (`R-CMD`, `R-PLAN`)
