@@ -22,7 +22,7 @@ from .vision import logical_to_norm
 # firing a blind OS shortcut (e.g. "撤回" in WeChat/Feishu means recall a sent
 # message via context menu, NOT Cmd+Z undo).
 _FAST_LANE_AMBIGUOUS_PHRASES = frozenset({"撤回"})
-_FAST_LANE_BROWSER_PAGINATION = frozenset({"下一页", "上一页"})
+_FAST_LANE_BROWSER_PAGINATION = frozenset({"下一页", "上一页", "下一頁", "上一頁"})
 
 
 @dataclass(frozen=True)
