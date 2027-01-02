@@ -2912,6 +2912,7 @@ def test_session_raixis_missing_stt_wording_single_live_check_and_ping_specs(mon
             emitted.clear()
             decode = AsyncMock(return_value="")
             monkeypatch.setattr(local_speech, "downloaded", lambda exclude: "sensevoice:small")
+            monkeypatch.setattr(local_speech.LocalTranscription, "warm", AsyncMock(return_value=None))
             monkeypatch.setattr(local_speech.LocalTranscription, "transcribe", decode)
             await s.listen(pcm, None)
             decode.assert_awaited_once_with(pcm, 24000)

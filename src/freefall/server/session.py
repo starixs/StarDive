@@ -1573,6 +1573,7 @@ class Session:
         downloaded on this computer is tried next. If that fails too, the
         error tells the app (`speech_fallback`), which can use Apple's
         on-device speech. Nothing is sent anywhere on the fallback path."""
+        recording = self.transcription
         try:
             return await make_stt(self.cfg.stt, self.cfg).transcribe(pcm, 24000)
         except AudioTooLong:
@@ -1580,15 +1581,43 @@ class Session:
         except Exception as exc:
             if raixis_auth.is_official_build():
                 raise
-            # A first check can import native libraries. Keep Stop responsive.
-            spec = await asyncio.to_thread(local_speech.downloaded, exclude=self.cfg.stt)
-            if spec is None:
-                raise
+            automatic = "stt" not in self.cfg.named
+
+            def check_recording():
+                if automatic and (
+                    self.stopping or self._closed or self.transcription is not recording or self.guard_tripped()
+                ):
+                    raise asyncio.CancelledError
+
+            # Check the catalog off the event loop. Automatic selection may
+            # skip a failed startup, never a failed decode of this recording.
+            excluded = {self.cfg.stt}
+            choose = local_speech.downloaded
+            if automatic and self.cfg.stt_language:
+                choose = partial(choose, language_hint=self.cfg.stt_language)
+            while True:
+                check_recording()
+                selection = excluded if automatic else self.cfg.stt
+                spec = await asyncio.to_thread(choose, exclude=selection)
+                check_recording()
+                if spec is None or spec in excluded or not is_local(spec):
+                    raise
+                try:
+                    recognizer = make_stt(spec, self.cfg)
+                    if automatic and isinstance(recognizer, local_speech.LocalTranscription):
+                        await recognizer.warm()
+                        check_recording()
+                    break
+                except Exception:
+                    if not automatic:
+                        raise exc from None
+                    excluded.add(spec)
+                    log(f"push to talk: skipped local model {spec} during startup")
             log(
                 f"push to talk: {self.cfg.stt} could not transcribe ({type(exc).__name__}); using {spec} on this computer"
             )
             try:
-                return await make_stt(spec, self.cfg).transcribe(pcm, 24000)
+                return await recognizer.transcribe(pcm, 24000)
             except Exception:
                 raise exc from None
 

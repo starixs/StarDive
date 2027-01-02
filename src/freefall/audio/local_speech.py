@@ -183,6 +183,7 @@ MODELS = {
             ),
         },
         backend="mlx-qwen3-asr",
+        languages=tuple(QWEN_LANG_NAMES),
         platforms=("darwin-arm64",),
         copy_folders=("asr/Qwen3-ASR-1.7B-8bit",),
     ),
@@ -340,13 +341,27 @@ def problem(spec: str) -> str | None:
     return None
 
 
-def downloaded(exclude: str = "") -> str | None:
+def _fallback_order(language_hint: str) -> Iterable[str]:
+    """Sort only the catalog. Do not probe an uninstalled or excluded engine."""
+    if not language_hint:
+        return MODELS
+    from .stt import normalize_language
+
+    try:
+        code = normalize_language(language_hint)
+    except ValueError:
+        return MODELS
+    # Stable sorting preserves the default for auto, unsupported hints and ties.
+    return sorted(MODELS, key=lambda spec: code not in MODELS[spec].languages)
+
+
+def downloaded(exclude: str | set[str] = "", *, language_hint: str = "") -> str | None:
     """A speech model on this computer that can run now, other than `exclude`:
     push to talk's fallback when the configured speech-to-text cannot work."""
-    for spec in MODELS:
-        if spec != exclude and installed(spec):
-            if runtime_available(spec):
-                return spec
+    excluded = {exclude} if isinstance(exclude, str) else exclude
+    for spec in _fallback_order(language_hint):
+        if spec not in excluded and installed(spec) and runtime_available(spec):
+            return spec
     return None
 
 
