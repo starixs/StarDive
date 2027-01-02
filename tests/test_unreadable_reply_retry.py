@@ -12,9 +12,11 @@ fake provider, a recording input backend, no model or real input.
 
 import asyncio
 
+from brain_host import as_brain_host
 from freefall.decide.fake import FakeDecider
 from freefall.providers.base import ProviderError, unreadable_reply
 from freefall.providers.fake import FakeProvider
+from test_annotations import recording_brain
 from test_brain import _clicks, _live
 
 # What providers/openai_compatible.py raises on Ollama's error event.
@@ -29,8 +31,8 @@ class Planner(FakeProvider):
         super().__init__()
         self.replies = list(replies)
 
-    async def stream(self, messages, **kw):
-        self.calls.append({"messages": messages, "images": 0})
+    async def stream(self, messages, *, images=(), **kw):
+        self.calls.append({"messages": messages, "images": len(images)})
         reply = self.replies.pop(0) if self.replies else 'done "nothing left"\n'
         parts = reply if isinstance(reply, list) else [reply]
         for part in parts:
@@ -76,6 +78,27 @@ def test_an_unreadable_reply_before_any_line_is_planned_once_more():
     note = provider.calls[1]["messages"][1].content
     assert "could not be read by the model server" in note and "plain command lines" in note
     assert result.turns == 1
+
+
+def test_retry_keeps_previous_turn_feedback_and_zoom(monkeypatch):
+    as_brain_host(monkeypatch, "macos")
+    inspect = "inspect 4 5 10 8"
+    brain, recorder = recording_brain("")
+    brain.provider = planner = Planner(f"{inspect}\nclick -1 0\n", ProviderError(PARSE), 'done "ok"\n')
+    try:
+        result = asyncio.run(brain.run("Read the field"))
+    finally:
+        brain.tasks.close()
+
+    assert result.status == "done"
+    assert [turn_of(call) for call in planner.calls] == ["Turn 1", "Turn 2", "Turn 2"]
+    assert [call["images"] for call in planner.calls] == [1, 2, 2]
+    first, retried = [call["messages"][1].content for call in planner.calls[1:]]
+    for prompt in (first, retried):
+        assert "rejected 'click -1 0'" in prompt
+        assert "Image 2 shows inspect (4, 5, 14, 13)" in prompt
+    assert "could not be read by the model server" in retried
+    assert recorder.seen == [inspect, 'done "ok"']
 
 
 def test_a_second_unreadable_reply_for_the_same_turn_stops_with_a_clear_message():
