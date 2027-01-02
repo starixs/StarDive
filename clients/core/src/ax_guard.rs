@@ -731,7 +731,7 @@ const GENERIC_NAMES: &[&str] = &[
 fn safe_compound_exclusions(keyword: &str) -> &'static [&'static str] {
     match keyword {
         "支付" => &["支付设置", "支付方式", "支付记录", "支付宝", "支付寶"],
-        "清空" => &["清空搜索", "清空筛选", "清空过滤"],
+        "清空" => &["清空搜索", "清空搜尋", "清空筛选", "清空篩選", "清空过滤", "清空過濾"],
         "重启" => &[
             "稍后重启",
             "暂不重启",
@@ -1148,6 +1148,11 @@ fn ascii_word_contains(haystack: &str, needle: &str) -> bool {
 fn strip_safe_compounds(text: &str, keyword: &str) -> String {
     let exclusions = safe_compound_exclusions(keyword);
     if exclusions.is_empty() {
+        return text.to_string();
+    }
+    // 清空 exceptions clear a search box or filter; a label naming saved
+    // history (清空搜尋記錄 / 清空搜尋歷史) still deletes stored data.
+    if keyword == "清空" && ["记录", "記錄", "紀錄", "纪录", "历史", "歷史"].iter().any(|m| text.contains(*m)) {
         return text.to_string();
     }
     let mut out = text.to_string();
@@ -2055,6 +2060,24 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(match_risk_keyword(&edit, false), None);
+
+        // Traditional Chinese clear-search and filter controls stay routine.
+        for title in ["清空搜尋", "清空篩選", "清空過濾"] {
+            let clear_search = AxTargetSnapshot {
+                role: "Button".into(),
+                title: title.into(),
+                ..Default::default()
+            };
+            assert_eq!(match_risk_keyword(&clear_search, false), None, "{title}");
+        }
+        for title in ["清空搜索记录", "清空搜尋記錄", "清空搜尋紀錄", "清空搜尋歷史", "清空全部內容"] {
+            let clear_history = AxTargetSnapshot {
+                role: "Button".into(),
+                title: title.into(),
+                ..Default::default()
+            };
+            assert_eq!(match_risk_keyword(&clear_history, false), Some("清空"), "{title}");
+        }
     }
 
     #[test]

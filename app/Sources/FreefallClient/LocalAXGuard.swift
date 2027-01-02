@@ -256,7 +256,7 @@ public final class LocalAXGuard {
 
     private static let safeCompoundExclusions: [String: [String]] = [
         "支付": ["支付设置", "支付方式", "支付记录", "支付宝", "支付寶"],
-        "清空": ["清空搜索", "清空筛选", "清空过滤"],
+        "清空": ["清空搜索", "清空搜尋", "清空筛选", "清空篩選", "清空过滤", "清空過濾"],
         "重启": [
             "稍后重启", "暂不重启", "不重启", "取消重启", "重启应用", "重启窗口", "重启计时",
             "重启程序", "重启服务", "自动重启", "定时重启", "重启设置", "重启记录", "重启日志", "重启计划", "重启选项",
@@ -890,6 +890,11 @@ public final class LocalAXGuard {
 
     private static func stripSafeCompounds(_ text: String, keyword: String) -> String {
         guard let exclusions = safeCompoundExclusions[keyword] else { return text }
+        // 清空 exceptions clear a search box or filter; a label naming saved
+        // history (清空搜尋記錄 / 清空搜尋歷史) still deletes stored data.
+        if keyword == "清空", ["记录", "記錄", "紀錄", "纪录", "历史", "歷史"].contains(where: { text.contains($0) }) {
+            return text
+        }
         var out = text
         for phrase in exclusions {
             out = out.replacingOccurrences(of: phrase, with: "")

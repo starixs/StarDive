@@ -119,13 +119,15 @@ struct LocalAXGuardTests {
             "解散群聊", "作废发票", "注销账户", "註銷帳號", "永久清除搜索记录",
             "退出登录", "退出登入", "登出", "Sign Out", "Logout",
             "关机", "關機", "重启", "重啟", "重新启动", "Shut Down", "Reboot", "Reset this PC",
+            "清空搜索记录", "清空搜尋記錄", "清空搜尋紀錄", "清空搜尋歷史",
         ] {
             let button = AXTargetSnapshot(role: "AXButton", title: name)
             #expect(LocalAXGuard.matchRiskKeyword(in: button) != nil, "expected match for \(name)")
         }
         for name in [
             "清除", "全部清除", "重置", "移除", "Remove", "Clear", "Reset",
-            "清空搜索", "清除搜索", "清除搜索记录", "清除筛选", "清除缓存", "清除搜尋", "清除篩選", "清除過濾", "清除快取",
+            "清空搜索", "清空搜尋", "清空篩選", "清空過濾",
+            "清除搜索", "清除搜索记录", "清除筛选", "清除缓存", "清除搜尋", "清除篩選", "清除過濾", "清除快取",
             "清除输入框内容", "清除单元格内容", "清除当前内容", "清除后继续浏览", "点击清除按钮不会影响你的数据",
             "重置筛选", "重置过滤", "重置搜索", "重置缩放", "重置视图", "重置排序", "重置篩選", "重置搜尋", "重置縮放", "重置視圖",
             "重置字体设置", "重置页面设置", "Clear Contents", "Clear selected content",
