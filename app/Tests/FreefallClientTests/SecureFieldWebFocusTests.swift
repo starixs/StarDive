@@ -475,6 +475,88 @@ import FreefallCore
         #expect(m.verdict(.screen(front: nil)) == .mask([]))  // no app to scan, but the page is clean
     }
 
+    @Test func aCleanRecheckStillCoversBothDisappearedFieldsForOneScan() {
+        let (m, c) = mask()
+        let first = Self.box, second = first.offsetBy(dx: 0, dy: 45)
+        let scope = SecureFieldMask.Scope.screen(front: 42)
+        c.result = .found
+        m.scan = { _ in .init(rects: [first, second]) }
+        #expect(m.verdict(scope) == .hold(.webFieldUnknown))
+        runAll(c)
+        #expect(m.verdict(scope) == .hold(.webFieldUnknown))
+        c.t = 0.6
+        c.result = .clean
+        m.scan = { _ in .init(rects: []) }
+        #expect(m.verdict(scope) == .hold(.webFieldUnknown))
+        runAll(c)
+        #expect(m.verdict(scope) == .mask([first, second].map { $0.insetBy(dx: -4, dy: -4) }))
+        c.t = 1.2
+        #expect(m.verdict(scope) == .mask([]))
+        runAll(c)
+        #expect(m.verdict(scope) == .mask([]))
+    }
+
+    @Test func aMissingFieldOnlySupplementsTheSamePageAndProcess() {
+        let (m, c) = mask()
+        let first = Self.box, second = first.offsetBy(dx: 0, dy: 45)
+        let scope = SecureFieldMask.Scope.screen(front: 42)
+        m.scan = { _ in .init(rects: [first, second]) }
+        _ = m.verdict(scope)
+        runAll(c)
+        c.t = 0.6
+        m.scan = { _ in .init(rects: [first]) }
+        #expect(m.verdict(scope) == .mask([first, second]))
+        runAll(c)
+        #expect(m.verdict(scope) == .mask([first, second.insetBy(dx: -4, dy: -4)]))
+        m.focused = { _ in .webArea(page: 9) }
+        #expect(m.verdict(scope) == .hold(.webFieldUnknown))
+        runAll(c)
+        #expect(m.verdict(scope) == .mask([first]))
+        m.focused = { _ in .none }
+        #expect(m.verdict(scope) == .mask([first]))
+        m.focused = { _ in .webArea(page: 2) }
+        #expect(m.verdict(.screen(front: 77)) == .mask([]))
+        runAll(c)
+    }
+
+    @Test func onlyTheSameWebAppCarriesMissingFieldsAmongVisibleWindows() {
+        let (m, c) = mask()
+        let display = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let scope = SecureFieldMask.Scope.screen(front: 42, display: display)
+        let front = Self.box, back = front.offsetBy(dx: 300, dy: 0)
+        let moved = back.offsetBy(dx: 0, dy: 45)
+        m.pidOnDisplay = { _, _ in true }
+        m.visibleWindowPIDs = { _ in [77, 42] }
+        m.scan = { pid in .init(rects: [pid == 42 ? front : back]) }
+        #expect(m.verdict(scope) == .hold(.webFieldUnknown))
+        runAll(c)
+        c.t = 0.5
+        m.scan = { pid in .init(rects: pid == 42 ? [] : [moved]) }
+        #expect(m.verdict(scope) == .mask([front, back]))
+        #expect(c.queued.count == 3)  // one page check, one scan per visible app
+        runAll(c)
+        #expect(m.verdict(scope) == .mask([front.insetBy(dx: -4, dy: -4), moved]))
+        #expect(m.verdict(.screen(front: 77, display: display)) == .mask([moved]))
+        #expect(c.queued.isEmpty)
+        c.t = 1
+        #expect(m.verdict(scope) == .mask([moved]))
+        runAll(c)
+        #expect(m.verdict(scope) == .mask([moved]))
+    }
+
+    @Test func aSlowScanDoesNotReviveOldWebFields() {
+        let (m, c) = mask()
+        let scope = SecureFieldMask.Scope.screen(front: 42)
+        _ = m.verdict(scope)
+        runAll(c)
+        c.t = 0.6
+        m.scan = { _ in .init(rects: []) }
+        _ = m.verdict(scope)
+        c.t = 1.1
+        runAll(c)
+        #expect(m.verdict(scope) == .mask([]))
+    }
+
     @Test func aCleanPageKeepsFlowingWhileItIsCheckedAgain() {
         let (m, c) = mask()
         _ = m.verdict(.screen(front: 42))

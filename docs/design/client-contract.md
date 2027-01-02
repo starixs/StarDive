@@ -175,6 +175,8 @@ Shared cases live in [`gate1_cases.json`](../../protocol/client-contract/gate1_c
 - **Full-Screen & ROI / `inspect` Parity**: Both full-screen capture and on-demand ROI / `inspect` capture honor these exact `0 ms` mask / `0 ms` hold guarantees before cropping, tiling, or encoding.
 - **Bounded Probe & Scan Safeguards (`platform_params.json`)**: Both macOS and Windows bound the single-flight focused-element check (`100 ms` caller wait, `80 ms` OS AX/UIA messaging timeout), cap background multi-window scans (`1500` nodes / `300 ms` deadline, prioritizing web/document subtrees), distinguish absent/unsupported attributes from real AX/UIA failures, and avoid invoking blocking focused probes at 30 FPS local sampling cadence (`250 ms` minimum sample-refresh interval).
 
+- **Web mask retention (`R-HOLD-08`)**. When the same process and focused web page are checked again, add the missing bounds from the preceding recent scan for at most one scan interval. Preserve all current masks and frame holds. A carried bound never seeds another interval.
+
 ### 4.3 Physical Takeover & `InputArbiter` (`R-TAKE-01..23`)
 
 Shared cases live in [`arbiter_cases.json`](../../protocol/client-contract/arbiter_cases.json): self-event `0x05C7_D1FE` filtering, `1.0 s` double-Esc kill switch, busy takeover (`sensitive` 2/0.25s, `standard` 3/0.25s, `assistive` 3/0.50s >= 48 pt), exempt shortcuts (`LeftShift+Z`/`LeftShift+X`), and symmetric own-island drag exemption on both macOS and Windows.

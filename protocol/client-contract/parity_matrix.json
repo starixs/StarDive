@@ -297,6 +297,24 @@
       }
     },
     {
+      "id": "CAP-SEC-06",
+      "area": "security",
+      "rule": "R-HOLD-08",
+      "summary": "Briefly retain missing password-field bounds for one refresh of the same web page and process.",
+      "macos": {
+        "status": "implemented",
+        "code": ["app/Sources/FreefallClient/SecureFieldMask.swift"],
+        "tests": ["app/Tests/FreefallClientTests/SecureFieldWebFocusTests.swift"]
+      },
+      "windows": {
+        "status": "pending",
+        "code": ["clients/windows/src/win/review.rs"],
+        "tests": ["clients/core/tests/session_fake.rs"],
+        "reason": "A per-process cache alone cannot tie a vanished rectangle to the same focused web page across two scans.",
+        "tracking": "StarDive PR #876"
+      }
+    },
+    {
       "id": "CAP-LIFE-01",
       "area": "lifecycle",
       "rule": "R-LIFE-01",

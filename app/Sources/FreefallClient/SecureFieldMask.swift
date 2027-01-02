@@ -116,7 +116,8 @@ public final class SecureFieldMask: @unchecked Sendable {
     private let lock = NSLock()
     /// The last scans keyed by process id so visible background windows keep
     /// their masked password fields when focus moves across apps.
-    private var lastByPID: [pid_t: (at: Double, rects: [CGRect])] = [:]
+    private typealias CachedScan = (at: Double, rects: [CGRect], page: Int?, prior: [CGRect])
+    private var lastByPID: [pid_t: CachedScan] = [:]
     private var unseenFirstSeenByPID: [pid_t: Double] = [:]
     private var scanningPIDs = Set<pid_t>()
     private var pageChecks: [Int: (at: Double, result: PageCheck)] = [:]
@@ -170,6 +171,7 @@ public final class SecureFieldMask: @unchecked Sendable {
         let ownPID = getpid()
         let shouldWaitUnseen = waitForUnseen ?? (!customBackground && initialScanWait > 0)
         var known: [CGRect] = []
+        var previousWebScan: (at: Double, rects: [CGRect])?
         var duePIDs: [pid_t] = []
         var unseenPIDs: [pid_t] = []
         lock.lock()
@@ -179,6 +181,10 @@ public final class SecureFieldMask: @unchecked Sendable {
         for pid in targetPIDs {
             if let cached = lastByPID[pid] {
                 known += cached.rects
+                if pid == targetPIDs.first, let webPage, cached.page == webPage {
+                    if t - cached.at < ttl { known += cached.prior }
+                    previousWebScan = (cached.at, cached.rects)
+                }
                 if !scanningPIDs.contains(pid), t - cached.at >= ttl {
                     scanningPIDs.insert(pid)
                     duePIDs.append(pid)
@@ -198,13 +204,25 @@ public final class SecureFieldMask: @unchecked Sendable {
         let unseenSet = Set(unseenPIDs)
         let initialGroup = shouldWaitUnseen && !unseenPIDs.isEmpty ? DispatchGroup() : nil
         for pid in duePIDs {
+            let page = pid == targetPIDs.first ? webPage : nil
+            let previous = page == nil ? nil : previousWebScan
             let trackInitial = initialGroup != nil && unseenSet.contains(pid)
             if trackInitial { initialGroup?.enter() }
             let refresh: @Sendable () -> Void = { [self] in
                 defer { if trackInitial { initialGroup?.leave() } }
                 let found = scan(pid)
+                // A new scan can precede the last visible pixels. Carry only missing
+                // bounds from the previous real scan, never its extra masks.
+                var prior: [CGRect] = []
+                if let previous, !previous.rects.isEmpty, previous.rects != found.rects,
+                   now() - previous.at < pageTTL {
+                    let present = Set(found.rects.map { NSValue(rect: $0) })
+                    prior = previous.rects.compactMap {
+                        present.contains(NSValue(rect: $0)) ? nil : $0.insetBy(dx: -4, dy: -4)
+                    }
+                }
                 lock.lock()
-                lastByPID[pid] = (now(), found.rects)
+                lastByPID[pid] = (now(), found.rects, page, prior)
                 unseenFirstSeenByPID.removeValue(forKey: pid)
                 scanningPIDs.remove(pid)
                 let first = found.capped && cappedLogged.insert(pid).inserted
