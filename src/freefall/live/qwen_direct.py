@@ -9436,9 +9436,9 @@ class QwenDirectLiveAgent:
                         if tel.error
                         in ("realtime_timeout", "response_cancelled", "response_incomplete", "response_failed")
                         else ("provider_error" if tel.error else ""),
-                        "ttft_ms": round(tel.ttft_ms, 1),
-                        "decode_ms": round(tel.decode_ms, 1),
-                        "total_ms": round(tel.total_ms, 1),
+                        "ttft_ms": round(float(getattr(tel, "ttft_ms", 0.0) or 0.0), 1),
+                        "decode_ms": round(float(getattr(tel, "decode_ms", 0.0) or 0.0), 1),
+                        "total_ms": round(float(getattr(tel, "total_ms", 0.0) or 0.0), 1),
                         "input_tokens": tel.input_tokens,
                         "output_tokens": tel.output_tokens,
                         "audio_tokens": tel.audio_tokens,
@@ -9723,8 +9723,9 @@ class QwenDirectLiveAgent:
                     step_trace_fields["think_n"] = len(parser.thoughts)
                 if tel.ttft_ms > 0:
                     step_trace_fields["ttft_ms"] = round(tel.ttft_ms)
-                if tel.decode_ms > 0:
-                    step_trace_fields["decode_ms"] = round(tel.decode_ms)
+                tel_decode_ms = float(getattr(tel, "decode_ms", 0.0) or 0.0)
+                if tel_decode_ms > 0:
+                    step_trace_fields["decode_ms"] = round(tel_decode_ms)
                 if tel.input_tokens > 0:
                     step_trace_fields["in_tok"] = tel.input_tokens
                 if tel.output_tokens > 0:

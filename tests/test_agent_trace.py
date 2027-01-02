@@ -534,3 +534,36 @@ def test_duplex_emits_sanitized_stderr_traces_for_speaker_rejected_and_live_4400
     for ln in (*spk, *ws4400):
         assert sanitize_agent_trace_line(ln) == ln, ln
         assert "private-secret-marker" not in ln
+
+
+def test_agent_trace_allows_decode_ms_and_think_n_and_rejects_tampered_values() -> None:
+    line = format_agent_trace(
+        agent="stardive",
+        sid="a1b2c3d4",
+        turn=1,
+        step=2,
+        idx=1,
+        ev="step",
+        in_kind="text",
+        mode="drive",
+        tier="cruise",
+        verbs=["click"],
+        ctrl="observe",
+        rcpt=["dispatched"],
+        ttft_ms=18,
+        decode_ms=42,
+        dur_ms=120,
+        think_n=1,
+    )
+    assert "decode_ms=42" in line
+    assert "think_n=1" in line
+    assert sanitize_agent_trace_line(line) == line
+
+    for bad in (
+        "agent.trace ts=2027-01-02T06:00:00Z agent=stardive ev=step decode_ms=-1",
+        "agent.trace ts=2027-01-02T06:00:00Z agent=stardive ev=step decode_ms=secret",
+        "agent.trace ts=2027-01-02T06:00:00Z agent=stardive ev=step think_n=-1",
+        "agent.trace ts=2027-01-02T06:00:00Z agent=stardive ev=step think_n=secret",
+    ):
+        assert sanitize_agent_trace_line(bad) is None, bad
+

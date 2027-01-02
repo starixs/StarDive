@@ -21,7 +21,7 @@ import unicodedata
 import weakref
 from contextlib import suppress
 from dataclasses import dataclass, field
-from typing import AsyncIterator, Awaitable, Callable
+from typing import AsyncIterator, Awaitable, Callable, Iterable
 
 import certifi
 from websockets.asyncio.client import ClientConnection
@@ -1697,15 +1697,25 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 raise refusal from None
             raise
 
-    async def discard_native_output(self, ids: set[str]) -> None:
+    def _protected_ws_item_ids(self) -> set[str]:
+        protected = {x for x in (self._goal_item_id, self._pinned_audio_item_id) if x}
+        for turn in self._ws_turn_items:
+            if turn.audio_item_id:
+                protected.add(turn.audio_item_id)
+        return protected
+
+    async def discard_native_output(self, ids: Iterable[str]) -> None:
         """Keep the actual audio, but never condition a retry on a rejected prediction."""
         ws = self._ws
         if ws is None:
             return
-        protected = {x for x in (self._goal_item_id, self._pinned_audio_item_id) if x}
-        if self._ws_turn_items and self._ws_turn_items[-1].audio_item_id:
-            protected.add(self._ws_turn_items[-1].audio_item_id)
-        target_ids = [iid for iid in ids if iid and iid not in protected]
+        protected = self._protected_ws_item_ids()
+        target_ids: list[str] = []
+        seen_targets: set[str] = set()
+        for iid in ids:
+            if iid and iid not in protected and iid not in seen_targets:
+                seen_targets.add(iid)
+                target_ids.append(iid)
         if not target_ids:
             return
         for iid in target_ids:
@@ -1713,39 +1723,39 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             self._ws_pruned_items += 1
             self._pending_deleted_ids.add(iid)
         removed = set(target_ids)
-        if self._ws_turn_items:
-            last = self._ws_turn_items[-1]
-            last.item_ids = [iid for iid in last.item_ids if iid not in removed]
-            last.output_item_ids = [iid for iid in last.output_item_ids if iid not in removed]
+        for turn in self._ws_turn_items:
+            if any(iid in removed for iid in turn.item_ids) or any(iid in removed for iid in turn.output_item_ids):
+                turn.item_ids = [iid for iid in turn.item_ids if iid not in removed]
+                turn.output_item_ids = [iid for iid in turn.output_item_ids if iid not in removed]
         if self._last_output_item_ids:
             self._last_output_item_ids = [iid for iid in self._last_output_item_ids if iid not in removed]
 
     async def discard_last_output(self) -> list[str]:
-        """Delete only the most recent turn's assistant output item(s), preserving user/audio items."""
+        """Delete only the most recent turn's assistant output item(s), preserving user/audio items.
+
+        Never falls back to an earlier `_WsTurn` when the most recent turn emitted no output `item_id`.
+        """
         if self._ws is None:
             return []
-        raw_ids = (
-            list(self._ws_turn_items[-1].output_item_ids) if self._ws_turn_items else list(self._last_output_item_ids)
-        )
-        protected = {x for x in (self._goal_item_id, self._pinned_audio_item_id) if x}
-        if self._ws_turn_items and self._ws_turn_items[-1].audio_item_id:
-            protected.add(self._ws_turn_items[-1].audio_item_id)
-        target_ids = [iid for iid in raw_ids if iid and iid not in protected]
+        protected = self._protected_ws_item_ids()
+        target_ids: list[str] = []
+        seen_targets: set[str] = set()
+        for iid in self._last_output_item_ids:
+            if iid and iid not in protected and iid not in seen_targets:
+                seen_targets.add(iid)
+                target_ids.append(iid)
         if not target_ids:
             return []
-        await self.discard_native_output(set(target_ids))
+        await self.discard_native_output(target_ids)
         return target_ids
 
     def ws_history_summary(self) -> dict[str, object]:
         """Return a secret-free structural summary of server-retained WS turn items."""
-        last_out = (
-            list(self._ws_turn_items[-1].output_item_ids) if self._ws_turn_items else list(self._last_output_item_ids)
-        )
         return {
             "turn_count": len(self._ws_turn_items),
             "item_count": sum(len(t.item_ids) for t in self._ws_turn_items),
             "assistant_output_items": sum(len(t.output_item_ids) for t in self._ws_turn_items),
-            "last_output_item_ids": last_out,
+            "last_output_item_ids": list(self._last_output_item_ids),
             "pruned_items": self._ws_pruned_items,
         }
 
@@ -1784,6 +1794,8 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             audio_mode=f"native_{self.active_vad_type or 'semantic_vad_ec'}",
         )
         self.last_telemetry = tel
+        # Clear immediately so a failed, cancelled, or no-item_id turn never inherits a prior turn's output IDs.
+        self._last_output_item_ids.clear()
 
         speech_stopped = False
         response_started = False
@@ -1824,7 +1836,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 return
             iid = str(raw_id)
             self._ws_seen_item_ids.add(iid)
-            if output:
+            if output and iid != self._goal_item_id:
                 if output_ids is not None:
                     output_ids.add(iid)
                 if iid not in seen_output_ids:
@@ -2752,6 +2764,8 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         seen_item_ids: set[str] = set()
         seen_output_ids: set[str] = set()
         audio_item = ""
+        # Clear immediately so a failed, cancelled, or no-item_id turn never inherits a prior turn's output IDs.
+        self._last_output_item_ids.clear()
         # Time spent executing a yielded action is outside the model read budget.
         remaining = self.timeout_s - (time.monotonic() - t0)
         max_stream_budget = self.timeout_s * 3.0
@@ -2761,7 +2775,8 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             if not raw_id:
                 return
             iid = str(raw_id)
-            if output and iid not in seen_output_ids:
+            self._ws_seen_item_ids.add(iid)
+            if output and iid != self._goal_item_id and iid not in seen_output_ids:
                 seen_output_ids.add(iid)
                 cur_output_item_ids.append(iid)
             if iid == self._goal_item_id or iid in seen_item_ids:

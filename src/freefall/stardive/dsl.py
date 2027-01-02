@@ -392,12 +392,38 @@ def _command_parts(raw: str) -> tuple[str, str, str]:
 
 _MD_HEADING_RE = re.compile(r"^#{1,6}\s+\S")
 _FENCE_LANG_RE = re.compile(r"^```[A-Za-z0-9_.+-]{0,24}$")
-_THINK_LINE_RE = re.compile(r"^(?:think(?:\s*[:：]\s*|\s+|$)|(?:THINK|Think|思考)\s*[:：]\s*)(.*)$")
+_THINK_LINE_RE = re.compile(r"^(?:think(?:\s*[:：]\s*|\s+|$)|THINK\s*[:：]\s*)(.*)$")
 _XML_THINK_INLINE_RE = re.compile(r"^\s*`?\s*<think>(.*?)</think>\s*(.*?)\s*`?\s*$", re.I)
 _XML_THINK_OPEN_RE = re.compile(r"^\s*`?\s*<think>(.*)$", re.I)
 _XML_THINK_CLOSE_RE = re.compile(r"^(.*?)</think>\s*(.*?)\s*`?\s*$", re.I)
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
-_THINK_NEGATION_RE = re.compile(r"(?:不要|别|勿|切勿|禁止|不用|无需|不是|是否|能否|会不会|不该|不必)")
+_THINK_NEGATION_RE = re.compile(
+    r"(?:"
+    r"不要|别|別|勿|切勿|禁止|不能|不可|不得|不许|不許|不用|无需|無需|无须|無須|不必|不该|不該|不应|不應|"
+    r"不是|并非|並非|没必要|沒必要|先不|暂不|暫不|还不|還不|还没|還沒|尚未|避免|防止|而不是|而非|"
+    r"千万不|千萬不|绝不|絕不|"
+    r"是否|能否|会不会|會不會|要不要|该不该|該不該|是不是|吗|嗎|？|"
+    r"如果|假如|倘若|要是|万一|萬一|"
+    r"刚才|剛才|刚点|剛點|已经|已經|已点|已點|试过|試過|上次|上一步|之前|失败|失敗|无效|無效|没反应|沒反應|"
+    r"\b(?:not|no|never|none|neither|nor|"
+    r"don['’]?t|doesn['’]?t|didn['’]?t|won['’]?t|wouldn['’]?t|shouldn['’]?t|couldn['’]?t|"
+    r"can['’]?t|cannot|mustn['’]?t|needn['’]?t|isn['’]?t|aren['’]?t|wasn['’]?t|weren['’]?t|ain['’]?t|"
+    r"avoid|avoiding|refuse|refusing|refrain|forbid|forbidden|prohibit|prohibited|"
+    r"block|prevent|stop|skip|skipping|without|instead|except|unless|"
+    r"rather\s+than|hold\s+off|wrong|mistake|accidentally|unintended|"
+    r"whether|maybe|perhaps|unsure|uncertain|if|"
+    r"should\s+i|could\s+i|can\s+i|would\s+i|do\s+i|"
+    r"already|previously|earlier|before|tried|failed|missed|last\s+time)\b|"
+    r"\?"
+    r")",
+    re.I,
+)
+_EN_KEY_NOUN_PREFIX_RE = re.compile(
+    r"(?:^|\s)(?:the|a|an|this|that|my|your|our|their|any|one|each|every|same|other|"
+    r"wrong|right|next|previous|primary|foreign|api|ssh|secret|public|private|access|"
+    r"license|product|encryption|signing|master|hot|shortcut|modifier|arrow|function)\s*$",
+    re.I,
+)
 _NEVER_SPLIT_THINK_VERBS = frozenset({"confirm_allow", "confirm_deny", "quit_self"})
 _EMBEDDED_ACTION_AFTER_THINK_RE = re.compile(
     r"(?:^|\s+)("
@@ -414,12 +440,11 @@ _EMBEDDED_DELIM_RE = re.compile(r"\s*(?:->|→|[;；|｜\t])\s*")
 
 
 def parse_think_line(line: str) -> tuple[bool, str]:
-    """Recognize an internal zero-side-effect `think` line without misclassifying natural prose."""
+    """Recognize an internal zero-side-effect `think` line without swallowing prose labels or list items."""
     raw = line.strip()
     if not raw or "\n" in raw or "\r" in raw:
         return False, ""
     cleaned = raw.strip("`").strip()
-    cleaned = re.sub(r"^(?:[-*•]\s+|\d+[.)]\s+)", "", cleaned).strip()
     if not cleaned:
         return False, ""
     m = _THINK_LINE_RE.match(cleaned)
@@ -449,6 +474,8 @@ def _split_embedded_think_action(thought: str) -> tuple[str, str | None]:
         if tail and not _THINK_NEGATION_RE.search(prefix):
             parsed = parse_dsl_line(tail)
             if parsed is not None and parsed.verb not in _NEVER_SPLIT_THINK_VERBS:
+                if parsed.verb == "key" and _EN_KEY_NOUN_PREFIX_RE.search(prefix):
+                    return thought, None
                 return prefix, tail
 
     m_txt = _EMBEDDED_CJK_TEXT_ACTION_RE.match(thought)
@@ -463,17 +490,23 @@ def _split_embedded_think_action(thought: str) -> tuple[str, str | None]:
     return thought, None
 
 
-def strip_think_lines(text: str) -> str:
-    """Remove internal `think` lines and `<think>...</think>` blocks while keeping pure DSL/prose."""
+def strip_think_lines(text: str, *, leading_only: bool = False) -> str:
+    """Remove internal `think` lines and `<think>...</think>` blocks while keeping pure DSL/prose.
+
+    When `leading_only=True`, plain-text `think` lines are stripped only before the first non-think
+    content line so natural mid-reply prose lines are never silently dropped.
+    """
     if not text:
         return ""
     kept: list[str] = []
     in_think_tag = False
     in_fence = False
+    seen_content = False
     for line in text.splitlines():
         stripped = line.strip()
         if not in_think_tag and stripped.startswith("```"):
             in_fence = not in_fence
+            seen_content = True
             kept.append(line)
             continue
         if in_fence:
@@ -487,6 +520,7 @@ def strip_think_lines(text: str) -> str:
                 if not tail:
                     continue
                 line = tail
+                stripped = line.strip()
             else:
                 continue
         if im := _XML_THINK_INLINE_RE.match(line):
@@ -494,22 +528,27 @@ def strip_think_lines(text: str) -> str:
             if not tail:
                 continue
             line = tail
+            stripped = line.strip()
         elif _XML_THINK_OPEN_RE.match(line):
             in_think_tag = True
             continue
-        is_think, thought = parse_think_line(line)
-        if is_think:
-            _, tail_cmd = _split_embedded_think_action(thought)
-            if tail_cmd:
-                kept.append(tail_cmd)
-            continue
+        if not leading_only or not seen_content:
+            is_think, thought = parse_think_line(line)
+            if is_think:
+                _, tail_cmd = _split_embedded_think_action(thought)
+                if tail_cmd:
+                    seen_content = True
+                    kept.append(tail_cmd)
+                continue
+        if stripped:
+            seen_content = True
         kept.append(line)
     return "\n".join(kept).strip()
 
 
 def plain_reply(text: str) -> str:
     """Accept a text-only reply (including structured Markdown), never an action, comment, or tool call fragment."""
-    cleaned = strip_think_lines(text)
+    cleaned = strip_think_lines(text, leading_only=True)
     if not cleaned:
         return ""
     in_fence = False
@@ -556,12 +595,50 @@ def plain_reply(text: str) -> str:
             if not _MD_HEADING_RE.match(raw):
                 return ""
             continue
-        if _command_parts(raw)[0] in VERBS or parse_think_line(raw)[0]:
+        if _command_parts(raw)[0] in VERBS:
             return ""
         has_prose_line = True
     if in_fence or not has_prose_line:
         return ""
     return cleaned
+
+
+def _remaining_lines_are_non_prose_tail(lines: list[str]) -> bool:
+    """Return True when every remaining non-blank line is an internal think block or executable DSL action."""
+    in_think = False
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if in_think:
+            cm = _XML_THINK_CLOSE_RE.match(line)
+            if cm:
+                in_think = False
+                tail = cm.group(2).strip()
+                if not tail:
+                    continue
+                stripped = tail
+                line = tail
+            else:
+                continue
+        if im := _XML_THINK_INLINE_RE.match(line):
+            tail = im.group(2).strip()
+            if not tail:
+                continue
+            stripped = tail
+            line = tail
+        elif _XML_THINK_OPEN_RE.match(line):
+            in_think = True
+            continue
+        if parse_think_line(stripped)[0]:
+            continue
+        first_tok = stripped.split(None, 1)[0].lower()
+        if first_tok in VERBS and first_tok not in ("done", "answer"):
+            parsed = parse_dsl_line(line)
+            if parsed is not None and parsed.verb not in ("done", "answer"):
+                continue
+        return False
+    return True
 
 
 def extract_multiline_terminal_text(raw_text: str, cmd: ActionCommand) -> str:
@@ -590,17 +667,20 @@ def extract_multiline_terminal_text(raw_text: str, cmd: ActionCommand) -> str:
 
     tail: list[str] = []
     in_fence = False
-    for line in lines[start_idx + 1 :]:
+    rest_lines = lines[start_idx + 1 :]
+    for rel_idx, line in enumerate(rest_lines):
         stripped = line.strip()
         if stripped.startswith("```"):
             in_fence = not in_fence
             tail.append(line)
             continue
         if not in_fence and stripped:
+            if _XML_THINK_INLINE_RE.match(stripped) or _XML_THINK_OPEN_RE.match(stripped):
+                break
             if (
-                parse_think_line(stripped)[0]
-                or _XML_THINK_INLINE_RE.match(stripped)
-                or _XML_THINK_OPEN_RE.match(stripped)
+                not line[:1].isspace()
+                and parse_think_line(stripped)[0]
+                and _remaining_lines_are_non_prose_tail(rest_lines[rel_idx + 1 :])
             ):
                 break
             first_tok = stripped.split(None, 1)[0].lower()
