@@ -37,26 +37,38 @@ import Testing
 
     @Test func optInOffMeansNoAutomaticCheck() {
         let now = Date()
+        #expect(!UpdateCheck.shouldCheck(.launch, dailyOptIn: false, lastCheck: nil, now: now))
+        #expect(!UpdateCheck.shouldCheck(.launch, dailyOptIn: false, lastCheck: now, now: now))
         #expect(!UpdateCheck.shouldCheck(.daily, dailyOptIn: false, lastCheck: nil, now: now))
         #expect(!UpdateCheck.shouldCheck(.daily, dailyOptIn: false, lastCheck: now.addingTimeInterval(-90 * 86400), now: now))
         #expect(UpdateCheck.shouldCheck(.user, dailyOptIn: false, lastCheck: now, now: now))  // a click always checks
     }
 
-    @Test func dailyCheckAtMostOnceADay() {
+    @Test func launchCheckRunsEachOpenAndDailyCheckAtMostOnceADay() {
         let now = Date()
+        #expect(UpdateCheck.shouldCheck(.launch, dailyOptIn: true, lastCheck: nil, now: now))
+        #expect(UpdateCheck.shouldCheck(.launch, dailyOptIn: true, lastCheck: now, now: now))
+        #expect(UpdateCheck.shouldCheck(.launch, dailyOptIn: true, lastCheck: now.addingTimeInterval(-60), now: now))
         #expect(UpdateCheck.shouldCheck(.daily, dailyOptIn: true, lastCheck: nil, now: now))
         #expect(!UpdateCheck.shouldCheck(.daily, dailyOptIn: true, lastCheck: now.addingTimeInterval(-3600), now: now))
         #expect(UpdateCheck.shouldCheck(.daily, dailyOptIn: true, lastCheck: now.addingTimeInterval(-86400), now: now))
         #expect(UpdateCheck.shouldCheck(.daily, dailyOptIn: true, lastCheck: now.addingTimeInterval(3600), now: now))  // clock went back
     }
 
-    @Test func dailyCheckNeverDownloadsOnItsOwn() {
+    @Test func automaticChecksPromptWithoutAutoDownloadingAndStayQuietOtherwise() {
         let offer = UpdateCheck.parse(Self.json("available"), current: "0.2.0")
-        #expect(UpdateCheck.next(after: offer, trigger: .daily) == .notifyOnly)
+        #expect(UpdateCheck.next(after: offer, trigger: .launch) == .promptUpdate)
+        #expect(UpdateCheck.next(after: offer, trigger: .daily) == .promptUpdate)
         #expect(UpdateCheck.next(after: offer, trigger: .user) == .askToDownload)
-        #expect(UpdateCheck.next(after: .upToDate("up"), trigger: .daily) == .stayQuiet)
-        #expect(UpdateCheck.next(after: .failed("x", releases: nil), trigger: .daily) == .stayQuiet)
+        for autoTrigger in [UpdateCheck.Trigger.launch, .daily] {
+            #expect(UpdateCheck.next(after: .upToDate("up"), trigger: autoTrigger) == .stayQuiet)
+            #expect(UpdateCheck.next(after: .noKey("no key", releasesURL: nil), trigger: autoTrigger) == .stayQuiet)
+            #expect(UpdateCheck.next(after: .noBuild("none"), trigger: autoTrigger) == .stayQuiet)
+            #expect(UpdateCheck.next(after: .failed("x", releases: nil), trigger: autoTrigger) == .stayQuiet)
+        }
         #expect(UpdateCheck.next(after: .upToDate("up"), trigger: .user) == .tellUser("up"))
+        #expect(UpdateCheck.next(after: .noKey("no key", releasesURL: nil), trigger: .user) == .tellUser("no key"))
+        #expect(UpdateCheck.next(after: .noBuild("none"), trigger: .user) == .tellUser("none"))
         #expect(UpdateCheck.next(after: .failed("no net", releases: nil), trigger: .user) == .tellUser("no net"))
     }
 

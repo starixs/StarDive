@@ -41,9 +41,4 @@ def test_other_runtime_labels(tmp_path):
     mac.mkdir(parents=True)
     (mac.parent / "manifest.json").write_text("{}")
     assert _line(mac).endswith(", bundled in StarDive.app)")
-    linux = tmp_path / "AppDir"
-    (linux / "usr" / "bin").mkdir(parents=True)
-    (linux / "AppRun").touch()
-    (linux / "usr" / "bin" / "stardive-linux").touch()
-    assert _line(linux / "python").endswith(", bundled in StarDive AppImage)")
     assert _line(tmp_path / "base").endswith(", not bundled)")

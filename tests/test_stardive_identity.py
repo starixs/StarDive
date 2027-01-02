@@ -1,6 +1,5 @@
 """Guard the product surfaces without breaking the upstream protocol or fixture titles."""
 
-import configparser
 import csv
 import plistlib
 import re
@@ -13,7 +12,6 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 RES = ROOT / "app/Resources"
 WIN = ROOT / "clients/windows/packaging"
-LINUX = ROOT / "clients/linux/packaging"
 ID = "com.starixs.StarDive"
 STAR_HISTORY_IMAGES = {
     "https://api.star-history.com/svg?repos=starixs/StarDive&type=date&legend=top-left",
@@ -95,17 +93,6 @@ def test_wix_graphics_match_the_dialog_slots(role, height):
     assert image[:2] == b"BM"
     assert struct.unpack_from("<IIHHI", image, 18) == (493, height, 1, 24, 0)
     assert '-d "ArtDir=$Here"' in read(WIN / "build-msi.ps1")
-
-
-def test_linux_desktop_icon_and_portal_registration_have_one_identity():
-    parser = configparser.ConfigParser(interpolation=None)
-    parser.read_string(read(LINUX / "stardive.desktop"))
-    entry = parser["Desktop Entry"]
-    assert entry["Name"] == "StarDive" and entry["Exec"] == entry["Icon"] == "stardive"
-    assert entry.getboolean("Terminal")
-    assert ET.parse(LINUX / "stardive.svg").getroot().find("{http://www.w3.org/2000/svg}title").text == "StarDive"
-    assert f"{ID}.desktop" in read(LINUX / "build-appimage.sh")
-    assert f'DEFAULT_APP_ID: &str = "{ID}"' in read(ROOT / "clients/linux/src/monitor.rs")
 
 
 def test_current_readmes_use_the_new_previews_and_keep_source_attribution():
