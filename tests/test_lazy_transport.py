@@ -76,6 +76,61 @@ def run_virtual(test):
         runner.run(run())
 
 
+def test_wait_capacity_rejects_impossible_chunk_without_retiring_turn(setup):
+    transport, _, _, _ = setup
+    transport._max_pending_bytes = 4
+
+    async def run():
+        try:
+            await transport.send(1, 1, 0, bytes(2))
+            waiting = asyncio.create_task(transport.wait_capacity(1, 1, 6))
+            await asyncio.sleep(0)
+            assert waiting.done(), "draining the entire queue cannot make a 6-byte packet fit"
+            with pytest.raises(BufferError, match="backlog"):
+                await waiting
+            await transport.wait_capacity(1, 1, 2)
+            await transport.send(1, 1, 1, bytes(2))
+        finally:
+            await transport.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("byte_limit", [None, 64])
+def test_wait_capacity_preserves_commit_slot_without_a_byte_limit(setup, monkeypatch, byte_limit):
+    from freefall.stardive import lazy_transport
+
+    monkeypatch.setattr(lazy_transport, "MAX_TURN_QUEUE_ITEMS", 3)
+    transport, _, _, adapter = setup
+    transport._max_pending_bytes = byte_limit
+    release = asyncio.Event()
+
+    async def open_socket(*args, **kwargs):
+        await release.wait()
+
+    async def push(pcm):
+        return True
+
+    monkeypatch.setattr(adapter, "open", open_socket)
+    monkeypatch.setattr(adapter, "push_live_audio", push)
+
+    async def run():
+        try:
+            await transport.send(1, 1, 0, bytes(2))
+            await transport.send(1, 1, 1, bytes(2))
+            waiting = asyncio.create_task(transport.wait_capacity(1, 1, 2))
+            await asyncio.sleep(0)
+            assert not waiting.done(), "the final queue slot belongs to commit"
+            release.set()
+            await asyncio.wait_for(waiting, timeout=2)
+            await transport.send(1, 1, 2, bytes(2))
+        finally:
+            release.set()
+            await transport.close()
+
+    asyncio.run(run())
+
+
 def test_idle_prefix_tail_and_resume(setup):
     transport, peers, started, adapter = setup
 

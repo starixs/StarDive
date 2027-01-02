@@ -215,17 +215,17 @@ class LazyTransport:
 
     async def wait_capacity(self, epoch: int, utterance_id: int, incoming_bytes: int) -> None:
         """Wait for the active turn's pump to drain backlog before pushing another chunk."""
-        if self._max_pending_bytes is None:
-            return
         key = (epoch, utterance_id)
+        limit = self._max_pending_bytes
         while True:
             t = self._turn
             if t is None or t.key != key or t.failure is not None or t.task.done():
                 return
-            if (
-                t.pending_bytes + incoming_bytes <= self._max_pending_bytes
-                and t.queue.qsize() < MAX_TURN_QUEUE_ITEMS - 1
-            ):
+            if limit is not None and incoming_bytes > limit:
+                # Draining all queued packets still cannot fit this chunk.
+                raise BufferError("audio send backlog exceeded")
+            fits = limit is None or t.pending_bytes + incoming_bytes <= limit
+            if fits and t.queue.qsize() < MAX_TURN_QUEUE_ITEMS - 1:
                 return
             t.drained.clear()
             waiter = asyncio.create_task(t.drained.wait())
