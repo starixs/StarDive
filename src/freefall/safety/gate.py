@@ -946,6 +946,9 @@ def _ansi_c_body(body: str, cut: bool) -> str:
     """What bash puts in the word for the body of a $'...': escapes decoded
     and, with cut, nothing from a NUL on (su$'\\0 x'do ls runs sudo ls);
     without cut a NUL reads as "_"."""
+    # The loop can only change an escape or a literal NUL.
+    if "\\" not in body and "\0" not in body:
+        return body
     out: list[str] = []
     i = 0
     while i < len(body):

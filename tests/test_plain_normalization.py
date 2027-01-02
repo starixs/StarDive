@@ -60,6 +60,16 @@ def test_dollar_quotes_keep_the_same_distinct_readings(monkeypatch):
         assert len(calls) == count
 
 
+def test_plain_ansi_body_reuses_text_and_keeps_both_nul_readings():
+    body = "Notes · 会议记录 🌱 " * 100
+    for cut in (True, False):
+        assert gate._ansi_c_body(body, cut) is body
+        expected = body if cut else body + "_end"
+        for sep in ("\0", r"\0"):
+            assert gate._ansi_c_body(body + sep + "end", cut) == expected
+            assert gate.ansi_c_strings("$'" + body + sep + "end'", cut=cut) == expected
+
+
 def test_repeated_bodies_are_decoded_once_per_reading(monkeypatch):
     decode = gate._ansi_c_body
     calls = []
