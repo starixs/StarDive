@@ -20,7 +20,7 @@ from typing import AsyncIterator, Awaitable, Callable
 from ..decide import base as dq
 from ..decide.base import Decider
 from .early import EarlyTranscriber
-from .stt import STT, normalize_language
+from .stt import STT, BailianTransportError, normalize_language
 from .utterance import clean_transcript
 from .vad import EnergyVAD
 
@@ -72,11 +72,12 @@ def stt_failure_reason(exc: BaseException) -> str:
     failure, never the provider's response text."""
     import httpx
 
-    if isinstance(exc, httpx.TimeoutException):
+    error_type = exc.transport_type if isinstance(exc, BailianTransportError) else type(exc)
+    if issubclass(error_type, httpx.TimeoutException):
         return "timed out"
-    if isinstance(exc, httpx.ConnectError):
+    if issubclass(error_type, httpx.ConnectError):
         return "no server answered"
-    if isinstance(exc, httpx.TransportError):
+    if issubclass(error_type, httpx.TransportError):
         return "network error"
     status = getattr(exc, "status", None)
     if isinstance(status, int) and not isinstance(status, bool):

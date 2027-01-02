@@ -179,6 +179,28 @@ def test_asr_safely_rejects_incomplete_or_invalid_transcript(mock, response):
     assert KEY not in str(exc.value)
 
 
+@pytest.mark.parametrize(
+    ("failure", "reason", "message"),
+    [
+        (httpx.ReadTimeout, "timed out", "Speech service timed out. Try again."),
+        (httpx.ConnectError, "no server answered", "Cannot reach the speech service."),
+        (httpx.ReadError, "network error", "Speech service connection failed."),
+    ],
+)
+def test_asr_transport_failure_retains_only_the_error_category(mock, failure, reason, message):
+    from freefall.audio.voice import stt_failure_reason
+    from freefall.server.session import _transcription_error
+
+    cfg, requests = mock(failure("private upstream detail"))
+    with pytest.raises(RuntimeError) as exc:
+        asyncio.run(stt.make_stt(ASR, cfg).transcribe(bytes(8), 16000))
+    assert len(requests) == 1
+    assert "private" not in str(exc.value)
+    assert exc.value.__cause__ is None
+    assert stt_failure_reason(exc.value) == reason
+    assert _transcription_error(ASR, exc.value) == message
+
+
 def test_vision_error_does_not_echo_request(mock):
     cfg, _ = mock(httpx.Response(401, json={"error": {"message": KEY + " private"}}))
     with pytest.raises(ProviderError, match="401") as exc:

@@ -472,6 +472,14 @@ def voice_stays_local(config: Config) -> bool:
     return split_spec(config.stt)[0] == LOCAL_VENDOR or is_local(config.stt)
 
 
+class BailianTransportError(RuntimeError):
+    """Keep the transport class without copying the request or the provider's error text."""
+
+    def __init__(self, transport_type: type[httpx.TransportError]):
+        self.transport_type = transport_type
+        super().__init__(f"Bailian STT request failed ({transport_type.__name__})")
+
+
 class BailianTranscription:
     """Transcribe a complete utterance, separate from the Omni Live session."""
 
@@ -498,6 +506,8 @@ class BailianTranscription:
                 json=payload,
                 timeout=httpx.Timeout(30.0),
             )
+        except httpx.TransportError as exc:
+            raise BailianTransportError(type(exc)) from None
         except httpx.HTTPError as exc:
             raise RuntimeError(f"Bailian STT request failed ({type(exc).__name__})") from None
         self.last_ms = (time.perf_counter() - t0) * 1000
