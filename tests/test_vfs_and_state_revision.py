@@ -292,6 +292,43 @@ def test_vfs_patch_cross_connection_atomic_immediate_txn(tmp_path: Path):
         store_b.close()
 
 
+def test_vfs_note_append_serializes_with_patch(tmp_path: Path):
+    db_path = tmp_path / "notes.sqlite"
+    appender = ColdMemoryStore(db_path, encrypt=False)
+    editor = ColdMemoryStore(db_path, encrypt=False)
+    try:
+        notes = ContextManager(store=appender, scope_key="workspace/notes/")
+        peer = ContextManager(store=editor, scope_key="workspace/notes/")
+        notes.add_note("draft")
+        editor.db.execute("PRAGMA busy_timeout=0")
+        attempts = []
+
+        def edit(revision):
+            return peer.vfs_patch("notes.md", old="draft", new="final", expected_revision=revision)
+
+        # Pause on the append's read. A second connection must not commit a patch
+        # that the append can silently overwrite using the old note text.
+        def after_read(cursor, row):
+            appender.db.row_factory = None
+            try:
+                attempts.append(edit(1))
+            except sqlite3.OperationalError as exc:
+                assert exc.sqlite_errorcode == sqlite3.SQLITE_BUSY
+                attempts.append(None)
+            return row
+
+        appender.db.row_factory = after_read
+        notes.add_note("next")
+        assert attempts == [None]
+        assert edit(1)["error"] == "revision_mismatch"
+        assert edit(2)["revision"] == 3
+        assert peer.vfs_read("notes.md")["content"] == "[step 0] final\n[step 0] next"
+        assert notes.state_revision() == 3
+    finally:
+        appender.close()
+        editor.close()
+
+
 def test_corrupted_encrypted_row_isolated_across_vfs_ops():
     key = b"k" * 32
     store = ColdMemoryStore(":memory:", encrypt=True, encryption_key=key)

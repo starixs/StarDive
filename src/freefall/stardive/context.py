@@ -1860,7 +1860,7 @@ class ColdMemoryStore:
         safe_line = redact_memory_text(line).strip()
         ts_now = time.time() if now is None else now
         rev_scope = _infer_scope_prefix(path) if scope is None else scope
-        with self._lock, self.db:
+        with self._write_txn():
             row = self.db.execute("SELECT content, updated_at FROM files WHERE path = ?", (path,)).fetchone()
             existing = ""
             if row is not None and not self._is_expired(row[1], ts_now):

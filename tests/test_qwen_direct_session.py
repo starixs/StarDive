@@ -487,7 +487,8 @@ def test_direct_cold_recall_during_unrelated_write(tmp_path, monkeypatch):
             loop = asyncio.get_running_loop()
 
             def trace(sql):
-                if sql.lstrip().startswith("INSERT"):
+                # An atomic append waits for the writer lock before reading the note.
+                if sql.lstrip().startswith(("BEGIN IMMEDIATE", "INSERT")):
                     loop.call_soon_threadsafe(attempted.set)
 
             ctx.store.db.set_trace_callback(trace)
