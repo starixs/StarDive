@@ -23,8 +23,7 @@ CallbackKind = Literal["ok", "already", "denied", "bad_state", "missing_code", "
 CallbackLang = Literal["zh", "en"]
 CallbackTone = Literal["success", "warning", "danger", "neutral"]
 
-# Official StarDive emblem geometry (matches clients/linux/packaging/stardive.svg
-# and app/Sources/FreefallClient/UI/SeedMark.swift).
+# Official StarDive emblem geometry (matches app/Sources/FreefallClient/UI/SeedMark.swift).
 _EMBLEM_PATH = (
     "M46.41 2.39 C18.94 6.39 0.89 36.7 10.16 63.3 C10.95 65.52 11.1 65.48 15.05 61.58 "
     "C20.34 56.39 20.5 56.11 19.7 53.65 C17.22 45.73 19.74 32.48 25.39 24.07 "

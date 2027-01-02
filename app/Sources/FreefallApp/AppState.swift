@@ -552,9 +552,8 @@ final class AppState: ObservableObject {
             }
         }
     }
-    /// Settings > Startup: check GitHub for a signed newer release once a day.
-    /// Off by default: until it is on, or the user clicks "Check for Updates...",
-    /// StarDive makes no update request. It only tells; it never downloads by itself.
+    /// Settings > Startup: automatically check for signed newer releases on launch and daily.
+    /// On by default (user can turn it off). Always prompts before downloading; never downloads on its own.
     @Published var updateDaily: Bool { didSet { defaults.set(updateDaily, forKey: "updateDailyCheck") } }
     /// Set by the update controller: one line in the popover when the daily check found a release.
     @Published var updateNote: String?
@@ -2102,7 +2101,7 @@ final class AppState: ObservableObject {
         seedRealtime = edition.allows(providerName: Doubao.name) ? d.bool(forKey: "seedRealtime") : false
         doubaoLive = d.object(forKey: "doubaoLive") as? Bool ?? (initialProvider == RaixisAccount.providerName)
         autoStartBrain = loadedAutoStartBrain
-        updateDaily = d.bool(forKey: "updateDailyCheck")  // off unless turned on
+        updateDaily = d.object(forKey: "updateDailyCheck") as? Bool ?? true  // on by default unless opted out
         voiceLocal = edition == .official ? false : d.bool(forKey: "voiceLocal")
         voiceLanguage = edition == .official ? "" : (d.string(forKey: "voiceLanguage") ?? "")
         // Answers are written on screen; speaking them is opt-in (off until turned on).
