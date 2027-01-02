@@ -715,6 +715,15 @@ def test_spoken_requests_keep_the_mode_and_its_confirmation_gate(session, monkey
     s = session
     s.platform = "macos"
     s.mode, s.modes = mode, {mode}
+    # The client returns an observation after the existing acknowledgement.
+    send = s.ws.send
+
+    async def send_with_frame(raw):
+        await send(raw)
+        if json.loads(raw)["type"] == "computer.commands":
+            asyncio.get_running_loop().call_soon(s.media, frame(seq=s.ring.seq + 1, color="blue"))
+
+    monkeypatch.setattr(s.ws, "send", send_with_frame)
     if speech == "timeout":
         request = s.request
 

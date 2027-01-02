@@ -8,8 +8,10 @@ import pytest
 
 pytest.importorskip("numpy")
 
+from freefall.server.session import HEADER  # noqa: E402
 from test_fastbrain_full_duplex_e2e import SILENCE, BusyClient, live, until, uploaded  # noqa: E402
 from test_mac_speaker_lock import OTHER, OWNER, make_lock  # noqa: E402
+from test_qwen_direct_session import _jpeg  # noqa: E402
 from test_qwen_live_control import Client  # noqa: E402
 from test_stardive_ws_window import _Peer, _Turn  # noqa: E402
 
@@ -146,15 +148,23 @@ def test_delayed_speaker_check_cannot_freeze_owner_input(monkeypatch):
 
 @pytest.mark.parametrize("text", ["", "改成右边", "停"])
 def test_long_open_mic_checks_for_correction_before_resuming_click(monkeypatch, text):
+    class WatchingClient(Client):
+        def frame(self, scene):
+            # Observe the same synthetic desktop again before the reply. The ACK still advances the scene.
+            seq = self.session.ring.seq + 1
+            image = _jpeg(640, 400, (scene * 20, 20, 20))
+            self.session.media(HEADER.pack(1, float(seq), seq) + image)
+
     async def run():
         peer = PausedReply("click 500 500\n", "done 好")
-        async with live(monkeypatch, [peer]) as (agent, client, mic, _):
+        async with live(monkeypatch, [peer], client=WatchingClient("success")) as (agent, client, mic, _):
             await mic.say("开始任务")
             await peer.started.wait()
             old = agent.turn
             original = uploaded(peer)
             mic.text = text
             await mic.feed(150)
+            client.frame(1)
             peer.send_delta.set()
             done, _ = await asyncio.wait([old], timeout=3)
             assert old in done
@@ -168,6 +178,28 @@ def test_long_open_mic_checks_for_correction_before_resuming_click(monkeypatch, 
                 assert client.answers == ["好"]
                 assert len(uploaded(peer)) == len(original) + 200 * 640
             assert agent.stats["barge_ins"] == int(bool(text))
+
+    asyncio.run(run())
+
+
+def test_long_open_mic_cannot_resume_click_on_expired_frame(monkeypatch):
+    async def run():
+        peer = PausedReply("click 500 500\n", "done 好")
+        async with live(monkeypatch, [peer]) as (agent, client, mic, _):
+            await mic.say("开始任务")
+            await peer.started.wait()
+            old = agent.turn
+            mic.text = ""
+            await mic.feed(150)
+            # Simulate the screen stream stopping. The speech deadline still runs on the event loop.
+            now = client.session.clock.now
+            monkeypatch.setattr(client.session.clock, "now", lambda: now() + 3)
+            peer.send_delta.set()
+            done, _ = await asyncio.wait([old], timeout=3)
+            assert old in done and agent.duplex.gate.state == "open"
+            assert not client.commands
+            assert agent.stats["last_error"] == "stale_target"
+            assert not agent.stats["barge_ins"]
 
     asyncio.run(run())
 

@@ -44,7 +44,7 @@ def test_task_progress_16px_pixel_boundary_and_screen_change_reset():
     assert progress.next_hint(frame_b) == "" and not progress.click_zones
 
 
-def test_repeated_button_clicks_trigger_inspect_and_allow_further_clicks():
+def test_repeated_button_clicks_trigger_inspect_and_allow_further_clicks(monkeypatch):
     """Simulates a stubborn popup / unresponsive button where the model jitters coordinates by 2-8px."""
 
     class StubbornPopupClient:
@@ -57,7 +57,13 @@ def test_repeated_button_clicks_trigger_inspect_and_allow_further_clicks():
             self.session.modes = {"drive"}
             self.session.mode = "drive"
             self.session.consent = True
-            self._base_jpeg = _jpeg(1000, 1000, (80, 80, 80))
+            # The simulated client advances only when it supplies a frame.
+            self.now = 0.0
+            monkeypatch.setattr(self.session.clock, "now", lambda: self.now)
+
+        def publish(self, seq: int, jpeg: bytes) -> None:
+            self.now += 0.1
+            self.session.media(HEADER.pack(1, float(seq), seq) + jpeg)
 
         def frame(self, seq: int) -> None:
             # Simulates a stubborn popup whose close button flashes on click (passing click-ROI
@@ -72,7 +78,7 @@ def test_repeated_button_clicks_trigger_inspect_and_allow_further_clicks():
             draw.rectangle([490, 490, 510, 510], fill=btn_color)  # button press highlight inside click ROI
             buf = io.BytesIO()
             im.save(buf, format="JPEG", quality=80)
-            self.session.media(HEADER.pack(1, float(seq), seq) + buf.getvalue())
+            self.publish(seq, buf.getvalue())
 
         async def send(self, raw: str) -> None:
             msg = json.loads(raw)
@@ -119,7 +125,7 @@ def test_repeated_button_clicks_trigger_inspect_and_allow_further_clicks():
             assert len(client.commands) == 5
 
             # Switching to a genuinely different screen clears the stale avoid zone (zero false block!).
-            s.media(HEADER.pack(1, 99.0, 99) + _jpeg(1000, 1000, (15, 220, 40)))
+            client.publish(99, _jpeg(1000, 1000, (15, 220, 40)))
             adapter._replies = ["click 500 500\n", "done 新画面成功\n"]
             await agent._run_utterance(None, "点新页面按钮", text_input=True)
             assert len(client.commands) == 6
