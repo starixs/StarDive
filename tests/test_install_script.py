@@ -23,7 +23,6 @@ if SCRIPT is None:
 
 IS_MAC = sys.platform == "darwin" and shutil.which("hdiutil") is not None
 DMG = "StarDive-macOS.dmg"
-APPIMAGE = "StarDive-linux-x86_64.AppImage"
 
 
 def sha256(path: Path) -> str:
@@ -119,10 +118,9 @@ def detach_images_under(root: Path) -> None:
 
 
 @pytest.fixture
-def linux_release(tmp_path):
+def empty_release(tmp_path):
     release = tmp_path / "release"
     release.mkdir()
-    (release / APPIMAGE).write_bytes(b"\x7fELF fake appimage\n")
     return release
 
 
@@ -198,39 +196,28 @@ def test_missing_release_fails(tmp_path):
     release = tmp_path / "empty"
     release.mkdir()
     dest = tmp_path / "Apps"
-    r = run(tmp_path, release, dest, FREEFALL_OS="Linux", FREEFALL_ARCH="x86_64")
+    r = run(
+        tmp_path,
+        release,
+        dest,
+        FREEFALL_OS="Darwin",
+        FREEFALL_ARCH="arm64",
+        FREEFALL_MACOS_VERSION="14.5",
+    )
     assert r.returncode != 0 and "could not download" in r.stderr
     assert not dest.exists()
 
 
-def test_linux_good_hash_installs_the_appimage(tmp_path, linux_release):
-    write_sums(linux_release, {APPIMAGE: sha256(linux_release / APPIMAGE)})
-    dest = tmp_path / "bin"
-    r = run(tmp_path, linux_release, dest, FREEFALL_OS="Linux", FREEFALL_ARCH="x86_64")
-    assert r.returncode == 0, r.stdout + r.stderr
-    installed = dest / "stardive"
-    assert installed.read_bytes() == (linux_release / APPIMAGE).read_bytes()
-    assert os.access(installed, os.X_OK)
-    assert not leftovers(tmp_path)
+def test_linux_is_refused(tmp_path, empty_release):
+    r = run(tmp_path, empty_release, tmp_path / "bin", FREEFALL_OS="Linux", FREEFALL_ARCH="x86_64")
+    assert r.returncode != 0 and "no StarDive build for Linux" in r.stderr
+    assert not (tmp_path / "bin").exists()
 
 
-def test_linux_bad_hash_installs_nothing(tmp_path, linux_release):
-    write_sums(linux_release, {APPIMAGE: "f" * 64})
-    dest = tmp_path / "bin"
-    r = run(tmp_path, linux_release, dest, FREEFALL_OS="Linux", FREEFALL_ARCH="x86_64")
-    assert r.returncode != 0 and "checksum mismatch" in r.stderr
-    assert not (dest / "stardive").exists() and not leftovers(tmp_path)
-
-
-def test_linux_other_arch_is_refused(tmp_path, linux_release):
-    r = run(tmp_path, linux_release, tmp_path / "bin", FREEFALL_OS="Linux", FREEFALL_ARCH="aarch64")
-    assert r.returncode != 0 and "x86_64" in r.stderr
-
-
-def test_macos_older_than_14_is_refused(tmp_path, linux_release):
+def test_macos_older_than_14_is_refused(tmp_path, empty_release):
     r = run(
         tmp_path,
-        linux_release,
+        empty_release,
         tmp_path / "Apps",
         FREEFALL_OS="Darwin",
         FREEFALL_ARCH="arm64",
@@ -241,10 +228,10 @@ def test_macos_older_than_14_is_refused(tmp_path, linux_release):
     assert not (tmp_path / "Apps").exists()
 
 
-def test_macos_intel_is_refused_with_adaptation_plan(tmp_path, linux_release):
+def test_macos_intel_is_refused_with_adaptation_plan(tmp_path, empty_release):
     r = run(
         tmp_path,
-        linux_release,
+        empty_release,
         tmp_path / "Apps",
         FREEFALL_OS="Darwin",
         FREEFALL_ARCH="x86_64",
@@ -255,12 +242,12 @@ def test_macos_intel_is_refused_with_adaptation_plan(tmp_path, linux_release):
     assert not (tmp_path / "Apps").exists()
 
 
-def test_windows_distinguishes_the_desktop_download_from_the_msi(tmp_path, linux_release):
-    r = run(tmp_path, linux_release, tmp_path / "x", FREEFALL_OS="MINGW64_NT-10.0")
+def test_windows_distinguishes_the_desktop_download_from_the_msi(tmp_path, empty_release):
+    r = run(tmp_path, empty_release, tmp_path / "x", FREEFALL_OS="MINGW64_NT-10.0")
     assert r.returncode == 0
     assert "https://www.starixs.com/downloads/stardive/en" in r.stdout
     assert "EXE" in r.stdout and "command-line" in r.stdout
-    assert linux_release.as_uri() + "/StarDive-windows-x64.msi" in r.stdout
+    assert empty_release.as_uri() + "/StarDive-windows-x64.msi" in r.stdout
     assert not (tmp_path / "x").exists()
 
 

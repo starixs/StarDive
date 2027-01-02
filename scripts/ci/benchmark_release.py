@@ -23,7 +23,6 @@ else:
 CONTEXT = b"StarDive-Benchmark-Release/v1\0"
 NATIVE = {
     "StarDive-macOS.dmg",
-    "StarDive-linux-x86_64.AppImage",
     "StarDive-windows-x64.msi",
     "StarDive-windows-x64.exe",
 }

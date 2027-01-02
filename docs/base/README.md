@@ -6,18 +6,17 @@
 |---|---|---|
 | macOS 14+，Apple silicon | `make app` 与 `make open` | 原生 SwiftUI 菜单、豆包浮窗、分享、语音、历史、标注、确认。前台控制需单独授权。 |
 | Windows x64 预览 | `clients/windows` | Rust 客户端、MSI 构建脚本，支持文字和模拟桌面。实际采集与后台操作依赖本机权限。 |
-| Linux x86_64 预览 | `clients/linux` | X11、Wayland、AT-SPI、AppImage 构建脚本。后台模式只向指定应用的控件发送操作。 |
 | 共用服务 | `stardive` 或兼容命令 `freefall` | Python 3.11+，MCP 默认使用标准输入输出，GUI 与服务按既有协议通信。 |
 
-仅源码，未附新版安装包。Windows 和 Linux 的无界面客户端保留预演、指导、指定应用后台操作和模拟后端，不提供 macOS 的前台控制授权窗。桌面实体权限、语音质量和模型可用性需在目标机器验证。
+仅源码，未附新版安装包。Windows 无界面客户端保留预演、指导、指定应用后台操作和模拟后端，不提供 macOS 的前台控制授权窗。桌面实体权限、语音质量和模型可用性需在目标机器验证。
 
 ## 从本地预演开始
 
-在代码根目录执行 `make venv`。以下命令使用模拟客户端和模型。第一条命令在本机启动服务，第二条在另一终端运行。Windows 使用 `.venv\Scripts\python.exe` 并把客户端包名换成 `freefall-windows`。
+在代码根目录执行 `make venv`。以下命令使用模拟客户端和模型。第一条命令在本机启动服务，第二条在另一终端运行。Windows 使用 `.venv\Scripts\python.exe`。
 
 ```sh
 .venv/bin/python -m freefall.cli serve --provider fake:demo --decider local
-cargo run --locked --manifest-path clients/Cargo.toml -p freefall-linux -- --fake --text "show me a dry run"
+cargo run --locked --manifest-path clients/Cargo.toml -p freefall-windows --bin stardive-windows -- --fake --text "show me a dry run"
 ```
 
 模型服务切换至豆包时，先在系统环境中提供自己的 `ARK_API_KEY`，再显式选择模型。不要把密钥写入命令参数、日志、源码或公开问题。
@@ -56,4 +55,4 @@ app/scripts/test.sh
 make test-clients
 ```
 
-在 macOS 上进行跨平台类型检查可用 `make check-windows` 和 `make check-linux`。目标系统的安装和真实输入需要独立验证。上游的安装脚本、网站归属、发布密钥和仓库治理没有迁移。更新器只指向 Starixs，未配置信任公钥时不会下载。独立项目的原始许可与超出 MIT 的部分见 [NOTICE](../../NOTICE.md)。
+在 macOS 上进行跨平台类型检查可用 `make check-windows`。目标系统的安装和真实输入需要独立验证。上游的安装脚本、网站归属、发布密钥和仓库治理没有迁移。更新器只指向 Starixs，未配置信任公钥时不会下载。独立项目的原始许可与超出 MIT 的部分见 [NOTICE](../../NOTICE.md)。
