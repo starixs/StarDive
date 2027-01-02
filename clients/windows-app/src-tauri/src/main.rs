@@ -47,6 +47,18 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 #[derive(Default)]
 struct Running(Mutex<Option<ChildStdin>>);
 
+impl Running {
+    // The bridge writer holds this lock through write + flush. Leave a contended
+    // pipe to notify_stop's bounded retry instead of waiting on the caller.
+    fn may_have_child(&self) -> bool {
+        match self.0.try_lock() {
+            Ok(slot) => slot.is_some(),
+            Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner().is_some(),
+            Err(std::sync::TryLockError::WouldBlock) => true,
+        }
+    }
+}
+
 // Covers island-side microphone acquisition before a native session starts.
 // Like the session host, this flag lives for one application process only.
 #[derive(Default)]
@@ -1320,7 +1332,7 @@ static SILENT_QUIT: AtomicBool = AtomicBool::new(false);
 
 fn stop(app: &AppHandle) {
     let active = app.state::<session_host::SessionHost>().stop_active();
-    let has_running = app.state::<Running>().0.lock().is_ok_and(|l| l.is_some());
+    let has_running = app.state::<Running>().may_have_child();
     let (run_cancel_local, run_notify_stop) = stop_dispatch_plan(active, has_running);
     if run_cancel_local {
         cancel_local(app, None);
@@ -2215,7 +2227,7 @@ async fn live_audio(
     if window.label() != "island" || stream.len() != 36 {
         return Err("拒绝请求".into());
     }
-    let exclusive_running = app.state::<Running>().0.lock().is_ok_and(|l| l.is_some());
+    let exclusive_running = active && app.state::<Running>().0.lock().is_ok_and(|l| l.is_some());
     check_live_input_allowed(active, exclusive_running).map_err(str::to_string)?;
     let by_idle = by_idle_silence.or(idle).unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
@@ -3862,6 +3874,17 @@ mod shell_tests {
         assert_eq!(validate_live_text_payload(stream, &cjk_2001), Err("拒绝请求"));
         assert_eq!(validate_live_text_payload(stream, "   "), Err("拒绝请求"));
         assert_eq!(validate_live_text_payload("short-stream", "你好"), Err("拒绝请求"));
+    }
+
+    #[test]
+    fn stop_schedules_the_watchdog_even_when_the_writer_holds_the_pipe_lock() {
+        let running = Running::default();
+        assert!(!running.may_have_child());
+        let writer = running.0.lock().unwrap();
+        assert_eq!(stop_dispatch_plan(false, running.may_have_child()), (true, true));
+        assert_eq!(stop_dispatch_plan(true, running.may_have_child()), (false, true));
+        drop(writer);
+        assert!(!running.may_have_child());
     }
 
     #[test]

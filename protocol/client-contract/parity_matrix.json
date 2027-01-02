@@ -372,7 +372,7 @@
       "id": "CAP-UX-03",
       "area": "ux",
       "rule": "R-PROD-14",
-      "summary": "Three decoupled stop controls (Mic Toggle LeftShift+Z keep_task, Stop Task LeftShift+X/red button, Double-Esc emergency kill) and 3-step onboarding Quick Guide.",
+      "summary": "Three decoupled stop controls (Mic Toggle LeftShift+Z keep_task, Stop Task LeftShift+X/red button, Double-Esc emergency kill) and 3-step onboarding Quick Guide. On Windows, scheduling Stop and requesting mute do not wait for the bridge writer’s stdin lock. Resuming audio still checks for an exclusive job.",
       "macos": {
         "status": "implemented",
         "code": ["app/Sources/FreefallApp/AgentIsland.swift", "app/Sources/FreefallApp/AppState.swift"],
@@ -381,7 +381,7 @@
       "windows": {
         "status": "implemented",
         "code": ["clients/windows-app/src-tauri/src/main.rs", "clients/windows-app/ui/app.js", "clients/windows-app/ui/island.js"],
-        "tests": ["clients/windows-app/tests/settings.cjs", "clients/windows-app/tests/answer.cjs"]
+        "tests": ["clients/windows-app/tests/settings.cjs", "clients/windows-app/tests/answer.cjs", "clients/windows-app/src-tauri/src/main.rs"]
       }
     },
     {
