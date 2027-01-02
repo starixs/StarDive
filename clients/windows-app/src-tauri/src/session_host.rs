@@ -4648,12 +4648,11 @@ fn execute_live(
         return Err(msg);
     }
 
-    let qwen_native_audio = crate::brain_manager::qwen_native_audio_enabled();
     let (live_provider, supports_voice, hosted) =
         if speech == "raixis-live" && profile.as_ref().is_some_and(|p| p.signed && p.realtime) {
             if profile.as_ref().is_some_and(|p| p.qwen_realtime) {
-                // Qwen Realtime supports native playback when the user enables the voice reply switch.
-                (RAIXIS_QWEN_LIVE, qwen_native_audio, true)
+                // Qwen Realtime supports dual-channel voice replies when the user enables the voice switch.
+                (RAIXIS_QWEN_LIVE, true, true)
             } else {
                 // Seed-Realtime: native WASAPI streaming downlink voice when enabled by the user switch.
                 (RAIXIS_REALTIME_LIVE, true, true)

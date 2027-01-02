@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass, field
-from typing import Awaitable, Callable, Sequence
+from typing import Awaitable, Callable
 
 from freefall.providers._http import WS_CLOSE_TIMEOUT_S, ws_close_bounded
 from freefall.redact import error_text, redact_provider_text
@@ -25,7 +25,6 @@ class _Commit:
     frame: ScaledFrame | None
     user_text: str
     on_delta: Callable[[str], Awaitable[None] | None] | None
-    tool_outputs: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass
@@ -421,7 +420,6 @@ class LazyTransport:
         frame: ScaledFrame | None = None,
         user_text: str = "",
         on_delta: Callable[[str], Awaitable[None] | None] | None = None,
-        tool_outputs: Sequence[tuple[str, str]] | None = None,
     ) -> TurnTelemetry:
         await self._wait_clear_done(epoch)
         key = (epoch, utterance_id)
@@ -442,7 +440,7 @@ class LazyTransport:
             if not t or t.key != key or t.committing:
                 raise ValueError("inactive turn")
             t.committing = True
-            t.queue.put_nowait(_Commit(audio_pcm, frame, user_text, on_delta, tuple(tool_outputs or ())))
+            t.queue.put_nowait(_Commit(audio_pcm, frame, user_text, on_delta))
         try:
             result = await t.task
             if t.failure:
@@ -460,16 +458,12 @@ class LazyTransport:
         audio_pcm = request.audio_pcm
         if audio_pcm is not None and len(audio_pcm) % 2:
             raise ValueError("invalid audio length")
-        extra: dict[str, object] = {}
-        if request.tool_outputs:
-            extra["tool_outputs"] = request.tool_outputs
         async for delta in self._adapter.stream_turn(
             context=self._context,
             frame=request.frame,
             user_text=request.user_text,
             audio_pcm=audio_pcm,
             required_prefix_bytes=t.size,
-            **extra,
         ):
             self._check(t)
             if request.on_delta:

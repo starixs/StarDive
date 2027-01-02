@@ -1,4 +1,4 @@
-"""Offline TDD tests for dual-channel async Qwen native voice + A/B mode switch."""
+"""Offline tests for dual-channel async Qwen voice replies."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from PIL import Image
 from freefall import raixis_auth
 from freefall.agent_trace import format_agent_trace
 from freefall.config import Config
-from freefall.live.qwen_direct import QWEN_NATIVE_VOICE_RULES, QwenDirectLiveAgent
+from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.live.qwen_voice_channel import QwenVoiceChannel
 from freefall.server.session import HEADER, Session
 from freefall.stardive.adapters.qwen_realtime import QwenRealtimeAdapter
@@ -245,43 +245,21 @@ def _make_session(
     return s, ws
 
 
-def test_dual_mode_keeps_execution_adapter_pure_text_and_single_mode_keeps_legacy(monkeypatch):
+def test_voice_switch_toggles_dual_voice_channel_while_execution_stays_pure_text(monkeypatch):
     monkeypatch.setattr(raixis_auth, "is_official_build", lambda: False)
     monkeypatch.setattr(Config, "api_key", lambda self, vendor: "test-key" if vendor == "dashscope" else "")
     holder: list[Session | None] = [None]
     s, _ = _make_session(holder, monkeypatch)
 
-    dual_agent = QwenDirectLiveAgent(
-        s,
-        speak=True,
-        native_audio_out=True,
-        voice_ab_mode="dual",
-    )
-    assert dual_agent.voice_ab_mode == "dual"
-    assert isinstance(dual_agent.adapter, QwenRealtimeAdapter)
-    assert dual_agent.adapter.speak is False
-    assert dual_agent.adapter.on_audio_delta is None
-    assert dual_agent._voice_channel is not None
-    assert QWEN_NATIVE_VOICE_RULES not in dual_agent._effective_base_prompt()
+    on_agent = QwenDirectLiveAgent(s, speak=True, native_audio_out=True)
+    assert on_agent.speak is True
+    assert isinstance(on_agent.adapter, QwenRealtimeAdapter)
+    assert on_agent._voice_channel is not None
 
-    single_agent = QwenDirectLiveAgent(
-        s,
-        speak=True,
-        native_audio_out=True,
-        voice_ab_mode="single",
-    )
-    assert single_agent.voice_ab_mode == "single"
-    assert isinstance(single_agent.adapter, QwenRealtimeAdapter)
-    assert single_agent.adapter.speak is True
-    assert single_agent.adapter.on_audio_delta is not None
-    assert single_agent._voice_channel is None
-    assert QWEN_NATIVE_VOICE_RULES in single_agent._effective_base_prompt()
-
-    off_agent = QwenDirectLiveAgent(s, speak=False, native_audio_out=True, voice_ab_mode="dual")
+    off_agent = QwenDirectLiveAgent(s, speak=False, native_audio_out=True)
     assert off_agent.speak is False
     assert off_agent._voice_channel is None
     assert isinstance(off_agent.adapter, QwenRealtimeAdapter)
-    assert off_agent.adapter.speak is False
 
 
 def test_dual_channel_async_ack_and_verified_completion_and_pruning(monkeypatch):
@@ -307,7 +285,6 @@ def test_dual_channel_async_ack_and_verified_completion_and_pruning(monkeypatch)
             adapter=exec_adapter,
             speak=True,
             native_audio_out=True,
-            voice_ab_mode="dual",
             voice_channel=voice_channel,
             stream_dsl_deltas=False,
         )
@@ -432,7 +409,6 @@ def test_dual_channel_pure_qa_and_mid_task_issue_and_barge_in_and_text_isolation
             adapter=exec_adapter,
             speak=True,
             native_audio_out=True,
-            voice_ab_mode="dual",
             voice_channel=vc,
             stream_dsl_deltas=False,
         )

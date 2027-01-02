@@ -280,12 +280,6 @@ class NativeVoiceTurn:
     dispatch_acked: int = 0
     onset_unconfirmed_dispatch_seq: int = 0
     reply_emitted: bool = False
-    voice_audio_emitted: bool = False
-    suppress_voice_audio: bool = False
-    voice_frames: int = 0
-    voice_ms: float = 0.0
-    voice_overlap_ms: int = 0
-    spoken_chars: int = 0
     preserve_goal_on_cancel: bool = False
     retire_prev_ws: bool = False
     preempted_fragment: str = ""
@@ -2575,16 +2569,8 @@ class QwenNativeVadDuplex:
                 if not c.enqueued:
                     c.stop_tx()
                     self._enqueue_for_execution(c)
-                if getattr(a, "_exec_speak", getattr(a, "speak", False)) and not c.suppress_voice_audio and hasattr(a, "_note_spoken_text"):
-                    a._note_spoken_text(delta)
                 with suppress(asyncio.QueueFull):
                     c.delta_queue.put_nowait(delta)
-
-            async def _on_audio_delta(pcm: bytes) -> None:
-                if c.cancel_event.is_set() or c.suppress_voice_audio or self._closed:
-                    return
-                c.voice_audio_emitted = True
-                await a._on_native_audio_delta(pcm, ignore_cancel=True, voice_turn=c)
 
             read_extra: dict[str, Any] = {}
             if c.audio_only_confirm and self.enable_transcription and c.pending_confirm_verb == "quit_self":
@@ -2615,15 +2601,12 @@ class QwenNativeVadDuplex:
                     on_transcript_delta=_on_transcript_delta,
                     on_transcript_completed=_on_transcript_completed,
                     on_delta=_on_delta,
-                    on_audio_delta=_on_audio_delta if getattr(a, "_exec_speak", getattr(a, "speak", False)) else None,
                     output_ids=c.output_ids,
                     **read_extra,
                 )
             finally:
                 c.reading_response = False
             c.telemetry = tel
-            c.tool_calls = list(getattr(adapter, "last_tool_calls", ()))
-            c.spoken_chars = len(str(getattr(adapter, "last_spoken_text", "") or ""))
 
             # Stop TX pump cleanly once reader finishes.
             c.stop_tx()

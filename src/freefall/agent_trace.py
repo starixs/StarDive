@@ -365,7 +365,7 @@ _ENUM_KEYS: dict[str, frozenset[str]] = {
     "context": frozenset({"independent", "continuation", "reference"}),
     "asr": frozenset({"final", "partial", "absent"}),
     "intent": frozenset({"missing_object", "target_conflict", "weak_audio", "extra_action"}),
-    "voice_src": frozenset({"native_vad", "stream", "both", "none", "dual_ack", "dual_issue", "dual_done", "dual_qa"}),
+    "voice_src": frozenset({"dual_ack", "dual_issue", "dual_done", "dual_qa", "none"}),
     "voice_flush_reason": frozenset(
         {
             "barge_in",
