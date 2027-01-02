@@ -10,7 +10,7 @@ from ..commands import model_space
 from ..config import _is_loopback
 from ..redact import redact_provider_text
 from ._http import sse_json
-from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec, label_views
+from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec, label_views, parse_retry_after
 
 OLLAMA_PORT = 11434
 # Thinking off on Ollama. /v1/chat/completions reads `reasoning_effort`
@@ -165,7 +165,11 @@ class OpenAICompatibleProvider:
 def _deepseek_error(response) -> ProviderError:
     # Upstream errors can quote the user's key, task or image.
     host = getattr(getattr(response, "url", None), "host", None) or "api.deepseek.com"
-    return ProviderError(f"HTTP {response.status_code} from {host}", status=response.status_code)
+    return ProviderError(
+        f"HTTP {response.status_code} from {host}",
+        status=response.status_code,
+        retry_after=parse_retry_after(response.headers.get("retry-after")),
+    )
 
 
 def is_ollama(vendor: str, base_url: str) -> bool:

@@ -237,6 +237,23 @@ def test_deepseek_stream(mock, monkeypatch):
     assert (p.timing.input_tokens, p.timing.output_tokens) == (7, 2)
 
 
+@pytest.mark.parametrize(
+    ("status", "header", "seconds", "delay"),
+    [(429, "0", 0, 0), (429, "3", 3, 3), (503, "12", 12, 5), (503, "invalid", None, 1), (401, "3", 3, None)],
+)
+def test_deepseek_preserves_retry_after_without_echoing_the_response(mock, monkeypatch, status, header, seconds, delay):
+    from freefall.providers.base import blip_delay
+
+    seen = mock(lambda _: httpx.Response(status, headers={"Retry-After": header}, text="private upstream detail"))
+    provider = get_provider("deepseek:deepseek-flash", cfg_with(monkeypatch, DEEPSEEK_API_KEY="offline"))
+    with pytest.raises(ProviderError) as exc:
+        collect(provider)
+    assert (exc.value.status, exc.value.retry_after) == (status, seconds)
+    assert blip_delay(exc.value) == delay
+    assert "private upstream detail" not in str(exc.value)
+    assert len(seen) == 1
+
+
 def test_deepseek_needs_its_key(mock, monkeypatch):
     seen = mock(lambda r: sse([]))
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
