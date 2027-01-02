@@ -298,7 +298,6 @@ def test_detect_changes_full_matrix_when_paths_none():
     assert res["schema"] is True
     assert res["swift"] is True
     assert res["install"] is True
-    assert res["linux_e2e"] is True
     assert res["msi"] is True
     assert res["audit"] is True
     assert res["workflows"] is True
@@ -313,7 +312,6 @@ def test_detect_changes_swift_only_uses_single_macos_slot_and_ubuntu_python():
     assert res["swift"] is True
     assert res["install"] is False
     assert res["has_rust"] is False
-    assert res["linux_e2e"] is False
     assert res["msi"] is False
     assert res["schema"] is False
     # Static Python tests inspect app/Sources/*.swift on ubuntu without taking a macOS slot.
@@ -334,19 +332,17 @@ def test_detect_changes_src_or_tests_pr_runs_fast_ubuntu_only_without_macos_slot
     assert res["has_rust"] is False
     assert res["swift"] is False
     assert res["install"] is False
-    assert res["linux_e2e"] is False
     assert res["msi"] is False
     assert res["schema"] is True
 
 
-def test_detect_changes_windows_client_skips_macos_and_linux_e2e():
+def test_detect_changes_windows_client_skips_macos():
     detect = load_script("detect_changes")
     res = detect.classify(["clients/windows/src/lib.rs"])
     assert [m["name"] for m in res["rust_matrix"]] == ["ubuntu", "windows"]
     assert [m["name"] for m in res["python_matrix"]] == ["ubuntu", "windows"]
     assert res["skip_rust_backtracking"] is True
     assert res["msi"] is True
-    assert res["linux_e2e"] is False
     assert res["swift"] is False
     assert res["install"] is False
 
@@ -365,7 +361,6 @@ def test_detect_changes_docs_only_skips_all_heavy_jobs():
     assert res["has_rust"] is False
     assert res["swift"] is False
     assert res["install"] is False
-    assert res["linux_e2e"] is False
     assert res["msi"] is False
     assert res["audit"] is False
     assert res["workflows"] is False
@@ -923,11 +918,6 @@ def test_detect_changes_windows_tauri_cargo_triggers_audit_and_rust_windows():
 
 
 def test_packaging_and_installer_hardening_invariants():
-    appimage = (ROOT / "clients/linux/packaging/build-appimage.sh").read_text(encoding="utf-8")
-    assert "PIP_CONFIG_FILE=/dev/null" in appimage
-    assert "ImageMath.py" in appimage
-    assert "-I -m pip check" in appimage
-
     bundle = (ROOT / "app/scripts/bundle.sh").read_text(encoding="utf-8")
     assert "trap 'restore_keychains' EXIT" in bundle
     assert "trap 'restore_keychains; exit 130' INT" in bundle
@@ -1030,6 +1020,4 @@ def test_ci_downstream_jobs_handle_skipped_dispatch_guard_ancestor():
             assert f"needs.{parent}.result" in cond, (
                 f"CI job {name!r} uses a status check function but does not verify needs.{parent}.result"
             )
-    assert {"changes", "schema", "python", "rust", "linux-e2e", "swift", "install", "audit", "workflows", "msi"} <= set(
-        checked
-    )
+    assert {"changes", "schema", "python", "rust", "swift", "install", "audit", "workflows", "msi"} <= set(checked)

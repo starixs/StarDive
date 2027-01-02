@@ -379,7 +379,6 @@ def test_every_delivery_path_has_a_hard_precondition():
         "clients/windows/packaging/build-msi.ps1",
         "clients/windows-app/build.ps1",
         "windows-ui/package.ps1",
-        "clients/linux/packaging/build-appimage.sh",
         "scripts/sign_update_manifest.py",
     ):
         assert "benchmark_gate.py" in (ROOT / name).read_text(encoding="utf8")
