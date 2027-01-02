@@ -147,7 +147,7 @@ window.STARDIVE_I18N = {
       },
       {
         q: "What is the difference between Background mode and Drive mode?",
-        a: "Background mode (default) operates target apps through native macOS AX / Windows UIA without moving your cursor. Drive mode uses foreground mouse and keyboard only when you explicitly choose it — Background never silently escalates to foreground."
+        a: "Drive mode (default) uses your real mouse and keyboard in the foreground. Background mode operates target apps through native macOS AX / Windows UIA without moving your cursor. Background never silently escalates to foreground."
       },
       {
         q: "How do the Official Installer and Open-Source Build differ?",
@@ -336,7 +336,7 @@ window.STARDIVE_I18N = {
     ],
 
     osWorkTitle: "How StarDive executes safely",
-    osWorkDesc: "Background mode is the default so your hands stay on your work; foreground control always requires explicit selection.",
+    osWorkDesc: "Drive mode is the default and uses your real mouse and keyboard; switch to Background mode to keep your hands on your work.",
     osWorkColMode: "Mode",
     osWorkColPrompt: "Example Prompt",
     osWorkColExec: "Execution Channel",
@@ -520,7 +520,7 @@ window.STARDIVE_I18N = {
     capTitle: "看见窗口变化，听懂你的指令",
     capDesc: "macOS 采用 Swift 6 + Metal，Windows 采用 Rust + Tauri 2 + D3D11，搭配完全透明可审阅的开源 Python 规划大脑。",
     cap1Title: "原生后台 AX/UIA 不抢鼠标 · 随行灵动岛与 A2UI",
-    cap1Text: "默认后台模式通过 macOS Accessibility 与 Windows UI Automation 直接驱动应用控件，你手头工作不受打断。随行灵动岛内置 60fps 原生 A2UI 微组件（倒计时、核对清单、结构化卡片），信息一目了然。",
+    cap1Text: "后台模式通过 macOS Accessibility 与 Windows UI Automation 直接驱动应用控件，你手头工作不受打断。随行灵动岛内置 60fps 原生 A2UI 微组件（倒计时、核对清单、结构化卡片），信息一目了然。",
     cap2Title: "端侧快脑低延迟感知 · 单屏严格隔离",
     cap2Text: "Swift Metal 32×32（Mac）与 D3D11 30fps（Win）毫秒级捕捉界面变化。仅能访问你显式选中的单块屏幕，其余屏幕全程严格隔离，隐私浮层自动隐身不入镜。",
     cap2Metric1: "流式 DSL 快速通道",
@@ -574,7 +574,7 @@ window.STARDIVE_I18N = {
       },
       {
         q: "前台和后台模式有什么区别？",
-        a: "默认后台模式通过 macOS AX / Windows UIA 直接操作应用控件，不抢你的鼠标和键盘；前台模式仅在你显式切换后才接管键鼠，后台绝不会静默切前台。"
+        a: "前台模式（默认）使用真实键鼠操作；后台模式通过 macOS AX / Windows UIA 直接操作应用控件，不抢你的鼠标和键盘，也绝不会静默切到前台。"
       },
       {
         q: "官方预编译安装包和开源自编译版有什么区别？",
@@ -763,7 +763,7 @@ window.STARDIVE_I18N = {
     ],
 
     osWorkTitle: "工作方式",
-    osWorkDesc: "默认后台静默执行不占用鼠标，需要接管键鼠时再显式开启前台模式。",
+    osWorkDesc: "默认前台模式使用真实键鼠；想继续自己操作时，可切到后台模式静默执行，不占用鼠标。",
     osWorkColMode: "模式",
     osWorkColPrompt: "可以这样说",
     osWorkColExec: "执行方式",
