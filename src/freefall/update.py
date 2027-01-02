@@ -89,7 +89,7 @@ SEMVER = re.compile(r"(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})")
 TAG = re.compile(r"v" + SEMVER.pattern)
 ASSET_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 SHA256_HEX = re.compile(r"[0-9a-f]{64}")
-CONTENT_RANGE = re.compile(r"^bytes (\d+)-(\d+)/(\d+|\*)$")
+CONTENT_RANGE = re.compile(r"^bytes (\d{1,20})-(\d{1,20})/(\d{1,20}|\*)$")
 TOP_KEYS = {"schema", "version", "tag", "published", "notes_url", "assets"}
 ASSET_KEYS = {
     "macos-arm64": {"name", "sha256", "size", "team_id"},

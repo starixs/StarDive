@@ -461,6 +461,17 @@ def test_cli_parser_has_update():
     assert args.update_cmd == "download" and args.json
 
 
+def test_content_range_ignores_oversized_digit_runs():
+    """A malformed Content-Range must invalidate the range, not crash int()."""
+    huge = "9" * 5000
+    assert update._parse_content_range(f"bytes 0-99/{huge}") is None
+    assert update._parse_content_range(f"bytes {huge}-{huge}/100") is None
+    assert update._parse_content_range("bytes 0-99/100") == (0, 99, 100)
+    assert update._parse_content_range("bytes 0-99/*") == (0, 99, None)
+    assert update._parse_content_range("bytes 100-99/100") is None
+    assert update._parse_content_range("bytes 0-100/100") is None
+
+
 def test_check_makes_no_request_without_being_called(monkeypatch):
     """Building the CLI (what every other command does) never touches the network."""
     calls = []
