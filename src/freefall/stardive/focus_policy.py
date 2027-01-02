@@ -1900,6 +1900,11 @@ _ZH_BA_LIFECYCLE_RE = re.compile(
     r"(?:的([^\s，,。！？；;!?、\n]{1,12}?))?"
     r"\s*" + _ZH_LIFECYCLE_VERB + r"(?:一下|起来|起來|掉|了|吧|啊|呀|呢|哦|嘛)*"
 )
+_ZH_CLAUSE_BREAK_VERBS = (
+    r"再|然后|然後|关闭|關閉|关掉|關掉|关了|關了|关一下|關一下|"
+    r"退出|退掉|结束掉?|結束掉?|最小化|缩到最小|縮到最小|隐藏|隱藏|"
+    r"打开|打開|开启|開啟|切到|切换|切換|启动|啟動|使用|不要|别|別"
+)
 # 2) "关闭飞书" / "关闭了飞书" / "關閉飛書" / "关闭微信、飞书" / "結束微信" / "隱藏備忘錄" / "关闭飞书去打开计算器"
 _ZH_VERB_LIFECYCLE_RE = re.compile(
     _ZH_LIFECYCLE_VERB + r"\s*(?:一下|掉|了)?\s*"
@@ -1908,14 +1913,14 @@ _ZH_VERB_LIFECYCLE_RE = re.compile(
     r"(?=(?:[，,。！？；;!?\n]|$|"
     r"然后|然後|之后|之後|以后|以後|之前|以前|后|後|再|并|並|并且|並且|接着|接著|顺便|順便|同时|同時|"
     r"去|打开|打開|开启|開啟|启动|啟動|切到|切换|切換|"
-    r"(?:以及|和|与|與|跟|、)\s*(?:再|然后|然後|关闭|關閉|关掉|關掉|退出|結束|结束|打开|打開|开启|開啟|切到|切换|切換|不要|别|別)|"
+    r"(?:以及|和|与|與|跟|、)\s*(?:" + _ZH_CLAUSE_BREAK_VERBS + r")|"
     r"(?<!贴)(?<!貼)(?<!酒)(?<!网)(?<!網)吧|啊|呀|呢|哦|嘛))"
 )
-# English patterns: "close Feishu", "close Chrome, Slack, and Notes", "close Chrome to open Notes"
+# English patterns: "," terminates a clause by default; comma-separated app lists
+# ("close Chrome, Slack, and Notes") are consumed conservatively via `_extract_en_comma_continuations`
+# so trailing remarks/contractions ("close Feishu, it's freezing", "close this tab, thanks") never break.
 _EN_CLAUSE_BREAK_LOOKAHEAD = (
-    r"(?:,\s*(?:then|and\s+then|open|launch|start|switch|focus|activate|"
-    r"go|use|check|click|type|send|search|find|close|quit|exit|minimize|minimise|hide|"
-    r"don'?t|do\s+not|never|please|now)\b|;|\.|!|\?|&|"
+    r"(?:,|;|\.|!|\?|&|"
     r"\band\s+(?:then\s+)?(?:close|quit|exit|minimize|minimise|hide|open|launch|start|switch|focus|activate|"
     r"go|use|check|click|type|send|search|find|don'?t|do\s+not|never)\b|"
     r"\bthen\b|\bafter\b|\bbefore\b|\bplease\b|\bnow\b|\bfirst\b|\bto\b|\bfor\b|\bright\b|\bso\b|"
@@ -1923,11 +1928,95 @@ _EN_CLAUSE_BREAK_LOOKAHEAD = (
 )
 _EN_VERB_LIFECYCLE_RE = re.compile(
     r"\b(?P<verb>close|quit|exit|minimize|minimise|hide|terminate|shut\s+down)\s+(?:the\s+)?"
-    r"([A-Za-z0-9\u4e00-\u9fff](?:(?!(?:,\s*(?:then|and\s+then|open|launch|start|switch|focus|activate|"
-    r"go|use|check|click|type|send|search|find|close|quit|exit|minimize|minimise|hide|"
-    r"don'?t|do\s+not|never|please|now)\b))[A-Za-z0-9\u4e00-\u9fff ._\-,]){0,48}?)"
+    r"([A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff ._\-]{0,40}?)"
     r"(?=\s*" + _EN_CLAUSE_BREAK_LOOKAHEAD + ")",
     re.I,
+)
+_EN_COMMA_CONT_RE = re.compile(
+    r"\s*,\s*(?:and\s+)?([A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff ._\-]{0,32}?)"
+    r"(?=\s*" + _EN_CLAUSE_BREAK_LOOKAHEAD + ")",
+    re.I,
+)
+_EN_COMMA_STOP_FIRST_WORDS = frozenset(
+    {
+        "i",
+        "we",
+        "you",
+        "he",
+        "she",
+        "it",
+        "they",
+        "this",
+        "that",
+        "these",
+        "those",
+        "there",
+        "here",
+        "let",
+        "lets",
+        "thanks",
+        "thank",
+        "thx",
+        "ok",
+        "okay",
+        "alright",
+        "sorry",
+        "please",
+        "now",
+        "first",
+        "then",
+        "after",
+        "before",
+        "but",
+        "so",
+        "or",
+        "yet",
+        "because",
+        "since",
+        "as",
+        "if",
+        "when",
+        "while",
+        "also",
+        "just",
+        "still",
+        "don",
+        "do",
+        "never",
+        "not",
+        "no",
+        "yes",
+        "yeah",
+        "yep",
+        "sure",
+        "done",
+        "close",
+        "quit",
+        "exit",
+        "minimize",
+        "minimise",
+        "hide",
+        "open",
+        "launch",
+        "start",
+        "switch",
+        "focus",
+        "activate",
+        "go",
+        "use",
+        "check",
+        "click",
+        "type",
+        "send",
+        "search",
+        "find",
+        "run",
+        "create",
+        "edit",
+        "read",
+        "write",
+        "show",
+    }
 )
 # Vocative self-quit forms ONLY when the verb terminates the clause (never matching wake-word commands
 # like "StarDive, close this window" / "SeedDive 关掉飞书" / "你自己关掉飞书").
@@ -1944,12 +2033,12 @@ _SELF_QUIT_VOCATIVE_CLAUSE_RE = re.compile(
     r")(?=$|\s*(?:[，,。！？；;!?.\n]|然后|然後|再|并|並|并且|並且|\band\b|\bthen\b))",
     re.I,
 )
-_CONJUNCTION_SPLIT_RE = re.compile(r"\s*(?:以及|和|与|與|跟|、|,\s*and\b|,|\band\b)\s*", re.I)
+_CONJUNCTION_SPLIT_RE = re.compile(r"\s*(?:以及|和|与|與|跟|、|\band\b)\s*", re.I)
 _CLAUSE_BREAK_PREFIX_RE = re.compile(
     r"^(?:(?:then|close|quit|exit|minimize|minimise|hide|open|launch|start|switch|focus|activate|"
     r"go|use|check|click|type|send|search|find|run|create|edit|read|write|show|"
     r"don'?t|do\s+not|never|not\s+to)\b|"
-    r"(?:再|然后|然後|关闭|關閉|关掉|關掉|退出|結束|结束|打开|打開|开启|開啟|切到|切换|切換|启动|啟動|使用|不要|别|別))",
+    r"(?:" + _ZH_CLAUSE_BREAK_VERBS + r"))",
     re.I,
 )
 
@@ -2171,8 +2260,6 @@ def _is_generic_window_or_tab_target(raw_candidate: str, kind: WindowLifecycleKi
     cand = raw_candidate.strip(" \t\r\n'\"“”‘’()（）[]【】`")
     if not cand or _INTERNAL_MULTISTEP_VERB_RE.search(cand):
         return False
-    if _SELF_QUIT_NON_APP_POSSESSED_RE.search(cand):
-        return False
     cand = _LEADING_DEMO_PREFIX_RE.sub("", cand).strip()
     cand = re.sub(
         r"\s*(?:都|(?<!贴)(?<!貼)(?<!酒)(?<!网)(?<!網)吧|啊|呀|呢|哦|嘛|一下|起来|起來|please|first|now)$",
@@ -2185,13 +2272,23 @@ def _is_generic_window_or_tab_target(raw_candidate: str, kind: WindowLifecycleKi
     raw_norm = _APP_NORM_STRIP_RE.sub("", cand).casefold()
     norm = _norm_app_key(cand)
     if kind == "quit":
+        if _SELF_QUIT_NON_APP_POSSESSED_RE.search(cand):
+            return False
         return raw_norm in _GENERIC_QUIT_TARGET_NOUNS or norm in _GENERIC_QUIT_TARGET_NOUNS
-    if raw_norm in _GENERIC_WINDOW_OR_TAB_NOUNS or norm in _GENERIC_WINDOW_OR_TAB_NOUNS:
-        return True
+    # Explicit window/dialog/popup/modal forms (e.g. "登录窗口", "设置弹窗", "settings dialog", "login popup")
+    # ARE genuine generic close targets even when qualified by "登录"/"设置"/"login"/"settings".
     win_match = _WINDOW_TAIL_RE.match(cand)
     if win_match is not None and _is_generic_window_prefix(win_match.group(1).strip()):
         return True
     words = cand.split()
+    if words and words[-1].lower() in ("window", "windows", "dialog", "popup", "modal"):
+        return True
+    if any(cand.endswith(suf) for suf in ("弹窗", "彈窗", "对话框", "對話框", "小窗", "浮窗")):
+        return True
+    if _SELF_QUIT_NON_APP_POSSESSED_RE.search(cand):
+        return False
+    if raw_norm in _GENERIC_WINDOW_OR_TAB_NOUNS or norm in _GENERIC_WINDOW_OR_TAB_NOUNS:
+        return True
     if words and words[-1].lower() in _GENERIC_CLOSE_EN_SUFFIXES:
         return True
     if any(cand.endswith(suf) for suf in _GENERIC_CLOSE_ZH_SUFFIXES):
@@ -2338,10 +2435,34 @@ def _analyze_lifecycle_clauses(goal_text: str | None) -> tuple[tuple[str, ...], 
             continue
         _consume_match(m.start(), m.group(2), (m.group(3) or "").strip(), m.group("verb"))
 
+    def _extract_en_comma_continuations(text: str, pos: int, kind: WindowLifecycleKind) -> list[tuple[int, str]]:
+        extras: list[tuple[int, str]] = []
+        cur = pos
+        while cur < len(text):
+            cm = _EN_COMMA_CONT_RE.match(text, cur)
+            if cm is None:
+                break
+            seg = cm.group(1).strip()
+            if not seg or "'" in seg:
+                break
+            first_word = re.split(r"[\s._-]+", seg, maxsplit=1)[0].casefold()
+            if first_word in _EN_COMMA_STOP_FIRST_WORDS:
+                break
+            sub_targets, _, _ = _split_target_candidates(seg, kind=kind)
+            if not sub_targets:
+                break
+            for t in sub_targets:
+                extras.append((cm.start(), t))
+            cur = cm.end()
+        return extras
+
     for m in _EN_VERB_LIFECYCLE_RE.finditer(cleaned):
         if _NEG_PREFIX_EN_RE.search(cleaned[: m.start()]):
             continue
+        before_len = len(found)
         _consume_match(m.start(), m.group(2), "", m.group("verb"))
+        if len(found) > before_len:
+            found.extend(_extract_en_comma_continuations(cleaned, m.end(), _verb_to_lifecycle_kind(m.group("verb"))))
 
     if not has_self_quit and not _SELF_QUIT_NON_APP_POSSESSED_RE.search(cleaned):
         for vm in _SELF_QUIT_VOCATIVE_CLAUSE_RE.finditer(cleaned):

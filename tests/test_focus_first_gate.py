@@ -1656,3 +1656,174 @@ def test_review_round1_p0_p1_p2_regressions(monkeypatch) -> None:
         await agent.close()
 
     asyncio.run(_run())
+
+
+def test_review_round2_p1_p2_regressions(monkeypatch) -> None:
+    """Regression suite covering all 4 findings (2 P1 + 2 P2) from Round 2 adversarial review."""
+    # R2 P1-1: English comma remarks/contractions must NOT fail-open or capture fake app names!
+    assert extract_lifecycle_target_apps("close Feishu, it's freezing") == ("Feishu",)
+    assert evaluate_focus_gate(
+        "cmd+q",
+        goal_text="close Feishu, it's freezing",
+        state={"frontmost_app": "Calculator", "frontmost_bundle": "com.apple.calculator"},
+        platform="macos",
+        mode="drive",
+    ).allowed is False
+    assert extract_lifecycle_target_apps("close Chrome, let's check Mail") == ("Chrome",)
+    assert evaluate_focus_gate(
+        "cmd+q",
+        goal_text="close Chrome, let's check Mail",
+        state={"frontmost_app": "Calculator", "frontmost_bundle": "com.apple.calculator"},
+        platform="macos",
+        mode="drive",
+    ).allowed is False
+    for polite_or_remark in (
+        "close this tab, thanks",
+        "close this window, thanks",
+        "quit current app, thanks",
+        "close this window, I am done",
+        "close this tab, alright",
+    ):
+        assert extract_lifecycle_target_apps(polite_or_remark) == (), (
+            f"Captured trailing remark as app: {polite_or_remark!r}"
+        )
+    assert extract_lifecycle_target_apps("close Slack, we are done") == ("Slack",)
+    assert extract_lifecycle_target_apps("close Chrome, ok") == ("Chrome",)
+    # Comma-separated real app lists still work!
+    assert extract_lifecycle_target_apps("close Chrome, Slack") == ("Chrome", "Slack")
+    assert extract_lifecycle_target_apps("close Chrome, Slack, and Notes") == ("Chrome", "Slack", "Notes")
+
+    # R2 P2-1: Compound Chinese lifecycle verbs split cleanly into both apps (never "最小化计算器"!)
+    assert extract_lifecycle_target_apps("关闭微信和最小化计算器") == ("微信", "计算器")
+    assert extract_lifecycle_target_apps("关闭微信、最小化计算器") == ("微信", "计算器")
+    assert extract_lifecycle_target_apps("关闭微信和隐藏计算器") == ("微信", "计算器")
+    assert extract_lifecycle_target_apps("关闭微信、隐藏计算器") == ("微信", "计算器")
+    assert extract_lifecycle_target_apps("关闭微信和退掉飞书") == ("微信", "飞书")
+    assert extract_lifecycle_target_apps("关闭微信、关了飞书") == ("微信", "飞书")
+    assert extract_lifecycle_target_apps("关闭微信、关一下飞书") == ("微信", "飞书")
+
+    # R2 P2-2: Explicit login/settings windows & dialogs allow Cmd+W in mixed goals (while blocking Cmd+Q)
+    for mixed_dialog_goal in (
+        "先关闭飞书，再关掉登录窗口",
+        "先关闭飞书，再关掉设置弹窗",
+        "close Feishu and close the settings dialog",
+        "close Feishu and close the login popup",
+    ):
+        assert evaluate_focus_gate(
+            "cmd+w",
+            goal_text=mixed_dialog_goal,
+            state={"frontmost_app": "Calculator", "frontmost_bundle": "com.apple.calculator"},
+            platform="macos",
+            mode="drive",
+        ).allowed is True, f"Mixed dialog goal deadlocked on Cmd+W: {mixed_dialog_goal!r}"
+        assert evaluate_focus_gate(
+            "cmd+q",
+            goal_text=mixed_dialog_goal,
+            state={"frontmost_app": "Calculator", "frontmost_bundle": "com.apple.calculator"},
+            platform="macos",
+            mode="drive",
+        ).allowed is False, f"Mixed dialog goal should still block Cmd+Q: {mixed_dialog_goal!r}"
+
+    # R2 P1-2: Closing a tab (cmd+w) inside an opened app while it stays frontmost MUST keep
+    # self._opened latched so subsequent focus drift to Terminal still triggers target_not_frontmost!
+    async def _run() -> None:
+        from freefall.stardive.dsl import ActionCommand
+        from test_qwen_direct_session import _FakeWS, _StubAdapter, _jpeg
+
+        brain_host.as_brain_host(monkeypatch, "macos")
+        holder: list[Session | None] = [None]
+        sent_cmds: list[tuple[str, str]] = []
+
+        class _ChromeTabWS(_FakeWS):
+            async def send(self, raw) -> None:
+                import json
+
+                msg = json.loads(raw) if isinstance(raw, str) else {"binary": len(raw)}
+                self.messages.append(msg)
+                s = self._session_holder[0]
+                if s is None or msg.get("type") != "computer.commands":
+                    return
+                for item in (msg.get("data") or {}).get("cmds") or []:
+                    line = str(item.get("line") or "")
+                    fg = str((s.state or {}).get("frontmost_app") or "")
+                    sent_cmds.append((line, fg))
+                    if line == 'open "Chrome"':
+                        s.state = {"frontmost_app": "Google Chrome", "frontmost_bundle": "com.google.Chrome"}
+                        s.resolve(
+                            item["cmd_id"],
+                            {
+                                "ok": True,
+                                "observed": {
+                                    "via": "workspace",
+                                    "open": "app",
+                                    "opened_app": "Google Chrome",
+                                    "opened_bundle": "com.google.Chrome",
+                                },
+                            },
+                        )
+                    else:
+                        # cmd+w closes a tab -> Chrome stays frontmost!
+                        s.resolve(item["cmd_id"], {"ok": True, "observed": {"via": "hid-events", "posted": "1"}})
+                    seq = s.ring.seq + 1
+                    image = _jpeg(color=(seq * 25 % 255, 80, 120))
+                    asyncio.get_running_loop().call_soon(s.media, HEADER.pack(1, float(seq), seq) + image)
+
+        ws = _ChromeTabWS(holder)
+        cfg = Config(stt="none", provider="fake:scripted", decider="local")
+        session = Session(cfg, ws)
+        holder[0] = session
+        session.mode = "drive"
+        session.modes.add("drive")
+        session.platform = "macos"
+        session.owner = True
+        session.owner_proof = True
+        session.capabilities.update({"input.open_app", "ax.controls"})
+        session.state = {"frontmost_app": "Finder", "frontmost_bundle": "com.apple.finder"}
+
+        adapter = _StubAdapter([])
+        agent = QwenDirectLiveAgent(session, "qwen-direct:qwen3.8-omni-flash-realtime", adapter=adapter, max_steps=6)
+        session.live = agent
+        await agent.start()
+        session.media(HEADER.pack(1, 0.1, 1) + _jpeg(1280, 800))
+
+        from freefall.stardive.dsl import DSLStreamParser
+
+        def _parse_cmd(raw_line: str) -> ActionCommand:
+            p = DSLStreamParser()
+            evs = list(p.feed(raw_line + "\n")) + list(p.finish())
+            return next(ev.command for ev in evs if ev.command is not None)
+
+        f0 = session.ring.newest()
+        rcpt1, ctrl1 = await agent._dispatch_dsl(
+            _parse_cmd("open Chrome"),
+            f0,
+            0.1,
+            goal_text="打开 Chrome，关掉当前标签页，然后输入 hello",
+        )
+        assert ctrl1 == "observe" and agent._opened == ("Google Chrome", "com.google.Chrome"), (rcpt1, ctrl1)
+
+        f1 = session.ring.newest()
+        rcpt2, ctrl2 = await agent._dispatch_dsl(
+            ActionCommand("key", {"combo": "cmd+w"}, raw="key cmd+w"),
+            f1,
+            0.2,
+            goal_text="打开 Chrome，关掉当前标签页，然后输入 hello",
+        )
+        assert ctrl2 == "observe"
+        # Chrome stayed frontmost -> self._opened MUST remain latched!
+        assert agent._opened == ("Google Chrome", "com.google.Chrome")
+
+        # Now focus drifts unexpectedly to Terminal -> typing MUST be blocked with target_not_frontmost!
+        session.state = {"frontmost_app": "Terminal", "frontmost_bundle": "com.apple.Terminal"}
+        f2 = session.ring.newest()
+        rcpt3, ctrl3 = await agent._dispatch_dsl(
+            ActionCommand("type", {"text": "hello"}, raw="type hello"),
+            f2,
+            0.3,
+            goal_text="打开 Chrome，关掉当前标签页，然后输入 hello",
+        )
+        assert (rcpt3, ctrl3) == ("target_not_frontmost", "observe")
+        assert all(fg != "Terminal" for _, fg in sent_cmds), f"Leaked type to Terminal: {sent_cmds}"
+        await agent.close()
+
+    asyncio.run(_run())

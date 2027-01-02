@@ -11466,12 +11466,6 @@ class QwenDirectLiveAgent:
                     name, bundle = step.opened
                     self._opened = (name or parsed.args["text"], bundle)
                     self._opened_windows_wire = None
-                elif pre_dispatch_lifecycle_app is not None and self._opened is not None:
-                    # An acknowledged window-lifecycle shortcut intentionally dismisses the
-                    # latched app; release the latch so its expected exit does not trip
-                    # post-action target_valid -> effect_unknown.
-                    self._opened = None
-                    self._opened_windows_wire = None
 
                 def _commit_focus_lifecycle_progress() -> None:
                     if parsed.verb == "open" and self._opened is not None:
@@ -11862,6 +11856,24 @@ class QwenDirectLiveAgent:
                             if settled is None:
                                 break
                             changed = settled
+                # If an acknowledged window-lifecycle shortcut actually dismissed the latched
+                # opened app (so it is no longer frontmost), release the latch cleanly instead of
+                # tripping `effect_unknown`, while preserving `self._opened` when e.g. `cmd+w`
+                # closed a tab/modal and the opened app stayed frontmost (and never releasing on
+                # held frames or cancelled actions).
+                if (
+                    pre_dispatch_lifecycle_app is not None
+                    and self._opened is not None
+                    and not self._target_valid()
+                    and self.s.frame_hold(raw_frame) is None
+                    and not (
+                        changed is not None
+                        and (changed.seq <= raw_frame.seq or self.s.frame_hold(changed) is not None)
+                    )
+                    and not (self._cancel_event.is_set() or self._closed or self.s.stopping)
+                ):
+                    self._opened = None
+                    self._opened_windows_wire = None
                 # Recovery can make the new frame usable while invalidating the action’s original view.
                 if (
                     (self._opened and not self._target_valid())
