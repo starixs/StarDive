@@ -770,6 +770,13 @@ class WireGate(SafetyGate):
             name = str(el.get("title") or el.get("label") or "")[:80]
             if name and name.isprintable():
                 what = f"确认点击「{name}」？请核对实际操作和目标。"
+        if (
+            verdict.reason == TYPED_LINE_EDITED_REASON
+            and cmd.verb == "press"
+            and "return" in cmd.args["keys"]
+            and self._windows_local_task()
+        ):
+            what = f"无法核对当前行的完整内容。按回车可能提交或执行当前输入。请先核对输入位置和内容。\n{what}"
         approved = await s.request(
             key,
             "confirm.request",
