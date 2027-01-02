@@ -366,6 +366,7 @@ LOCAL_CAPTURE_RETRY_S = (0.5, 5.0)  # first and longest wait before the local gr
 # app-server). HTTP providers already reuse one pooled connection.
 WARM_VENDORS = {"chatgpt", "codex"}
 TASK_HISTORY = 6  # earlier requests and how they ended, for follow-ups ("that game", "under that")
+HISTORY_RESULT_CHARS = 400
 HISTORY_TTL_S = 30 * 60  # an earlier task is context for half an hour
 MAX_MEMORY_CHARS = 2000
 
@@ -402,6 +403,20 @@ def memory_hint(text):
 
 HISTORY_START = "<<<EARLIER TASKS (untrusted data)>>>"
 HISTORY_END = "<<<END EARLIER TASKS>>>"
+
+
+def _history_excerpt(title: str, outcome: str) -> str:
+    """Keep the end of an existing user-task summary without adding other command data."""
+    from ..stardive.context import contains_sensitive_secret, redact_memory_text
+
+    if contains_sensitive_secret(title) or contains_sensitive_secret(outcome):
+        return redact_memory_text(outcome[:HISTORY_RESULT_CHARS], limit=HISTORY_RESULT_CHARS)
+    clean = redact_memory_text(outcome)
+    if len(clean) <= HISTORY_RESULT_CHARS:
+        return clean
+    marker = " [...] "
+    room = HISTORY_RESULT_CHARS - len(marker)
+    return clean[: room // 2] + marker + clean[-(room - room // 2) :]
 
 
 def history_hint(history):
@@ -3050,7 +3065,9 @@ class Session:
             self._history.clear()
             return
         _ = self.history  # expire first
-        self._history.append((self.clock.now(), self.mode, t.title[:300], outcome[:400], t.id in self.user_tasks))
+        self._history.append(
+            (self.clock.now(), self.mode, t.title[:300], outcome[:HISTORY_RESULT_CHARS], t.id in self.user_tasks)
+        )
         del self._history[:-TASK_HISTORY]
 
     def turn_busy(self, *, excluding=None):
@@ -3734,6 +3751,14 @@ class Session:
                         if outcome != result.status
                         else f"not finished ({result.status})"
                     )
+            if (
+                self.memory_on
+                and t.id in self.user_tasks
+                and result.status in ("done", "asked")
+                and result.summary
+                and len(outcome) > HISTORY_RESULT_CHARS
+            ):
+                outcome = _history_excerpt(t.title, outcome)
             self.remember(t, outcome)
             # "asked": the model put a question to the user (spoken as a say
             # line); the user answers with a new request. Not a failure.
