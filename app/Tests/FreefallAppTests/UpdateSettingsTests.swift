@@ -855,3 +855,52 @@ private func sampleUpdateOffer(version: String = "0.3.0", current: String = "0.2
     #expect(!u3.hasAttemptedLaunchCheck)
     #expect(u3.phase == .idle)
 }
+
+@MainActor
+@Test func updateAlertPanelKeepsPrimaryActionBlueAndSafeDefaultKeyboardIsolated() {
+    _ = NSApplication.shared
+
+    // Button 0 ("立即更新" / "Update now") is ALWAYS the primary blue action regardless of safeDefault.
+    #expect(UpdateAlertPanel.primaryButtonIndex == 0)
+    #expect(UpdateAlertPanel.modalResponse(forButtonIndex: 0) == .alertFirstButtonReturn)
+    #expect(UpdateAlertPanel.modalResponse(forButtonIndex: 1) == .alertSecondButtonReturn)
+    #expect(UpdateAlertPanel.modalResponse(forButtonIndex: 2) == .alertThirdButtonReturn)
+
+    // With safeDefault == 1 (automatic prompt / restart), Return/Enter/Space route to Later
+    // without ever turning "Later" blue or firing "Update now" accidentally; Escape returns .cancel
+    // so dismissing 2-button fail/tell alerts never opens the secondary Releases URL.
+    #expect(UpdateAlertPanel.keyResponse(keyCode: 36, buttonCount: 3, safeDefault: 1) == .alertSecondButtonReturn)
+    #expect(UpdateAlertPanel.keyResponse(keyCode: 76, buttonCount: 3, safeDefault: 1) == .alertSecondButtonReturn)
+    #expect(UpdateAlertPanel.keyResponse(keyCode: 49, buttonCount: 3, safeDefault: 1) == .alertSecondButtonReturn)
+    #expect(UpdateAlertPanel.keyResponse(keyCode: 53, buttonCount: 3, safeDefault: 1) == .cancel)
+
+    // Without safeDefault (manual prompt or fail/tell dialog), Return triggers primary and Escape returns .cancel.
+    #expect(UpdateAlertPanel.keyResponse(keyCode: 36, buttonCount: 3, safeDefault: nil) == .alertFirstButtonReturn)
+    #expect(UpdateAlertPanel.keyResponse(keyCode: 53, buttonCount: 2, safeDefault: nil) == .cancel)
+    #expect(UpdateAlertPanel.keyResponse(keyCode: 49, buttonCount: 3, safeDefault: nil) == nil)
+    #expect(UpdateAlertPanel.keyResponse(keyCode: 53, buttonCount: 1, safeDefault: nil) == .cancel)
+
+    // Panel layout, scrolling overflow clamp, and window level smoke checks.
+    let panel = UpdateAlertPanel(
+        title: "发现新版本 StarDive 0.0.35（当前 0.0.34）",
+        info: "将从国内官方镜像下载 250.1 MB。支持断点续传，下载并验证签名后将提示重启安装。",
+        buttons: ["立即更新", "稍后", "更新说明"],
+        safeDefault: 1
+    )
+    #expect(panel.level == .floating)
+    #expect(panel.collectionBehavior.contains(.moveToActiveSpace))
+    #expect(panel.collectionBehavior.contains(.fullScreenAuxiliary))
+    #expect(panel.frame.width >= 420)
+    #expect(panel.frame.height >= 120)
+    #expect(!panel.scrollsInfo)
+    #expect(panel.dismissResponse == .cancel)
+
+    let single = UpdateAlertPanel(title: "已是最新版本", info: "", buttons: ["好"], safeDefault: nil)
+    #expect(single.dismissResponse == .cancel)
+    #expect(single.contentLayoutRect.height <= 160)
+
+    let longInfo = Array(repeating: "验证失败详情：请检查网络连接或前往发布页查看完整说明。", count: 40).joined(separator: "\n")
+    let overflowing = UpdateAlertPanel(title: "StarDive 更新失败", info: longInfo, buttons: ["好", "查看发布记录"], safeDefault: nil)
+    #expect(overflowing.scrollsInfo)
+    #expect(overflowing.contentLayoutRect.height <= UpdateAlertPanel.maxDialogHeight + 1)
+}
