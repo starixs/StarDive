@@ -434,7 +434,7 @@ function voiceProfile(hooks={}){
         if(status.enabled)hooks.onEnabled?.();
         else hooks.onDisabled?.();
       }
-      render(action==="enroll"?"已完成 "+VOICE_ENROLL_SECONDS+" 秒声纹录制，单次录音与连续语音已共用。":undefined);
+      render(action==="enroll"?"已完成 "+VOICE_ENROLL_SECONDS+" 秒声纹录制。个人声纹已在本机保存。":undefined);
     }catch(e){
       failed=true;
       if(action==="status")status.loaded=false;
@@ -558,7 +558,7 @@ function voiceProfile(hooks={}){
       cancelBtn.textContent=stage==="recording"?"取消录制":opts.skipLabel||"取消";
       const startLabel=opts.repair?"重新录制（10 秒）":"开始录制（10 秒）";
       $("vwHeading").textContent=stage==="done"?"个人声纹已开启":opts.repair?"当前声纹不可用，请重新录制":"录制个人声纹";
-      $("vwIntro").textContent=stage==="done"?"单次录音与连续语音现在共用这份声纹。":
+      $("vwIntro").textContent=stage==="done"?"个人声纹已在本机保存。使用个人声纹时，会用它核对说话人。":
         opts.repair?"已保存的声纹无法用于当前版本。重新录制后，将替换原有声纹并开启「仅响应我的声音」。":
         opts.replacing?"保存后将替换这台电脑上的旧声纹，并开启「仅响应我的声音」。跳过会保留原有声纹。":
         "录制后将开启「仅响应我的声音」，减少周围交谈和电视声音的干扰。你也可以稍后再录。";
@@ -1307,7 +1307,25 @@ function settings(){
       "音频发往云端；下载下方模型可改在本机转写";
     drawModels();
   }
-  let hostedVoice=false,qwenRealtime=false;
+  let hostedVoice=false,qwenRealtime=false,voiceRouteKnown=false;
+  const pendingLiveRoute=()=>official&&p.provider==="raixis"&&continuous(p)&&!voiceRouteKnown;
+  const routeText=(zh,en)=>globalThis.StarDiveI18n?.t?.(zh,en,p.uiLanguage)??zh;
+  const pendingLiveNotice=()=>routeText(
+    "开启连续语音并说话后，锐识可能按句处理录音。如使用实时通道，麦克风音频和所选画面会经锐识转发给千问或豆包。豆包可能收到开口前最多半秒的声音。使用时可能消耗锐识积分。",
+    "Raixis may process recordings one utterance at a time. In real time, it forwards microphone audio and the selected screen to Qwen or Doubao. Doubao may receive up to half a second of audio before you speak. Credits may apply.");
+  const stopLiveNotice=()=>routeText(
+    "任务执行中，点小岛的停止按钮只停止任务。连按两次 Esc 可关麦并结束共享。",
+    " During a task, Stop on the island only stops the task. Press Esc twice to turn off the mic and stop sharing.");
+  const idlePauseSummary=()=>p.idlePauseMinutes>0?
+    routeText("连续静默 "+p.idlePauseMinutes+" 分钟后自动暂停聆听并关麦省积分。"," Listening pauses and the mic turns off after "+p.idlePauseMinutes+" minutes of silence."):
+    routeText("已关闭静默自动暂停，不说话时请手动暂停聆听或连按两次 Esc。"," Auto-pause is off. Pause listening manually or press Esc twice.");
+  function showPendingLiveRoute(){
+    if(!pendingLiveRoute())return;
+    $("liveKind").textContent=routeText("待确认","Checking");
+    $("speechHint").textContent=routeText("语音通道待确认，可能按句或实时处理。","Voice mode is unconfirmed. Audio may be processed per utterance or in real time.");
+    $("liveDisclosure").textContent=pendingLiveNotice()+routeText("前台模式可直接执行任务。"," Foreground mode can perform tasks directly.")+
+      idlePauseSummary()+stopLiveNotice();
+  }
   function quickGuideInput(){
     const lang=globalThis.StarDiveI18n?.resolveLang?.(p.uiLanguage)||"zh-Hans";
     const trNote=msg=>msg?(globalThis.StarDiveI18n?.translateText?.(msg,lang)||msg):null;
@@ -1406,19 +1424,23 @@ function settings(){
     $("personalVoice").hidden=false;
     $("speaker").value=p.speaker;
     if($("idlePause"))$("idlePause").value=String(p.idlePauseMinutes);
-    const idleSummary=p.idlePauseMinutes>0?("连续静默 "+p.idlePauseMinutes+" 分钟后自动暂停聆听并关麦省积分。"):"已关闭静默自动暂停，不说话时请手动暂停聆听或连按两次 Esc。";
-    $("liveDisclosure").textContent="点小岛麦克风开始。停顿后，"+
-      "将语音、指令和所选屏幕画面"+
-      "交给星图锐识，可能消耗锐识积分。前台模式可直接执行任务。"+idleSummary+"点停止或连按两次 Esc 结束。";
+    const idleSummary=idlePauseSummary();
+    $("liveDisclosure").textContent=routeText(
+      "点小岛麦克风开始。停顿后，将语音、指令和所选屏幕画面交给星图锐识，可能消耗锐识积分。前台模式可直接执行任务。",
+      "Click the island microphone to start. At each pause, voice, commands and the selected screen go to Raixis. Credits may apply. Foreground mode can perform tasks directly.")+
+      idleSummary+stopLiveNotice();
     if(hostedVoice&&p.speech==="raixis-live"){
       $("liveDisclosure").textContent=qwenRealtime?
-        "锐识通过阿里云千问实时通道处理麦克风音频和所选画面，消耗锐识积分。前台模式可直接执行任务。"+idleSummary+"点停止或连按两次 Esc 可关麦并结束共享。":
-        "本机检测到说话后，锐识会向豆包转发声音和所选画面，包括开口前最多半秒的声音。通话按时长计费，语音回复结束后静默约 5 秒自动断开语音连接，进行中的任务继续执行。"+idleSummary+"停止任务仍可按麦克风恢复聆听。";
+        routeText("锐识通过阿里云千问实时通道处理麦克风音频和所选画面，消耗锐识积分。前台模式可直接执行任务。","Raixis processes microphone audio and the selected screen via Alibaba Cloud Qwen in real time. Credits apply. Foreground mode can perform tasks directly.")+
+          idleSummary+stopLiveNotice():
+        routeText("本机检测到说话后，锐识会向豆包转发声音和所选画面，包括开口前最多半秒的声音。通话按时长计费，语音回复结束后静默约 5 秒自动断开语音连接，进行中的任务继续执行。","When speech is detected, Raixis forwards audio and the selected screen to Doubao, including up to half a second of audio before you speak. Calls are billed by duration. After a reply, about five seconds of silence disconnects voice while the task continues.")+
+          idleSummary+stopLiveNotice();
     }
     renderSpeakerHint();
     $("speechHint").textContent=local?"当前使用本机转写，连续语音已关闭。":
       !live?"将录音发至锐识网关，转写后直接执行，最长 30 秒。":
-      hostedVoice?"":"停顿后自动发送，连按两次 Esc 关麦。";
+      hostedVoice?"":routeText("停顿后按句发送，连按两次 Esc 关麦。","Each utterance is sent when you pause. Press Esc twice to mute.");
+    showPendingLiveRoute();
     $("summary").textContent=(p.target==="pointer"?defaults.label:(p.label||"请重新选择"))+"　〉";
     [...$("modes").children].forEach(b=>b.classList.toggle("active",b.dataset.mode===p.mode));
     $("hint").textContent={
@@ -2072,6 +2094,8 @@ function settings(){
     accountBusy=true;
     accountOp=op;
     balanceRefresh.disabled=true;
+    voiceRouteKnown=false;
+    showPendingLiveRoute();
     balanceRefresh.textContent="刷新中…";
     balanceError.hidden=true;
     $("accountBannerAction").disabled=true;
@@ -2095,6 +2119,7 @@ function settings(){
       $("accountEmail").hidden=!a.signed||!a.email||a.email===a.name;
       $("accountEmail").textContent=a.email||"";
       $("accountEmail").dataset.i18nSkip="1";
+      voiceRouteKnown=a.signed===true&&typeof a.realtime==="boolean";
       hostedVoice=a.signed===true&&a.realtime===true;
       qwenRealtime=hostedVoice&&a.qwenRealtime===true;
       $("recharge").hidden=!a.signed||lowCredits;
@@ -3277,12 +3302,19 @@ function settings(){
     const task=p.provider==="fake"?"本地演示模式不发送画面、指令或音频至云端。":local?"本机 Ollama 处理指令、共享画面和控件信息。":
       "提交任务后，指令、共享画面和控件信息将发送给"+recipient+"。";
     let voice="语音在本机转写，转写文字随指令提交。";
-    if(p.speech.startsWith("raixis")){
-      voice=hostedVoice&&continuous(p)
-        ?"开启语音后，锐识会将声音和画面转发给"+(qwenRealtime?"千问":"豆包")+"，按积分计费。"
-        :"开启语音后，录音将发送给锐识，按积分计费。";
+    if(pendingLiveRoute()){
+      voice=pendingLiveNotice();
+    }else if(p.speech==="raixis-live"){
+      voice=hostedVoice
+        ?routeText("开启连续语音并说话后，锐识会将麦克风音频和所选画面转发给"+(qwenRealtime?"千问":"豆包")+"，按积分计费。",
+          "When you speak in live voice, Raixis forwards microphone audio and the selected screen to "+(qwenRealtime?"Qwen":"Doubao")+". Credits apply.")
+        :routeText("开启连续语音后，锐识按句处理录音，可能消耗锐识积分。","In live voice, Raixis processes recordings one utterance at a time. Credits may apply.");
+      if(hostedVoice&&!qwenRealtime)voice+=routeText("豆包可能收到开口前最多半秒的声音。"," Doubao may receive up to half a second of audio before you speak.");
+    }else if(p.speech==="raixis"){
+      voice="开启语音后，录音将发送给锐识，按积分计费。";
     }
-    return task+"\n"+voice;
+    const notice=official?routeText(task,"Your commands, the selected screen and control information will be sent to Raixis."):task;
+    return notice+"\n"+voice;
   }
   function syncSetup(){
     if(!setup.open)return;

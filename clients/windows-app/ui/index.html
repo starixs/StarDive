@@ -174,7 +174,7 @@
 <details id="personalVoice" class="voiceCard">
 <summary>个人声纹（可选）<span id="voiceBadge" class="badge muted">未启用</span></summary>
 <div class="voiceStack">
-<p>默认关闭。开启后，连续语音仅响应你的声音，减少旁人交谈和电视外放的干扰。声纹模板仅在本机加密保存，录入音频不上传。</p>
+<p>默认关闭。开启后，星图会通过声纹核对说话人，减少旁人交谈和电视外放的干扰。录制声纹的样本不上传，声纹模板仅在本机加密保存。使用云端语音时，指令音频会发送给服务商。</p>
 <label>仅响应我的声音<input id="ownerOnly" type="checkbox"></label>
 <div class="actions">
 <button id="voiceRecord" type="button">录制声纹（10 秒）</button>
@@ -249,8 +249,8 @@
 <p>小岛显示当前共享的屏幕和模型。仅查看和操作你选定的这一块屏幕，其他屏幕上的内容与操作会被完全忽略。</p>
 </div>
 <div id="overlayVisibleSection">
-<label>让模型看到 StarDive 浮层<input id="overlayVisible" type="checkbox"></label>
-<p>关闭后，系统截屏、录屏和模型抓屏均看不到小岛与标注浮层（设置页仍可截屏反馈）。</p>
+<label>让模型看到 StarDive 浮层<input id="overlayVisible" type="checkbox" aria-describedby="overlayVisibleHint"></label>
+<p id="overlayVisibleHint">开启后，模型收到的画面、系统截图和录屏可能包含小岛、标注、答复卡片和固定挂件。设置页不受此开关影响，仍可截图反馈。</p>
 </div>
 </div>
 <div id="memoryPanel">

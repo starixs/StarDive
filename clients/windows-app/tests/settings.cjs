@@ -418,7 +418,20 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   });
   assert.equal(await page.isDisabled("#balanceRefresh"),true);
   assert.deepEqual(await page.evaluate(n=>calls.slice(n).filter(x=>x==="whoami"),before),["whoami"]);
-  await page.evaluate(()=>window.finishBalance());
+  const unknownRoute=/如使用实时通道.*麦克风音频和所选画面.*千问或豆包.*最多半秒/;
+  await page.click("#showPermissions");
+  await page.waitForSelector("#obNext:enabled");
+  assert.match(await page.innerText("#obDisclosure"),unknownRoute);
+  assert.match(await page.textContent("#liveDisclosure"),unknownRoute);
+  assert.match(await page.textContent("#liveDisclosure"),/只停止任务.*两次 Esc.*结束共享/);
+  assert.equal(await page.textContent("#liveKind"),"待确认");
+  assert.deepEqual(await page.evaluate(n=>calls.slice(n).filter(x=>x==="whoami"),before),["whoami"]);
+  await page.evaluate(()=>{account.realtime=false;window.finishBalance();});
+  await page.waitForFunction(()=>!document.getElementById("whoami").disabled);
+  assert.match(await page.innerText("#obDisclosure"),/按句处理录音/);
+  assert.doesNotMatch(await page.innerText("#obDisclosure"),/千问|豆包/);
+  assert.match(await page.textContent("#liveKind"),/按句/);
+  await page.click("#obClose");
   await page.waitForSelector("#accountBanner",{state:"hidden"});
   assert.equal(await page.textContent("#profile"),"示例账号 · 123 积分");
   await snap("credit-restored");
@@ -615,13 +628,28 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.waitForFunction(()=>window.calStopped);
   assert.equal(await page.isEnabled("#micDevice"),true);
   assert.equal(await page.isVisible("#micCancel"),false);
+  // This account expired before we switched to the voice panel.
+  assert.equal(await page.innerText("#liveKind"),"待确认");
+  assert.match(await page.innerText("#liveDisclosure"),unknownRoute);
+  await page.click('[data-page="0"]');
+  await page.click('#uiLanguage button[data-lang="en"]');
+  assert.match(await page.textContent("#liveDisclosure"),/Qwen or Doubao.*half a second/);
+  assert.match(await page.textContent("#liveDisclosure"),/only stops the task.*Esc twice/);
+  await page.click('#uiLanguage button[data-lang="zh-Hans"]');
+  await page.click('[data-page="1"]');
+  await page.evaluate(()=>window.account={signed:true,name:"示例账号",credits:123,debt:0,realtime:false});
+  await page.click("#tabs button:first-child");
+  await page.click("#whoami");
+  await page.click("#tabs button:last-child");
   assert.match(await page.innerText("#liveKind"),/按句/);
+  assert.match(await page.innerText("#speechHint"),/按句/);
   await page.evaluate(()=>window.account={signed:true,name:"示例账号",credits:123,debt:0,realtime:true});
   await page.click("#tabs button:first-child");
   await page.click("#whoami");
   await page.click("#tabs button:last-child");
   assert.match(await page.innerText("#liveKind"),/实时音视频/);
   assert.match(await page.innerText("#liveDisclosure"),/按时长计费/);
+  assert.match(await page.innerText("#liveDisclosure"),/豆包.*最多半秒/);
   await snap("voice-hosted");
   await page.evaluate(()=>window.account.qwenRealtime=true);
   await page.click("#tabs button:first-child");
@@ -634,6 +662,8 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.click("#whoami");
   await page.click("#tabs button:last-child");
   assert.doesNotMatch(await page.innerText("#liveDisclosure"),/阿里云千问/);
+  assert.equal(await page.innerText("#liveKind"),"待确认");
+  assert.match(await page.innerText("#liveDisclosure"),unknownRoute);
   await page.click("#tabs button:first-child");
   await page.evaluate(()=>{window.offline=false;});
   await page.click("#whoami");
@@ -672,6 +702,7 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   });
   assert.equal(await page.isVisible("#personalVoice"),true);
   await page.click("#personalVoice summary");
+  assert.match(await page.innerText("#personalVoice"),/录制声纹的样本不上传.*云端语音.*指令音频/);
   await page.click("#voiceRecord");
   await page.waitForSelector("#voiceWizardModal[open]");
   await page.click("#vwStart");
@@ -690,6 +721,9 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await snap("voice-recording");
   await page.evaluate(()=>capture.stop());
   await page.waitForFunction(()=>owner.enrolled&&owner.enabled);
+  await page.waitForSelector("#voiceWizardModal[data-stage=done]");
+  assert.match(await page.innerText("#vwIntro"),/本机.*声纹|声纹.*本机/);
+  assert.doesNotMatch(await page.innerText("#vwIntro"),/单次录音/);
   await snap("voice-complete");
   await page.click("#vwStart");
   assert.equal(await page.isChecked("#ownerOnly"),true);
@@ -1022,6 +1056,13 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.waitForSelector("#memoryOn:enabled");
   assert.equal(await page.isChecked("#memoryOn"),true);
   assert.equal(await page.isVisible("#overlayVisibleSection"),true);
+  assert.equal(await page.getAttribute("#overlayVisible","aria-describedby"),"overlayVisibleHint");
+  assert.equal(await page.isVisible("#overlayVisibleHint"),true);
+  const overlayHint=await page.innerText("#overlayVisibleHint");
+  for(const word of ["小岛","标注","答复卡片","固定挂件","系统截图","录屏","设置页不受此开关影响"])
+    assert.ok(overlayHint.includes(word),word);
+  for(const label of ["island","answer","pinned"])
+    assert.equal(windows.find(w=>w.label===label)?.contentProtected,true,label);
   assert.equal(await page.isVisible("#appNotesSection"),true);
   assert.equal(await page.evaluate(()=>document.querySelector("#taskTokenLimitSection").hidden),true);
   await page.check("#overlayVisible");
