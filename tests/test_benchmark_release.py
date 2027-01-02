@@ -37,10 +37,12 @@ def test_staged_packaging_smoke_is_self_contained_and_fails_closed(tmp_path):
     projection = staged / "scripts/ci/benchmark/observations.json"
     installed = smoke.DATA / "observations.json"
     assert not projection.samefile(installed) and not gate_file.is_symlink()
-    command = [sys.executable, "-I", "-B", "-S", str(gate_file), "smoke"]
+    # -X utf8 keeps the isolated child's stdio UTF-8 regardless of the OS locale, and the
+    # parent decodes UTF-8 explicitly so localized error paths round-trip on every platform.
+    command = [sys.executable, "-I", "-B", "-S", "-X", "utf8", str(gate_file), "smoke"]
 
     def run():
-        return subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, timeout=20)
+        return subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, encoding="utf-8", timeout=20)
 
     correct = run()
     assert correct.returncode == 0, correct.stderr
