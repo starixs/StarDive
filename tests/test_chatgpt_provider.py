@@ -803,6 +803,126 @@ def test_stopping_mid_turn_interrupts_codex():
     assert any(m.get("method") == "turn/interrupt" for m in t.sent)
 
 
+@pytest.mark.parametrize(
+    "phase",
+    [
+        "late",
+        "send",
+        "same_tick",
+        "resolved",
+        "timeout",
+        "duplicate",
+        "closed",
+        "completed",
+        "other_thread",
+        "reuse",
+        "next",
+    ],
+)
+def test_abandoned_start_targets_only_the_original_running_turn(monkeypatch, phase):
+    """After a refused startup interrupt, a late reply may still identify that turn."""
+
+    async def run():
+        t = MemoryTransport()
+        client = chatgpt.CodexClient(t)
+        client._reader = asyncio.create_task(client._read_loop())
+        p = chatgpt.ChatGPTProvider()
+        original = client.request
+
+        async def connect():
+            return client
+
+        async def request(method, params, timeout=60, **kwargs):
+            if phase == "timeout" and method == "turn/start":
+                timeout = 0
+            return await original(method, params, timeout=timeout, **kwargs)
+
+        async def send(msg):
+            await MemoryTransport.send(t, msg)
+            if phase == "send" and msg.get("method") == "turn/start":
+                await asyncio.Event().wait()
+
+        monkeypatch.setattr(p, "_client", connect)
+        monkeypatch.setattr(client, "request", request)
+        monkeypatch.setattr(t, "send", send)
+
+        async def expect(method):
+            cmd = await t.to_codex.get()
+            assert cmd["method"] == method
+            return cmd
+
+        def answer(cmd, result):
+            t.from_codex.put_nowait({"id": cmd["id"], "result": result})
+
+        async def start(thread="T"):
+            task = asyncio.create_task(anext(p.stream(MSGS)))
+            answer(await expect("thread/start"), {"thread": {"id": thread}})
+            return task, await expect("turn/start")
+
+        try:
+            old, opening = await start()
+            late = {"turn": {"id": "U1", "status": "inProgress"}}
+            if phase == "same_tick":
+                answer(opening, late)
+            if phase == "resolved":
+                client._pending.pop(opening["id"]).set_result({"id": opening["id"], "result": late})
+            if phase == "timeout":
+                with pytest.raises(ProviderError, match="turn/start"):
+                    await old
+            else:
+                old.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await old
+
+            first = await expect("turn/interrupt")
+            assert first["params"] == {"threadId": "T", "turnId": ""}
+            t.from_codex.put_nowait({"id": first["id"], "error": {"message": "no active turn"}})
+            if phase == "closed":
+                await client.close()
+                answer(opening, late)
+                return
+            if phase in ("reuse", "next"):
+                new_thread = "T" if phase == "reuse" else "T2"
+                second, new = await start(new_thread)
+                answer(new, {"turn": {"id": "U2"}})
+            if phase == "completed":
+                late["turn"]["status"] = "completed"
+            if phase == "other_thread":
+                late["turn"]["threadId"] = "other"
+            if phase not in ("same_tick", "resolved"):
+                answer(opening, late)
+            if phase == "duplicate":
+                answer(opening, late)
+            if phase not in ("completed", "other_thread", "reuse"):
+                retry = await expect("turn/interrupt")
+                assert retry["params"] == {"threadId": "T", "turnId": "U1"}
+                answer(retry, {})
+            if phase != "reuse":
+                release = await expect("thread/unsubscribe")
+                assert release["params"] == {"threadId": "T"}
+                answer(release, {})
+            if phase in ("reuse", "next"):
+                finished = {"id": "U2", "status": "completed"}
+                t.from_codex.put_nowait(note("turn/completed", threadId=new_thread, turnId="U2", turn=finished))
+                with pytest.raises(StopAsyncIteration):
+                    await second
+                release = await expect("thread/unsubscribe")
+                assert release["params"] == {"threadId": new_thread}
+                answer(release, {})
+        finally:
+            if not client.closed:
+                await client.close()
+            await asyncio.gather(client._reader, return_exceptions=True)
+            assert not client._pending and not client._threads
+            assert t.to_codex.empty()
+
+    async def bounded():
+        async with asyncio.timeout(3):
+            await run()
+
+    asyncio.run(bounded())
+
+
 # ---------------------------------------------------------------- the stub process
 def test_stub_process_round_trip_is_locked_down_on_the_wire(codex):
     p = provider_for(codex)

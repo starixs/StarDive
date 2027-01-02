@@ -46,7 +46,7 @@ from collections import deque
 from glob import glob
 from itertools import chain
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, Iterator, Sequence
+from typing import Any, AsyncIterator, Callable, Coroutine, Iterator, Sequence
 
 from .. import __version__
 from ..platforms import resolve_platform
@@ -584,6 +584,7 @@ class CodexClient:
         self._next = 0
         self._pending: dict[Any, asyncio.Future] = {}
         self._threads: dict[str, asyncio.Queue] = {}
+        self._releases: dict[str, asyncio.Task] = {}
         self._reader: asyncio.Task | None = None
         self.closed = False
         self.account: dict | None = None
@@ -634,22 +635,41 @@ class CodexClient:
     async def _refuse(self, msg: dict) -> None:
         await self.reply(msg, error={"code": -32601, "message": "not supported by StarDive"})
 
-    async def request(self, method: str, params: dict, timeout: float = 60) -> Any:
+    async def request(
+        self,
+        method: str,
+        params: dict,
+        timeout: float = 60,
+        *,
+        on_abandoned: Callable[[asyncio.Future], None] | None = None,
+    ) -> Any:
         if self.closed:
             raise ProviderError("the Codex CLI is not running")
         self._next += 1
         rid = self._next
         fut = asyncio.get_running_loop().create_future()
         self._pending[rid] = fut
-        await self.t.send({"method": method, "id": rid, "params": params})
         try:
-            # asyncio.timeout, not wait_for: on Python 3.11 wait_for drops a
-            # cancel that lands as the reply arrives (see stream()).
+            await self.t.send({"method": method, "id": rid, "params": params})
+            # Shield just the reply, never the caller or the send. The reader can
+            # deliver turn/start on the very same tick that its caller is cancelled.
             async with asyncio.timeout(timeout):
-                msg = await fut
-        except TimeoutError as exc:
-            self._pending.pop(rid, None)
-            raise ProviderError(f"the Codex CLI did not answer {method} in {timeout:.0f} s") from exc
+                msg = await (asyncio.shield(fut) if on_abandoned is not None else fut)
+        except BaseException as exc:
+            if on_abandoned is not None and isinstance(exc, (asyncio.CancelledError, TimeoutError)):
+                on_abandoned(fut)
+
+                def discard(done: asyncio.Future) -> None:
+                    self._pending.pop(rid, None)
+                    if not done.cancelled():
+                        done.exception()
+
+                fut.add_done_callback(discard)
+            else:
+                self._pending.pop(rid, None)
+            if isinstance(exc, TimeoutError):
+                raise ProviderError(f"the Codex CLI did not answer {method} in {timeout:.0f} s") from exc
+            raise
         if "error" in msg:
             err = msg["error"] if isinstance(msg["error"], dict) else {}
             raise ProviderError(codex_error(f"Codex {method} failed", err, None))
@@ -664,6 +684,9 @@ class CodexClient:
             pass
 
     def subscribe(self, thread_id: str) -> asyncio.Queue:
+        # A reused thread ID belongs to the new stream, even on the same connection.
+        if previous := self._releases.pop(thread_id, None):
+            previous.cancel()
         q: asyncio.Queue = asyncio.Queue()
         self._threads[thread_id] = q
         if self.closed:
@@ -673,11 +696,45 @@ class CodexClient:
     def unsubscribe(self, thread_id: str) -> None:
         self._threads.pop(thread_id, None)
 
+    def _release(
+        self, thread_id: str, queue: asyncio.Queue, cleanup: Coroutine[Any, Any, None], late: asyncio.Future | None
+    ) -> None:
+        """Keep teardown off the caller, tied to the subscription being released."""
+
+        def finished(task: asyncio.Task) -> None:
+            if self._releases.get(thread_id) is task:
+                self._releases.pop(thread_id)
+            if late is not None:
+                late.cancel()
+            if not task.cancelled():
+                task.exception()
+
+        if self._threads.get(thread_id) is queue:
+            self.unsubscribe(thread_id)
+            if not self.closed:
+                try:
+                    task = asyncio.create_task(cleanup)
+                except RuntimeError:
+                    pass  # the event loop is already shutting down
+                else:
+                    self._releases[thread_id] = task
+                    task.add_done_callback(finished)
+                    return
+        cleanup.close()
+        if late is not None:
+            late.cancel()
+
     async def close(self) -> None:
         self.closed = True
+        releases = list(self._releases.values())
+        for release in releases:
+            release.cancel()
         await self.t.close()
         if self._reader:
             self._reader.cancel()
+            releases.append(self._reader)
+        if releases:
+            await asyncio.gather(*releases, return_exceptions=True)
 
 
 # One app-server per command line, on the event loop that started it.
@@ -725,6 +782,20 @@ async def close_all() -> None:
         _CLIENTS.pop(key, None)
         await client.close()
     _LOCKS.clear()
+
+
+def _late_turn_id(reply: dict, thread_id: str) -> str | None:
+    """Only a successful start for this thread can identify a running turn."""
+    result = reply.get("result") if "error" not in reply else None
+    if not isinstance(result, dict) or result.get("threadId", thread_id) != thread_id:
+        return None
+    turn = result.get("turn")
+    if not isinstance(turn, dict) or turn.get("threadId", thread_id) != thread_id:
+        return None
+    if turn.get("status", "inProgress") != "inProgress":
+        return None
+    tid = turn.get("id")
+    return tid if isinstance(tid, str) and tid and tid == tid.strip() else None
 
 
 # ------------------------------------------------------------------------ provider
@@ -845,7 +916,13 @@ class ChatGPTProvider:
             raise ProviderError("Codex thread/start returned no thread id")
         queue = client.subscribe(thread_id)
         turn_id = ""
-        cancelled_start = False
+        late_start: asyncio.Future | None = None
+
+        # Adapted from x1247897956, Freefall PR 3520 (b4c866277372, MIT).
+        def abandoned(reply: asyncio.Future) -> None:
+            nonlocal late_start
+            late_start = reply
+
         finished = False
         sent_lines = 0
         text: list[str] = []
@@ -861,13 +938,7 @@ class ChatGPTProvider:
             turn_params: dict[str, Any] = {"threadId": thread_id, "input": items}
             if self.effort:
                 turn_params["effort"] = self.effort
-            try:
-                turn = await client.request("turn/start", turn_params)
-            except asyncio.CancelledError:
-                # This ephemeral thread has just one turn. Codex accepts an
-                # empty turnId to interrupt startup before we know its id.
-                cancelled_start = True
-                raise
+            turn = await client.request("turn/start", turn_params, on_abandoned=abandoned)
             turn_id = str(((turn or {}).get("turn") or {}).get("id") or "")
             self.timing.mark_headers()
             # A deadline per read, never around the yields below: those would
@@ -959,28 +1030,35 @@ class ChatGPTProvider:
         except TimeoutError as exc:
             raise ProviderError(f"the Codex turn took longer than {self.turn_timeout_s:.0f} s") from exc
         finally:
-            client.unsubscribe(thread_id)
-            if not client.closed:
-                # Fire and forget, so cancellation is never held up.
-                try:
-                    # An empty ID interrupts startup. None means there is no turn to interrupt.
-                    running = turn_id if (turn_id or cancelled_start) and not finished else None
-                    task = asyncio.ensure_future(self._let_go(client, thread_id, running))
-                    task.add_done_callback(lambda t: t.cancelled() or t.exception())
-                except RuntimeError:
-                    pass  # the event loop is already shutting down
+            # An empty ID interrupts startup. None means no pending turn.
+            running = turn_id if (turn_id or late_start is not None) and not finished else None
+            client._release(thread_id, queue, self._let_go(client, thread_id, running, late_start), late_start)
             self.timing.mark_done()
 
     @staticmethod
-    async def _let_go(client: CodexClient, thread_id: str, running_turn: str | None) -> None:
+    async def _let_go(
+        client: CodexClient, thread_id: str, running_turn: str | None, late_start: asyncio.Future | None = None
+    ) -> None:
         """Stop a turn that still runs (Esc twice, a new utterance, an error),
         then unsubscribe: Codex keeps every thread this connection follows in
         memory, with its screenshot, and the connection lasts as long as the
         brain. A Codex that does not know the request refuses it, and nothing
         changes."""
         if running_turn is not None:
-            with contextlib.suppress(ProviderError):
+            try:
+                # Interrupt startup immediately, even when no ID has arrived.
                 await client.request("turn/interrupt", {"threadId": thread_id, "turnId": running_turn}, timeout=5)
+            except ProviderError:
+                # A rejected startup interrupt may precede the actual turn. Only
+                # the abandoned request can name it. Never interrupt a later turn.
+                if late_start is not None and not client.closed:
+                    with contextlib.suppress(ProviderError, TimeoutError):
+                        async with asyncio.timeout(5):
+                            tid = _late_turn_id(await late_start, thread_id)
+                            if tid is not None:
+                                await client.request(
+                                    "turn/interrupt", {"threadId": thread_id, "turnId": tid}, timeout=5
+                                )
         await client.request("thread/unsubscribe", {"threadId": thread_id}, timeout=5)
 
     @staticmethod
