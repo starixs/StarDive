@@ -3,7 +3,7 @@
 Before reading or editing code in this repository, read these three authoritative sources in order:
 
 1. [`AGENTS.md`](AGENTS.md) — architecture ownership, execution modes (`drive` default, `background`), safety boundaries, and verification commands.
-2. [`docs/design/client-contract.md`](docs/design/client-contract.md) — **mandatory Brain↔Client contract** governing shared Python brain, macOS Swift client, and Windows/Linux Rust client.
+2. [`docs/design/client-contract.md`](docs/design/client-contract.md) — **mandatory Brain↔Client contract** governing shared Python brain, macOS Swift client, and Windows Rust client.
 3. [`protocol/client-contract/parity_matrix.json`](protocol/client-contract/parity_matrix.json) — **bidirectional macOS ↔ Windows capability & security ledger (Scheme A)**.
 
 ## Non-Negotiable Rules
