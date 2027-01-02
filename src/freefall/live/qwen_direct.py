@@ -82,6 +82,7 @@ from ..stardive.action_barrier import (
     is_proven_post_action_frame as _is_proven_post_action_frame,
 )
 from ..stardive.arbiter import matches_option
+from ..stardive.option_index import option_index
 from freefall.stardive.context import (
     DEFAULT_SYSTEM_PROMPT,
     DIALOGUE_VFS_PATH,
@@ -1647,39 +1648,8 @@ def _matches_pending_option(text: str, options: list[str]) -> bool:
             return True
         if len(cleaned) <= 24 and opt_low in low:
             return True
-    ordinal_map = {
-        "1": 1,
-        "一": 1,
-        "第一个": 1,
-        "第1个": 1,
-        "选第一个": 1,
-        "选第1个": 1,
-        "first": 1,
-        "2": 2,
-        "二": 2,
-        "第二个": 2,
-        "第2个": 2,
-        "选第二个": 2,
-        "选第2个": 2,
-        "second": 2,
-        "3": 3,
-        "三": 3,
-        "第三个": 3,
-        "第3个": 3,
-        "选第三个": 3,
-        "选第3个": 3,
-        "third": 3,
-        "4": 4,
-        "四": 4,
-        "第四个": 4,
-        "第4个": 4,
-        "选第四个": 4,
-        "选第4个": 4,
-        "fourth": 4,
-    }
-    stripped = low.strip("。！？,.!? ")
-    idx = ordinal_map.get(stripped)
-    return idx is not None and 1 <= idx <= len(options)
+    index = option_index(cleaned)
+    return index is not None and 1 <= index <= len(options)
 
 
 class QwenDirectLiveAgent:
